@@ -678,8 +678,13 @@ impl FileAuth {
             }
             Err(e) => return Err(AuthError::Backend(format!("{}: {e}", path.display()))),
         };
-        Ok(toml::from_str(&text)
-            .map_err(|e| AuthError::Backend(format!("{}: {e}", path.display()))))
+        // The message alone: the parser's full text quotes the line it
+        // stopped at, which may hold a credential, into every log line
+        // and answer this error reaches.
+        Ok(toml::from_str(&text).map_err(|e| {
+            let line = e.span().map_or(0, |s| text[..s.start].lines().count() + 1);
+            AuthError::Backend(format!("{}:{line}: {}", path.display(), e.message()))
+        }))
     }
 }
 
@@ -2358,10 +2363,11 @@ mod tests {
         let (td, auth) = backend();
         write(td.path(), "alice.toml", "password = \"pw\"\n");
         assert!(auth.account_by_login("alice").unwrap().is_some());
-        write(td.path(), "broken.toml", "name = \"unclosed\n");
+        write(td.path(), "broken.toml", "password = \"hunter2\n");
+        let broken = auth.account_by_login("broken").unwrap_err().0;
         assert!(
-            auth.account_by_login("broken").is_err(),
-            "nor one that does not parse"
+            broken.contains("broken.toml") && !broken.contains("hunter2"),
+            "nor one that does not parse, and its line stays out of the error: {broken}"
         );
         let path = td.path().join("alice.toml");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
