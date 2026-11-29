@@ -1438,6 +1438,109 @@ fn an_offline_author_is_protected_and_found_whether_or_not_they_take_mail() {
     assert_eq!(found.lines, [line]);
 }
 
+/// Accounts that read as nobody, as a file that cannot be read does,
+/// while the switch is on, where a lookup that can say so fails.
+struct Unreadable(Directory, std::sync::atomic::AtomicBool);
+
+impl Unreadable {
+    fn failing(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl AccountDirectory for Unreadable {
+    fn inbox_account(&self, login: &str) -> Option<Mailbox> {
+        self.0.inbox_account(login).filter(|_| !self.failing())
+    }
+
+    fn mailbox_access(&self, who: &Mailbox) -> Option<AccessBits> {
+        self.0.mailbox_access(who).filter(|_| !self.failing())
+    }
+
+    fn account_by_login(
+        &self,
+        login: &str,
+    ) -> Result<Option<(Mailbox, AccessBits)>, crate::inbox::StoreError> {
+        match self.failing() {
+            true => Err(crate::inbox::StoreError(format!("{login}.toml"))),
+            false => Ok(self.account(login)),
+        }
+    }
+
+    fn account_by_key(
+        &self,
+        key: &[u8; 32],
+    ) -> Result<Option<(Mailbox, AccessBits)>, crate::inbox::StoreError> {
+        match self.failing() {
+            true => Err(crate::inbox::StoreError("the accounts directory".into())),
+            false => self.0.account_by_key(key),
+        }
+    }
+}
+
+#[test]
+fn an_account_that_cannot_be_read_is_protected() {
+    let mut accounts = Directory::default();
+    accounts.0.insert(
+        "admin".into(),
+        (
+            Some([9; 32]),
+            member_access().with(bit::CANT_BE_DISCONNECTED),
+        ),
+    );
+    accounts
+        .0
+        .insert("bob".into(), (Some([8; 32]), member_access()));
+    let directory = Arc::new(Unreadable(accounts, false.into()));
+    let s = server_full(directory.clone(), Duration::from_secs(24 * 3600));
+    let (admin, _) = attach(
+        &s.core,
+        Who {
+            access: member_access().with(bit::CANT_BE_DISCONNECTED),
+            identity: Some([9; 32]),
+            ..person("admin")
+        },
+    );
+    let (bob, _) = attach(
+        &s.core,
+        Who {
+            identity: Some([8; 32]),
+            ..person("bob")
+        },
+    );
+    let (carol, _) = attach(&s.core, moderator("carol"));
+    let line = say(&s.core, admin, "rules");
+    let spam = say(&s.core, bob, "spam");
+    s.core.end_session(admin);
+    s.core.end_session(bob);
+    let purge = |who: PersonRef| {
+        s.core
+            .purge_sender(Actor::Session(carol), &who, Duration::from_secs(3600), "x")
+    };
+
+    directory.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        s.core.redact_line(Actor::Session(carol), line, "x"),
+        Err(ModError::Protected)
+    );
+    for who in [
+        PersonRef::Login("admin".into()),
+        PersonRef::Fingerprint([9; 32]),
+        PersonRef::Login("bob".into()),
+    ] {
+        assert_eq!(
+            purge(who.clone()).err(),
+            Some(ModError::Protected),
+            "{who:?}"
+        );
+    }
+
+    directory
+        .1
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(purge(PersonRef::Login("bob".into())).unwrap().lines, [spam]);
+}
+
 #[test]
 fn two_guests_reported_by_one_reporter_are_two_reports() {
     let s = server();

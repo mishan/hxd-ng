@@ -1759,12 +1759,22 @@ impl AccountDirectory for FileAuth {
     }
 
     fn account(&self, login: &str) -> Option<(Mailbox, AccessBits)> {
+        self.account_by_login(login).ok().flatten()
+    }
+
+    fn account_by_login(
+        &self,
+        login: &str,
+    ) -> Result<Option<(Mailbox, AccessBits)>, hxd_core::inbox::StoreError> {
         let login = login.to_ascii_lowercase();
         if !valid_login(&login) {
-            return None;
+            return Ok(None);
         }
-        let account = self.load(&login).ok()?.into_account(login, &self.roles());
-        Some(keyed(account))
+        match self.load(&login) {
+            Ok(file) => Ok(Some(keyed(file.into_account(login, &self.roles())))),
+            Err(AuthError::NoSuchAccount) => Ok(None),
+            Err(e) => Err(hxd_core::inbox::StoreError(e.to_string())),
+        }
     }
 
     fn account_by_key(
@@ -2338,6 +2348,34 @@ mod tests {
             fresh.find_by_fingerprint(&other).unwrap().unwrap().login,
             "bob"
         );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_leaves_a_login_lookup_unanswered() {
+        use std::os::unix::fs::PermissionsExt;
+        let (td, auth) = backend();
+        write(td.path(), "alice.toml", "password = \"pw\"\n");
+        assert!(auth.account_by_login("alice").unwrap().is_some());
+        write(td.path(), "broken.toml", "name = \"unclosed\n");
+        assert!(
+            auth.account_by_login("broken").is_err(),
+            "nor one that does not parse"
+        );
+        let path = td.path().join("alice.toml");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // As root, file modes do not bind, so this cannot be shown.
+        if std::fs::read(&path).is_ok() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            eprintln!("skipped: file modes do not bind this user");
+            return;
+        }
+        assert!(
+            auth.account_by_login("alice").is_err(),
+            "not answered as nobody"
+        );
+        assert_eq!(auth.account_by_login("bob").unwrap(), None);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
