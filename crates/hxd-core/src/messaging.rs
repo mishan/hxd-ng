@@ -1978,11 +1978,12 @@ impl Core {
         // Each party to a presentation it made is judged again.
         self.unjudge_all();
         let mut r = self.roster.lock().unwrap();
-        // Told once each, whatever it had with them.
+        // Each entry told once, whatever it had with them: an entry for
+        // each of the account's mailboxes.
         let mut told = HashSet::new();
         for (of, other) in &audience {
             r.friends_changed(of, other, false);
-            if told.insert(Key::of(other)) {
+            if told.insert((Key::of(of), Key::of(other))) {
                 let removed = FriendEntry::removed(of);
                 r.tell_mailbox(other, Event::FriendEntry(Box::new(removed)));
             }

@@ -5355,3 +5355,37 @@ fn a_clear_of_what_a_deleted_account_left_waiting_holds_nothing_naming_it() {
     );
     assert!(!held.unwrap(), "no hold for a later bob to meet");
 }
+
+#[test]
+fn a_purge_tells_each_entry_it_takes_by_both_of_the_accounts_mailboxes() {
+    let s = server(&["bob"]);
+    let (b, mut rb) = messenger(&s.core, "bob");
+    let (keyed, bare) = (Mailbox::identified("dave", [9; 32]), Mailbox::login("dave"));
+    let now = s.core.clock.wall();
+    s.rel.befriend(&Mailbox::login("bob"), &keyed, now).unwrap();
+    s.rel
+        .set_blocked(&Mailbox::login("bob"), &bare, true, now)
+        .unwrap();
+    let shown = |core: &Core| {
+        let roster = core.friends_roster(b).unwrap();
+        let dave = roster.iter().filter(|e| e.login == "dave");
+        dave.map(|e| e.fingerprint).collect::<Vec<_>>()
+    };
+    let before = shown(&s.core);
+    drain(&mut rb);
+    s.core
+        .purge_relationships(&s.core.friend_writes(), &keyed)
+        .unwrap();
+    let mut told: Vec<_> = drain(&mut rb)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::FriendEntry(e) if e.state == RosterState::Removed => Some(e.fingerprint),
+            _ => None,
+        })
+        .collect();
+    let mut want = before;
+    told.sort();
+    want.sort();
+    assert_eq!(want.len(), 2, "both shown before");
+    assert_eq!(told, want, "each told gone");
+}
