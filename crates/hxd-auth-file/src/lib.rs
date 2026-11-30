@@ -1356,12 +1356,17 @@ impl FileAuth {
     /// with its file as it last read.
     #[allow(clippy::type_complexity)]
     fn tombstones(&self) -> Result<Vec<(String, Result<AccountFile, AuthError>)>, String> {
-        let rd =
-            std::fs::read_dir(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        let names = rd
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned());
-        let logins = names.filter_map(|n| n.strip_suffix(".toml.deleting").map(str::to_owned));
+        let failed = |e: std::io::Error| format!("{}: {e}", self.dir.display());
+        // A scan cut short could miss a delete and let its login or key go
+        // to someone else, so any entry the listing fails on fails it all.
+        let names = std::fs::read_dir(&self.dir)
+            .map_err(failed)?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(failed)?;
+        let logins = names
+            .into_iter()
+            .filter_map(|n| n.strip_suffix(".toml.deleting").map(str::to_owned));
         Ok(logins
             .filter(|login| valid_login(login))
             .map(|login| {
