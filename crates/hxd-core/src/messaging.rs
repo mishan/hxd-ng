@@ -648,6 +648,9 @@ struct Me {
     mailbox: Mailbox,
     /// Its session understands requests.
     understands: bool,
+    /// What it proved ([`crate::roster::UserSession::proved`]), taken with
+    /// the rest so a session gone by the store call is still recorded.
+    proved: Option<[u8; 32]>,
 }
 
 impl Core {
@@ -761,6 +764,7 @@ impl Core {
         Ok(Me {
             understands: state.understands_requests,
             mailbox: sess.mailbox(),
+            proved: sess.proved(),
         })
     }
 
