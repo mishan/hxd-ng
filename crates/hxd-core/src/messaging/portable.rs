@@ -229,6 +229,7 @@ fn key_of(work: &Work) -> Option<[u8; 32]> {
     match work {
         Work::DropOffersBy { under, .. } | Work::DropPresentedBy { under, .. } => *under,
         Work::DropOffersNaming(k) | Work::DropPresentationsOf(k) | Work::Settle(k) => Some(*k),
+        Work::Retire { key, .. } => Some(*key),
         Work::Judge(a, _) => Some(*a),
     }
 }
@@ -817,14 +818,16 @@ impl Core {
         self.judge_floors(due);
     }
 
-    /// The deletes a stop left unfinished ([`Core::finish_deletes`]) and
-    /// the owed work whose backoff is over, tried again, the `Reset`
+    /// The deletes a stop left unfinished ([`Core::finish_deletes`]), the
+    /// retires the identities orphaned past their window owe, and the owed
+    /// work whose backoff is over, tried again, the `Reset`
     /// records past [`RESET_KEPT`] lapsed and the rows that lapsed
     /// reclaimed: the periodic retry of what a failed store call left
     /// owed, and the housekeeping beside it. Store work, so called off the
     /// reactor.
     pub fn owed_tick(&self) {
         self.finish_deletes();
+        self.owe_retirements();
         self.sweep_offers(Vec::new());
         if let Some(store) = &self.relationships {
             // Under the hold an 802 judges a record under, so that none
@@ -3270,6 +3273,7 @@ impl Core {
                 Ok(Work::Settle(fp)) => {
                     (self.settling(&fp)).map(|me| self.after_merge(writing, &me))
                 }
+                Ok(Work::Retire { key, .. }) => self.retire(writing, store, &key),
             };
             match done {
                 Ok(true) => settled.extend(item.id),
@@ -3445,6 +3449,10 @@ impl Core {
             Work::DropPresentationsOf(k) => Work::DropPresentationsOf(m(k)?),
             Work::Judge(a, b) => Work::Judge(m(a)?, m(b)?),
             Work::Settle(k) => Work::Settle(m(k)?),
+            Work::Retire { key, by } => Work::Retire {
+                key: m(key)?,
+                by: *by,
+            },
         })
     }
 
@@ -3552,8 +3560,11 @@ impl Core {
     fn still_owed(&self, work: &Work, cause: &Cause) -> Result<bool, StoreError> {
         match cause {
             Cause::Always => return Ok(true),
-            // Linked again is the evidence, whatever the account may do.
             Cause::Unlinked => {
+                if let Work::Retire { key, by } = work {
+                    return self.retire_owed(key, *by);
+                }
+                // Linked again is the evidence, whatever the account may do.
                 return match (key_of(work), self.directory.as_ref()) {
                     (Some(k), Some(d)) => Ok(d.account_by_key(&k)?.is_none()),
                     _ => Ok(true),
@@ -3671,8 +3682,10 @@ impl Core {
     /// drops the unlink leaves, of the offers naming the identity and of
     /// what it presented, with each edge that was its evidence (§4.3,
     /// §4.4), are recorded by it, under the hold, so a crash after the
-    /// unlink owes them still, and are tried once `unlink` answers. A link
-    /// made again starts from the presentations its clients make then.
+    /// unlink owes them still, and are tried once `unlink` answers, and
+    /// when the identity was orphaned, which its retention counts from,
+    /// is recorded with them. A link made again starts from the
+    /// presentations its clients make then.
     pub fn friendships_unlinking<T, E>(
         &self,
         fingerprint: &[u8; 32],
@@ -3681,11 +3694,20 @@ impl Core {
         let writing = self.friend_writes();
         let owed = RefCell::new(None);
         let out = unlink(&|| {
-            let ids = self.owe(&[
-                (Work::DropOffersNaming(*fingerprint), Cause::Unlinked),
-                (Work::DropPresentationsOf(*fingerprint), Cause::Unlinked),
-            ])?;
-            *owed.borrow_mut() = Some(ids);
+            let parts = [
+                Part::Owe(Work::DropOffersNaming(*fingerprint), Cause::Unlinked),
+                Part::Owe(Work::DropPresentationsOf(*fingerprint), Cause::Unlinked),
+                Part::Orphan(*fingerprint, self.clock.wall()),
+            ];
+            let did = match self.relationships.as_ref() {
+                Some(store) => store.write(&parts, &Report::none())?.0,
+                None => Vec::new(),
+            };
+            let ids = did.into_iter().filter_map(|d| match d {
+                Did::Owed(id) => Some(id),
+                _ => None,
+            });
+            *owed.borrow_mut() = Some(ids.collect::<Vec<_>>());
             Ok(())
         });
         if let (Ok(_), Some(ids)) = (&out, owed.into_inner()) {
@@ -3719,7 +3741,9 @@ impl Core {
     /// key's first read as linked. What an unlink of the key still owes is
     /// left owed: each drop reads the link again before it runs, so a link
     /// written makes them moot whatever becomes of this call, and they are
-    /// settled here only to save a tick the work.
+    /// settled here only to save a tick the work; so is its orphaned clock
+    /// forgotten, which a retire reads beside the link and an unlink
+    /// replaces.
     pub fn friendships_linking<T, E>(
         &self,
         fingerprint: &[u8; 32],
@@ -3734,25 +3758,31 @@ impl Core {
         out
     }
 
-    /// The drops an unlink of `fingerprint` owes, where its rows are now,
-    /// settled where the key reads as linked.
+    /// The drops and the retire an unlink of `fingerprint` owes, where its
+    /// rows are now, settled, and the key orphaned no more, where it reads
+    /// as linked.
     pub(crate) fn settle_relinked(&self, fingerprint: &[u8; 32]) -> Result<(), StoreError> {
         let Some(store) = self.relationships.as_ref() else {
             return Ok(());
         };
         let key = store.moved(fingerprint)?;
-        let mut owed = Vec::new();
+        let mut parts = Vec::new();
         for o in store.owed()? {
             // One that cannot be judged is an error, not a row left owed
             // quietly: a rotation must not move the link past it.
             let unlinked = o.cause == Cause::Unlinked && key_of(&o.work) == Some(key);
             if unlinked && !self.still_owed(&o.work, &o.cause)? {
-                owed.push(o.id);
+                parts.push(Part::Settle(o.id));
             }
         }
-        match owed.is_empty() {
+        if let Some(dir) = self.directory.as_ref() {
+            if store.orphaned(&key)?.is_some() && dir.account_by_key(&key)?.is_some() {
+                parts.push(Part::Unorphan(key));
+            }
+        }
+        match parts.is_empty() {
             true => Ok(()),
-            false => store.settle(&owed),
+            false => store.write(&parts, &Report::none()).map(drop),
         }
     }
 

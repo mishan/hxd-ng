@@ -299,6 +299,9 @@ generate() {
         echo
         echo "[messaging]"
         echo "enabled = true"
+        num HXD_MESSAGING_UNLINKED_RETENTION_DAYS unlinked_retention_days
+    else
+        unused HXD_MESSAGING_UNLINKED_RETENTION_DAYS "HXD_MESSAGING is off"
     fi
     if on HXD_HISTORY on; then
         echo

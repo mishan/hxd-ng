@@ -45,6 +45,8 @@ pub(crate) const READS: &[&str] = &[
     "rotation_to",
     "owed",
     "moved",
+    "orphaned",
+    "orphans",
     "account",
     "claimable",
     "purge_count",
@@ -386,6 +388,8 @@ through! {
     fn owe(owed: &[(Work, Cause)]) -> Result<Vec<OwedId>, StoreError>;
     fn owed() -> Result<Vec<Owed>, StoreError>;
     fn settle(ids: &[OwedId]) -> Result<(), StoreError>;
+    fn orphaned(key: &[u8; 32]) -> Result<Option<SystemTime>, StoreError>;
+    fn orphans(by: SystemTime) -> Result<Vec<([u8; 32], SystemTime)>, StoreError>;
     fn moved(key: &[u8; 32]) -> Result<[u8; 32], StoreError>;
     fn account(of: &Mailbox) -> Result<MessagingAccount, StoreError>;
     fn update_account(of: &Mailbox, update: &AccountUpdate) -> Result<(), StoreError>;

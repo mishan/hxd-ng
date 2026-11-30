@@ -67,7 +67,7 @@ docker run -d --name "$name" --network "$name" \
     -e HXD_TLS_CERT=/etc/hxd-ng/tls/cert.pem -e HXD_TLS_KEY=/etc/hxd-ng/tls/key.pem \
     -e HXD_NAME=smoke -e HXD_IDENTITY_HOSTS=localhost \
     -e HXD_ADMIN_LOGIN=Admin -e HXD_ADMIN_PASSWORD=smoke -e HXD_EMOJI=on \
-    -e HXD_COALESCE=on \
+    -e HXD_COALESCE=on -e HXD_MESSAGING=on -e HXD_MESSAGING_UNLINKED_RETENTION_DAYS=30 \
     "$image" >/dev/null
 
 legacy=$(docker port "$name" 5500/tcp | head -n1)
@@ -118,9 +118,11 @@ health=$(docker inspect -f '{{index .Config.Healthcheck.Test 3}}' "$name")
 docker exec "$name" bash -c "$health" ||
     fail "the health check's probe fails"
 
-# On/off variables reach the config the server started with.
+# On/off and number variables reach the config the server started with.
 docker exec "$name" grep -qx 'coalesce = true' /run/hxd-ng/hxd-ng.toml ||
     fail "HXD_COALESCE=on wrote no coalesce = true"
+docker exec "$name" grep -qx 'unlinked_retention_days = 30' /run/hxd-ng/hxd-ng.toml ||
+    fail "HXD_MESSAGING_UNLINKED_RETENTION_DAYS wrote no unlinked_retention_days"
 
 # The login is folded the way FileAuth folds it.
 docker exec "$name" test -f /var/lib/hxd-ng/accounts/admin.toml ||

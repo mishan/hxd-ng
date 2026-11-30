@@ -1674,6 +1674,11 @@ pub struct MessagingSection {
     /// is there or nobody, as a plain guest's always do.
     #[serde(default)]
     pub queue_identity_guests: bool,
+    /// Days what an identity keeps here is kept after its account gives
+    /// up its link, before its friendships end and the rest but its
+    /// blocks and withdrawals goes; 0, the default, keeps it for good.
+    #[serde(default)]
+    pub unlinked_retention_days: u64,
 }
 
 impl MessagingSection {
@@ -1726,6 +1731,11 @@ impl MessagingSection {
                 "[messaging] request_retention_days must be 1 to {MAX_REQUEST_RETENTION_DAYS}"
             ));
         }
+        if self.unlinked_retention_days > MAX_REQUEST_RETENTION_DAYS {
+            return Err(format!(
+                "[messaging] unlinked_retention_days must be 0 to {MAX_REQUEST_RETENTION_DAYS}"
+            ));
+        }
         Ok(hxd_core::MessagingPolicy {
             enabled: self.enabled,
             max_roster: self.max_roster,
@@ -1740,6 +1750,8 @@ impl MessagingSection {
             request_messages: self.request_messages,
             max_requests: self.max_requests,
             queue_identity_guests: self.queue_identity_guests,
+            unlinked_retention: (self.unlinked_retention_days > 0)
+                .then(|| Duration::from_secs(self.unlinked_retention_days * 24 * 3600)),
             ..hxd_core::MessagingPolicy::default()
         })
     }
@@ -4437,6 +4449,84 @@ pub fn inbox_purge(
     Err("this build has no inbox (built without the `inbox` feature)".to_string())
 }
 
+/// `hxd friends retire --unlinked-for <days>`: each identity an unlink
+/// left with no account linking it at least `days` ago, owed its retire,
+/// as `[messaging] unlinked_retention_days` owes one: its friendships
+/// end, each friend told, and what else it keeps here goes, its blocks and
+/// withdrawals aside, by the server's next owed-work tick, or its start's.
+/// With `dry_run`, nothing is written. Answers each identity, with when it
+/// was orphaned and its friendships.
+#[cfg(feature = "inbox")]
+pub fn friends_retire(config: &Config, days: u64, dry_run: bool) -> Result<Vec<String>, String> {
+    use hxd_core::relationships::{Cause, Part, Report, Work};
+    use hxd_core::RelationshipStore;
+    if days > MAX_REQUEST_RETENTION_DAYS {
+        return Err(format!(
+            "--unlinked-for must be 1 to {MAX_REQUEST_RETENTION_DAYS}"
+        ));
+    }
+    if !config.messaging.as_ref().is_some_and(|m| m.enabled) {
+        return Err("[messaging] is off; there is nothing to retire".into());
+    }
+    let path = match open_inbox_kind(config)? {
+        InboxKind::At(path) => path,
+        InboxKind::Unconfigured => {
+            return Err("[inbox] is not configured; there is nothing to retire".into())
+        }
+        InboxKind::Missing(path) => {
+            return Err(format!(
+                "{}: no inbox database, so nothing to retire",
+                path.display()
+            ))
+        }
+    };
+    std::fs::read_dir(&config.paths.accounts)
+        .map_err(|e| format!("{}: {e}", config.paths.accounts.display()))?;
+    let store = match dry_run {
+        true => open_read_only(&path)?,
+        false => open_inbox(config)?.ok_or("[inbox] is not configured")?,
+    };
+    let now = std::time::SystemTime::now();
+    let by = now - Duration::from_secs(days * 24 * 3600);
+    let auth = FileAuth::new(&config.paths.accounts);
+    let owing: Vec<[u8; 32]> = (store.owed().map_err(|e| e.to_string())?.into_iter())
+        .filter_map(|o| match o.work {
+            Work::Retire { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    let (mut found, mut parts) = (Vec::new(), Vec::new());
+    for (key, since) in store.orphans(by).map_err(|e| e.to_string())? {
+        // Linked again by hand: no orphan, whatever its clock says.
+        let linked = hxd_core::AccountDirectory::account_by_key(&auth, &key);
+        if linked.map_err(|e| e.to_string())?.is_some() {
+            continue;
+        }
+        let me = hxd_core::inbox::Mailbox::identified("", key);
+        let rows = store.relationships(&me, now).map_err(|e| e.to_string())?;
+        let friends = rows.iter().filter(|r| r.friendship.is_some()).count();
+        let ago = now.duration_since(since).unwrap_or_default().as_secs() / (24 * 3600);
+        let fp = hl_identity::Fingerprint(key);
+        found.push(format!(
+            "{fp}: orphaned {ago} days ago, {friends} friendships"
+        ));
+        if !owing.contains(&key) {
+            parts.push(Part::Owe(Work::Retire { key, by }, Cause::Unlinked));
+        }
+    }
+    if !dry_run && !parts.is_empty() {
+        store
+            .write(&parts, &Report::none())
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(found)
+}
+
+#[cfg(not(feature = "inbox"))]
+pub fn friends_retire(_config: &Config, _days: u64, _dry_run: bool) -> Result<Vec<String>, String> {
+    Err("this build has no inbox (built without the `inbox` feature)".to_string())
+}
+
 /// `hxd news-reindex`: rebuild the news search index from the articles
 /// (`docs/news.md` §6.4) — the repair for an index that has drifted.
 ///
@@ -5760,12 +5850,26 @@ sync = "full"
                 format!("{INBOX}[messaging]\nrequest_retention_days = 9223372036854775807\n"),
                 Some("request_retention_days must be 1 to 3650"),
             ),
+            (
+                format!("{INBOX}[messaging]\nunlinked_retention_days = 3651\n"),
+                Some("unlinked_retention_days must be 0 to 3650"),
+            ),
         ] {
             let checked = check_config(&parse(&toml).unwrap());
             match refused {
                 None => checked.unwrap_or_else(|e| panic!("{toml:?}: {e}")),
                 Some(why) => assert!(checked.unwrap_err().contains(why), "{toml:?}"),
             }
+        }
+        for (key, want) in [
+            ("", None),
+            ("unlinked_retention_days = 0\n", None),
+            ("unlinked_retention_days = 3650\n", Some(3650 * 24 * 3600)),
+        ] {
+            let cfg = parse(&format!("{INBOX}[messaging]\n{key}")).unwrap();
+            let policy = cfg.messaging.as_ref().unwrap().policy(&cfg.limits).unwrap();
+            let days = policy.unlinked_retention.map(|d| d.as_secs());
+            assert_eq!(days, want, "{key:?}");
         }
         for (limits, want) in [
             ("", 100),
@@ -6324,6 +6428,80 @@ sync = "full"
         let store = hxd_store_sqlite::SqliteStore::open(&db, hxd_store_sqlite::Synchronous::Normal)
             .unwrap();
         assert!(!store.any_devices().unwrap());
+    }
+
+    /// `hxd friends retire`: an identity orphaned long enough, and no
+    /// other, listed by a dry run that writes nothing, then owed its
+    /// retire.
+    #[cfg(feature = "inbox")]
+    #[test]
+    fn friends_retire_lists_what_a_dry_run_would_retire_and_owes_it_otherwise() {
+        use hxd_core::relationships::{Part, Report, Work};
+        use hxd_core::RelationshipStore;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("server.sqlite");
+        let toml = "[inbox]\ndb = \"placeholder\"\n[messaging]\nenabled = true\n";
+        let mut cfg = parse(toml).unwrap();
+        cfg.inbox.as_mut().unwrap().db = db.clone();
+        cfg.paths.accounts = dir.path().join("accounts");
+        let unread = friends_retire(&cfg, 5, true);
+        assert!(unread.is_err(), "no database: {unread:?}");
+        let day = Duration::from_secs(24 * 3600);
+        let now = std::time::SystemTime::now();
+        {
+            let store =
+                hxd_store_sqlite::SqliteStore::open(&db, hxd_store_sqlite::Synchronous::Normal)
+                    .unwrap();
+            let (old, new) = ([1; 32], [2; 32]);
+            let parts = [
+                Part::Orphan(old, now - 10 * day),
+                Part::Orphan(new, now - day),
+            ];
+            store.write(&parts, &Report::none()).unwrap();
+            let (a, b) = (
+                hxd_core::inbox::Mailbox::identified("", old),
+                hxd_core::inbox::Mailbox::identified("bob", [3; 32]),
+            );
+            store.befriend(&a, &b, now).unwrap();
+        }
+        let unread = friends_retire(&cfg, 5, true);
+        assert!(unread.is_err(), "no accounts to read: {unread:?}");
+        for dry_run in [true, false] {
+            let unread = friends_retire(&cfg, 11, dry_run);
+            assert!(unread.is_err(), "nor with none so old: {unread:?}");
+        }
+        std::fs::create_dir(&cfg.paths.accounts).unwrap();
+        let found = friends_retire(&cfg, 5, true).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].ends_with("orphaned 10 days ago, 1 friendships"),
+            "{found:?}"
+        );
+        let read = || {
+            let store = open_read_only(&db).unwrap();
+            store
+                .owed()
+                .unwrap()
+                .into_iter()
+                .map(|o| o.work)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(read(), [], "a dry run writes nothing");
+        assert_eq!(friends_retire(&cfg, 5, false).unwrap(), found);
+        assert_eq!(friends_retire(&cfg, 6, false).unwrap(), found, "again");
+        let by = std::time::SystemTime::now() - 5 * day;
+        assert!(
+            matches!(read()[..], [Work::Retire { key, by: b }] if key == [1; 32] && b <= by),
+            "owed: {:?}",
+            read()
+        );
+        assert_eq!(
+            friends_retire(&cfg, 11, true).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(friends_retire(&cfg, 3651, true).is_err(), "past the bound");
+        cfg.messaging.as_mut().unwrap().enabled = false;
+        assert!(friends_retire(&cfg, 5, true).is_err(), "messaging off");
     }
 
     #[cfg(feature = "inbox")]

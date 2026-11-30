@@ -462,6 +462,20 @@ pub enum Part {
     SetPendingOut(Mailbox, Mailbox, Option<PendingOut>),
     Owe(Work, Cause),
     Settle(OwedId),
+    /// A key no account links any more, orphaned at this time
+    /// ([`RelationshipStore::orphaned`]): an unlink's, so a time kept from
+    /// before a link since, which a link that failed to forget it leaves,
+    /// gives way to it.
+    Orphan([u8; 32], SystemTime),
+    /// A key linked again: orphaned no more.
+    Unorphan([u8; 32]),
+    /// What an orphaned key keeps of its own, its blocks and withdrawals
+    /// aside: its rows' approvals, requests, aliases and ignores, its
+    /// offers, the holds it placed, its own record and its clock. The
+    /// requests it sent stay in the ledger for its readers' window, which
+    /// the cleanup reclaims them after. Its friendships are ended before,
+    /// each by an ending of its own; one left is kept.
+    Retire([u8; 32]),
     /// [`RelationshipStore::purge`] in the write's step.
     Purge(Mailbox),
     /// Fails the write where it stands, for a test of all or nothing.
@@ -726,6 +740,13 @@ pub enum Work {
     Judge([u8; 32], [u8; 32]),
     /// A key's pairs settled as a merge would have left them.
     Settle([u8; 32]),
+    /// What an identity no account links keeps retired, while it has been
+    /// orphaned since `by` or before ([`RelationshipStore::orphaned`]):
+    /// its friendships ended pair by pair, then its own rows but its
+    /// blocks and withdrawals ([`Part::Retire`]). Owed, it stands whatever
+    /// `unlinked_retention_days` says later, as one the operator's command
+    /// owes must.
+    Retire { key: [u8; 32], by: SystemTime },
 }
 
 /// What keeps a piece of work owed. Never re-stamped: a revocation names
@@ -1197,6 +1218,14 @@ pub trait RelationshipStore: Send + Sync + 'static {
     /// Done or moot: gone. An id already gone is not an error.
     fn settle(&self, ids: &[OwedId]) -> Result<(), StoreError>;
 
+    /// When the key no account links any more was orphaned: by the unlink
+    /// that left its rows ([`Part::Orphan`]), or by its predecessor's,
+    /// which a rotation moves with the rows, keeping the earlier of two.
+    fn orphaned(&self, key: &[u8; 32]) -> Result<Option<SystemTime>, StoreError>;
+
+    /// Every key orphaned at `by` or before, with when, oldest first.
+    fn orphans(&self, by: SystemTime) -> Result<Vec<([u8; 32], SystemTime)>, StoreError>;
+
     /// Where `key`'s rows are now: the end of the moves the rotations
     /// [`RelationshipStore::rotate`] made from it, each recorded in its
     /// own step whether or not its record was kept, or `key` itself; an
@@ -1241,7 +1270,8 @@ pub trait RelationshipStore: Send + Sync + 'static {
     /// presentation dropped owes its judging as a judging
     /// [`Part::DropPresentations`] does, in [`Rekeyed::judging`]. The move is
     /// recorded for [`RelationshipStore::moved`], but for a key that moved
-    /// on before, whose rows are where its own move says.
+    /// on before, whose rows are where its own move says. The orphaned
+    /// clock moves too, keeping the earlier time.
     fn rotate(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Rekeyed, StoreError> {
         self.rotate_reporting(from, to, &Report::none(), &[])
             .map(|(rekeyed, _)| rekeyed)
@@ -1262,8 +1292,9 @@ pub trait RelationshipStore: Send + Sync + 'static {
     /// An account was deleted: its rows and the rows naming it, the
     /// friendships and approvals on them, the holds it placed or is held
     /// by, its ledger either way and its own record; and where it has a
-    /// fingerprint, the presentations it made and the offers either way,
-    /// its withdrawals kept, so that what they end stays ended. Returns how many
+    /// fingerprint, the presentations it made, the offers either way and
+    /// its orphaned clock, its withdrawals kept, so that what they end
+    /// stays ended. Returns how many
     /// rows went. Holds are the purged mailbox's where they carry its
     /// fingerprint, or its login and no fingerprint; its login is taken
     /// off the rest ([`RelationshipStore::hold`]).

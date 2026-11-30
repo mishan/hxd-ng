@@ -81,6 +81,9 @@ pub fn run(new_store: &dyn Fn() -> Box<dyn RelationshipStore>) {
     a_rotation_owes_the_judging_of_the_orphans_its_merge_leaves(&*new_store());
     work_owed_after_a_rotation_is_owed_where_its_rows_went(&*new_store());
     a_chain_of_moves_is_followed_to_its_end(&*new_store());
+    an_orphans_clock_is_its_unlinks_and_moves_with_its_rows(&*new_store());
+    #[cfg(any(test, feature = "test-support"))]
+    a_retire_takes_what_the_orphan_keeps_but_its_blocks_and_withdrawals(&*new_store());
     for steps in MOVES_FOUND {
         the_moves_say_where_the_rows_are(&*new_store(), steps);
     }
@@ -2691,6 +2694,13 @@ fn every_owed() -> Vec<(Work, Cause)> {
         (Work::Judge(fp(1), fp(2)), Cause::Always),
         (Work::Judge(fp(2), fp(1)), Cause::Always),
         (Work::Settle(fp(1)), Cause::Always),
+        (
+            Work::Retire {
+                key: fp(1),
+                by: at(100),
+            },
+            Cause::Unlinked,
+        ),
     ]
 }
 
@@ -2872,6 +2882,7 @@ fn a_rotation_owes_the_judging_of_the_orphans_its_merge_leaves(s: &dyn Relations
 
 fn a_rotation_moves_owed_work_and_folds_what_it_duplicates(s: &dyn RelationshipStore) {
     let case = "a_rotation_moves_owed_work_and_folds_what_it_duplicates";
+    let by = at(100);
     let owing = [
         (Work::Judge(fp(1), fp(3)), Cause::Always),
         (Work::Judge(fp(3), fp(1)), Cause::Always),
@@ -2915,6 +2926,7 @@ fn a_rotation_moves_owed_work_and_folds_what_it_duplicates(s: &dyn RelationshipS
             },
             Cause::Always,
         ),
+        (Work::Retire { key: fp(1), by }, Cause::Unlinked),
     ];
     let ids = s.owe(&owing).unwrap();
     let rekeyed = s.rotate(&fp(1), &fp(2)).unwrap();
@@ -2964,6 +2976,7 @@ fn a_rotation_moves_owed_work_and_folds_what_it_duplicates(s: &dyn RelationshipS
                     device: fp(1),
                 }
             ),
+            at(15, Work::Retire { key: fp(2), by }),
         ],
         "{case}: keys moved, devices and causes as they were"
     );
@@ -3005,6 +3018,7 @@ fn a_rotation_moves_owed_work_and_folds_what_it_duplicates(s: &dyn RelationshipS
                     device: fp(1),
                 }
             ),
+            at(15, Work::Retire { key: fp(4), by }),
         ],
         "{case}: two hops"
     );
@@ -3214,4 +3228,162 @@ fn rotate(s: &dyn RelationshipStore, model: &mut [u8], from: u8, to: u8, steps: 
             *k = dest;
         }
     }
+}
+
+fn an_orphans_clock_is_its_unlinks_and_moves_with_its_rows(s: &dyn RelationshipStore) {
+    use super::Part;
+    let case = "an_orphans_clock_is_its_unlinks_and_moves_with_its_rows";
+    let write = |parts: &[Part]| drop(s.write(parts, &Report::none()).unwrap());
+    write(&[Part::Orphan(fp(1), at(100)), Part::Orphan(fp(1), at(200))]);
+    write(&[Part::Orphan(fp(2), at(300)), Part::Unorphan(fp(9))]);
+    assert_eq!(
+        s.orphaned(&fp(1)).unwrap(),
+        Some(at(200)),
+        "{case}: the unlink's own"
+    );
+    write(&[Part::Orphan(fp(1), at(100))]);
+    assert_eq!(s.orphans(at(99)).unwrap(), [], "{case}");
+    assert_eq!(
+        s.orphans(at(300)).unwrap(),
+        [(fp(1), at(100)), (fp(2), at(300))],
+        "{case}"
+    );
+    // Moved with the rows, the earlier of two kept; owed and cleared where
+    // the rows went.
+    write(&[Part::Orphan(fp(4), at(150))]);
+    s.rotate(&fp(1), &fp(4)).unwrap();
+    assert_eq!(s.orphaned(&fp(1)).unwrap(), None, "{case}: moved");
+    assert_eq!(
+        s.orphaned(&fp(4)).unwrap(),
+        Some(at(100)),
+        "{case}: kept the earlier"
+    );
+    s.rotate(&fp(2), &fp(5)).unwrap();
+    assert_eq!(
+        s.orphaned(&fp(5)).unwrap(),
+        Some(at(300)),
+        "{case}: onto none"
+    );
+    write(&[Part::Orphan(fp(1), at(400)), Part::Unorphan(fp(5))]);
+    assert_eq!(
+        s.orphans(at(500)).unwrap(),
+        [(fp(4), at(400))],
+        "{case}: by the moves"
+    );
+    write(&[Part::Unorphan(fp(1))]);
+    assert_eq!(
+        s.orphans(at(500)).unwrap(),
+        [],
+        "{case}: cleared where it went"
+    );
+    write(&[Part::Orphan(fp(6), at(100))]);
+    s.purge(&Mailbox::identified("gone", fp(6))).unwrap();
+    assert_eq!(s.orphaned(&fp(6)).unwrap(), None, "{case}: purged");
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn a_retire_takes_what_the_orphan_keeps_but_its_blocks_and_withdrawals(s: &dyn RelationshipStore) {
+    use super::Part;
+    let case = "a_retire_takes_what_the_orphan_keeps_but_its_blocks_and_withdrawals";
+    let (i, x, y) = (
+        Mailbox::identified("ian", fp(1)),
+        Mailbox::identified("xena", fp(2)),
+        Mailbox::identified("yan", fp(3)),
+    );
+    let ignore = Ignore {
+        mode: IgnoreMode::Chat,
+        until: None,
+    };
+    // Its own: a block with an alias beside it, an approval, a request, an
+    // ignore, a hold, a sent request, its record and a withdrawal.
+    s.set_blocked(&i, &y, true, at(10)).unwrap();
+    s.set_alias(&i, &y, Some("old")).unwrap();
+    s.approve(&i, &x, at(10)).unwrap();
+    s.set_pending_out(&i, &x, Some(&pending(10, 9000, true)))
+        .unwrap();
+    s.set_ignore(&i, &y, Some(&ignore)).unwrap();
+    s.hold(&i, &Requester::Account(x.clone()), at(9000))
+        .unwrap();
+    s.record_request(&entry(RequestKind::Message, Some(&i), &x, 20))
+        .unwrap();
+    let profile = AccountUpdate {
+        status_text: Some(Some("away".into())),
+        ..AccountUpdate::default()
+    };
+    s.update_account(&i, &profile).unwrap();
+    s.keep_withdrawal(&withdrawal(1, 7, 5, true, 30), 10)
+        .unwrap();
+    let offer = StoredOffer {
+        offer: vec![1, 2],
+        lapses_at: at(9000),
+    };
+    s.set_offer(&fp(1), &fp(3), Some(&offer)).unwrap();
+    s.set_offer(&fp(3), &fp(1), Some(&offer)).unwrap();
+    // The others': what they decided about it.
+    s.set_blocked(&x, &i, true, at(10)).unwrap();
+    s.approve(&y, &i, at(10)).unwrap();
+    s.hold(&x, &Requester::Account(i.clone()), at(9000))
+        .unwrap();
+    s.record_request(&entry(RequestKind::Message, Some(&x), &i, 20))
+        .unwrap();
+    s.update_account(&x, &profile).unwrap();
+    s.write(&[Part::Orphan(fp(1), at(40))], &Report::none())
+        .unwrap();
+    let sent = Requester::Account(i.clone());
+    let theirs = |s: &dyn RelationshipStore| {
+        (
+            s.naming(&i, at(50)).unwrap(),
+            s.is_held(&x, &Requester::Account(i.clone()), at(50))
+                .unwrap(),
+            s.requests_to(
+                &Requester::Account(x.clone()),
+                &i,
+                RequestKind::Message,
+                at(0),
+            )
+            .unwrap(),
+            s.account(&x).unwrap(),
+            s.withdrawals_by(&fp(1)).unwrap(),
+            s.offer(&fp(3), &fp(1), at(50)).unwrap(),
+            // The requests it sent, for the ledger's readers' window.
+            s.requests_to(&sent, &x, RequestKind::Message, at(0))
+                .unwrap(),
+        )
+    };
+    let kept = theirs(s);
+    assert!(
+        s.write(&[Part::Retire(fp(1)), Part::Fail], &Report::none())
+            .is_err(),
+        "{case}: failed"
+    );
+    assert_eq!(
+        s.orphaned(&fp(1)).unwrap(),
+        Some(at(40)),
+        "{case}: all or nothing"
+    );
+    s.write(&[Part::Retire(fp(1))], &Report::none()).unwrap();
+    let mut block = super::Relationship::new(&i, &y);
+    block.blocked_at = Some(at(10));
+    assert_eq!(
+        s.relationships(&i, at(50)).unwrap(),
+        [block],
+        "{case}: its block alone"
+    );
+    assert!(
+        !s.is_held(&i, &Requester::Account(x.clone()), at(50))
+            .unwrap(),
+        "{case}: its hold"
+    );
+    assert_eq!(s.offer(&fp(1), &fp(3), at(50)).unwrap(), None, "{case}");
+    assert_eq!(
+        s.account(&i).unwrap(),
+        MessagingAccount::default(),
+        "{case}: its record"
+    );
+    assert_eq!(s.orphaned(&fp(1)).unwrap(), None, "{case}: its clock");
+    assert_eq!(
+        theirs(s),
+        kept,
+        "{case}: the others' and its withdrawals as they were"
+    );
 }
