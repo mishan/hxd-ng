@@ -74,6 +74,9 @@ pub fn run(new_store: &dyn Fn() -> Box<dyn RelationshipStore>) {
     #[cfg(any(test, feature = "test-support"))]
     owed_work_is_written_and_settled_whole_with_its_write(&*new_store());
     a_rotation_moves_owed_work_and_folds_what_it_duplicates(&*new_store());
+    #[cfg(any(test, feature = "test-support"))]
+    a_judging_drop_owes_the_judging_of_its_orphans_in_its_step(&*new_store(), &*new_store());
+    a_rotation_owes_the_judging_of_the_orphans_its_merge_leaves(&*new_store());
     work_owed_after_a_rotation_is_owed_where_its_rows_went(&*new_store());
     a_chain_of_moves_is_followed_to_its_end(&*new_store());
     for steps in MOVES_FOUND {
@@ -2732,6 +2735,101 @@ fn owed_work_is_written_and_settled_whole_with_its_write(s: &dyn RelationshipSto
             .collect::<Vec<_>>(),
         [(id, every[1].0.clone())],
         "{case}: owed and settled"
+    );
+}
+
+/// Presentations of `presenter` and `other`, each the other's, of the
+/// hashes given; `whole` for evidence the first, a hash alone where not.
+fn presented_both(
+    s: &dyn RelationshipStore,
+    presenter: u8,
+    other: u8,
+    hashes: [u8; 2],
+    whole: bool,
+) {
+    let first = presentation(presenter, other, hashes[0], 7);
+    let first = Presentation {
+        friendship: first.friendship.filter(|_| whole),
+        ..first
+    };
+    s.present(&first).unwrap();
+    s.present(&presentation(other, presenter, hashes[1], 8))
+        .unwrap();
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn a_judging_drop_owes_the_judging_of_its_orphans_in_its_step(
+    s: &dyn RelationshipStore,
+    failing: &dyn RelationshipStore,
+) {
+    use super::{Did, Owed, Part};
+    let case = "a_judging_drop_owes_the_judging_of_its_orphans_in_its_step";
+    // Orphaned: 2's of the same hash held. Not: 3's of another hash, a
+    // hash alone dropped, and a drop not judging.
+    for s in [s, failing] {
+        presented_both(s, 1, 2, [2, 2], true);
+        presented_both(s, 1, 3, [3, 30], true);
+        presented_both(s, 1, 4, [4, 4], false);
+        presented_both(s, 1, 6, [6, 6], true);
+    }
+    let parts = [2, 3, 4, 6].map(|o| Part::DropPresentations(fp(1), fp(o), vec![fp(1)], o != 6));
+    let mut whole = parts.to_vec();
+    whole.push(Part::Fail);
+    assert!(failing.write(&whole, &Report::none()).is_err());
+    assert_eq!(failing.owed().unwrap(), [], "{case}: nothing owed");
+    assert!(
+        failing.presentation(&fp(1), &fp(2)).unwrap().is_some(),
+        "{case}: nor dropped"
+    );
+
+    let (did, _) = s.write(&parts, &Report::none()).unwrap();
+    let owed = s.owed().unwrap();
+    let [Owed { id, .. }] = owed[..] else {
+        panic!("{case}: owed {owed:?}");
+    };
+    assert_eq!(
+        owed[0].work,
+        Work::Judge(fp(1), fp(2)),
+        "{case}: the orphan's pair"
+    );
+    let answered: Vec<_> = did
+        .iter()
+        .map(|d| match d {
+            Did::Judging(e, ids) => (e.gone.len(), Some(ids.clone())),
+            Did::Ended(e) => (e.gone.len(), None),
+            d => panic!("{case}: answered {d:?}"),
+        })
+        .collect();
+    assert_eq!(
+        answered,
+        [
+            (1, Some(vec![id])),
+            (1, Some(vec![])),
+            (1, Some(vec![])),
+            (1, None)
+        ],
+        "{case}: each dropped, its judging answered"
+    );
+}
+
+fn a_rotation_owes_the_judging_of_the_orphans_its_merge_leaves(s: &dyn RelationshipStore) {
+    let case = "a_rotation_owes_the_judging_of_the_orphans_its_merge_leaves";
+    // 5 holds its own of 2 and 3, so 1's go: whole of 2, a hash alone of 3.
+    presented_both(s, 1, 2, [2, 2], true);
+    presented_both(s, 1, 3, [3, 3], false);
+    s.present(&presentation(5, 2, 20, 9)).unwrap();
+    s.present(&presentation(5, 3, 30, 9)).unwrap();
+    let rotated = s.rotate(&fp(1), &fp(5)).unwrap();
+    assert_eq!(rotated.dropped.len(), 2, "{case}: both merged away");
+    let owed: Vec<_> = (s.owed().unwrap().into_iter())
+        .map(|o| (o.id, o.work, o.cause))
+        .collect();
+    let judged = (rotated.judging.iter()).map(|id| (*id, Work::Judge(fp(5), fp(2)), Cause::Always));
+    assert_eq!(owed, judged.collect::<Vec<_>>(), "{case}: answered as owed");
+    assert_eq!(
+        rotated.judging.len(),
+        1,
+        "{case}: the whole one's, under the successor, in the step"
     );
 }
 

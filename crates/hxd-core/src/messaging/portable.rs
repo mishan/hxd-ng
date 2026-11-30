@@ -2010,22 +2010,27 @@ impl Core {
     /// Drop the presentations of the pair `a`, `b` that `presenters` made,
     /// with no withdrawal, as one step, and tell the edge where that ended
     /// it: its id stays on what is left, so the messages queued on it are
-    /// released when it is active again (§6).
+    /// released when it is active again (§6). `judging` for a drop that
+    /// leaves the other party's presentation to be judged again, owed in
+    /// the drop's step and tried once it is told.
     fn drop_presented(
         &self,
         store: &Arc<dyn RelationshipStore>,
         a: &[u8; 32],
         b: &[u8; 32],
         presenters: &[[u8; 32]],
-    ) -> Result<Vec<Presentation>, StoreError> {
+        judging: bool,
+    ) -> Result<(), StoreError> {
         let wall = self.clock.wall();
         // Told by the mailboxes the pair's rows keep, read before the drop.
         let pair = self.pair_mailboxes(store, a, b, wall)?;
         let asked: Vec<_> = pair.iter().map(|(x, y)| (x, y)).collect();
-        let part = Part::DropPresentations(*a, *b, presenters.to_vec());
+        let part = Part::DropPresentations(*a, *b, presenters.to_vec(), judging);
         let (mut did, left) = self.write_left(store, &[part], &asked, wall)?;
-        let Some(Did::Ended(dropped)) = did.pop() else {
-            unreachable!("a drop answers what it ended");
+        let (dropped, owed) = match did.pop() {
+            Some(Did::Ended(dropped)) => (dropped, Vec::new()),
+            Some(Did::Judging(dropped, owed)) => (dropped, owed),
+            _ => unreachable!("a drop answers what it ended"),
         };
         if !dropped.gone.is_empty() {
             self.unjudge(store, [*a, *b]);
@@ -2039,7 +2044,8 @@ impl Core {
                 self.record_left(left);
             }
         }
-        Ok(dropped.gone)
+        self.orphans_judged(store, &dropped.gone, &owed);
+        Ok(())
     }
 
     /// A `Reset` record left `left`'s pair: both parties told their
@@ -2088,7 +2094,7 @@ impl Core {
             }
         }
         for (a, b, presenters) in pairs {
-            self.drop_presented(store, &a, &b, &presenters)?;
+            self.drop_presented(store, &a, &b, &presenters, false)?;
         }
         Ok(())
     }
@@ -2109,29 +2115,43 @@ impl Core {
         for left in ended {
             self.edge_ended_left(left, None);
         }
-        for gone in &rekeyed.dropped {
-            self.orphan_judged_or_owed(store, gone);
-        }
+        self.orphans_judged(store, &rekeyed.dropped, &rekeyed.judging);
     }
 
-    /// The other party's presentation of the friendship `gone` was of,
-    /// dropped where only `gone` held it, taken itself after a half's
-    /// reset (§6). A withdrawal or a removal ends the edge, and whatever
-    /// would make it active again is judged at its own presentation.
-    fn orphan_judged(
+    /// The pairs `gone` leaves orphans in, each presentation left held by
+    /// its own taking alone dropped where that came after a half's reset
+    /// (§6), as the judging `owed` for them in the step that dropped them,
+    /// which may be a row owed before for the same pair, judges them:
+    /// settled once done, or left owed to a later tick.
+    fn orphans_judged(
         &self,
         store: &Arc<dyn RelationshipStore>,
-        gone: &Presentation,
-    ) -> Result<(), StoreError> {
-        if !gone.evidence() {
-            return Ok(());
+        gone: &[Presentation],
+        owed: &[OwedId],
+    ) {
+        if owed.is_empty() {
+            return;
         }
-        match store
-            .presentation(&gone.other, &gone.presenter)?
-            .filter(|p| p.hash == gone.hash)
-        {
-            Some(theirs) => self.judged_alone(store, &theirs),
-            None => Ok(()),
+        let mut pairs: Vec<FpPair> = Vec::new();
+        for g in gone.iter().filter(|g| g.evidence()) {
+            if !pairs.contains(&(g.presenter, g.other)) && !pairs.contains(&(g.other, g.presenter))
+            {
+                pairs.push((g.presenter, g.other));
+            }
+        }
+        let judged = pairs
+            .iter()
+            .try_for_each(|(a, b)| self.judge_pair(store, a, b));
+        match judged {
+            Ok(()) => logged("settling an orphan's judging", store.settle(owed)),
+            Err(e) => {
+                warn!("relationships: judging an orphan: {e}");
+                let next = Backoff::after(None, self.clock.unix());
+                let mut index = self.owed.lock().unwrap();
+                for id in owed {
+                    index.backoff.entry(*id).or_insert(next);
+                }
+            }
         }
     }
 
@@ -2171,7 +2191,7 @@ impl Core {
         p: &Presentation,
     ) -> Result<(), StoreError> {
         if self.judged_reset(store, p, &[])? {
-            self.drop_presented(store, &p.presenter, &p.other, &[p.presenter])?;
+            self.drop_presented(store, &p.presenter, &p.other, &[p.presenter], false)?;
         }
         Ok(())
     }
@@ -2366,12 +2386,8 @@ impl Core {
                 }
                 return Ok(());
             }
-            let gone = self
-                .drop_presented(store, &mine, fingerprint, &[mine])
+            self.drop_presented(store, &mine, fingerprint, &[mine], true)
                 .map_err(store_failed)?;
-            for gone in &gone {
-                self.orphan_judged_or_owed(store, gone);
-            }
         }
         Ok(())
     }
@@ -2900,11 +2916,11 @@ impl Core {
         let plan = self.activation(store, me, &them, floors, &Some(p.clone()), &other, wall)?;
         let mut parts = Vec::new();
         if !gone.is_empty() {
-            parts.push(Part::DropPresentations(mine, theirs, gone));
+            parts.push(Part::DropPresentations(mine, theirs, gone, false));
         }
         parts.push(Part::Present(p.clone()));
         if reset_theirs {
-            parts.push(Part::DropPresentations(theirs, mine, vec![theirs]));
+            parts.push(Part::DropPresentations(theirs, mine, vec![theirs], false));
         }
         if let Activation::Befriend(edge, _) = &plan {
             parts.extend(befriend_parts(me, &them, wall, *edge, &[]));
@@ -3143,10 +3159,7 @@ impl Core {
             .into_iter()
             .filter(|p| keys.as_ref().is_none_or(|k| k.contains(&p.presenter)))
         {
-            let gone = self.drop_presented(store, &p.presenter, &p.other, &[p.presenter])?;
-            for gone in &gone {
-                self.orphan_judged_or_owed(store, gone);
-            }
+            self.drop_presented(store, &p.presenter, &p.other, &[p.presenter], true)?;
         }
         Ok(())
     }
@@ -3495,15 +3508,6 @@ impl Core {
         Ok(())
     }
 
-    /// `gone`'s orphan judged, or owed to a later tick where it cannot be.
-    fn orphan_judged_or_owed(&self, store: &Arc<dyn RelationshipStore>, gone: &Presentation) {
-        if let Err(e) = self.orphan_judged(store, gone) {
-            warn!("relationships: judging an orphan: {e}");
-            let work = Work::Judge(gone.presenter, gone.other);
-            self.owe_failed(work, Cause::Always, Backoff::after(None, self.clock.unix()));
-        }
-    }
-
     /// The work kept in memory because its owing failed, for the sequence
     /// harness, which matches every other piece by its id.
     #[cfg(any(test, feature = "test-support"))]
@@ -3782,10 +3786,7 @@ impl Core {
     ) -> Result<(), StoreError> {
         let made = store.presentations(fingerprint)?;
         for p in made.iter().filter(|p| p.presenter == *fingerprint) {
-            let gone = self.drop_presented(store, &p.presenter, &p.other, &[p.presenter])?;
-            for gone in &gone {
-                self.orphan_judged_or_owed(store, gone);
-            }
+            self.drop_presented(store, &p.presenter, &p.other, &[p.presenter], true)?;
         }
         Ok(())
     }

@@ -356,6 +356,22 @@ impl Inner {
         self.last_owed
     }
 
+    /// The judging a drop of `gone` owes: of each that was evidence whose
+    /// other party's presentation of the same hash is still held.
+    fn owe_judging(&mut self, gone: &[Presentation]) -> Vec<OwedId> {
+        let orphaned: Vec<Work> = (gone.iter())
+            .filter(|g| g.evidence())
+            .filter(|g| {
+                (self.presentations.iter())
+                    .any(|p| (p.presenter, p.other, p.hash) == (g.other, g.presenter, g.hash))
+            })
+            .map(|g| Work::Judge(g.presenter, g.other))
+            .collect();
+        (orphaned.iter())
+            .map(|w| self.owe(w, &Cause::Always))
+            .collect()
+    }
+
     /// Where `key`'s rows are now, by the moves rotations made; moves
     /// that loop are a damaged history, refused rather than cut short.
     fn tail(&self, key: &[u8; 32]) -> Result<[u8; 32], StoreError> {
@@ -409,8 +425,15 @@ impl Inner {
     /// One part of a write, as its method does it.
     fn part(&mut self, part: &Part) -> Did {
         match part {
-            Part::DropPresentations(a, b, presenters) => {
-                Did::Ended(self.drop_presentations(a, b, presenters))
+            Part::DropPresentations(a, b, presenters, judging) => {
+                let ended = self.drop_presentations(a, b, presenters);
+                match judging {
+                    true => {
+                        let owed = self.owe_judging(&ended.gone);
+                        Did::Judging(ended, owed)
+                    }
+                    false => Did::Ended(ended),
+                }
             }
             Part::EndFriendship(a, b, end) => Did::Ended(self.end_friendship(a, b, end)),
             Part::Present(p) => Did::Replaced(self.present(p)),
@@ -2044,6 +2067,7 @@ impl RelationshipStore for MemoryRelationships {
         rekeyed.owed_merged = inner.restamp_owed(from, to);
         inner.record_move(from, to);
         rekeyed.owed = owe.iter().map(|(w, c)| inner.owe(w, c)).collect();
+        rekeyed.judging = inner.owe_judging(&rekeyed.dropped);
         inner.settle_upgrades(to);
         for (other, record) in moving {
             let kept = inner

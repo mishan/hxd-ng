@@ -33,6 +33,8 @@
 //! - a pass drops an offer only where what is installed forbids it, and
 //!   ticks with nothing failing leave none such, nor a revoked device's
 //!   presentation;
+//! - only work an install names, which a start's installs name again, is
+//!   ever owed in memory alone;
 //! - an answer to a request or an upgrade waiting is never refused as if
 //!   there were none;
 //! - an ask with an offer that is answered, by a party with no friendship
@@ -2036,6 +2038,19 @@ impl Run {
     /// One a rotation folded into work owed already, standing after the
     /// step, has not ended.
     fn ended_owed(&mut self, what: &str, before: &[Owed]) {
+        // Only what an install names may be owed in memory alone: a
+        // start's installs name it again, and nothing else would survive
+        // a restart.
+        for (work, cause) in self.core.owed_unwritten() {
+            let installed = matches!(
+                cause,
+                Cause::OperatorDevice(_)
+                    | Cause::OperatorIdentity(_)
+                    | Cause::PublishedDevice { .. }
+                    | Cause::PublishedIdentity(_)
+            );
+            assert!(installed, "{what}: {work:?} for {cause:?} in memory alone");
+        }
         let now = self.store.owed().unwrap();
         for o in &now {
             self.ever_owed.retain(|e| e.id != o.id);
@@ -2618,8 +2633,10 @@ fn try_attach(
 /// rotation moved under an identity revoked while it fails, and an unlink
 /// leaving the other's copy of a friendship, taken after a reset, judged
 /// alone, and a device a registrar revoked presenting across a restart,
-/// its presentation moved by a rotation before the list is read again.
+/// its presentation moved by a rotation before the list is read again,
+/// and a revocation's drop whose orphan's judging could not be written.
 pub const FOUND: &[&[u32]] = &[
+    &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
     &[1073741952, 1073741843, 1073741988],
     &[1073742219, 1073741971, 1073742023],

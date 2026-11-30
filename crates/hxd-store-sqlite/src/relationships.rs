@@ -481,6 +481,22 @@ fn drop_pair(
     Ok(Ended { gone, ended })
 }
 
+/// The judging a drop of `gone` owes within `tx`: of each that was
+/// evidence whose other party's presentation of the same hash is still
+/// held.
+fn owe_judging(tx: &Connection, gone: &[Presentation]) -> Result<Vec<OwedId>, StoreError> {
+    let mut owed = Vec::new();
+    for g in gone.iter().filter(|g| g.evidence()) {
+        let (by, to) = (fp_hex(&g.other), fp_hex(&g.presenter));
+        let theirs = presentations_where(tx, "presenter = ?1 AND other = ?2", &[&by, &to])?;
+        if theirs.iter().any(|p| p.hash == g.hash) {
+            let judge = Work::Judge(g.presenter, g.other);
+            owed.push(owe(tx, &judge, &Cause::Always)?);
+        }
+    }
+    Ok(owed)
+}
+
 /// Rows `clause` names left holding nothing, gone.
 fn reclaim(
     tx: &Connection,
@@ -1231,7 +1247,16 @@ fn restamp_owed(
 fn part(tx: &Connection, part: &Part) -> Result<Did, StoreError> {
     #[allow(unreachable_patterns)]
     Ok(match part {
-        Part::DropPresentations(a, b, presenters) => Did::Ended(drop_pair(tx, a, b, presenters)?),
+        Part::DropPresentations(a, b, presenters, judging) => {
+            let ended = drop_pair(tx, a, b, presenters)?;
+            match judging {
+                true => {
+                    let owed = owe_judging(tx, &ended.gone)?;
+                    Did::Judging(ended, owed)
+                }
+                false => Did::Ended(ended),
+            }
+        }
         Part::EndFriendship(a, b, end) => Did::Ended(end_friendship(tx, a, b, end)?),
         Part::Present(p) => Did::Replaced(present(tx, p)?),
         Part::PresentBefriending {
@@ -1742,6 +1767,7 @@ impl SqliteStore {
             rekeyed.owed = (owe.iter())
                 .map(|(w, c)| self::owe(tx, w, c))
                 .collect::<Result<_, _>>()?;
+            rekeyed.judging = owe_judging(tx, &rekeyed.dropped)?;
             let left = left(tx, &report.and_ended(&rekeyed.ended))?;
             Ok((rekeyed, left))
         })

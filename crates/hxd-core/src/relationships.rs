@@ -297,6 +297,9 @@ pub struct Rekeyed {
     pub owed_merged: Vec<(OwedId, OwedId)>,
     /// The ids of the work the step was asked to owe, in order.
     pub owed: Vec<OwedId>,
+    /// A rotation's: the judging owed for what it dropped, by the rule of
+    /// a judging [`Part::DropPresentations`].
+    pub judging: Vec<OwedId>,
 }
 
 /// Who sent a request, as its bounds and holds count it: an account by
@@ -423,7 +426,11 @@ pub type PairDrop = ([u8; 32], [u8; 32], Vec<[u8; 32]>);
 /// each does what the method it is named for does.
 #[derive(Debug, Clone)]
 pub enum Part {
-    DropPresentations([u8; 32], [u8; 32], Vec<[u8; 32]>),
+    /// With its last field, judging, set: each presentation dropped that
+    /// was evidence, the other party's of the same hash still held, owes
+    /// a [`Work::Judge`] of its pair in the same step, answered as
+    /// [`Did::Judging`].
+    DropPresentations([u8; 32], [u8; 32], Vec<[u8; 32]>, bool),
     EndFriendship(Mailbox, Mailbox, Ending),
     Present(Presentation),
     PresentBefriending {
@@ -481,6 +488,8 @@ pub enum Did {
     Named(Vec<FpPair>),
     Friends(RelationId),
     Owed(OwedId),
+    /// A judging drop's: what it ended, and the judging it owed.
+    Judging(Ended, Vec<OwedId>),
 }
 
 /// A request counted as [`RelationshipStore::ask`] records it: its ledger
@@ -1226,7 +1235,9 @@ pub trait RelationshipStore: Send + Sync + 'static {
     /// An offer to `from`, which names it, goes, as
     /// [`RelationshipStore::drop_offers`] drops one. Owed work moves with
     /// the rows, its causes left as they were: one piece that becomes the
-    /// same as another already owed is folded into it. The move is
+    /// same as another already owed is folded into it, and each
+    /// presentation dropped owes its judging as a judging
+    /// [`Part::DropPresentations`] does, in [`Rekeyed::judging`]. The move is
     /// recorded for [`RelationshipStore::moved`], but for a key that moved
     /// on before, whose rows are where its own move says.
     fn rotate(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Rekeyed, StoreError> {
