@@ -3519,6 +3519,15 @@ impl UserSession {
             fingerprint: self.identity,
         }
     }
+
+    /// The identity this session proved: by logging in with it, proving a
+    /// device, or resuming a session that did. Unlike
+    /// [`UserSession::identity`], never the account's link alone, so a
+    /// password session of a linked account has none. What a line or a
+    /// message keeps as its sender's proof, read when it is made.
+    pub(crate) fn proved(&self) -> Option<[u8; 32]> {
+        self.info.transport.identity.as_ref().map(|t| t.fingerprint)
+    }
 }
 
 /// Convenience for chat delivery: does this session receive public chat?

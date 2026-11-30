@@ -77,6 +77,10 @@ pub struct NewLine {
     pub from_nick: String,
     pub from_login: Option<String>,
     pub from_fingerprint: Option<[u8; 32]>,
+    /// The identity the sending session proved, where it proved one
+    /// (`UserSession::proved`): unlike `from_fingerprint`, never the
+    /// account's link alone.
+    pub from_proved: Option<[u8; 32]>,
     pub icon: u16,
     pub text: String,
     pub flags: LineFlags,
@@ -162,6 +166,8 @@ pub struct LogLine {
     pub from_nick: String,
     pub from_login: Option<String>,
     pub from_fingerprint: Option<[u8; 32]>,
+    /// [`NewLine::from_proved`].
+    pub from_proved: Option<[u8; 32]>,
     pub icon: u16,
     pub text: String,
     pub flags: LineFlags,
@@ -419,6 +425,7 @@ impl MemoryInner {
             .ok_or_else(|| StoreError::new("chat line ids exhausted"))?;
         let id = self.next_id;
         self.lines.push(LogLine {
+            from_proved: line.from_proved,
             id,
             channel: line.channel,
             from_nick: line.from_nick.clone(),
@@ -898,6 +905,7 @@ pub mod conformance {
 
     fn line(n: u64) -> NewLine {
         NewLine {
+            from_proved: None,
             home_key: None,
             home: None,
             channel: 0,
@@ -922,6 +930,7 @@ pub mod conformance {
 
     pub fn run(new_log: &dyn Fn() -> Box<dyn ChatLog>) {
         ids_and_fields_round_trip(new_log());
+        a_lines_proof_is_kept_apart_from_its_fingerprint(new_log());
         pages_in_both_directions(new_log());
         channels_do_not_mix(new_log());
         tombstones_keep_the_cursor(new_log());
@@ -1297,6 +1306,7 @@ pub mod conformance {
         log.append(&line(1)).unwrap();
         for (n, re) in (2..).zip(&replies) {
             log.append(&NewLine {
+                from_proved: None,
                 re: Some(re.clone()),
                 ..line(n)
             })
@@ -1318,6 +1328,7 @@ pub mod conformance {
         let refs = crate::emoji::conformance::refs();
         for n in 1..=3 {
             log.append(&NewLine {
+                from_proved: None,
                 emoji: (n != 2).then(|| refs.clone()),
                 ..line(n)
             })
@@ -1367,6 +1378,7 @@ pub mod conformance {
     /// held (`docs/e2e-messages.md` §5); a tombstone takes none.
     fn a_linked_lines_signature_is_restored_beside_its_home_key(log: Box<dyn ChatLog>) {
         let linked = |n| NewLine {
+            from_proved: None,
             ghost: Some([n as u8; 16]),
             from_login: None,
             from_fingerprint: None,
@@ -1412,6 +1424,7 @@ pub mod conformance {
             content: [1; 32],
         };
         log.append(&NewLine {
+            from_proved: None,
             signed: Some(signed),
             ..in_channel(1, 7)
         })
@@ -1437,12 +1450,14 @@ pub mod conformance {
         };
         let id = log
             .append(&NewLine {
+                from_proved: None,
                 guid: Some((sender.clone(), guid.clone())),
                 signed: Some(signed.clone()),
                 ..in_channel(3, 7)
             })
             .unwrap();
         log.append(&NewLine {
+            from_proved: None,
             guid: Some((sender, guid.clone())),
             ..line(4)
         })
@@ -1470,6 +1485,7 @@ pub mod conformance {
         let alice = guid_sender_key(Some("alice"), None).unwrap();
         let keyed = guid_sender_key(None, Some(&[3; 32])).unwrap();
         let with = |n, channel, sender: &str| NewLine {
+            from_proved: None,
             guid: Some((sender.to_string(), guid.clone())),
             ..in_channel(n, channel)
         };
@@ -1571,6 +1587,7 @@ pub mod conformance {
         log.append(&line(1)).unwrap();
         log.append(&in_channel(1, 7)).unwrap();
         log.append(&NewLine {
+            from_proved: None,
             ghost: Some([3; 16]),
             ..in_channel(2, 9)
         })
@@ -1617,6 +1634,7 @@ pub mod conformance {
                 tagged: g == [7; 16],
             });
             log.append(&NewLine {
+                from_proved: None,
                 ghost,
                 home,
                 ..line(n)
@@ -1700,6 +1718,32 @@ pub mod conformance {
         assert_eq!(page.lines[0].from_fingerprint, Some([1; 32]));
         assert_eq!(page.lines[0].text, "line-1");
         assert!(!page.has_more);
+    }
+
+    /// A password session of a linked account logs the link and no proof.
+    fn a_lines_proof_is_kept_apart_from_its_fingerprint(log: Box<dyn ChatLog>) {
+        let proved = NewLine {
+            from_proved: Some([1; 32]),
+            ..line(1)
+        };
+        log.append_all(&[proved, line(1)]).unwrap();
+        let page = log
+            .query(&HistoryQuery {
+                channel: 0,
+                before: None,
+                after: None,
+                limit: 50,
+            })
+            .unwrap();
+        let kept: Vec<_> = page
+            .lines
+            .iter()
+            .map(|l| (l.from_fingerprint, l.from_proved))
+            .collect();
+        assert_eq!(
+            kept,
+            [(Some([1; 32]), Some([1; 32])), (Some([1; 32]), None)]
+        );
     }
 
     fn pages_in_both_directions(log: Box<dyn ChatLog>) {
@@ -1865,6 +1909,7 @@ pub mod conformance {
         // sender 3, one of which is redacted, and a guest's.
         fill(&*log, 4);
         let later = |n: u64| NewLine {
+            from_proved: None,
             at: SystemTime::UNIX_EPOCH + Duration::from_secs(200 + n),
             ..line(3)
         };
@@ -1872,6 +1917,7 @@ pub mod conformance {
         assert_eq!(log.append(&later(2)).unwrap(), 6);
         assert!(log.tombstone(6, "carol", SystemTime::now()).unwrap());
         let guest = NewLine {
+            from_proved: None,
             from_login: None,
             from_fingerprint: None,
             ..line(7)

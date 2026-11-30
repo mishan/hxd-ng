@@ -1287,6 +1287,7 @@ mod tests {
 
     fn msg(n: u8) -> StoredMessage {
         StoredMessage {
+            sender_proved: None,
             id: n.into(),
             reference: [n; 16],
             cursor: n.into(),

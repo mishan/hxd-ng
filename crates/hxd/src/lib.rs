@@ -5914,6 +5914,7 @@ sync = "full"
         // One file, two connections, each writing and reading its own.
         let id = history
             .append(&NewLine {
+                from_proved: None,
                 home_key: None,
                 home: None,
                 re: None,
@@ -6598,6 +6599,7 @@ sync = "full"
                     .unwrap();
             let line = store
                 .append(&NewLine {
+                    from_proved: None,
                     channel: 0,
                     ghost: None,
                     from_nick: "bob".into(),
@@ -6793,6 +6795,7 @@ sync = "full"
             store
                 .push(
                     &NewMessage {
+                        sender_proved: None,
                         recipient: to.clone(),
                         sender: Some(from.clone()),
                         sender_nick: from.login.clone(),
@@ -6856,6 +6859,7 @@ sync = "full"
         );
         let send = |to: &Mailbox, reactions: &[(&Mailbox, &ReactionKey)]| {
             let sent = NewMessage {
+                sender_proved: None,
                 recipient: to.clone(),
                 sender: Some(bob.clone()),
                 sender_nick: "bob".into(),

@@ -271,6 +271,7 @@ CREATE TABLE message (
   recipient_fp TEXT,                  -- identity fingerprint, when linked
   sender       TEXT,                  -- NULL if the sender had nothing durable
   sender_fp    TEXT,
+  sender_proved_fp TEXT,              -- the identity the sending session proved (below; schema 45)
   sender_nick  TEXT    NOT NULL,      -- as displayed when it was sent
   body         TEXT    NOT NULL,
   guid         TEXT,                  -- the client's own id, when it gave one
@@ -300,6 +301,14 @@ CREATE UNIQUE INDEX message_guid ON message (
 -- The block list was a `block` table here until schema 28 moved it
 -- into the relationship store's `relationship` (`instant-messaging.md` §3).
 ```
+
+**`sender_proved_fp` is a proof, not a mailbox** (schema 45). It is the
+identity the sending session proved, by logging in with it, proving a
+device or resuming a session that did, and NULL for any other session,
+a password session of a linked account included, whose `sender_fp` is
+the link alone. It is set when the row is stored and never after, so a
+claim or a rotation that rewrites `sender_fp` leaves it as it was, and
+rows from before schema 45 have none. No wire shows it.
 
 **A message has two names, and the rowid is neither.** The rowid is one
 counter for the whole server, so a client that saw two of them could

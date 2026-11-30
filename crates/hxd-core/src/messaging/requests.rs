@@ -562,16 +562,17 @@ impl Core {
             rel.request_dropped(them).map_err(store_failed)?;
             return Ok(());
         }
-        let nick = {
+        let (nick, proved) = {
             let r = self.roster.lock().unwrap();
             r.users
                 .get(&uid)
-                .map(|s| s.info.nick.clone())
+                .map(|s| (s.info.nick.clone(), s.proved()))
                 .unwrap_or_default()
         };
         let pushed = inbox
             .push(
                 &NewMessage {
+                    sender_proved: proved,
                     recipient: them.clone(),
                     sender: Some(me.clone()),
                     sender_nick: nick,

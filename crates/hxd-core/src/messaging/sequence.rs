@@ -1858,11 +1858,11 @@ impl Run {
     /// identity's.
     fn finished(&mut self) {
         let unfinished = self.dir.2.lock().unwrap().clone();
-        for q in 0..2 {
+        for (q, login) in LOGINS.iter().enumerate() {
             let Some(m) = self.finishing[q].clone() else {
                 continue;
             };
-            if unfinished.iter().any(|a| a.login == LOGINS[q]) {
+            if unfinished.iter().any(|a| a.login == *login) {
                 continue;
             }
             self.purged(q, &m);

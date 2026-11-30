@@ -37,6 +37,7 @@ use super::{
 pub fn run(new_store: &dyn Fn() -> Gated) {
     pending_is_oldest_first_and_bounded(&*new_store().inbox);
     a_message_round_trips_whole(&*new_store().inbox);
+    a_messages_proof_is_kept_apart_from_its_sender(&*new_store().inbox);
     the_friendship_column_round_trips(&*new_store().inbox);
     a_merge_restamps_what_was_sent_on_the_id_it_ended(&*new_store().inbox);
     delivery_is_idempotent_and_removes_from_pending(&*new_store().inbox);
@@ -147,6 +148,7 @@ fn guid(n: u8) -> MessageGuid {
 
 fn msg(to: &Mailbox, from: &Mailbox, body: &str, sent_at: SystemTime) -> NewMessage {
     NewMessage {
+        sender_proved: None,
         recipient: to.clone(),
         sender: Some(from.clone()),
         sender_nick: from.login.clone(),
@@ -526,11 +528,32 @@ fn bodies(msgs: &[super::StoredMessage]) -> Vec<&str> {
     msgs.iter().map(|m| m.body.as_str()).collect()
 }
 
+/// A password session of a linked account sends from the link and with no
+/// proof.
+fn a_messages_proof_is_kept_apart_from_its_sender(s: &dyn MessageStore) {
+    let (dave, alice) = (Mailbox::login("dave"), Mailbox::identified("alice", fp(2)));
+    let unproved = msg(&dave, &alice, "a", at(1));
+    let proved = NewMessage {
+        sender_proved: Some(fp(2)),
+        ..msg(&dave, &alice, "b", at(2))
+    };
+    push(s, &unproved);
+    push(s, &proved);
+    let kept: Vec<_> = s
+        .pending(&dave, 10)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.sender.and_then(|s| s.fingerprint), m.sender_proved))
+        .collect();
+    assert_eq!(kept, [(Some(fp(2)), None), (Some(fp(2)), Some(fp(2)))]);
+}
+
 fn a_message_round_trips_whole(s: &dyn MessageStore) {
     let case = "a_message_round_trips_whole";
     let id = push(
         s,
         &NewMessage {
+            sender_proved: None,
             recipient: Mailbox::identified("dave", fp(1)),
             // None: the sender was a plain guest, with nothing durable
             // about it at all.
@@ -599,6 +622,7 @@ fn the_friendship_column_round_trips(s: &dyn MessageStore) {
         push(
             s,
             &NewMessage {
+                sender_proved: None,
                 friendship: *on,
                 guid: Some(guid(i as u8)),
                 ..msg(&dave, &alice, "m", at(i as u64))
@@ -629,6 +653,7 @@ fn a_merge_restamps_what_was_sent_on_the_id_it_ended(s: &dyn MessageStore) {
         push(
             s,
             &NewMessage {
+                sender_proved: None,
                 friendship: *on,
                 guid: Some(guid(i as u8)),
                 ..msg(&dave, &alice, "m", at(i as u64))
@@ -665,6 +690,7 @@ fn a_request_released_onto_a_relation_is_not_counted_as_sent(g: &Gated) {
     push(
         s,
         &NewMessage {
+            sender_proved: None,
             friendship: Some(SentOn::Request),
             ..msg(&dave, &alice, "may I?", at(1))
         },
@@ -678,6 +704,7 @@ fn a_request_released_onto_a_relation_is_not_counted_as_sent(g: &Gated) {
     push(
         s,
         &NewMessage {
+            sender_proved: None,
             friendship: Some(SentOn::Relation(approval)),
             ..msg(&dave, &alice, "thanks", at(3))
         },
@@ -711,6 +738,7 @@ fn requests_turned_to_mail_are_gated_as_mail_and_still_not_counted_as_sent(s: &d
         push(
             s,
             &NewMessage {
+                sender_proved: None,
                 friendship: Some(SentOn::Request),
                 sender_address: address.map(str::to_owned),
                 re: None,
@@ -763,6 +791,7 @@ fn a_guests_requests_are_deleted_by_address(s: &dyn MessageStore) {
         push(
             s,
             &NewMessage {
+                sender_proved: None,
                 friendship: Some(SentOn::Request),
                 sender_address: address.map(str::to_owned),
                 re: None,
@@ -793,6 +822,7 @@ fn requests_are_listed_released_and_deleted_by_sender(g: &Gated) {
         push(
             s,
             &NewMessage {
+                sender_proved: None,
                 friendship: Some(SentOn::Request),
                 ..msg(to, from, body, at(t))
             },
@@ -880,6 +910,7 @@ fn the_gate_holds_what_was_sent_on_nothing_live(g: &Gated) {
         push(
             s,
             &NewMessage {
+                sender_proved: None,
                 friendship: *on,
                 ..msg(&dave, from, body, at(i as u64))
             },
@@ -962,6 +993,7 @@ fn a_handed_message_waits_for_its_ack(g: &Gated) {
     let id = push(
         s,
         &NewMessage {
+            sender_proved: None,
             friendship: Some(SentOn::Relation(friend)),
             ..msg(&dave, &alice, "im", at(1))
         },
@@ -1005,6 +1037,7 @@ fn a_receipt_waits_behind_the_gate(g: &Gated) {
     let id = push(
         s,
         &NewMessage {
+            sender_proved: None,
             kind: MessageKind::ReadReceipt,
             friendship: Some(SentOn::Relation(friend)),
             ..msg(&dave, &alice, "a guid", at(1))
@@ -1759,6 +1792,7 @@ fn sent_since_counts_a_senders_stored_mail_in_its_window(s: &dyn MessageStore) {
     push(
         s,
         &NewMessage {
+            sender_proved: None,
             kind: MessageKind::ReadReceipt,
             ..msg(&bob, &alice, "a receipt", at(300))
         },
@@ -1766,6 +1800,7 @@ fn sent_since_counts_a_senders_stored_mail_in_its_window(s: &dyn MessageStore) {
     push(
         s,
         &NewMessage {
+            sender_proved: None,
             friendship: Some(SentOn::Request),
             ..msg(&bob, &alice, "a request, which the ledger counts", at(300))
         },
@@ -1826,6 +1861,7 @@ fn stubbed(s: &dyn MessageStore, m: &NewMessage) -> MessageRef {
 
 fn sent_as(to: &Mailbox, from: &Mailbox, n: u8) -> NewMessage {
     NewMessage {
+        sender_proved: None,
         guid: Some(guid(n)),
         ..msg(to, from, "read", at(0))
     }
@@ -1841,6 +1877,7 @@ fn a_stub_answers_a_retry_as_its_row_did(s: &dyn MessageStore) {
     };
     for (n, signed) in [(1, None), (2, Some(signature))] {
         let sent = NewMessage {
+            sender_proved: None,
             signed: signed.clone(),
             ..sent_as(&dave, &alice, n)
         };
@@ -2051,6 +2088,7 @@ fn only_a_private_message_leaves_a_stub_or_loses_its_guid(s: &dyn MessageStore) 
             .iter()
             .zip(first..)
             .map(|((_, kind, friendship), n)| NewMessage {
+                sender_proved: None,
                 kind: *kind,
                 friendship: *friendship,
                 ..sent_as(&dave, &alice, n)
@@ -2347,6 +2385,7 @@ fn only_a_private_message_takes_reactions(s: &dyn MessageStore) {
         ("receipt", MessageKind::ReadReceipt, None),
     ] {
         let sent = NewMessage {
+            sender_proved: None,
             kind,
             friendship,
             ..msg(&dave, &alice, "not mail", at(0))

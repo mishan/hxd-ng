@@ -526,6 +526,7 @@ impl MessageStore for MemoryStore {
         inner.next_id += 1;
         let id = inner.next_id;
         inner.msgs.push(StoredMessage {
+            sender_proved: m.sender_proved,
             id,
             reference,
             cursor,
@@ -1178,6 +1179,7 @@ mod tests {
         for i in 0..3 {
             s.push(
                 &NewMessage {
+                    sender_proved: None,
                     recipient: Mailbox::login("bob"),
                     sender: None,
                     sender_nick: "a".into(),

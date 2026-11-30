@@ -295,11 +295,11 @@ impl Core {
             Some(g) => g,
             None => new_guid()?,
         };
-        let nick = {
+        let (nick, proved) = {
             let r = self.roster.lock().unwrap();
             r.users
                 .get(&uid)
-                .map(|s| s.info.nick.clone())
+                .map(|s| (s.info.nick.clone(), s.proved()))
                 .unwrap_or_default()
         };
         if spent {
@@ -384,6 +384,7 @@ impl Core {
         let pushed = store
             .push(
                 &NewMessage {
+                    sender_proved: proved,
                     recipient: them.clone(),
                     sender: Some(me.mailbox.clone()),
                     sender_nick: nick.clone(),
@@ -712,16 +713,17 @@ impl Core {
         // A delivery receipt may be dropped; a read one is a person's
         // act, and waits for the sender's next roster read.
         if read && !told {
-            let nick = {
+            let (nick, proved) = {
                 let r = self.roster.lock().unwrap();
                 r.users
                     .get(&uid)
-                    .map(|s| s.info.nick.clone())
+                    .map(|s| (s.info.nick.clone(), s.proved()))
                     .unwrap_or_default()
             };
             store
                 .push(
                     &NewMessage {
+                        sender_proved: proved,
                         recipient: sender,
                         sender: Some(me.mailbox),
                         sender_nick: nick,

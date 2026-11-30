@@ -82,7 +82,7 @@ pub use registrar::SqliteRegistrarStore;
 
 /// The schema this build writes. Bumping it means adding an arm to
 /// [`migrate`].
-const SCHEMA_VERSION: i64 = 44;
+const SCHEMA_VERSION: i64 = 45;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE message (
@@ -1183,6 +1183,14 @@ CREATE TABLE friend_orphaned (
 CREATE INDEX friend_orphaned_since ON friend_orphaned (since);
 ";
 
+/// The identity the sending session proved, beside the sender's mailbox
+/// or login fingerprint, which may be the account's link alone. Set when
+/// the row is made and never after; NULL on every row from before.
+const SCHEMA_V45: &str = "
+ALTER TABLE message ADD COLUMN sender_proved_fp TEXT;
+ALTER TABLE chat_line ADD COLUMN proved_fp TEXT;
+";
+
 /// The bans this server asked linked servers for (`docs/server-link.md`
 /// §7.5), which its operator lists and lifts: a ban of another server's
 /// user is that server's row, and this is only the record of asking.
@@ -1230,9 +1238,10 @@ fn insert_line(conn: &Connection, line: &NewLine) -> Result<Appended, StoreError
         .prepare_cached(
             "INSERT INTO chat_line
            (channel, nick, login, login_fp, icon, flags, body, at, ghost, guid, guid_from,
-            signed, signed_content, home_key, home_name, home_tag, home_tagged, re, emoji)
+            signed, signed_content, home_key, home_name, home_tag, home_tagged, re, emoji,
+            proved_fp)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19)
+                 ?18, ?19, ?20)
          ON CONFLICT (channel, guid_from, guid) WHERE guid IS NOT NULL DO NOTHING",
         )
         .and_then(|mut stmt| {
@@ -1256,6 +1265,7 @@ fn insert_line(conn: &Connection, line: &NewLine) -> Result<Appended, StoreError
                 line.home.as_ref().map(|h| h.tagged),
                 line.re.as_ref().map(Reply::pack),
                 line.emoji.as_ref().map(EmojiRefs::pack),
+                line.from_proved.as_ref().map(fp_hex),
             ])
         })
         .map_err(StoreError::new)?;
@@ -1963,6 +1973,9 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
     if version < 44 {
         steps.push_str(SCHEMA_V44);
     }
+    if version < 45 {
+        steps.push_str(SCHEMA_V45);
+    }
     steps.push_str(&format!(
         "\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;\n"
     ));
@@ -2215,7 +2228,8 @@ fn fp_from_hex(s: &str) -> Result<[u8; 32], StoreError> {
 const COLUMNS: &str = "id, kind, recipient, recipient_fp, sender, sender_fp, \
                        sender_nick, body, guid, sent_at, delivered_at, read_at, \
                        media_id, media_type, media_w, media_h, media_bytes, \
-                       signed, signed_content, friendship, ref, seq, re, emoji";
+                       signed, signed_content, friendship, ref, seq, re, emoji, \
+                       sender_proved_fp";
 
 /// Every read path the inbox exposes is mail only — a kind the wire
 /// cannot carry must not be listed, counted, or handed to a flush.
@@ -2295,8 +2309,10 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Result<StoredMessage, StoreError>> {
     let (reference, seq): (Option<Vec<u8>>, Option<i64>) = (r.get(20)?, r.get(21)?);
     let re: Option<Vec<u8>> = r.get(22)?;
     let emoji: Option<Vec<u8>> = r.get(23)?;
+    let proved: Option<String> = r.get(24)?;
     Ok((|| {
         Ok(StoredMessage {
+            sender_proved: proved.as_deref().map(fp_from_hex).transpose()?,
             reference: reference
                 .and_then(|r| MessageRef::try_from(r).ok())
                 .ok_or_else(|| StoreError::new(format!("message {id} has no reference")))?,
@@ -2593,9 +2609,9 @@ impl MessageStore for SqliteStore {
                (kind, recipient, recipient_fp, sender, sender_fp, sender_nick,
                 body, guid, sent_at, read_at,
                 media_id, media_type, media_w, media_h, media_bytes, signed, signed_content,
-                friendship, requested, sender_address, ref, seq, re, emoji)
+                friendship, requested, sender_address, ref, seq, re, emoji, sender_proved_fp)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                     ?18, ?18 IS 0, ?19, ?20, ?21, ?22, ?23)",
+                     ?18, ?18 IS 0, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 m.kind.as_i64(),
                 m.recipient.login,
@@ -2626,6 +2642,7 @@ impl MessageStore for SqliteStore {
                 seq,
                 m.re.as_ref().map(Reply::pack),
                 m.emoji.as_ref().map(EmojiRefs::pack),
+                m.sender_proved.as_ref().map(fp_hex),
             ],
         )
         .map_err(StoreError::new)?;
@@ -3456,7 +3473,7 @@ fn clamp_id(id: MessageId) -> i64 {
 
 const HISTORY_COLUMNS: &str = "id, channel, nick, login, login_fp, icon, flags, body, at, \
                                media_id, media_type, media_w, media_h, media_bytes, signed, \
-                               home_key, home_name, home_tag, home_tagged, re, emoji";
+                               home_key, home_name, home_tag, home_tagged, re, emoji, proved_fp";
 
 fn history_row(r: &Row<'_>) -> rusqlite::Result<Result<LogLine, StoreError>> {
     let id: i64 = r.get(0)?;
@@ -3478,9 +3495,11 @@ fn history_row(r: &Row<'_>) -> rusqlite::Result<Result<LogLine, StoreError>> {
     };
     let re: Option<Vec<u8>> = r.get(19)?;
     let emoji: Option<Vec<u8>> = r.get(20)?;
+    let proved: Option<String> = r.get(21)?;
     Ok((|| {
         let media = media?;
         Ok(LogLine {
+            from_proved: proved.as_deref().map(fp_from_hex).transpose()?,
             id: LineId::try_from(id)
                 .map_err(|_| StoreError::new(format!("chat line id {id} is not an id")))?,
             channel: u32::try_from(channel)
@@ -4337,6 +4356,7 @@ mod tests {
         for _ in 0..500 {
             store
                 .append(&NewLine {
+                    from_proved: None,
                     home_key: None,
                     home: None,
                     re: None,
@@ -4410,6 +4430,7 @@ mod tests {
             );
             store
                 .append(&NewLine {
+                    from_proved: None,
                     home_key: None,
                     home: None,
                     re: None,
@@ -4460,6 +4481,7 @@ mod tests {
             SqliteStore::open_inner(&path, Synchronous::Normal, false, Checkpoints::Own(32))
                 .unwrap();
         let line = || NewLine {
+            from_proved: None,
             home_key: None,
             home: None,
             re: None,
@@ -4607,6 +4629,7 @@ mod tests {
         };
         held.wait();
         let line = NewLine {
+            from_proved: None,
             home_key: None,
             home: None,
             re: None,
@@ -4726,6 +4749,7 @@ mod tests {
         let (dave, alice) = (Mailbox::login("dave"), Mailbox::login("alice"));
         let push = || {
             let m = NewMessage {
+                sender_proved: None,
                 recipient: dave.clone(),
                 sender: Some(alice.clone()),
                 sender_nick: "alice".into(),
@@ -5146,6 +5170,7 @@ mod tests {
             MessageStore::prune(&store, UNIX_EPOCH + now, day, Duration::from_secs(100)).unwrap()
         };
         let retry = NewMessage {
+            sender_proved: None,
             recipient: Mailbox::login("dave"),
             sender: Some(Mailbox::login("alice")),
             sender_nick: "alice".into(),
@@ -5504,7 +5529,11 @@ mod tests {
             let id = store.owe(&owing).unwrap()[0];
             let conn = store.conn.lock().unwrap();
             conn.execute_batch(
-                "DROP TABLE friend_moved; DROP TABLE friend_orphaned; PRAGMA user_version = 42;",
+                "DROP TABLE friend_moved;
+                 DROP TABLE friend_orphaned;
+                 ALTER TABLE message DROP COLUMN sender_proved_fp;
+                 ALTER TABLE chat_line DROP COLUMN proved_fp;
+                 PRAGMA user_version = 42;",
             )
             .unwrap();
             id
@@ -5533,8 +5562,13 @@ mod tests {
             let store = SqliteStore::open(&path, Synchronous::Normal).unwrap();
             let id = store.owe(&owing).unwrap()[0];
             let conn = store.conn.lock().unwrap();
-            conn.execute_batch("DROP TABLE friend_orphaned; PRAGMA user_version = 43;")
-                .unwrap();
+            conn.execute_batch(
+                "DROP TABLE friend_orphaned;
+                 ALTER TABLE message DROP COLUMN sender_proved_fp;
+                 ALTER TABLE chat_line DROP COLUMN proved_fp;
+                 PRAGMA user_version = 43;",
+            )
+            .unwrap();
             id
         };
         let retire = Work::Retire {
@@ -5747,6 +5781,7 @@ mod tests {
         let re = Reply::Line { room: 0, id: 1 };
         let id = store
             .append(&NewLine {
+                from_proved: None,
                 channel: 0,
                 ghost: None,
                 from_nick: "bob".into(),
@@ -5878,6 +5913,7 @@ mod tests {
         assert_eq!((refs, distinct), (8, 8), "every row a reference of its own");
         assert_eq!(receipts, 1, "and the receipt no place");
         let next = NewMessage {
+            sender_proved: None,
             recipient: dave.clone(),
             sender: None,
             sender_nick: "bob".into(),
@@ -6969,6 +7005,7 @@ mod tests {
             let s = SqliteStore::open(&path, Synchronous::Full).unwrap();
             s.push(
                 &NewMessage {
+                    sender_proved: None,
                     recipient: dave.clone(),
                     sender: Some(Mailbox::login("alice")),
                     sender_nick: "alice".into(),
@@ -7105,6 +7142,7 @@ mod tests {
         store
             .push(
                 &NewMessage {
+                    sender_proved: None,
                     recipient: dave.clone(),
                     sender: Some(Mailbox::login("alice")),
                     sender_nick: "alice".into(),
@@ -7156,6 +7194,7 @@ mod tests {
         let write = |s: &SqliteStore, body: &str| {
             s.push(
                 &NewMessage {
+                    sender_proved: None,
                     recipient: dave.clone(),
                     sender: Some(Mailbox::login("alice")),
                     sender_nick: "alice".into(),
@@ -7185,6 +7224,7 @@ mod tests {
         // And the dedup constraint holds across connections, which is
         // what makes it a constraint rather than a convention.
         let mut m = NewMessage {
+            sender_proved: None,
             recipient: dave.clone(),
             sender: Some(Mailbox::login("alice")),
             sender_nick: "alice".into(),
@@ -7219,6 +7259,7 @@ mod tests {
         let fp = [0x2bu8; 32];
         let g = MessageGuid::parse("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee").unwrap();
         let note = |to: &Mailbox, body: &str| NewMessage {
+            sender_proved: None,
             recipient: to.clone(),
             sender: Some(Mailbox::login("bob")),
             sender_nick: "bob".into(),
@@ -7281,6 +7322,7 @@ mod tests {
         store
             .push(
                 &NewMessage {
+                    sender_proved: None,
                     recipient: dave.clone(),
                     sender: Some(Mailbox::login("alice")),
                     sender_nick: "älice".into(),

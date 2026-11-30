@@ -9,15 +9,19 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Upgrading
 
-- The main SQLite store migrates from schema 41 to 44 on first start,
+- The main SQLite store migrates from schema 41 to 45 on first start,
   adding an empty `friend_owed` table, where friendship work a failed
   store call leaves undone is kept across restarts (work whose recording
   fails too is kept in memory until it can be written, and a restart
   before then loses it), an empty
   `friend_moved` table, where each identity rotation records the key
-  its friendships moved to, and an empty `friend_orphaned` table, where
-  each unlink records when it left an identity's rows with no account.
-  A build from before refuses the migrated file: take a backup first if
+  its friendships moved to, an empty `friend_orphaned` table, where
+  each unlink records when it left an identity's rows with no account,
+  and a column on stored messages and on logged chat lines for the
+  identity the sending session proved (by identity login, a proved
+  device or a resume of either; never a password session's account
+  link), shown by no wire yet, which rows from before have none of. A
+  build from before refuses the migrated file: take a backup first if
   you may roll back.
 
 - What an identity keeps here once its account gives up the link, its

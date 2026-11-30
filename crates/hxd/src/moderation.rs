@@ -681,6 +681,7 @@ mod tests {
         let (alice, dave) = (Mailbox::login("alice"), Mailbox::login("dave"));
         let now = SystemTime::now();
         let sent = NewMessage {
+            sender_proved: None,
             recipient: dave.clone(),
             sender: Some(alice.clone()),
             sender_nick: "alice".into(),

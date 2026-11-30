@@ -733,6 +733,7 @@ async fn a_delete_a_stop_left_after_the_account_went_is_finished_at_start() {
     let (server, store, _db) = befriended().await;
     let eve = Mailbox::login("eve");
     let mail = NewMessage {
+        sender_proved: None,
         recipient: eve.clone(),
         sender: Some(Mailbox::login("editor")),
         sender_nick: "editor".into(),
