@@ -5502,3 +5502,93 @@ fn a_purge_leaves_the_rows_of_an_account_linking_the_key_its_own_moved_to() {
         "and alice told nothing of them"
     );
 }
+
+/// `send` from `a` to bob, by bob's session `b` for a private message by
+/// uid: whether it was refused as a recipient no longer there, or as one
+/// the directory cannot answer for where `unread`.
+fn send_to_bob(s: &Server, send: &str, a: Uid, b: Uid, unread: bool) -> bool {
+    use crate::ChatError;
+    let (im, pm) = match unread {
+        false => (MessagingError::AccountNotFound, ChatError::NoSuchUser),
+        true => (MessagingError::ServerError, ChatError::ServerError),
+    };
+    match send {
+        "im" => s.core.im_send(a, "bob", "hi".into(), None, None) == Err(im),
+        "pm by uid" => s.core.msg(a, b, "hi".into(), None, None) == Err(pm),
+        _ => s.core.msg_login(a, "bob", "hi".into(), None, None) == Err(pm),
+    }
+}
+
+/// A server where bob, under `old`, is on and alice may send him `send`:
+/// an instant message as his friend, or mail where he is outside
+/// messaging. And root's session, which may delete him.
+fn sending_to_bob(old: [u8; 32], send: &str) -> (Server, Arc<Deletable>, [Uid; 3], Events) {
+    let bob = Mailbox::identified("bob", old);
+    let (s, accounts, _, root) = deleting(bob.clone());
+    let (a, _) = messenger(&s.core, "alice");
+    let (b, rb) = session_of(&s.core, &bob);
+    match send {
+        "im" => {
+            let now = s.core.clock.wall();
+            s.rel.befriend(&bob, &Mailbox::login("alice"), now).unwrap();
+        }
+        _ => accounts.0.lock().unwrap()[2].1 = AccessBits::empty().with(bit::SEND_MSGS),
+    }
+    (s, accounts, [a, b, root], rb)
+}
+
+#[test]
+fn a_send_that_found_its_recipient_before_a_rotation_or_a_delete_stores_nothing() {
+    let (old, new) = ([4u8; 32], [5u8; 32]);
+    for act in ["rotate", "delete"] {
+        for send in ["im", "pm by uid", "pm by login"] {
+            let (s, accounts, [a, b, root], _rb) = sending_to_bob(old, send);
+            // Waiting once it has found bob's account, as the last thing
+            // it asks before it writes.
+            let parked = s.fail.park.arm(match send {
+                "im" => "relationship",
+                _ => "is_blocked",
+            });
+            let refused = std::thread::scope(|t| {
+                let sending = t.spawn(|| send_to_bob(&s, send, a, b, false));
+                parked.arrived();
+                let link = |to: &[u8; 32]| {
+                    accounts.0.lock().unwrap()[2].0.fingerprint = Some(*to);
+                    Ok(())
+                };
+                match act {
+                    "rotate" => (s.core)
+                        .rotate_identity_linking(&old, &new, false, |to| *to, link)
+                        .unwrap(),
+                    _ => s.core.account_delete(root, "bob").unwrap(),
+                }
+                parked.release();
+                sending.join().unwrap()
+            });
+            assert!(refused, "{act}, {send}: refused as a recipient not there");
+            assert_eq!(s.inbox.all(), [], "{act}, {send}: nothing stored");
+        }
+    }
+}
+
+#[test]
+fn a_send_whose_recipient_the_directory_cannot_read_stores_nothing() {
+    use std::sync::atomic::Ordering;
+    for send in ["im", "pm by uid", "pm by login"] {
+        let (s, accounts, [a, b, _], _rb) = sending_to_bob([4u8; 32], send);
+        accounts.3.store(true, Ordering::SeqCst);
+        assert!(send_to_bob(&s, send, a, b, true), "{send}: refused");
+        assert_eq!(s.inbox.all(), [], "{send}: nothing stored");
+    }
+}
+
+#[test]
+fn mail_to_a_session_by_its_own_key_reaches_an_account_that_links_none() {
+    let (s, _, _, _) = deleting(Mailbox::login("bob"));
+    let (a, _) = messenger(&s.core, "alice");
+    let (b, _rb) = session_of(&s.core, &Mailbox::identified("bob", [4u8; 32]));
+    let sent = s.core.msg(a, b, "hi".into(), None, None);
+    assert!(sent.is_ok(), "{sent:?}");
+    let stored: Vec<_> = s.inbox.all().into_iter().map(|m| m.recipient).collect();
+    assert_eq!(stored, [Mailbox::identified("bob", [4u8; 32])]);
+}

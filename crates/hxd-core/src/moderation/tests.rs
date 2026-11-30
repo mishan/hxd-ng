@@ -90,6 +90,13 @@ fn server() -> Server {
     server_with(Directory::default())
 }
 
+/// A server whose directory lists alice, who is sent mail.
+fn server_listing_alice() -> Server {
+    let mut directory = Directory::default();
+    directory.0.insert("alice".into(), (None, member_access()));
+    server_with(directory)
+}
+
 fn member_access() -> AccessBits {
     AccessBits::empty()
         .with(bit::READ_CHAT)
@@ -942,7 +949,7 @@ fn a_guest_may_report_and_is_told_it_will_not_hear_back() {
 
 #[test]
 fn only_its_recipient_may_report_a_private_message_and_the_body_goes_with_it() {
-    let s = server();
+    let s = server_listing_alice();
     let (bob, _) = attach(&s.core, person("bob"));
     let (alice, mut alice_rx) = attach(&s.core, person("alice"));
     let (dave, _) = attach(&s.core, person("dave"));
@@ -1020,7 +1027,7 @@ fn a_pasted_message_is_the_reporters_word_and_says_so() {
 
 #[test]
 fn a_moderator_sees_a_reported_image_they_were_never_shown() {
-    let s = server();
+    let s = server_listing_alice();
     let (bob, _) = attach(&s.core, person("bob"));
     let (alice, _) = attach(&s.core, person("alice"));
     let (carol, _) = attach(&s.core, moderator("carol"));
@@ -1057,7 +1064,7 @@ fn a_moderator_sees_a_reported_image_they_were_never_shown() {
 
 #[test]
 fn a_moderator_who_arrives_later_is_granted_what_they_list() {
-    let s = server();
+    let s = server_listing_alice();
     let (bob, _) = attach(&s.core, person("bob"));
     let (alice, _) = attach(&s.core, person("alice"));
     let handle = upload(&s.core, bob, b"awful");

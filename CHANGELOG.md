@@ -393,6 +393,15 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Fixed
 
+- An instant message or private message sent as its recipient's
+  identity rotated, or as their account was deleted, could be stored
+  under the key or login that had just been left, where nobody would
+  read it. The recipient is now checked again just before the message is
+  stored, and a send that loses the race is refused as one to an
+  account that is not there (`no_such_user` on the ng wire, "No such
+  user." on the classic one), so the sender can send it again to the
+  successor; where the accounts directory cannot be read, the
+  send is refused with a server error rather than stored on a guess.
 - Deleting an account (the classic user editor, ng `account_delete`)
   now moves its file aside to `<login>.toml.deleting`, then removes its
   friendships, requests, blocks and holds, ends its sessions and takes
