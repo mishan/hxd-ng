@@ -659,15 +659,14 @@ fn befriending(store: &hxd_store_sqlite::SqliteStore) -> bool {
 }
 
 #[tokio::test]
-async fn a_delete_is_refused_while_its_relationships_cannot_be_purged() {
+async fn a_delete_whose_purge_cannot_be_made_is_made_and_finished_by_a_later_tick() {
     let (server, store, db) = befriended().await;
     let path = db.path().join("inbox.db");
-    let friends = || befriending(&store);
+    let aside = server.accounts.path().join("eve.toml.deleting");
     let mut classic_admin = classic(&server, "admin", "pw").await;
     let (mut ng_admin, _) = ng::Client::account(server.ng, "admin", "pw", "root")
         .await
         .unwrap();
-
     // Another writer holds the database past the purge's wait, which
     // the answers wait out.
     classic_admin.rx.timeout = Duration::from_secs(20);
@@ -675,16 +674,32 @@ async fn a_delete_is_refused_while_its_relationships_cannot_be_purged() {
     let writer = rusqlite::Connection::open(&path).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
     let delete = [(tag::LOGIN, xor(b"eve"))];
-    refused(classic_admin.call(ACCOUNT_DELETE, &delete).await);
-    let ng_delete = ng_admin.request("account_delete", json!({ "login": "eve" }));
-    assert_eq!(refused_ng(ng_delete.await), "server_error");
-    writer.execute_batch("ROLLBACK").unwrap();
-    assert!(server.file("eve").exists(), "the account stays");
-    assert!(friends(), "and its friendship");
-
     classic_admin.call(ACCOUNT_DELETE, &delete).await.unwrap();
-    assert!(!server.file("eve").exists());
-    assert!(!friends(), "purged with it");
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        !server.file("eve").exists() && aside.exists(),
+        "made, not finished"
+    );
+    assert!(befriending(&store), "its friendship not yet purged");
+    assert!(
+        legacy::Client::login_at(server.legacy, &Login::account("eve", "eve", "pw"))
+            .await
+            .is_err(),
+        "nobody logs in to it"
+    );
+    let made = ng_admin.request("account_create", json!({ "login": "eve" }));
+    assert_eq!(refused_ng(made.await), "server_error", "its login held");
+
+    let core = server.core.clone();
+    tokio::task::spawn_blocking(move || core.owed_tick())
+        .await
+        .unwrap();
+    assert!(!befriending(&store), "purged by the tick");
+    assert!(!aside.exists(), "finished");
+    ng_admin
+        .request("account_create", json!({ "login": "eve" }))
+        .await
+        .unwrap();
 }
 
 #[cfg(unix)]
@@ -712,34 +727,45 @@ async fn a_delete_whose_file_cannot_be_moved_is_refused_with_everything_kept() {
 }
 
 #[tokio::test]
-async fn a_delete_a_stop_left_unfinished_is_finished_and_holds_its_login_until_then() {
-    let (server, store, db) = befriended().await;
-    let path = db.path().join("inbox.db");
+async fn a_delete_a_stop_left_after_the_account_went_is_finished_at_start() {
+    use hxd_core::inbox::{Mailbox, MessageKind, NewMessage};
+    use hxd_core::{AccountAdmin, MessageStore};
+    let (server, store, _db) = befriended().await;
+    let eve = Mailbox::login("eve");
+    let mail = NewMessage {
+        recipient: eve.clone(),
+        sender: Some(Mailbox::login("editor")),
+        sender_nick: "editor".into(),
+        body: "waiting".into(),
+        sent_at: std::time::SystemTime::now(),
+        guid: None,
+        kind: MessageKind::Message,
+        media: None,
+        signed: None,
+        friendship: None,
+        sender_address: None,
+        re: None,
+        emoji: None,
+    };
+    store.push(&mail, 10).unwrap();
+    // The backend's step alone, as a stop right after it leaves it.
+    let files = hxd_auth_file::FileAuth::new(server.accounts.path());
+    files.delete_account("eve", &|_| Ok(())).unwrap();
     let aside = server.accounts.path().join("eve.toml.deleting");
-    std::fs::rename(server.file("eve"), &aside).unwrap();
+    assert!(aside.exists(), "held until finished");
     let mut admin = classic(&server, "admin", "pw").await;
-    let eve = user("eve", Some("pw"), "Eve", AccessBits::empty());
+    let made = user("eve", Some("pw"), "Eve", AccessBits::empty());
+    refused(admin.call(ACCOUNT_CREATE, &made).await);
 
-    // Its purge cannot be made yet: it waits, and so does its login.
-    let writer = rusqlite::Connection::open(&path).unwrap();
-    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // As the binary starts.
     let core = server.core.clone();
-    tokio::task::spawn_blocking(move || core.owed_tick())
-        .await
-        .unwrap();
-    writer.execute_batch("ROLLBACK").unwrap();
-    assert!(befriending(&store) && aside.exists(), "still to finish");
-    refused(admin.call(ACCOUNT_CREATE, &eve).await);
-    assert!(!server.file("eve").exists(), "no account in its place");
-
-    let core = server.core.clone();
-    tokio::task::spawn_blocking(move || core.owed_tick())
+    tokio::task::spawn_blocking(move || core.finish_deletes())
         .await
         .unwrap();
     assert!(!befriending(&store), "its relationships purged");
+    assert_eq!(store.pending_count(&eve).unwrap(), 0, "its mail gone");
     assert!(!aside.exists(), "finished");
-    admin.call(ACCOUNT_CREATE, &eve).await.unwrap();
-    assert!(server.file("eve").exists(), "the login free again");
+    admin.call(ACCOUNT_CREATE, &made).await.unwrap();
 }
 
 fn refused_ng(result: hxd_testclient::Result<serde_json::Value>) -> String {

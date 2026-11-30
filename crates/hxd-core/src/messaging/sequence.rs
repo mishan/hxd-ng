@@ -154,9 +154,14 @@ impl Person {
 }
 
 /// The accounts, each linked or not and taking part or not, as a step
-/// left them, `None` once deleted: a lookup by login waits, once it has
-/// read, where its park holds it. An administrator, `root`, deletes them.
-struct Directory(Mutex<Vec<Option<(Mailbox, AccessBits)>>>, Park);
+/// left them, `None` once deleted, and the deletes not yet finished: a
+/// lookup by login waits, once it has read, where its park holds it. An
+/// administrator, `root`, deletes them.
+struct Directory(
+    Mutex<Vec<Option<(Mailbox, AccessBits)>>>,
+    Park,
+    Mutex<Vec<crate::Account>>,
+);
 
 impl Directory {
     fn find(&self, f: impl Fn(&Mailbox) -> bool) -> Option<(Mailbox, AccessBits)> {
@@ -227,13 +232,24 @@ impl crate::account::AccountAdmin for Directory {
         login: &str,
         check: &dyn Fn(&crate::Account) -> Result<(), crate::AdminError>,
     ) -> Result<(), crate::AdminError> {
-        check(&self.read_account(login)?)?;
+        let account = self.read_account(login)?;
+        check(&account)?;
         let mut accounts = self.0.lock().unwrap();
         for a in accounts.iter_mut() {
             if a.as_ref().is_some_and(|(m, _)| m.login == login) {
                 *a = None;
             }
         }
+        self.2.lock().unwrap().push(account);
+        Ok(())
+    }
+
+    fn unfinished_deletes(&self) -> Vec<crate::Account> {
+        self.2.lock().unwrap().clone()
+    }
+
+    fn finish_delete(&self, login: &str) -> Result<(), crate::AdminError> {
+        self.2.lock().unwrap().retain(|a| a.login != login);
         Ok(())
     }
 }
@@ -569,6 +585,8 @@ struct Run {
     /// again after a delete.
     deleted: [bool; 2],
     recreated: [bool; 2],
+    /// The mailbox of each party whose delete is not yet finished.
+    finishing: [Option<Mailbox>; 2],
 }
 
 /// An ask's answer, and what its actor's sessions were told.
@@ -677,6 +695,7 @@ impl Run {
                     .collect(),
             ),
             Park::default(),
+            Mutex::default(),
         ));
         let inbox = Arc::new(MemoryStore::new());
         let policy = MessagingPolicy {
@@ -763,6 +782,7 @@ impl Run {
             root,
             deleted: [false; 2],
             recreated: [false; 2],
+            finishing: [None, None],
         }
     }
 
@@ -1160,7 +1180,11 @@ impl Run {
                 self.sign_in_again(p);
                 true
             }
+            // Its login is held until its delete is finished.
             Step::Relink if self.deleted[p] => {
+                if self.finishing[p].is_some() {
+                    return false;
+                }
                 self.recreate(p);
                 true
             }
@@ -1700,8 +1724,8 @@ impl Run {
     }
 
     /// `p`'s account deleted by the session `by`: done, the account is
-    /// gone, with everything of it in either party's rows; refused, it
-    /// stays.
+    /// gone, and everything of it in either party's rows once its delete
+    /// is finished, now or by a later tick; refused, it stays.
     fn delete(&mut self, p: usize, by: Uid) -> bool {
         let Some((m, _)) = self.dir.0.lock().unwrap()[p].clone() else {
             return false;
@@ -1717,15 +1741,11 @@ impl Run {
         if deleted.is_err() {
             return false;
         }
-        self.purged(p, &m);
         self.deleted[p] = true;
         self.recreated[p] = false;
         self.offers[p] = None;
-        // Holds keyed by an identity the account had unlinked are the
-        // identity's, and stay.
-        if m.fingerprint.is_some() {
-            self.holds = [false; 2];
-        }
+        self.finishing[p] = Some(m);
+        self.finished();
         // Its sessions' connections close, the deleter's after its reply.
         self.fail.fail_nth(0);
         for slot in 0..3 {
@@ -1813,11 +1833,31 @@ impl Run {
                 parked.release();
             }
             let acted = acting.join().expect("the act");
-            if deleted {
+            if deleted && self.finishing[p].is_none() {
                 self.purged(p, &m);
             }
             acted || deleted
         })
+    }
+
+    /// Each delete finished since last asked held to the two-party check,
+    /// its holds gone with it but an unlinked identity's, which are the
+    /// identity's.
+    fn finished(&mut self) {
+        let unfinished = self.dir.2.lock().unwrap().clone();
+        for q in 0..2 {
+            let Some(m) = self.finishing[q].clone() else {
+                continue;
+            };
+            if unfinished.iter().any(|a| a.login == LOGINS[q]) {
+                continue;
+            }
+            self.purged(q, &m);
+            if m.fingerprint.is_some() {
+                self.holds = [false; 2];
+            }
+            self.finishing[q] = None;
+        }
     }
 
     /// `p`'s account made again under its login after a delete, linking
@@ -2035,6 +2075,7 @@ impl Run {
         self.at_successor.clear();
         let upgrading = self.upgrading_now();
         let ok = self.act(step, p, d);
+        self.finished();
         self.fail.fail_nth(0);
         // Still failing for what the run asks of the core after the act.
         if self.failing_from.is_some() {
@@ -2283,6 +2324,7 @@ impl Run {
         }
         self.withdrawn = withdrawn;
         self.quiescent(&what);
+        self.finished();
         self.ended_owed(&what, &owed);
         self.legal(&what);
         // A blocker's own client knows what its block ended, and a request
@@ -2517,6 +2559,12 @@ impl Run {
             self.core.reconcile_due(listed.iter().copied());
             assert_eq!(self.reused(), reused, "converging took a new account's");
         }
+        self.finished();
+        assert_eq!(
+            self.finishing,
+            [None, None],
+            "converged with a delete unfinished"
+        );
         let (owed, unwritten) = (self.store.owed().unwrap(), self.core.owed_unwritten());
         assert!(
             owed.is_empty() && unwritten.is_empty(),

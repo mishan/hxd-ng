@@ -834,6 +834,10 @@ impl AuthBackend for FileAuth {
 
     fn rotate_link(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Option<Account>, AuthError> {
         let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
+        // Waits for an unfinished delete of the account it links, whose
+        // purge would otherwise look for rows the rotation moved.
+        self.not_deleting(None, Some(from))
+            .map_err(AuthError::Backend)?;
         let Some(login) = self.login_for(from)? else {
             return Ok(None);
         };
@@ -1301,9 +1305,10 @@ impl AccountAdmin for FileAuth {
         // An earlier delete of the login is finished first, its file kept.
         self.not_deleting(Some(&login), None)
             .map_err(AdminError::Backend)?;
-        // Out of every reader's sight before `check` runs what goes with
-        // the account, so a file that cannot be moved refuses the delete
-        // with nothing done, and a refused `check` puts it back.
+        check(&account)?;
+        // From here the delete is made: the account is out of every
+        // reader's sight, and listed unfinished until the core has taken
+        // everything that goes with it and calls `finish_delete`.
         let (path, aside) = (
             self.dir.join(format!("{login}.toml")),
             self.tombstone(&login),
@@ -1311,20 +1316,7 @@ impl AccountAdmin for FileAuth {
         std::fs::rename(&path, &aside).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => AdminError::NoSuchAccount,
             _ => AdminError::Backend(format!("{}: {e}", path.display())),
-        })?;
-        if let Err(refused) = check(&account) {
-            if let Err(e) = std::fs::rename(&aside, &path) {
-                tracing::error!(
-                    "{}: {e}; not put back, so the owed-work tick finishes its delete",
-                    aside.display()
-                );
-            }
-            return Err(refused);
-        }
-        if let Err(e) = std::fs::remove_file(&aside) {
-            tracing::warn!("{}: {e}; removed by the owed-work tick", aside.display());
-        }
-        Ok(())
+        })
     }
 
     fn unfinished_deletes(&self) -> Vec<Account> {
@@ -1944,7 +1936,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_delete_puts_the_file_back_and_an_unfinished_one_holds_its_login_and_key() {
+    fn a_refused_delete_moves_nothing_and_a_made_one_holds_its_login_and_key_until_finished() {
         let (td, auth) = backend();
         let fp = [7u8; 32];
         let text = format!(
@@ -1953,20 +1945,14 @@ mod tests {
         );
         write(td.path(), "alice.toml", &text);
         write(td.path(), "bob.toml", "password = \"y\"\n");
-        let refused = auth.delete_account("alice", &|_| {
-            assert!(
-                auth.read_account("alice").is_err(),
-                "out of sight in the check"
-            );
-            Err(AdminError::Backend("the purge failed".into()))
-        });
+        let refused = auth.delete_account("alice", &|_| Err(AdminError::Outranked));
         assert!(refused.is_err());
-        assert!(auth.read_account("alice").is_ok(), "put back");
+        assert!(auth.read_account("alice").is_ok(), "nothing moved");
         assert_eq!(auth.unfinished_deletes(), [], "nothing left halfway");
 
-        // A stop between the move and the purge.
+        auth.delete_account("alice", &|_| Ok(())).unwrap();
+        assert!(auth.read_account("alice").is_err(), "gone to every reader");
         let aside = td.path().join("alice.toml.deleting");
-        std::fs::rename(td.path().join("alice.toml"), &aside).unwrap();
         let listed = auth.unfinished_deletes();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].identity.fingerprint, Some(fp), "its key read");
@@ -1981,6 +1967,10 @@ mod tests {
         );
         let link = auth.link_identity("bob", &fp, &|| Ok(()));
         assert!(link.is_err(), "its key held: {link:?}");
+        assert!(
+            auth.rotate_link(&fp, &[8; 32]).is_err(),
+            "nor its key rotated"
+        );
         let made =
             auth.find_or_create_linked("alice", "Alice", &fp, AccessBits::empty(), &|| Ok(()));
         assert!(made.is_err(), "nor an account made for its key: {made:?}");

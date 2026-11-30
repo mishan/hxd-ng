@@ -5082,7 +5082,11 @@ fn a_tick_keeps_the_ledger_an_act_that_read_its_clock_a_moment_before_counts() {
 /// Accounts an administrator deletes and makes again, as the directory
 /// reads them: a lookup by login waits, once it has read, where its park
 /// holds it.
-struct Deletable(std::sync::Mutex<Vec<(Mailbox, AccessBits)>>, Arc<Park>);
+struct Deletable(
+    std::sync::Mutex<Vec<(Mailbox, AccessBits)>>,
+    Arc<Park>,
+    std::sync::Mutex<Vec<crate::Account>>,
+);
 
 impl Deletable {
     fn found(&self, f: impl Fn(&Mailbox) -> bool) -> Option<(Mailbox, AccessBits)> {
@@ -5149,8 +5153,19 @@ impl crate::account::AccountAdmin for Deletable {
         login: &str,
         check: &dyn Fn(&crate::Account) -> Result<(), crate::AdminError>,
     ) -> Result<(), crate::AdminError> {
-        check(&self.read_account(login)?)?;
+        let account = self.read_account(login)?;
+        check(&account)?;
         self.0.lock().unwrap().retain(|(m, _)| m.login != login);
+        self.2.lock().unwrap().push(account);
+        Ok(())
+    }
+
+    fn unfinished_deletes(&self) -> Vec<crate::Account> {
+        self.2.lock().unwrap().clone()
+    }
+
+    fn finish_delete(&self, login: &str) -> Result<(), crate::AdminError> {
+        self.2.lock().unwrap().retain(|a| a.login != login);
         Ok(())
     }
 }
@@ -5167,6 +5182,7 @@ fn deleting(bob: Mailbox) -> (Server, Arc<Deletable>, Arc<Park>, Uid) {
             (bob, messaging_bits().with(bit::DELETE_USERS)),
         ]),
         park.clone(),
+        Default::default(),
     ));
     let rel = Arc::new(MemoryRelationships::new());
     let inbox = Arc::new(MemoryStore::gated(rel.clone()));
@@ -5206,7 +5222,8 @@ fn rows_naming(s: &Server, of: &Mailbox) -> Vec<crate::relationships::Relationsh
 }
 
 #[test]
-fn a_delete_whose_purge_fails_is_refused_and_the_account_stays() {
+fn a_delete_whose_purge_fails_is_made_and_finished_by_a_later_tick() {
+    use crate::account::AccountAdmin;
     let (s, accounts, _, root) = deleting(Mailbox::login("bob"));
     let (a, mut ra) = messenger(&s.core, "alice");
     let (b, mut rb) = messenger(&s.core, "bob");
@@ -5214,23 +5231,19 @@ fn a_delete_whose_purge_fails_is_refused_and_the_account_stays() {
     s.fail.fail_from(1);
     let deleted = s.core.account_delete(root, "bob");
     s.fail.fail_nth(0);
-    assert!(deleted.is_err(), "refused: {deleted:?}");
-    assert!(
-        accounts.found(|m| m.login == "bob").is_some(),
-        "the account stays"
-    );
-    s.core.owed_tick();
+    assert!(deleted.is_ok(), "made: {deleted:?}");
+    assert!(accounts.found(|m| m.login == "bob").is_none(), "gone");
     let state = |uid, login| state_of(&s.core, uid, login).map(|(s, _)| s);
-    assert_eq!(state(a, "bob"), Some(RosterState::Accepted));
-    assert_eq!(state(b, "alice"), Some(RosterState::Accepted));
-    assert!(
-        s.core.inbox_block(b, "alice", true).is_ok(),
-        "bob acts still"
-    );
+    assert_eq!(state(a, "bob"), Some(RosterState::Accepted), "not yet");
+    assert_eq!(accounts.unfinished_deletes().len(), 1, "unfinished");
+    s.core.owed_tick();
+    assert_eq!(state(a, "bob"), None, "finished by the tick");
+    assert_eq!(accounts.unfinished_deletes(), [], "and listed no more");
 }
 
 #[test]
 fn a_login_given_again_keeps_what_its_new_account_makes_across_every_tick() {
+    use crate::account::AccountAdmin;
     for bob in [Mailbox::login("bob"), Mailbox::identified("bob", [7; 32])] {
         let (s, accounts, _, root) = deleting(bob.clone());
         let (a, mut ra) = messenger(&s.core, "alice");
@@ -5244,6 +5257,9 @@ fn a_login_given_again_keeps_what_its_new_account_makes_across_every_tick() {
         if refused {
             s.core.account_delete(root, "bob").unwrap();
         }
+        // Its login is given again once the delete is finished.
+        s.core.owed_tick();
+        assert_eq!(accounts.unfinished_deletes(), [], "{bob:?}: finished");
         accounts
             .0
             .lock()
@@ -5388,4 +5404,47 @@ fn a_purge_tells_each_entry_it_takes_by_both_of_the_accounts_mailboxes() {
     want.sort();
     assert_eq!(want.len(), 2, "both shown before");
     assert_eq!(told, want, "each told gone");
+}
+
+#[test]
+fn a_purge_finds_the_rows_a_rotation_moved() {
+    let (old, new) = ([4u8; 32], [5u8; 32]);
+    let s = server(&["alice"]);
+    let now = s.core.clock.wall();
+    let alice = Mailbox::login("alice");
+    s.rel
+        .befriend(&Mailbox::identified("bob", old), &alice, now)
+        .unwrap();
+    s.rel.rotate(&old, &new).unwrap();
+    let bob = Mailbox::identified("bob", old);
+    s.core
+        .purge_relationships(&s.core.friend_writes(), &bob)
+        .unwrap();
+    assert_eq!(s.rel.relationships(&alice, now).unwrap(), [], "none left");
+}
+
+#[test]
+fn a_rotation_racing_a_delete_moves_nothing_out_of_its_purge() {
+    let (old, new) = ([4u8; 32], [5u8; 32]);
+    let bob = Mailbox::identified("bob", old);
+    let (s, _, _, root) = deleting(bob.clone());
+    let now = s.core.clock.wall();
+    let alice = Mailbox::login("alice");
+    s.rel.befriend(&bob, &alice, now).unwrap();
+    // The delete waits at its purge's write, under its hold.
+    let parked = s.fail.park.arm("write");
+    std::thread::scope(|t| {
+        let deleting = t.spawn(|| s.core.account_delete(root, "bob"));
+        parked.arrived();
+        let rotating = t.spawn(|| s.core.rotate_identity(&old, &new));
+        std::thread::sleep(Duration::from_millis(100));
+        parked.release();
+        deleting.join().unwrap().unwrap();
+        let _ = rotating.join().unwrap();
+    });
+    assert_eq!(s.rel.relationships(&alice, now).unwrap(), [], "none left");
+    for key in [old, new] {
+        let m = Mailbox::identified("bob", key);
+        assert_eq!(s.rel.relationships(&m, now).unwrap(), [], "{key:?}");
+    }
 }

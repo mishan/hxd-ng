@@ -3763,26 +3763,28 @@ impl Core {
 
     /// An account has been deleted: take its mail, its news subscriptions
     /// and its push devices with it, so a later holder of the freed login
-    /// inherits none of them; its relationships went before its file
+    /// inherits none of them; its relationships go first, with its delete
     /// ([`Core::account_delete`]). Its news push budget goes too, but that is
     /// memory, and only a purge in the server's own process reaches it —
     /// `hxd inbox purge` purges the stores from a process of its own (see
     /// `news_rotate`). Returns how much mail went.
     pub fn inbox_purge(&self, of: &Mailbox) -> usize {
+        self.purge_mail(of).unwrap_or(0)
+    }
+
+    /// [`Self::inbox_purge`], `None` where the mail's store failed.
+    pub(crate) fn purge_mail(&self, of: &Mailbox) -> Option<usize> {
         self.forget_reactions(of, Duration::MAX);
         self.forget_waiting_reactions(of);
         self.news_subs_purge(of);
         self.devices_purge(of);
         let Some(store) = self.inbox.as_ref() else {
-            return 0;
+            return Some(0);
         };
-        match store.purge(of) {
-            Ok(n) => n,
-            Err(e) => {
-                warn!("inbox: purging {}: {e}", of.login);
-                0
-            }
-        }
+        store
+            .purge(of)
+            .map_err(|e| warn!("inbox: purging {}: {e}", of.login))
+            .ok()
     }
 
     /// Retention. The binary runs this on an interval, next to the

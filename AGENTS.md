@@ -144,8 +144,8 @@ ended (`Core::friend_act`), as a send does under `flushing`, so a
 rotation that ends its sessions under the one and then takes the other
 leaves none of their writes behind. A rotation holds `rotations` from
 start to end, so none of its destination onward lands while it moves
-anything. Locks go `account_writes` (an account delete purges its
-relationships under it), then `rotations`, then `friend_writes`, then the auth
+anything. Locks go `account_writes` (an account delete and the tick
+finishing one hold it), then `rotations`, then `friend_writes`, then the auth
 backend's link lock (`FileAuth`'s `assoc`: a link or an unlink of an
 identity is written inside `Core::friendships_linking` or
 `friendships_unlinking`, the second owing the unlink's work in the
@@ -159,11 +159,14 @@ finds it done, or what owed it lifted; the core keeps only when each is
 due. Every drop, owed or named now, reads what owes it under the hold
 just before it runs, so a link written or a list replaced first makes
 it moot, and one whose cause cannot be read is neither run nor ended.
-An account delete holds `friend_writes` from its purge, made before
-its file goes and refusing the delete where it fails, until its
-sessions are ended; a write naming another account found before the
-hold reads under it that the account still stands
-(`Core::still_account`). A revocation list is installed, and what it drops swept, under
+An account delete holds `friend_writes` from before its account goes
+until its relationships are purged and its sessions ended; once the
+backend has taken the account out of sight the delete is made, and
+what a failing store leaves of it is finished by the owed-work tick
+(`Core::finish_deletes`), the backend holding its login and identity
+from any new account or link, and any rotation of its key, until then.
+A write naming another account found before the hold reads under it
+that the account still stands (`Core::still_account`). A revocation list is installed, and what it drops swept, under
 `friend_writes` too (then the publication lock `revoked`, then the
 roster): no sweep reads one list and writes under the next.
 

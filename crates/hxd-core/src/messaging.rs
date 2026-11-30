@@ -1955,6 +1955,12 @@ impl Core {
             return Ok(());
         };
         let now = self.clock.wall();
+        // Where its rows are: a rotation that moved them moved its owed
+        // work too.
+        let of = &match of.fingerprint {
+            Some(fp) => Mailbox::identified(of.login.clone(), store.moved(&fp)?),
+            None => of.clone(),
+        };
         let mut purged = vec![of.clone()];
         if of.fingerprint.is_some() {
             purged.push(Mailbox::login(of.login.clone()));
