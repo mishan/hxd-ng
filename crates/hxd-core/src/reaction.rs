@@ -1415,9 +1415,10 @@ impl Core {
     /// account's deletion's, so a later holder of the login inherits
     /// none. The live lines among those they were on are announced in
     /// their rooms' next batches, one event a room however many lines.
-    pub(crate) fn forget_reactions(&self, who: &Mailbox, within: Duration) {
+    /// `false` where the log failed, which a delete waits out.
+    pub(crate) fn forget_reactions(&self, who: &Mailbox, within: Duration) -> bool {
         if self.history.is_none() {
-            return;
+            return true;
         }
         let since = (self.clock.wall())
             .checked_sub(within)
@@ -1431,12 +1432,14 @@ impl Core {
                     for line in lines {
                         live.owe(line, Owe::Summary, now);
                     }
+                    true
                 }
                 Err(e) => {
-                    tracing::warn!("chat log would not forget {}'s reactions: {e}", who.login)
+                    tracing::warn!("chat log would not forget {}'s reactions: {e}", who.login);
+                    false
                 }
             }
-        });
+        })
     }
 
     /// An account deleted: no instant-message reaction waits for it or

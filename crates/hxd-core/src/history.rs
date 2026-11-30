@@ -896,7 +896,7 @@ pub(crate) mod faulty;
 pub mod conformance {
     use super::*;
 
-    fn line(n: u64) -> NewLine {
+    pub(crate) fn line(n: u64) -> NewLine {
         NewLine {
             home_key: None,
             home: None,
@@ -960,7 +960,7 @@ pub mod conformance {
 
     /// `who` adding (or removing) `e` on `line` of the lobby at `at`
     /// seconds, under caps no case here reaches but its own.
-    fn react(
+    pub(crate) fn react(
         log: &dyn ChatLog,
         who: &Mailbox,
         line: LineId,

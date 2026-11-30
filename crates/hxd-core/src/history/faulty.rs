@@ -193,6 +193,7 @@ impl ChatLog for FaultyLog {
         who: &Mailbox,
         since: SystemTime,
     ) -> Result<Vec<LineId>, StoreError> {
+        self.fails("forget_reactions")?;
         self.inner.forget_reactions(who, since)
     }
 

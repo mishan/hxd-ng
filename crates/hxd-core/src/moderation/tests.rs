@@ -1961,6 +1961,37 @@ fn a_login_ban_takes_the_linked_key_and_is_lifted_by_id() {
 }
 
 #[test]
+fn a_login_ban_whose_account_cannot_be_read_is_refused_to_the_operator_alone() {
+    use crate::ban::{BanSource, BanTarget, NewBan};
+    let mut accounts = Directory::default();
+    accounts
+        .0
+        .insert("bob".into(), (Some([9; 32]), member_access()));
+    let s = server_full(
+        Arc::new(Unreadable(accounts, true.into())),
+        Duration::from_secs(3600),
+    );
+    let (carol, _) = attach(&s.core, moderator("carol"));
+    let ban = |source| NewBan {
+        target: BanTarget::login("bob").unwrap(),
+        reason: "no".into(),
+        note: None,
+        expires_at: None,
+        source,
+    };
+    assert!(matches!(
+        s.core.place_ban(Actor::Operator, ban(BanSource::Cli)),
+        Err(ModError::Store(_))
+    ));
+    assert!(s.core.list_bans(true, None, 10).unwrap().is_empty());
+    // A kick's and a network ban's: their kick goes ahead either way.
+    for source in [BanSource::Kick, BanSource::Moderator] {
+        let placed = s.core.place_ban(Actor::Session(carol), ban(source));
+        assert_eq!(placed.unwrap().len(), 1, "{source:?}: the login alone");
+    }
+}
+
+#[test]
 fn lifting_a_ban_leaves_a_row_it_only_extended() {
     let mut directory = Directory::default();
     directory

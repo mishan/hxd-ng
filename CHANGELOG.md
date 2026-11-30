@@ -419,6 +419,20 @@ as AGENTS.md's "Releasing" describes it.
   went no longer writes a row naming it, and the deleting session, kept
   connected for its reply, writes none under it.
 
+- A delete whose reactions the chat log fails to forget stays
+  unfinished for the owed-work tick, as it does when its mail or
+  relationships fail; its file aside used to go while its reactions
+  stayed. And a rotation an unfinished delete held back is finished by
+  the tick once the delete is, where it used to wait for a restart or
+  the successor's next login.
+
+- `hxd ban login:NAME` is refused, naming the file, while the account's
+  file cannot be read: it bans the identity the account links too, which
+  cannot then be known. It used to be placed on the login alone, as if
+  the account linked no identity. A kick's ban and a linked server's
+  network ban still place what they can name, and the server logs why,
+  since their kick goes ahead either way.
+
 - An account holding `cant_be_disconnected` stays protected from a
   moderator's redaction, image revocation, purge (a kick's included),
   news delete and reaction clear while its account file cannot be read

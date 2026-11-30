@@ -581,11 +581,22 @@ impl crate::Core {
                     }
                     // The account as it stands, whether or not it keeps a
                     // mailbox: an account that takes no mail links a key
-                    // all the same.
-                    twin = self
-                        .directory
-                        .as_ref()
-                        .and_then(|d| d.account(l))
+                    // all the same. One that cannot be read refuses the
+                    // operator's ban, which would pass for the person's
+                    // while their key walks in; a kick's, or a network
+                    // ban's, places what it can name, as its kick goes
+                    // ahead either way.
+                    let found = match self.directory.as_ref().map(|d| d.account_by_login(l)) {
+                        Some(Err(e)) => {
+                            tracing::warn!("ban: {l}'s account, and so the key it links, could not be read: {e}");
+                            if ban.source == BanSource::Cli {
+                                return Err(ModError::Store(e));
+                            }
+                            None
+                        }
+                        found => found.and_then(Result::ok).flatten(),
+                    };
+                    twin = found
                         .and_then(|(m, _)| m.fingerprint)
                         // A kick's ban of a login whose account links
                         // the kicker's own identity does not ban the
