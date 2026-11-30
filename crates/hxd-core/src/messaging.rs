@@ -1958,9 +1958,17 @@ impl Core {
         let mut purged = vec![of.clone()];
         if let Some(fp) = of.fingerprint {
             purged.push(Mailbox::login(of.login.clone()));
-            // And where a rotation moved them, its owed work with them.
+            // And where a rotation moved them, its owed work with them, but
+            // for a key another account links, whose rows are its own: a
+            // directory that cannot say leaves the purge to be tried again.
             let moved = store.moved(&fp)?;
-            if moved != fp {
+            let owned = match self.directory.as_ref() {
+                Some(d) => d
+                    .account_by_key(&moved)?
+                    .is_none_or(|(m, _)| m.login == of.login),
+                None => true,
+            };
+            if moved != fp && owned {
                 purged.push(Mailbox::identified(of.login.clone(), moved));
             }
         }

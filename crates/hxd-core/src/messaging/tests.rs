@@ -5086,6 +5086,8 @@ struct Deletable(
     std::sync::Mutex<Vec<(Mailbox, AccessBits)>>,
     Arc<Park>,
     std::sync::Mutex<Vec<crate::Account>>,
+    /// Whether a lookup by key fails, as a directory that cannot be read.
+    std::sync::atomic::AtomicBool,
 );
 
 impl Deletable {
@@ -5110,6 +5112,9 @@ impl AccountDirectory for Deletable {
         &self,
         fp: &[u8; 32],
     ) -> Result<Option<(Mailbox, AccessBits)>, crate::inbox::StoreError> {
+        if self.3.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::inbox::StoreError("unreadable".into()));
+        }
         Ok(self.found(|m| m.fingerprint == Some(*fp)))
     }
 }
@@ -5182,6 +5187,7 @@ fn deleting(bob: Mailbox) -> (Server, Arc<Deletable>, Arc<Park>, Uid) {
             (bob, messaging_bits().with(bit::DELETE_USERS)),
         ]),
         park.clone(),
+        Default::default(),
         Default::default(),
     ));
     let rel = Arc::new(MemoryRelationships::new());
@@ -5447,4 +5453,52 @@ fn a_rotation_waiting_on_a_delete_finds_nothing_left_to_move() {
         let m = Mailbox::identified("bob", key);
         assert_eq!(s.rel.relationships(&m, now).unwrap(), [], "{key:?}");
     }
+}
+
+#[test]
+fn a_purge_leaves_the_rows_of_an_account_linking_the_key_its_own_moved_to() {
+    use crate::account::AccountAdmin;
+    use std::sync::atomic::Ordering;
+    let (a_key, b_key) = ([4u8; 32], [5u8; 32]);
+    let bob = Mailbox::identified("bob", a_key);
+    let (s, accounts, _, root) = deleting(bob.clone());
+    let xena = Mailbox::identified("xena", b_key);
+    accounts
+        .0
+        .lock()
+        .unwrap()
+        .push((xena.clone(), messaging_bits()));
+    let (a, mut ra) = messenger(&s.core, "alice");
+    let alice = Mailbox::login("alice");
+    let now = s.core.clock.wall();
+    s.rel.befriend(&bob, &alice, now).unwrap();
+    // Bob's key rotated into xena's, his link left where it was.
+    s.rel.rotate(&a_key, &b_key).unwrap();
+    s.rel
+        .set_blocked(&xena, &Mailbox::login("carol"), true, now)
+        .unwrap();
+    let held = |s: &Server| s.rel.relationships(&xena, now).unwrap();
+    let before = held(&s);
+    assert!(!before.is_empty());
+    s.core.friends_roster(a).unwrap();
+    drain(&mut ra);
+
+    // A directory that cannot say whose the key is: not purged, not done.
+    accounts.3.store(true, Ordering::SeqCst);
+    s.core.account_delete(root, "bob").unwrap();
+    assert_eq!(held(&s), before, "nothing of xena's taken on a guess");
+    assert_eq!(accounts.unfinished_deletes().len(), 1, "left to finish");
+    accounts.3.store(false, Ordering::SeqCst);
+    s.core.owed_tick();
+    assert_eq!(
+        accounts.unfinished_deletes(),
+        [],
+        "finished once it can say"
+    );
+    assert_eq!(held(&s), before, "xena's rows are her own");
+    assert_eq!(
+        entries(&drain(&mut ra)),
+        [],
+        "and alice told nothing of them"
+    );
 }
