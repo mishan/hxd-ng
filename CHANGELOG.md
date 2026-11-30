@@ -378,6 +378,16 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Fixed
 
+- An account holding `cant_be_disconnected` stays protected from a
+  moderator's redaction, image revocation, purge (a kick's included),
+  news delete and reaction clear while its account file cannot be read
+  (or, looked up by login, does not parse), or the accounts directory
+  cannot be read: a person whose account cannot be read is now taken
+  as protected, and the server logs why, where they used to be taken
+  for someone with no account at all. While any
+  account file cannot be read, that includes everyone known only by a
+  key no readable file links, identity guests among them.
+
 - Friendship work a failed store call leaves undone (dropping a revoked
   device's or identity's offers and presentations, an unlinked
   identity's, judging again what a drop left, settling what a claim or

@@ -911,19 +911,23 @@ impl Core {
         // mailbox: the one their key links, and the one their login
         // names — which covers rows written before the account linked
         // an identity. A login recycled since protects its new holder's
-        // predecessor too, and over-protecting is this rule's safe side.
-        let by_key = who
-            .fingerprint
-            .and_then(|fp| directory.account_by_key(&fp).ok().flatten())
-            .map(|(_, access)| access);
-        let by_login = (!who.login.is_empty())
-            .then(|| directory.account(&who.login))
-            .flatten()
-            .map(|(_, access)| access);
-        [by_key, by_login, directory.mailbox_access(who)]
-            .into_iter()
-            .flatten()
-            .any(|a| a.has(bit::CANT_BE_DISCONNECTED))
+        // predecessor too, and over-protecting is this rule's safe side:
+        // so is an account that could not be read.
+        let by_key = who.fingerprint.map(|fp| directory.account_by_key(&fp));
+        let by_login = (!who.login.is_empty()).then(|| directory.account_by_login(&who.login));
+        for found in [by_key, by_login].into_iter().flatten() {
+            match found {
+                Err(e) => {
+                    warn!("moderation: someone taken as protected, as their account could not be read: {e}");
+                    return true;
+                }
+                Ok(Some((_, access))) if access.has(bit::CANT_BE_DISCONNECTED) => return true,
+                Ok(_) => {}
+            }
+        }
+        directory
+            .mailbox_access(who)
+            .is_some_and(|a| a.has(bit::CANT_BE_DISCONNECTED))
     }
 
     /// The account a login names, as the mailbox rule keys it: the one

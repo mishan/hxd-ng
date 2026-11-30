@@ -824,6 +824,15 @@ pub trait AccountDirectory: Send + Sync + 'static {
         Some((mailbox, access))
     }
 
+    /// [`Self::account`], an error where the account could not be read,
+    /// so that a caller deciding from its absence can tell that apart.
+    fn account_by_login(
+        &self,
+        login: &str,
+    ) -> Result<Option<(crate::inbox::Mailbox, AccessBits)>, crate::inbox::StoreError> {
+        Ok(self.account(login))
+    }
+
     /// The account linked to `fingerprint`, the same way: an error where
     /// the directory could not be read, so that a caller deciding from a
     /// key's link that it has none can tell that apart.
