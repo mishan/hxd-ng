@@ -620,8 +620,13 @@ async fn a_masked_session_is_told_without_what_its_mask_denies_through_an_edit()
     assert!(told.is_ok(), "{told:?}");
 }
 
-#[tokio::test]
-async fn a_delete_is_refused_while_its_relationships_cannot_be_purged() {
+/// A server keeping relationships in a SQLite file, `inbox.db` in the
+/// directory answered beside it, with `eve` a friend of `editor`.
+async fn befriended() -> (
+    Running,
+    Arc<hxd_store_sqlite::SqliteStore>,
+    tempfile::TempDir,
+) {
     use hxd_core::inbox::Mailbox;
     use hxd_core::RelationshipStore;
     let db = tempfile::tempdir().unwrap();
@@ -639,9 +644,25 @@ async fn a_delete_is_refused_while_its_relationships_cannot_be_purged() {
     .await;
     write(server.accounts.path(), "eve", "password = \"pw\"\n");
     let (eve, editor) = (Mailbox::login("eve"), Mailbox::login("editor"));
+    store
+        .befriend(&eve, &editor, std::time::SystemTime::now())
+        .unwrap();
+    (server, store, db)
+}
+
+fn befriending(store: &hxd_store_sqlite::SqliteStore) -> bool {
+    use hxd_core::inbox::Mailbox;
+    use hxd_core::RelationshipStore;
+    let (eve, editor) = (Mailbox::login("eve"), Mailbox::login("editor"));
     let now = std::time::SystemTime::now();
-    store.befriend(&eve, &editor, now).unwrap();
-    let friends = || store.relationship(&editor, &eve, now).unwrap().is_some();
+    store.relationship(&editor, &eve, now).unwrap().is_some()
+}
+
+#[tokio::test]
+async fn a_delete_is_refused_while_its_relationships_cannot_be_purged() {
+    let (server, store, db) = befriended().await;
+    let path = db.path().join("inbox.db");
+    let friends = || befriending(&store);
     let mut classic_admin = classic(&server, "admin", "pw").await;
     let (mut ng_admin, _) = ng::Client::account(server.ng, "admin", "pw", "root")
         .await
@@ -664,6 +685,61 @@ async fn a_delete_is_refused_while_its_relationships_cannot_be_purged() {
     classic_admin.call(ACCOUNT_DELETE, &delete).await.unwrap();
     assert!(!server.file("eve").exists());
     assert!(!friends(), "purged with it");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_delete_whose_file_cannot_be_moved_is_refused_with_everything_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let (server, store, _db) = befriended().await;
+    let mut admin = classic(&server, "admin", "pw").await;
+    let dir = server.accounts.path();
+    let mode = |m| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+    // Root writes whatever the mode says: there is nothing to deny it.
+    let uid = std::process::Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        eprintln!("not run as root, whom no permission denies");
+        return;
+    }
+    mode(0o555);
+    let deleted = admin
+        .call(ACCOUNT_DELETE, &[(tag::LOGIN, xor(b"eve"))])
+        .await;
+    mode(0o755);
+    refused(deleted);
+    assert!(server.file("eve").exists(), "the account stays");
+    assert!(befriending(&store), "and its friendship");
+}
+
+#[tokio::test]
+async fn a_delete_a_stop_left_unfinished_is_finished_and_holds_its_login_until_then() {
+    let (server, store, db) = befriended().await;
+    let path = db.path().join("inbox.db");
+    let aside = server.accounts.path().join("eve.toml.deleting");
+    std::fs::rename(server.file("eve"), &aside).unwrap();
+    let mut admin = classic(&server, "admin", "pw").await;
+    let eve = user("eve", Some("pw"), "Eve", AccessBits::empty());
+
+    // Its purge cannot be made yet: it waits, and so does its login.
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let core = server.core.clone();
+    tokio::task::spawn_blocking(move || core.owed_tick())
+        .await
+        .unwrap();
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(befriending(&store) && aside.exists(), "still to finish");
+    refused(admin.call(ACCOUNT_CREATE, &eve).await);
+    assert!(!server.file("eve").exists(), "no account in its place");
+
+    let core = server.core.clone();
+    tokio::task::spawn_blocking(move || core.owed_tick())
+        .await
+        .unwrap();
+    assert!(!befriending(&store), "its relationships purged");
+    assert!(!aside.exists(), "finished");
+    admin.call(ACCOUNT_CREATE, &eve).await.unwrap();
+    assert!(server.file("eve").exists(), "the login free again");
 }
 
 fn refused_ng(result: hxd_testclient::Result<serde_json::Value>) -> String {

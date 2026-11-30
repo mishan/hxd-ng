@@ -817,12 +817,14 @@ impl Core {
         self.judge_floors(due);
     }
 
-    /// The owed work whose backoff is over, tried again, the `Reset`
+    /// The deletes a stop left unfinished ([`Core::finish_deletes`]) and
+    /// the owed work whose backoff is over, tried again, the `Reset`
     /// records past [`RESET_KEPT`] lapsed and the rows that lapsed
     /// reclaimed: the periodic retry of what a failed store call left
     /// owed, and the housekeeping beside it. Store work, so called off the
     /// reactor.
     pub fn owed_tick(&self) {
+        self.finish_deletes();
         self.sweep_offers(Vec::new());
         if let Some(store) = &self.relationships {
             // Under the hold an 802 judges a record under, so that none

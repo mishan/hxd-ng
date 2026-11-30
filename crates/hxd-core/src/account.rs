@@ -722,12 +722,29 @@ pub trait AccountAdmin: Send + Sync + 'static {
         check: WriteCheck<'_>,
     ) -> Result<Account, AdminError>;
 
-    /// Delete the account `login` names, once `check` has passed on it.
+    /// Delete the account `login` names, once `check` has passed on it:
+    /// `check` runs with the account already out of every reader's
+    /// sight, and a refusal from it, or a delete that cannot be made,
+    /// leaves the account as it was. A backend that can be stopped between
+    /// the two lists the delete in [`AccountAdmin::unfinished_deletes`].
     fn delete_account(
         &self,
         login: &str,
         check: &dyn Fn(&Account) -> Result<(), AdminError>,
     ) -> Result<(), AdminError>;
+
+    /// The deletes a stop left between the account going and what goes
+    /// with it, each account as it last read; no account is made or
+    /// linked in one's place while it is listed.
+    fn unfinished_deletes(&self) -> Vec<Account> {
+        Vec::new()
+    }
+
+    /// The delete of `login` finished: listed no more.
+    fn finish_delete(&self, login: &str) -> Result<(), AdminError> {
+        let _ = login;
+        Ok(())
+    }
 
     /// Every role, highest position first.
     fn roles(&self) -> Vec<RoleView> {

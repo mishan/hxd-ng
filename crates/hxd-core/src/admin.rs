@@ -370,20 +370,22 @@ impl Core {
         let admin = self.admin_backend(uid, bit::DELETE_USERS)?;
         let actor_login = self.login_of(uid)?;
         let _writing = self.begin_account_write();
-        let gated = self.gated_roles();
+        // Asked before the backend moves the account out of sight for its
+        // check, the actor's own among them; no account write lands between
+        // the two while the hold is held.
+        if beyond(
+            &actor(admin, &actor_login, bit::DELETE_USERS)?,
+            &admin.read_account(login)?,
+            &self.gated_roles(),
+        ) {
+            return Err(AdminError::Outranked);
+        }
         // One hold from the purge until its sessions are ended: an act that
         // found the account before either lands first, and is purged, or
         // finds it gone.
         let friends = self.friend_writes();
         let deleted = std::cell::Cell::new(None);
         admin.delete_account(login, &|account| {
-            if beyond(
-                &actor(admin, &actor_login, bit::DELETE_USERS)?,
-                account,
-                &gated,
-            ) {
-                return Err(AdminError::Outranked);
-            }
             let mailbox = crate::inbox::Mailbox {
                 login: account.login.clone(),
                 fingerprint: account.identity.fingerprint,
@@ -404,6 +406,46 @@ impl Core {
             self.inbox_purge(&mailbox);
         }
         Ok(())
+    }
+
+    /// Finish the deletes a stop left unfinished
+    /// ([`AccountAdmin::unfinished_deletes`]): each account's relationships
+    /// purged, as [`Self::account_delete`] purges them, and then the rest
+    /// of it. One whose purge cannot be made stays listed, for the next
+    /// owed-work tick. Store I/O, so off the reactor.
+    pub fn finish_deletes(&self) {
+        let Some(admin) = self.admin.as_deref() else {
+            return;
+        };
+        // Listed under the hold a delete takes, so one under way, which may
+        // yet put its account back, is not taken for one a stop left.
+        let _writing = self
+            .account_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let unfinished = admin.unfinished_deletes();
+        if !unfinished.is_empty() {
+            self.account_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        for account in unfinished {
+            let mailbox = crate::inbox::Mailbox {
+                login: account.login.clone(),
+                fingerprint: account.identity.fingerprint,
+            };
+            let friends = self.friend_writes();
+            if let Err(e) = self.purge_relationships(&friends, &mailbox) {
+                tracing::warn!(login = %mailbox.login, "an unfinished delete waits: {e}");
+                continue;
+            }
+            self.end_account(|l| l == mailbox.login, None);
+            drop(friends);
+            self.inbox_purge(&mailbox);
+            match admin.finish_delete(&mailbox.login) {
+                Ok(()) => tracing::info!(login = %mailbox.login, "an unfinished delete finished"),
+                Err(e) => tracing::warn!(login = %mailbox.login, "an unfinished delete: {e}"),
+            }
+        }
     }
 
     /// The backend, for a session holding `need`. A server without one

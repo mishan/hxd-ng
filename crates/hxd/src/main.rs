@@ -1741,6 +1741,12 @@ async fn main() {
         if let Err(e) = tokio::task::spawn_blocking(move || reconciling.reconcile_kept()).await {
             tracing::error!("judging friendships at start failed: {e}");
         }
+        // A delete a stop left halfway is finished before anyone can log
+        // in under the login, or is left for the owed-work tick.
+        let finishing = ctx.core.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || finishing.finish_deletes()).await {
+            tracing::error!("finishing deletes at start failed: {e}");
+        }
         // Not beside the records sweeper: a server without registrars owes
         // work too.
         tokio::spawn(hxd::owed_ticker(
