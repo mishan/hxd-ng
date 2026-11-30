@@ -156,8 +156,8 @@ as AGENTS.md's "Releasing" describes it.
 
 - Schema 41 keeps the friendship a presentation answered `Reset` was for
   (docs/proposals/portable-friends.md §4.3), so that it can be made
-  again: ng's `friendships_present` now answers it `reset`, while the
-  classic wire answers `AccountNotFound` until `Reset` has a code there.
+  again: ng's `friendships_present` now answers it `reset`, and the
+  classic wire's Present Friendships `Reset` (20).
   An offer from the party whose half is below its floor, from a device
   enrolled since, is then an upgrade offer: answered, held to the
   request limits and shown its sender as a request is, so that nothing

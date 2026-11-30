@@ -39,11 +39,11 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 # Shared with GtkHx (see the note at the top of this file).
-hxproto = { git = "https://github.com/mishan/hx-libs.git", rev = "420d58e7c112579d3ce76f463d14c1f85111c678" }
-hxfiles-xfer = { git = "https://github.com/mishan/hx-libs.git", rev = "420d58e7c112579d3ce76f463d14c1f85111c678" }
-hxhfs = { git = "https://github.com/mishan/hx-libs.git", rev = "420d58e7c112579d3ce76f463d14c1f85111c678" }
-hxhope = { git = "https://github.com/mishan/hx-libs.git", rev = "420d58e7c112579d3ce76f463d14c1f85111c678" }
-hxcrypto = { git = "https://github.com/mishan/hx-libs.git", rev = "420d58e7c112579d3ce76f463d14c1f85111c678" }
+hxproto = { git = "https://github.com/mishan/hx-libs.git", rev = "17b8a56cbc0b5e29172bb64572bdda945c547f20" }
+hxfiles-xfer = { git = "https://github.com/mishan/hx-libs.git", rev = "17b8a56cbc0b5e29172bb64572bdda945c547f20" }
+hxhfs = { git = "https://github.com/mishan/hx-libs.git", rev = "17b8a56cbc0b5e29172bb64572bdda945c547f20" }
+hxhope = { git = "https://github.com/mishan/hx-libs.git", rev = "17b8a56cbc0b5e29172bb64572bdda945c547f20" }
+hxcrypto = { git = "https://github.com/mishan/hx-libs.git", rev = "17b8a56cbc0b5e29172bb64572bdda945c547f20" }
 hl-identity = { git = "https://github.com/mishan/hx-libs.git", rev = "348a7688d9c32b0f44a829ad1ef03b0eabccd6b0" }
 
 # Internal.
