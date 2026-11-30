@@ -371,12 +371,16 @@ impl Core {
                 delivered: true,
             });
         }
+        // Asked under the hold a rotation keeps from moving a key's link
+        // to moving its mail, and a delete from removing an account to
+        // ending its sessions: whether the sender is on its way out, and
+        // whether the recipient found before it is still that account, so
+        // no row lands under a key nobody reads.
+        let writing = self.friend_act(uid)?;
+        self.still_account(&writing, them)?;
         // Held from the write to this send's own hand-over, so no roster
-        // read hands the row over in between as one that waited. And
-        // asked under it whether the sender is on its way out, as a
-        // rotation moves mail under it once it has ended its sessions.
+        // read hands the row over in between as one that waited.
         let flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
-        self.staying(uid)?;
         let pushed = store
             .push(
                 &NewMessage {
@@ -397,6 +401,7 @@ impl Core {
                 self.inbox_policy.max_queued,
             )
             .map_err(store_failed)?;
+        drop(writing);
         let (id, reference, cursor, fresh) = match pushed {
             Pushed::Stored {
                 id,
