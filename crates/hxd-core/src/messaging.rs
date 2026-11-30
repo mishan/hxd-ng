@@ -1955,15 +1955,14 @@ impl Core {
             return Ok(());
         };
         let now = self.clock.wall();
-        // Where its rows are: a rotation that moved them moved its owed
-        // work too.
-        let of = &match of.fingerprint {
-            Some(fp) => Mailbox::identified(of.login.clone(), store.moved(&fp)?),
-            None => of.clone(),
-        };
         let mut purged = vec![of.clone()];
-        if of.fingerprint.is_some() {
+        if let Some(fp) = of.fingerprint {
             purged.push(Mailbox::login(of.login.clone()));
+            // And where a rotation moved them, its owed work with them.
+            let moved = store.moved(&fp)?;
+            if moved != fp {
+                purged.push(Mailbox::identified(of.login.clone(), moved));
+            }
         }
         // Read before anything is written, so a purge whose audience cannot
         // be read writes nothing.

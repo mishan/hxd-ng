@@ -1991,9 +1991,10 @@ impl Run {
                                     LOGINS[p]
                                 );
                             }
-                            if !(bare[1 - p] && e.fingerprint.is_none()) {
-                                out.push(e.state);
+                            if bare[1 - p] && e.fingerprint.is_none() {
+                                continue;
                             }
+                            out.push(e.state);
                             *view = View::of(&e);
                         }
                         Event::FriendRequest { login, offer, .. } if login == LOGINS[1 - p] => {

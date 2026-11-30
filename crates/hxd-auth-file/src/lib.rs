@@ -847,12 +847,10 @@ impl AuthBackend for FileAuth {
             );
             return Ok(None);
         }
-        if let Err(e) = self.not_deleting(None, Some(to)) {
-            tracing::warn!(
-                "{login}: its identity rotated to a key a delete names ({e}); left as it was"
-            );
-            return Ok(None);
-        }
+        // Into a key an unfinished delete names, whose purge would take
+        // the rows moved in, it waits as a rotation of it does.
+        self.not_deleting(None, Some(to))
+            .map_err(AuthError::Backend)?;
         self.write_link(&login, Some(*to))?;
         self.lookup(&login).map(Some)
     }
@@ -1970,6 +1968,15 @@ mod tests {
         assert!(
             auth.rotate_link(&fp, &[8; 32]).is_err(),
             "nor its key rotated"
+        );
+        let carol = format!(
+            "password = \"c\"\n[identity]\nfingerprint = \"{}\"\n",
+            hl_identity::Fingerprint([9; 32])
+        );
+        write(td.path(), "carol.toml", &carol);
+        assert!(
+            auth.rotate_link(&[9; 32], &fp).is_err(),
+            "nor another rotated into it"
         );
         let made =
             auth.find_or_create_linked("alice", "Alice", &fp, AccessBits::empty(), &|| Ok(()));

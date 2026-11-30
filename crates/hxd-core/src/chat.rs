@@ -3772,19 +3772,21 @@ impl Core {
         self.purge_mail(of).unwrap_or(0)
     }
 
-    /// [`Self::inbox_purge`], `None` where the mail's store failed.
+    /// [`Self::inbox_purge`], `None` where the mail's, the subscriptions'
+    /// or the devices' store failed. Reactions are forgotten at the
+    /// desk, which logs a failure there.
     pub(crate) fn purge_mail(&self, of: &Mailbox) -> Option<usize> {
         self.forget_reactions(of, Duration::MAX);
         self.forget_waiting_reactions(of);
-        self.news_subs_purge(of);
-        self.devices_purge(of);
-        let Some(store) = self.inbox.as_ref() else {
-            return Some(0);
+        let rest = self.news_subs_purge(of) & self.devices_purge(of);
+        let mail = match self.inbox.as_ref() {
+            None => 0,
+            Some(store) => store
+                .purge(of)
+                .map_err(|e| warn!("inbox: purging {}: {e}", of.login))
+                .ok()?,
         };
-        store
-            .purge(of)
-            .map_err(|e| warn!("inbox: purging {}: {e}", of.login))
-            .ok()
+        rest.then_some(mail)
     }
 
     /// Retention. The binary runs this on an interval, next to the

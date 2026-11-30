@@ -5424,7 +5424,7 @@ fn a_purge_finds_the_rows_a_rotation_moved() {
 }
 
 #[test]
-fn a_rotation_racing_a_delete_moves_nothing_out_of_its_purge() {
+fn a_rotation_waiting_on_a_delete_finds_nothing_left_to_move() {
     let (old, new) = ([4u8; 32], [5u8; 32]);
     let bob = Mailbox::identified("bob", old);
     let (s, _, _, root) = deleting(bob.clone());
@@ -5440,7 +5440,7 @@ fn a_rotation_racing_a_delete_moves_nothing_out_of_its_purge() {
         std::thread::sleep(Duration::from_millis(100));
         parked.release();
         deleting.join().unwrap().unwrap();
-        let _ = rotating.join().unwrap();
+        rotating.join().unwrap().unwrap();
     });
     assert_eq!(s.rel.relationships(&alice, now).unwrap(), [], "none left");
     for key in [old, new] {
