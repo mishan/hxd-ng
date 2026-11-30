@@ -1462,7 +1462,7 @@ checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 [[package]]
 name = "hxcrypto"
 version = "0.1.0"
-source = "git+https://github.com/mishan/hx-libs.git?rev=420d58e7c112579d3ce76f463d14c1f85111c678#420d58e7c112579d3ce76f463d14c1f85111c678"
+source = "git+https://github.com/mishan/hx-libs.git?rev=17b8a56cbc0b5e29172bb64572bdda945c547f20#17b8a56cbc0b5e29172bb64572bdda945c547f20"
 dependencies = [
  "blowfish",
  "chacha20poly1305",
@@ -1807,7 +1807,7 @@ dependencies = [
 [[package]]
 name = "hxfiles-xfer"
 version = "0.1.0"
-source = "git+https://github.com/mishan/hx-libs.git?rev=420d58e7c112579d3ce76f463d14c1f85111c678#420d58e7c112579d3ce76f463d14c1f85111c678"
+source = "git+https://github.com/mishan/hx-libs.git?rev=17b8a56cbc0b5e29172bb64572bdda945c547f20#17b8a56cbc0b5e29172bb64572bdda945c547f20"
 dependencies = [
  "sha2",
 ]
@@ -1815,12 +1815,12 @@ dependencies = [
 [[package]]
 name = "hxhfs"
 version = "0.1.0"
-source = "git+https://github.com/mishan/hx-libs.git?rev=420d58e7c112579d3ce76f463d14c1f85111c678#420d58e7c112579d3ce76f463d14c1f85111c678"
+source = "git+https://github.com/mishan/hx-libs.git?rev=17b8a56cbc0b5e29172bb64572bdda945c547f20#17b8a56cbc0b5e29172bb64572bdda945c547f20"
 
 [[package]]
 name = "hxhope"
 version = "0.1.0"
-source = "git+https://github.com/mishan/hx-libs.git?rev=420d58e7c112579d3ce76f463d14c1f85111c678#420d58e7c112579d3ce76f463d14c1f85111c678"
+source = "git+https://github.com/mishan/hx-libs.git?rev=17b8a56cbc0b5e29172bb64572bdda945c547f20#17b8a56cbc0b5e29172bb64572bdda945c547f20"
 dependencies = [
  "flate2",
  "hxcrypto",
@@ -1831,7 +1831,7 @@ dependencies = [
 [[package]]
 name = "hxproto"
 version = "0.1.0"
-source = "git+https://github.com/mishan/hx-libs.git?rev=420d58e7c112579d3ce76f463d14c1f85111c678#420d58e7c112579d3ce76f463d14c1f85111c678"
+source = "git+https://github.com/mishan/hx-libs.git?rev=17b8a56cbc0b5e29172bb64572bdda945c547f20#17b8a56cbc0b5e29172bb64572bdda945c547f20"
 
 [[package]]
 name = "hybrid-array"

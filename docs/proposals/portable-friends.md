@@ -455,8 +455,8 @@ For each friendship the server checks, in this order:
    offer's acceptance activates the edge, when the presenter presents
    another friendship for the pair, when the two make a local
    friendship or either blocks the other, or 30 days after the last
-   presentation of it that kept the record, answered `Reset` or `AccountNotFound` in its place, for a
-   hidden party here or on the classic wire (§7), which a client
+   presentation of it that kept the record, answered `Reset`, or
+   `AccountNotFound` in its place for a hidden party, which a client
    presenting the friendship again at each login keeps restarting; while
    a qualifying upgrade offer for it is pending, it is kept until the
    offer is answered or lapses;
@@ -967,15 +967,9 @@ capability bit, all fogWraith's to number, asked for with message
 requests' in one list (`instant-messaging.md` §7). He has reserved them,
 which is not adopting this draft: `CAPABILITY_FRIENDSHIPS` is bit 15
 (`0x8000`), Present Friendships 833 and Get Friendships 834, and the
-fields and codes are as below, but for `Reset` (§4.3), which device
-epochs added later and is still to be asked for. Until it has a number,
-a classic server answers `AccountNotFound` where §4.3 would answer
-`Reset`, and keeps the `Reset` record all the same, so the upgrade offer
-that remakes the friendship is still taken. The client keeps its copy
-and tries again later, and nothing leaks, since that answer already
-covers every other party it cannot be told about. A classic client is
-not told which friendships need remaking, so one whose identity was
-reset sends an upgrade offer for each pre-reset friendship whose own
+fields and codes are as below, `Reset` (§4.3), which device epochs
+added later, among them. A classic client is not told which
+friendships need remaking, so one whose identity was reset sends an upgrade offer for each pre-reset friendship whose own
 half is below the floor that this device knows it presented at this
 server, or that its user confirms there, so that presenting stays
 opt-in (§5.1).
@@ -992,7 +986,7 @@ opt-in (§5.1).
 |---|---|---|
 | 18 | `Withdrawn` | A withdrawal this server holds ends the friendship |
 | 19 | `Stale` | A friendship object's `time` is not within `S` of the server's clock |
-| (to ask for) | `Reset` | A friendship whose signatures verify, with a half signed below its identity's device epoch floor, that is not held here (§6) |
+| 20 | `Reset` | A friendship whose signatures verify, with a half signed below its identity's device epoch floor, that is not held here (§6) |
 
 `BadSignature` (16) is the identity draft's, for a signed message that
 fails; this widens it to friendship objects.
@@ -1097,9 +1091,7 @@ they are reserved before PF3 needs them.
    any port; `[identity] classic_hosts` and `classic_proof`, owed to
    `hotline-ng-identity.md` §12. The server's half is built, driven by
    `hxproto`'s builders and parsers in `crates/hxd/tests/device_proof.rs`
-   and `friendships_classic.rs`; GtkHx's is still to come. Device
-   epochs' `Reset` (§4.3) waits for its number, and is answered
-   `AccountNotFound` on this wire until then (§7).
+   and `friendships_classic.rs`; GtkHx's is still to come.
 4. **PF4, upstream.** §4's rules and §7's numbers as the identity
    draft's second version, citing the objects, written server-neutral
    once PF2 has shown they work: without hxd-ng's settings (`[identity]

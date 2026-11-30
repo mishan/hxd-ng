@@ -669,8 +669,7 @@ async fn a_reset_keeps_what_was_taken_before_it_and_a_device_since_remakes_what_
     let refused = present(&mut bob2, &[Presentation::Friendship(&f)]).await;
     assert_eq!(
         outcomes(&refused),
-        vec![(hash(&f), Some(ReasonCode::AccountNotFound), None)],
-        "`Reset` has no code yet"
+        vec![(hash(&f), Some(ReasonCode::Reset), None)]
     );
 
     // Remade from a device enrolled since, as an upgrade offer answered as
