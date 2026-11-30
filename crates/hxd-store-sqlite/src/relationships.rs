@@ -1321,6 +1321,10 @@ fn part(tx: &Connection, part: &Part) -> Result<Did, StoreError> {
             settle(tx, *id)?;
             Did::Nothing
         }
+        Part::Purge(of) => {
+            purge(tx, of)?;
+            Did::Nothing
+        }
         _ if part.fails() => return Err(StoreError("a part of the write failed".into())),
         _ => unreachable!("every part is one of the above"),
     })
@@ -2619,37 +2623,7 @@ impl RelationshipStore for SqliteStore {
     }
 
     fn purge(&self, of: &Mailbox) -> Result<usize, StoreError> {
-        let (owner, other) = (mailbox_sql(of, "owner", 1), mailbox_sql(of, "other", 1));
-        self.with_tx(|tx| {
-            let ids: Vec<(Option<i64>, Option<i64>)> = {
-                let mut stmt = sql(tx.prepare(&format!(
-                    "SELECT friendship, approval FROM relationship WHERE ({owner}) OR ({other})"
-                )))?;
-                let found = sql(stmt.query_map(params![bind(of)], |r| Ok((r.get(0)?, r.get(1)?))))?;
-                sql(found.collect())?
-            };
-            let mut n = 0;
-            for (text, binds) in purges(of) {
-                n += sql(tx.execute(&text, params_from_iter(binds)))?;
-            }
-            for col in ["owner", "held"] {
-                sql(tx.execute(
-                    &format!(
-                        "UPDATE request_hold SET {col} = NULL
-                          WHERE {col} = ?1 AND {col}_fp IS NOT NULL"
-                    ),
-                    params![of.login],
-                ))?;
-            }
-            let ids: Vec<RelationId> = ids
-                .into_iter()
-                .flat_map(|(f, a)| [f, a])
-                .flatten()
-                .map(id_of)
-                .collect::<Result<_, _>>()?;
-            forget(tx, ids)?;
-            Ok(n)
-        })
+        self.with_tx(|tx| purge(tx, of))
     }
 
     fn purge_count(&self, of: &Mailbox) -> Result<usize, StoreError> {
@@ -2709,6 +2683,39 @@ impl RelationshipStore for SqliteStore {
             Ok(n)
         })
     }
+}
+
+/// [`RelationshipStore::purge`] in `tx`.
+fn purge(tx: &Connection, of: &Mailbox) -> Result<usize, StoreError> {
+    let (owner, other) = (mailbox_sql(of, "owner", 1), mailbox_sql(of, "other", 1));
+    let ids: Vec<(Option<i64>, Option<i64>)> = {
+        let mut stmt = sql(tx.prepare(&format!(
+            "SELECT friendship, approval FROM relationship WHERE ({owner}) OR ({other})"
+        )))?;
+        let found = sql(stmt.query_map(params![bind(of)], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        sql(found.collect())?
+    };
+    let mut n = 0;
+    for (text, binds) in purges(of) {
+        n += sql(tx.execute(&text, params_from_iter(binds)))?;
+    }
+    for col in ["owner", "held"] {
+        sql(tx.execute(
+            &format!(
+                "UPDATE request_hold SET {col} = NULL
+                      WHERE {col} = ?1 AND {col}_fp IS NOT NULL"
+            ),
+            params![of.login],
+        ))?;
+    }
+    let ids: Vec<RelationId> = ids
+        .into_iter()
+        .flat_map(|(f, a)| [f, a])
+        .flatten()
+        .map(id_of)
+        .collect::<Result<_, _>>()?;
+    forget(tx, ids)?;
+    Ok(n)
 }
 
 /// A hold's side that a purge of the mailbox bound to `?1` (its login)

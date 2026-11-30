@@ -3624,9 +3624,22 @@ impl Core {
             return Err(ChatError::NoSuchUser);
         }
         let writing = self.friend_act(uid).map_err(|_| ChatError::Flooding)?;
+        self.still_blockable(&writing, &other)?;
         self.block_changed(&writing, store, &mailbox, &other, blocked)
             .map_err(store_failed)?;
         Ok(())
+    }
+
+    /// [`Core::still_account`], answered as a block answers.
+    fn still_blockable(
+        &self,
+        writing: &crate::messaging::FriendWrites<'_>,
+        other: &Mailbox,
+    ) -> Result<(), ChatError> {
+        self.still_account(writing, other).map_err(|e| match e {
+            crate::messaging::MessagingError::AccountNotFound => ChatError::NoSuchUser,
+            _ => ChatError::ServerError,
+        })
     }
 
     /// Block or unblock whoever holds `uid` on the roster.
@@ -3652,6 +3665,7 @@ impl Core {
             return Err(ChatError::NoSuchUser);
         }
         let writing = self.friend_act(uid).map_err(|_| ChatError::Flooding)?;
+        self.still_blockable(&writing, &other)?;
         self.block_changed(&writing, store, &mailbox, &other, blocked)
             .map_err(store_failed)?;
         Ok(())
@@ -3747,9 +3761,10 @@ impl Core {
         }
     }
 
-    /// An account has been deleted: take its mail, its relationships, its
-    /// news subscriptions and its push devices with it, so a later holder of
-    /// the freed login inherits none of them. Its news push budget goes too, but that is
+    /// An account has been deleted: take its mail, its news subscriptions
+    /// and its push devices with it, so a later holder of the freed login
+    /// inherits none of them; its relationships went before its file
+    /// ([`Core::account_delete`]). Its news push budget goes too, but that is
     /// memory, and only a purge in the server's own process reaches it —
     /// `hxd inbox purge` purges the stores from a process of its own (see
     /// `news_rotate`). Returns how much mail went.
@@ -3758,10 +3773,6 @@ impl Core {
         self.forget_waiting_reactions(of);
         self.news_subs_purge(of);
         self.devices_purge(of);
-        // One that cannot be done now is owed until it is.
-        if !self.purge_or_owe(of) {
-            tracing::warn!(login = %of.login, "relationships: a deleted account's purge is owed");
-        }
         let Some(store) = self.inbox.as_ref() else {
             return 0;
         };

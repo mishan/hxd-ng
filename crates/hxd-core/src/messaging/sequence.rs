@@ -65,7 +65,7 @@ use super::{Key, Presented, RosterState};
 use crate::access::bit;
 use crate::identity_records::{KeptEpoch, MemoryRecordCache, RecordCache};
 use crate::inbox::{Mailbox, MemoryStore};
-use crate::relationships::failing::Failing;
+use crate::relationships::failing::{Failing, Park};
 use crate::relationships::{
     Cause, Owed, PendingOut, Presentation, RelationId, RelationshipStore, Report, Requester,
     StoredOffer, Work,
@@ -154,36 +154,97 @@ impl Person {
 }
 
 /// The accounts, each linked or not and taking part or not, as a step
-/// left them.
-struct Directory(Mutex<Vec<(Mailbox, AccessBits)>>);
+/// left them, `None` once deleted: a lookup by login waits, once it has
+/// read, where its park holds it. An administrator, `root`, deletes them.
+struct Directory(Mutex<Vec<Option<(Mailbox, AccessBits)>>>, Park);
+
+impl Directory {
+    fn find(&self, f: impl Fn(&Mailbox) -> bool) -> Option<(Mailbox, AccessBits)> {
+        let accounts = self.0.lock().unwrap();
+        accounts.iter().flatten().find(|(m, _)| f(m)).cloned()
+    }
+}
 
 impl AccountDirectory for Directory {
     fn inbox_account(&self, login: &str) -> Option<Mailbox> {
-        let accounts = self.0.lock().unwrap();
-        accounts
-            .iter()
-            .find(|(m, _)| m.login == login)
-            .map(|(m, _)| m.clone())
+        let found = self.find(|m| m.login == login).map(|(m, _)| m);
+        self.1.at("inbox_account");
+        found
     }
 
     fn mailbox_access(&self, who: &Mailbox) -> Option<AccessBits> {
-        let accounts = self.0.lock().unwrap();
-        accounts
-            .iter()
-            .find(|(m, _)| who.matches(&m.login, m.fingerprint.as_ref()))
-            .map(|(_, a)| *a)
+        self.find(|m| who.matches(&m.login, m.fingerprint.as_ref()))
+            .map(|(_, a)| a)
     }
 
     fn account_by_key(
         &self,
         fp: &[u8; 32],
     ) -> Result<Option<(Mailbox, AccessBits)>, crate::inbox::StoreError> {
-        let accounts = self.0.lock().unwrap();
-        Ok(accounts
-            .iter()
-            .find(|(m, _)| m.fingerprint == Some(*fp))
-            .cloned())
+        Ok(self.find(|m| m.fingerprint == Some(*fp)))
     }
+}
+
+impl crate::account::AccountAdmin for Directory {
+    fn read_account(&self, login: &str) -> Result<crate::Account, crate::AdminError> {
+        let (m, access) = match login {
+            "root" => (Mailbox::login("root"), messaging_bits()),
+            _ => self
+                .find(|m| m.login == login)
+                .ok_or(crate::AdminError::NoSuchAccount)?,
+        };
+        let link = crate::account::IdentityLink {
+            fingerprint: m.fingerprint,
+            ..Default::default()
+        };
+        let config = crate::account::AccountConfig {
+            access: access.with(bit::DELETE_USERS),
+            ..Default::default()
+        };
+        Ok(crate::Account::new(
+            m.login.clone(),
+            m.login,
+            true,
+            link,
+            config,
+        ))
+    }
+
+    fn list_accounts(&self) -> Result<Vec<crate::Account>, crate::AdminError> {
+        Err(crate::AdminError::Unsupported)
+    }
+
+    fn write_account(
+        &self,
+        _: &crate::AccountEdit,
+        _: crate::account::WriteCheck<'_>,
+    ) -> Result<crate::Account, crate::AdminError> {
+        Err(crate::AdminError::Unsupported)
+    }
+
+    fn delete_account(
+        &self,
+        login: &str,
+        check: &dyn Fn(&crate::Account) -> Result<(), crate::AdminError>,
+    ) -> Result<(), crate::AdminError> {
+        check(&self.read_account(login)?)?;
+        let mut accounts = self.0.lock().unwrap();
+        for a in accounts.iter_mut() {
+            if a.as_ref().is_some_and(|(m, _)| m.login == login) {
+                *a = None;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The session of `root`, who may delete accounts.
+fn root_on(core: &Core) -> Uid {
+    let access = messaging_bits().with(bit::DELETE_USERS);
+    let (uid, _) = core
+        .attach(crate::roster::test_attach_info("root", access))
+        .expect("root's session");
+    uid
 }
 
 fn messaging_bits() -> AccessBits {
@@ -234,8 +295,22 @@ enum Step {
     /// rotation, a restart, the clock, the messaging bit, the link made
     /// again and a plain request by the other party.
     Unlink,
-    /// Link the identity again, claiming what its login kept.
+    /// Link the identity again, claiming what its login kept; for a party
+    /// whose account was deleted, its account made again under its login,
+    /// linking the same identity.
     Relink,
+    /// The party's account deleted, by `root` or by its own session; until
+    /// it is made again it acts no more, and the other's acts are drawn as
+    /// while it links nothing.
+    Delete {
+        own: bool,
+    },
+    /// The party's account deleted by `root` while the other's block of
+    /// it waits once it has looked the account up, or while its plain
+    /// request, which looks it up under the hold a delete takes, does.
+    RacingDelete {
+        block: bool,
+    },
     /// The server stopped and started again on its stores, in the binary's
     /// order: the operator's list installed, the friendships judged at the
     /// device epochs kept, then the owed-work tick, with no registrar's
@@ -337,6 +412,13 @@ impl Step {
             },
             16 => Step::Block,
             17 | 23 => Step::Decline,
+            // A field no sequence found before draws.
+            18 if (arg >> 2) & 7 == 6 => match arg % 4 {
+                0 | 1 => Step::Delete { own: arg % 4 == 1 },
+                _ => Step::RacingDelete {
+                    block: arg % 4 == 3,
+                },
+            },
             18 => [Step::Link, Step::Unlink, Step::Relink, Step::Restart][arg as usize % 4],
             19 => Step::Floor { how: arg % 3 },
             20 => Step::Messaging,
@@ -470,6 +552,12 @@ struct Run {
     /// Sessions, as `(party, slot)`, that the run could not read afresh
     /// since it last judged them.
     unread: HashSet<(usize, usize)>,
+    /// `root`'s session.
+    root: Uid,
+    /// Whether each party's account is deleted, and whether it was made
+    /// again after a delete.
+    deleted: [bool; 2],
+    recreated: [bool; 2],
 }
 
 /// An ask's answer, and what its actor's sessions were told.
@@ -557,7 +645,8 @@ fn core_on(
         .with_inbox(inbox.clone(), dir.clone(), InboxPolicy::default())
         .with_relationships(fail.clone())
         .with_messaging(policy)
-        .with_record_cache(records.clone());
+        .with_record_cache(records.clone())
+        .with_admin(dir.clone());
     core.clock = crate::clock::Clock::frozen(at);
     core.roster.lock().unwrap().clock = core.clock.clone();
     core
@@ -568,13 +657,16 @@ impl Run {
         let fail = Arc::new(Failing::new(store.clone()));
         let people = [Person::new(1, base), Person::new(2, base)];
         let records = Arc::new(MemoryRecordCache::default());
-        let dir = Arc::new(Directory(Mutex::new(
-            LOGINS
-                .iter()
-                .zip(&people)
-                .map(|(l, p)| (mailbox(l, p), messaging_bits()))
-                .collect(),
-        )));
+        let dir = Arc::new(Directory(
+            Mutex::new(
+                LOGINS
+                    .iter()
+                    .zip(&people)
+                    .map(|(l, p)| Some((mailbox(l, p), messaging_bits())))
+                    .collect(),
+            ),
+            Park::default(),
+        ));
         let inbox = Arc::new(MemoryStore::new());
         let policy = MessagingPolicy {
             enabled: true,
@@ -586,6 +678,7 @@ impl Run {
         };
         let at = UNIX_EPOCH + Duration::from_secs(base);
         let core = Arc::new(core_on(&inbox, &dir, &fail, &records, policy, at));
+        let root = root_on(&core);
         let sessions =
             [0, 1].map(|p| [0, 1].map(|d| attach(&core, LOGINS[p], &people[p], d, true)));
         let plain = [0, 1].map(|p| {
@@ -656,6 +749,9 @@ impl Run {
             unlinking: Vec::new(),
             at_successor: Vec::new(),
             unread: HashSet::new(),
+            root,
+            deleted: [false; 2],
+            recreated: [false; 2],
         }
     }
 
@@ -667,7 +763,9 @@ impl Run {
 
     /// Whether `p`'s account links its identity.
     fn linked(&self, p: usize) -> bool {
-        self.dir.0.lock().unwrap()[p].0.fingerprint.is_some()
+        self.dir.0.lock().unwrap()[p]
+            .as_ref()
+            .is_some_and(|(m, _)| m.fingerprint.is_some())
     }
 
     /// What the run starts from, as its sessions see it.
@@ -798,10 +896,12 @@ impl Run {
         let listed: Vec<[u8; 32]> = self.floors.keys().copied().collect();
         // A tick of a store still failing writes nothing to hold it to,
         // but tells nothing it did not do.
+        let reused = self.reused();
         if self.failing_from.is_some() {
             let before = self.pairing();
             self.core.owed_tick();
             self.core.reconcile_due(listed);
+            assert_eq!(self.reused(), reused, "{what}: a tick took a new account's");
             let after = self.pairing();
             let told = self.told();
             let ended = before.friendship.is_some() && after.friendship != before.friendship;
@@ -812,6 +912,7 @@ impl Run {
         let offered = self.stored_offers();
         self.core.owed_tick();
         self.core.reconcile_due(listed.iter().copied());
+        assert_eq!(self.reused(), reused, "{what}: a tick took a new account's");
         let after = self.pairing();
         // A pass drops an offer only for what forbids it, or with the
         // friendship it stood beside.
@@ -916,6 +1017,9 @@ impl Run {
     }
 
     fn act(&mut self, step: Step, p: usize, d: usize) -> bool {
+        if self.deleted[p] && !matches!(step, Step::Relink | Step::Clock { .. } | Step::Restart) {
+            return false;
+        }
         let unlinked = !self.linked(0) || !self.linked(1);
         // A plain request to an account by its login alone, which a link
         // made again claims.
@@ -925,6 +1029,7 @@ impl Run {
                 step,
                 Step::Relink
                     | Step::Restart
+                    | Step::Delete { .. }
                     | Step::Rotate { .. }
                     | Step::Clock { .. }
                     | Step::Messaging
@@ -1044,6 +1149,15 @@ impl Run {
                 self.sign_in_again(p);
                 true
             }
+            Step::Relink if self.deleted[p] => {
+                self.recreate(p);
+                true
+            }
+            Step::Delete { own } => {
+                let by = if own { uid } else { self.root };
+                self.delete(p, by)
+            }
+            Step::RacingDelete { block } => self.racing_delete(p, block),
             Step::Relink => {
                 let fp = me.fp();
                 if self.linked(p) {
@@ -1060,7 +1174,7 @@ impl Run {
             Step::RemoveByKey => core.friend_remove_by_key(uid, &them.fp(), None).is_ok(),
             Step::Messaging => {
                 let mut accounts = self.dir.0.lock().unwrap();
-                let access = &mut accounts[p].1;
+                let (_, access) = accounts[p].as_mut().expect("an account");
                 *access = if access.has(bit::MESSAGING) {
                     AccessBits::empty().with(bit::SEND_MSGS)
                 } else {
@@ -1209,7 +1323,11 @@ impl Run {
         let before = self.upgrades_of(p, &[from, to]);
         // As the account link moves, where there is one.
         if linked[0] {
-            self.dir.0.lock().unwrap()[p].0.fingerprint = Some(to);
+            self.dir.0.lock().unwrap()[p]
+                .as_mut()
+                .expect("an account")
+                .0
+                .fingerprint = Some(to);
         }
         let other = self.people[1 - p].fp();
         for (x, y) in [(to, other), (other, to)] {
@@ -1465,6 +1583,14 @@ impl Run {
     /// where its account links nothing, sessions by password.
     fn sign_in(&mut self, p: usize) {
         self.fail.fail_nth(0);
+        // An account deleted signs in no more.
+        if self.deleted[p] {
+            self.ended.insert(0);
+            for s in self.sessions[p].iter_mut().chain([&mut self.plain[p]]) {
+                s.0 = 0;
+            }
+            return;
+        }
         // A device still refused stays signed out, its slot holding uid 0,
         // which no core hands out, so it reads as ended whatever core runs.
         let who = &self.people[p];
@@ -1494,7 +1620,11 @@ impl Run {
     fn unlink(&mut self, p: usize, fp: &[u8; 32]) -> bool {
         let unlinked = self.core.friendships_unlinking(fp, |owe| {
             owe()?;
-            self.dir.0.lock().unwrap()[p].0.fingerprint = None;
+            self.dir.0.lock().unwrap()[p]
+                .as_mut()
+                .expect("an account")
+                .0
+                .fingerprint = None;
             Ok::<_, crate::inbox::StoreError>(())
         });
         if unlinked.is_ok() {
@@ -1507,7 +1637,11 @@ impl Run {
     /// claims what its login kept.
     fn relink(&self, p: usize, fp: &[u8; 32]) {
         let linked = self.core.friendships_linking(fp, || {
-            self.dir.0.lock().unwrap()[p].0.fingerprint = Some(*fp);
+            self.dir.0.lock().unwrap()[p]
+                .as_mut()
+                .expect("an account")
+                .0
+                .fingerprint = Some(*fp);
             Ok::<_, crate::inbox::StoreError>(())
         });
         assert!(linked.is_ok(), "the link is written");
@@ -1542,6 +1676,7 @@ impl Run {
         }));
         core.reconcile_kept();
         core.owed_tick();
+        self.root = root_on(&core);
         self.core = Arc::new(core);
         if self.unpublished.is_none() {
             let listed = std::mem::take(&mut self.listed);
@@ -1551,6 +1686,153 @@ impl Run {
         self.ended.clear();
         self.sign_in(0);
         self.sign_in(1);
+    }
+
+    /// `p`'s account deleted by the session `by`: done, the account is
+    /// gone, with everything of it in either party's rows; refused, it
+    /// stays.
+    fn delete(&mut self, p: usize, by: Uid) -> bool {
+        let Some((m, _)) = self.dir.0.lock().unwrap()[p].clone() else {
+            return false;
+        };
+        if by != 0 && by != self.root {
+            let deleter = messaging_bits().with(bit::DELETE_USERS);
+            let mut r = self.core.roster.lock().unwrap();
+            r.users.get_mut(&by).expect("its session").access = deleter;
+        }
+        let deleted = self.core.account_delete(by, LOGINS[p]);
+        let gone = self.dir.0.lock().unwrap()[p].is_none();
+        assert_eq!(deleted.is_ok(), gone, "a delete answered as it went");
+        if deleted.is_err() {
+            return false;
+        }
+        self.purged(p, &m);
+        self.deleted[p] = true;
+        self.recreated[p] = false;
+        self.offers[p] = None;
+        // Holds keyed by an identity the account had unlinked are the
+        // identity's, and stay.
+        if m.fingerprint.is_some() {
+            self.holds = [false; 2];
+        }
+        // Its sessions' connections close, the deleter's after its reply.
+        self.fail.fail_nth(0);
+        for slot in 0..3 {
+            let uid = self.uid(p, slot);
+            self.ended.insert(uid);
+            self.core.end_session(uid);
+        }
+        self.sign_in(p);
+        true
+    }
+
+    /// Nothing of the deleted account whose mailbox was `m` left in either
+    /// party's rows: its bare login's or its mailbox's, rows either way,
+    /// requests and upgrades to it, holds either way and its own record,
+    /// and under its key the presentations it made and the offers either
+    /// way. Its withdrawals stay; so do the other party's presentations
+    /// naming its key, and, for an account that linked nothing, the rows
+    /// its identity kept, which are the identity's.
+    fn purged(&self, p: usize, m: &Mailbox) {
+        let wall = self.core.clock.wall();
+        let them = self.mailbox(1 - p);
+        let mut gone = vec![Mailbox::login(LOGINS[p])];
+        gone.extend(m.fingerprint.map(|_| m.clone()));
+        for m in &gone {
+            let what = format!("{} deleted as {m:?}", LOGINS[p]);
+            let rows = self.store.relationships(m, wall).unwrap();
+            assert!(rows.is_empty(), "{what}: its rows");
+            let rows = self.store.naming(m, wall).unwrap();
+            assert!(rows.is_empty(), "{what}: rows naming it");
+            assert!(self.store.pending_in(m, wall).unwrap().is_empty(), "{what}");
+            assert!(
+                self.store.upgrades_to(m, wall).unwrap().is_empty(),
+                "{what}"
+            );
+            for (x, y) in [(m, &them), (&them, m)] {
+                let held = self.store.is_held(x, &Requester::Account(y.clone()), wall);
+                assert!(!held.unwrap(), "{what}: a hold");
+            }
+            let account = self.store.account(m).unwrap();
+            assert_eq!(account, Default::default(), "{what}: its record");
+        }
+        if let Some(fp) = m.fingerprint {
+            let what = format!("{} deleted", LOGINS[p]);
+            assert!(
+                self.store.offers_from(&fp, wall).unwrap().is_empty(),
+                "{what}"
+            );
+            for k in self.keys(1 - p) {
+                assert!(
+                    self.store.presentation(&fp, &k).unwrap().is_none(),
+                    "{what}"
+                );
+                assert!(self.store.offer(&k, &fp, wall).unwrap().is_none(), "{what}");
+            }
+        }
+    }
+
+    /// `p`'s account deleted while the other's block of it, or its plain
+    /// request, waits once it has looked the account up: whichever lands
+    /// first, nothing naming the account is left once both are done.
+    /// Whether either changed anything.
+    fn racing_delete(&mut self, p: usize, block: bool) -> bool {
+        let Some((m, _)) = self.dir.0.lock().unwrap()[p].clone() else {
+            return false;
+        };
+        let uid = self.sessions[1 - p][0].0;
+        let core = self.core.clone();
+        let parked = self.dir.1.arm("inbox_account");
+        std::thread::scope(|t| {
+            let acting = t.spawn(|| match block {
+                true => core.inbox_block(uid, LOGINS[p], true).is_ok(),
+                false => core.friend_ask(uid, LOGINS[p], None, None).is_ok(),
+            });
+            let arrived = parked.arrived_while(|| !acting.is_finished());
+            // One that waits holding what the delete takes goes first.
+            let parked = match arrived && core.friend_writes.try_lock().is_err() {
+                true => {
+                    parked.release();
+                    None
+                }
+                false => Some(parked),
+            };
+            let deleted = self.delete(p, self.root);
+            if let Some(parked) = parked {
+                parked.release();
+            }
+            let acted = acting.join().expect("the act");
+            if deleted {
+                self.purged(p, &m);
+            }
+            acted || deleted
+        })
+    }
+
+    /// `p`'s account made again under its login after a delete, linking
+    /// the same identity, as an operator would and its owner then.
+    fn recreate(&mut self, p: usize) {
+        let fp = self.people[p].fp();
+        let made = Some((Mailbox::login(LOGINS[p]), messaging_bits()));
+        self.dir.0.lock().unwrap()[p] = made;
+        self.deleted[p] = false;
+        self.recreated[p] = true;
+        self.relink(p, &fp);
+        self.sign_in(p);
+    }
+
+    /// What a party whose account was made again holds that no tick may
+    /// take: its blocks either way and its own record.
+    fn reused(&self) -> Vec<String> {
+        (0..2)
+            .filter(|q| self.recreated[*q])
+            .map(|q| {
+                let (me, them) = (self.mailbox(q), self.mailbox(1 - q));
+                let blocks =
+                    [(&me, &them), (&them, &me)].map(|(x, y)| self.store.is_blocked(x, y).unwrap());
+                format!("{blocks:?} {:?}", self.store.account(&me).unwrap())
+            })
+            .collect()
     }
 
     /// What the registrars' lists hold taken as the run's again, as the
@@ -1822,6 +2104,8 @@ impl Run {
                     | Step::PresentWithdrawal { .. }
                     | Step::RemoveByKey
                     | Step::Present { .. }
+                    | Step::Delete { .. }
+                    | Step::RacingDelete { .. }
             );
         assert!(
             !ended || ends,
@@ -2211,9 +2495,11 @@ impl Run {
         }
         let listed: Vec<[u8; 32]> = self.floors.keys().copied().collect();
         for _ in 0..8 {
+            let reused = self.reused();
             self.core.clock.advance(Duration::from_secs(3700));
             self.core.owed_tick();
             self.core.reconcile_due(listed.iter().copied());
+            assert_eq!(self.reused(), reused, "converging took a new account's");
         }
         let (owed, unwritten) = (self.store.owed().unwrap(), self.core.owed_unwritten());
         assert!(
@@ -2298,6 +2584,7 @@ impl Run {
         let chain = self.chain(fp);
         let dir = self.dir.0.lock().unwrap();
         dir.iter()
+            .flatten()
             .any(|(m, _)| m.fingerprint.is_some_and(|k| chain.contains(&k)))
     }
 
@@ -2634,7 +2921,12 @@ fn try_attach(
 /// leaving the other's copy of a friendship, taken after a reset, judged
 /// alone, and a device a registrar revoked presenting across a restart,
 /// its presentation moved by a rotation before the list is read again,
-/// and a revocation's drop whose orphan's judging could not be written.
+/// and a revocation's drop whose orphan's judging could not be written,
+/// and a delete whose purge could not be written, its login then given
+/// again, a block made and a tick, and the same past a delete that is
+/// done, a delete beside a block and beside a request, one by the
+/// account's own session, and one of an account that had unlinked its
+/// identity.
 pub const FOUND: &[&[u32]] = &[
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
@@ -2707,6 +2999,12 @@ pub const FOUND: &[&[u32]] = &[
     ],
     &[423699607, 2813569491, 1392968753, 1265456743, 746386130],
     &[1073741914, 1073742226, 1073741895, 1073741853],
+    &[3090, 1073742098, 1073741840, 1073741839],
+    &[1073744914, 1073742098, 1073741840, 1073741839],
+    &[1073745298, 1073742098],
+    &[1073745170, 1073742098],
+    &[1073745042, 1073742098, 1073741824],
+    &[3874687208, 261891762, 2002406514],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
@@ -2715,7 +3013,8 @@ pub const FOUND: &[&[u32]] = &[
 /// identity's. For [`run_failing_each_call`], so that a read failing after
 /// each act's write is drawn whatever proptest draws; then a step after a
 /// crowded rotation, and a removal whose withdrawal is refused, a read
-/// after its write failing.
+/// after its write failing, a delete beside a block that lands, and one
+/// of an account its friend had blocked.
 pub const FOUND_TELLING: &[&[u32]] = &[
     &[4190456556, 4269538169],
     &[4275179230],
@@ -2726,6 +3025,8 @@ pub const FOUND_TELLING: &[&[u32]] = &[
     &[4163459622, 4184817682],
     &[3553310280, 1266791837, 1805439339, 0],
     &[5078164, 4015546323, 300212360],
+    &[169852370],
+    &[3427213168, 691584338],
 ];
 
 /// Run `steps` against a store from `new_store`, each step held to the

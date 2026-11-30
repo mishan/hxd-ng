@@ -94,7 +94,7 @@ pub(crate) struct Park(Mutex<Option<Waiting>>);
 type Waiting = (&'static str, mpsc::Sender<()>, mpsc::Receiver<()>);
 
 /// The test's side of a held call.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) struct Parked {
     arrived: mpsc::Receiver<()>,
     go: mpsc::Sender<()>,
@@ -103,7 +103,7 @@ pub(crate) struct Parked {
 impl Park {
     /// The next call to reach `point` waits there until what this
     /// answers is released or dropped.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn arm(&self, point: &'static str) -> Parked {
         let (arrive, arrived) = mpsc::channel();
         let (go, wait) = mpsc::channel();
@@ -126,13 +126,31 @@ impl Park {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Parked {
     /// Wait for the call to arrive.
+    #[cfg(test)]
     pub(crate) fn arrived(&self) {
         self.arrived
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the call arrives at its point");
+    }
+
+    /// Wait for the call to arrive while `going` says its caller may still
+    /// make it: whether it did.
+    pub(crate) fn arrived_while(&self, going: impl Fn() -> bool) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < until {
+            match self
+                .arrived
+                .recv_timeout(std::time::Duration::from_millis(2))
+            {
+                Ok(()) => return true,
+                Err(_) if !going() => return self.arrived.try_recv().is_ok(),
+                Err(_) => {}
+            }
+        }
+        panic!("the call neither arrives at its point nor returns");
     }
 
     pub(crate) fn release(self) {

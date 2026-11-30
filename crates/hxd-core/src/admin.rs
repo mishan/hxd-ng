@@ -371,6 +371,10 @@ impl Core {
         let actor_login = self.login_of(uid)?;
         let _writing = self.begin_account_write();
         let gated = self.gated_roles();
+        // One hold from the purge until its sessions are ended: an act that
+        // found the account before either lands first, and is purged, or
+        // finds it gone.
+        let friends = self.friend_writes();
         let deleted = std::cell::Cell::new(None);
         admin.delete_account(login, &|account| {
             if beyond(
@@ -380,16 +384,22 @@ impl Core {
             ) {
                 return Err(AdminError::Outranked);
             }
-            deleted.set(Some(crate::inbox::Mailbox {
+            let mailbox = crate::inbox::Mailbox {
                 login: account.login.clone(),
                 fingerprint: account.identity.fingerprint,
-            }));
+            };
+            // Before the file goes, so whoever is given the login next
+            // inherits none of it (`docs/private-messages.md` §4): a purge
+            // that cannot be made refuses the delete, and nothing is left
+            // owed that could reach them.
+            self.purge_relationships(&friends, &mailbox)
+                .map_err(|e| AdminError::Backend(format!("relationships: {e}")))?;
+            deleted.set(Some(mailbox));
             Ok(())
         })?;
         let login = login.to_ascii_lowercase();
         self.end_account(|l| l == login, Some(uid));
-        // So that whoever is given the login next inherits none of it
-        // (`docs/private-messages.md` §4).
+        drop(friends);
         if let Some(mailbox) = deleted.take() {
             self.inbox_purge(&mailbox);
         }
@@ -512,9 +522,13 @@ impl Core {
     }
 
     /// Disconnect every session logged in as a login `gone` names but
-    /// `keep`.
+    /// `keep`, which stays connected for its reply, its relationships ended
+    /// with its account.
     fn end_account(&self, gone: impl Fn(&str) -> bool, keep: Option<Uid>) -> usize {
         let mut r = self.roster.lock().unwrap();
+        if let Some(keep) = keep.filter(|u| r.users.get(u).is_some_and(|s| gone(&s.login))) {
+            r.account_gone(keep);
+        }
         let ended: Vec<Uid> = r
             .users
             .iter()

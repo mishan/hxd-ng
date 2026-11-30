@@ -74,6 +74,15 @@ async fn start_with(roles: Option<&str>) -> Running {
 /// As [`start_with`], sending `user_changed` for at most `bulk_rows`
 /// rows one change alters.
 async fn start_bulk(roles: Option<&str>, bulk_rows: usize) -> Running {
+    start_core(roles, bulk_rows, |core, _| core).await
+}
+
+/// As [`start_bulk`], the core made by `with` from the accounts.
+async fn start_core(
+    roles: Option<&str>,
+    bulk_rows: usize,
+    with: impl FnOnce(Core, Arc<hxd_auth_file::FileAuth>) -> Core,
+) -> Running {
     let accounts = tempfile::tempdir().unwrap();
     std::fs::write(
         accounts.path().join("guest.toml"),
@@ -96,7 +105,7 @@ async fn start_bulk(roles: Option<&str>, bulk_rows: usize) -> Running {
         core = core.with_system(hxd_core::SystemPolicy::default());
     }
     let files = Arc::new(files);
-    let core = Arc::new(core.with_admin(files.clone()));
+    let core = Arc::new(with(core.with_admin(files.clone()), files.clone()));
     if roles.is_some() {
         core.start_system_session().unwrap();
     }
@@ -609,6 +618,52 @@ async fn a_masked_session_is_told_without_what_its_mask_denies_through_an_edit()
         })
         .await;
     assert!(told.is_ok(), "{told:?}");
+}
+
+#[tokio::test]
+async fn a_delete_is_refused_while_its_relationships_cannot_be_purged() {
+    use hxd_core::inbox::Mailbox;
+    use hxd_core::RelationshipStore;
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("inbox.db");
+    let store = Arc::new(hxd_store_sqlite::SqliteStore::open(&path, Default::default()).unwrap());
+    let messaging = hxd_core::messaging::MessagingPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    let server = start_core(None, hxd_core::admin::BULK_ROWS, |core, files| {
+        core.with_inbox(store.clone(), files, Default::default())
+            .with_relationships(store.clone())
+            .with_messaging(messaging)
+    })
+    .await;
+    write(server.accounts.path(), "eve", "password = \"pw\"\n");
+    let (eve, editor) = (Mailbox::login("eve"), Mailbox::login("editor"));
+    let now = std::time::SystemTime::now();
+    store.befriend(&eve, &editor, now).unwrap();
+    let friends = || store.relationship(&editor, &eve, now).unwrap().is_some();
+    let mut classic_admin = classic(&server, "admin", "pw").await;
+    let (mut ng_admin, _) = ng::Client::account(server.ng, "admin", "pw", "root")
+        .await
+        .unwrap();
+
+    // Another writer holds the database past the purge's wait, which
+    // the answers wait out.
+    classic_admin.rx.timeout = Duration::from_secs(20);
+    ng_admin.rx.timeout = Duration::from_secs(20);
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let delete = [(tag::LOGIN, xor(b"eve"))];
+    refused(classic_admin.call(ACCOUNT_DELETE, &delete).await);
+    let ng_delete = ng_admin.request("account_delete", json!({ "login": "eve" }));
+    assert_eq!(refused_ng(ng_delete.await), "server_error");
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(server.file("eve").exists(), "the account stays");
+    assert!(friends(), "and its friendship");
+
+    classic_admin.call(ACCOUNT_DELETE, &delete).await.unwrap();
+    assert!(!server.file("eve").exists());
+    assert!(!friends(), "purged with it");
 }
 
 fn refused_ng(result: hxd_testclient::Result<serde_json::Value>) -> String {

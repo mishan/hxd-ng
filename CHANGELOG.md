@@ -378,6 +378,17 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Fixed
 
+- Deleting an account (the classic user editor, ng `account_delete`)
+  now removes its friendships, requests, blocks and holds before its
+  file, and is refused with a server error, the account and every row
+  as they were, while the relationship store cannot be read or written;
+  run it again once the store is back. It used to delete the file and
+  owe the purge to a later tick, which a new account given the same
+  login could meet and lose its own rows to. An act by another user
+  that found the account just before it went no longer writes a row
+  naming it, and the deleting session, kept connected for its reply,
+  writes none under it.
+
 - An account holding `cant_be_disconnected` stays protected from a
   moderator's redaction, image revocation, purge (a kick's included),
   news delete and reaction clear while its account file cannot be read

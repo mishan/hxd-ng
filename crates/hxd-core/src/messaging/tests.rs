@@ -802,6 +802,12 @@ fn an_unanswered_request_lapses_without_a_word() {
     assert!(drain(&mut ra).is_empty());
 }
 
+/// What an account's deletion purges of `of`.
+fn deleted(core: &Core, of: &Mailbox) {
+    core.purge_relationships(&core.friend_writes(), of).unwrap();
+    core.inbox_purge(of);
+}
+
 #[test]
 fn a_purged_account_is_gone_from_its_friends_rosters() {
     let s = server(&["alice", "bob"]);
@@ -810,7 +816,7 @@ fn a_purged_account_is_gone_from_its_friends_rosters() {
     friends(&s, a, &mut ra, b, &mut rb);
     s.core.end_session(a);
     drain(&mut rb);
-    s.core.inbox_purge(&Mailbox::login("alice"));
+    deleted(&s.core, &Mailbox::login("alice"));
     assert_eq!(
         entries(&drain(&mut rb)),
         [("alice".into(), RosterState::Removed)]
@@ -4622,7 +4628,7 @@ fn a_deleted_accounts_waiting_im_reactions_go_with_it() {
     s.core
         .react_im(a, &im_on("bob", 1), "bob", &thumbs, true)
         .unwrap();
-    s.core.inbox_purge(&Mailbox::login("bob"));
+    deleted(&s.core, &Mailbox::login("bob"));
 
     // The next bob, quiet until he is alice's friend.
     let bits = messaging_bits().with(bit::SEND_CHAT);
@@ -5071,4 +5077,281 @@ fn a_tick_keeps_the_ledger_an_act_that_read_its_clock_a_moment_before_counts() {
     s.core.clock.advance(Duration::from_secs(2));
     s.core.owed_tick();
     assert_eq!(counted(), 1, "still there for the request to count");
+}
+
+/// Accounts an administrator deletes and makes again, as the directory
+/// reads them: a lookup by login waits, once it has read, where its park
+/// holds it.
+struct Deletable(std::sync::Mutex<Vec<(Mailbox, AccessBits)>>, Arc<Park>);
+
+impl Deletable {
+    fn found(&self, f: impl Fn(&Mailbox) -> bool) -> Option<(Mailbox, AccessBits)> {
+        self.0.lock().unwrap().iter().find(|(m, _)| f(m)).cloned()
+    }
+}
+
+impl AccountDirectory for Deletable {
+    fn inbox_account(&self, login: &str) -> Option<Mailbox> {
+        let found = self.found(|m| m.login == login).map(|(m, _)| m);
+        self.1.at("inbox_account");
+        found
+    }
+
+    fn mailbox_access(&self, who: &Mailbox) -> Option<AccessBits> {
+        self.found(|m| who.matches(&m.login, m.fingerprint.as_ref()))
+            .map(|(_, a)| a)
+    }
+
+    fn account_by_key(
+        &self,
+        fp: &[u8; 32],
+    ) -> Result<Option<(Mailbox, AccessBits)>, crate::inbox::StoreError> {
+        Ok(self.found(|m| m.fingerprint == Some(*fp)))
+    }
+}
+
+impl crate::account::AccountAdmin for Deletable {
+    fn read_account(&self, login: &str) -> Result<crate::Account, crate::AdminError> {
+        let (m, access) = self
+            .found(|m| m.login == login)
+            .ok_or(crate::AdminError::NoSuchAccount)?;
+        let link = crate::account::IdentityLink {
+            fingerprint: m.fingerprint,
+            ..Default::default()
+        };
+        let config = crate::account::AccountConfig {
+            access,
+            ..Default::default()
+        };
+        Ok(crate::Account::new(
+            m.login.clone(),
+            m.login,
+            true,
+            link,
+            config,
+        ))
+    }
+
+    fn list_accounts(&self) -> Result<Vec<crate::Account>, crate::AdminError> {
+        Err(crate::AdminError::Unsupported)
+    }
+
+    fn write_account(
+        &self,
+        _: &crate::AccountEdit,
+        _: crate::account::WriteCheck<'_>,
+    ) -> Result<crate::Account, crate::AdminError> {
+        Err(crate::AdminError::Unsupported)
+    }
+
+    fn delete_account(
+        &self,
+        login: &str,
+        check: &dyn Fn(&crate::Account) -> Result<(), crate::AdminError>,
+    ) -> Result<(), crate::AdminError> {
+        check(&self.read_account(login)?)?;
+        self.0.lock().unwrap().retain(|(m, _)| m.login != login);
+        Ok(())
+    }
+}
+
+/// A server whose `root` may delete accounts, with `alice` and `bob`,
+/// bob by `bob` as its mailbox, and `root`'s session.
+fn deleting(bob: Mailbox) -> (Server, Arc<Deletable>, Arc<Park>, Uid) {
+    let root = messaging_bits().with(bit::DELETE_USERS);
+    let park = Arc::new(Park::default());
+    let accounts = Arc::new(Deletable(
+        std::sync::Mutex::new(vec![
+            (Mailbox::login("root"), root),
+            (Mailbox::login("alice"), messaging_bits()),
+            (bob, messaging_bits().with(bit::DELETE_USERS)),
+        ]),
+        park.clone(),
+    ));
+    let rel = Arc::new(MemoryRelationships::new());
+    let inbox = Arc::new(MemoryStore::gated(rel.clone()));
+    let fail = Arc::new(crate::relationships::failing::Failing::new(rel.clone()));
+    let core = Core::new()
+        .with_inbox(inbox.clone(), accounts.clone(), InboxPolicy::default())
+        .with_relationships(fail.clone())
+        .with_messaging(policy())
+        .with_admin(accounts.clone());
+    let s = Server {
+        core: Arc::new(core),
+        rel,
+        fail,
+        inbox,
+    };
+    let (r, _) = attach_as(&s.core, "root", root, "10.0.0.9");
+    (s, accounts, park, r)
+}
+
+/// A session of `m`'s account, by its identity where it links one.
+fn session_of(core: &Core, m: &Mailbox) -> (Uid, Events) {
+    let (uid, mut rx) = match m.fingerprint {
+        Some(fp) => attach_identified(core, &m.login, fp),
+        None => attach_as(core, &m.login, messaging_bits(), "10.0.0.2"),
+    };
+    core.friends_roster(uid).unwrap();
+    drain(&mut rx);
+    (uid, rx)
+}
+
+/// Every row the store holds naming `of`, either way.
+fn rows_naming(s: &Server, of: &Mailbox) -> Vec<crate::relationships::Relationship> {
+    let now = s.core.clock.wall();
+    let mut rows = s.rel.relationships(of, now).unwrap();
+    rows.extend(s.rel.naming(of, now).unwrap());
+    rows
+}
+
+#[test]
+fn a_delete_whose_purge_fails_is_refused_and_the_account_stays() {
+    let (s, accounts, _, root) = deleting(Mailbox::login("bob"));
+    let (a, mut ra) = messenger(&s.core, "alice");
+    let (b, mut rb) = messenger(&s.core, "bob");
+    friends(&s, a, &mut ra, b, &mut rb);
+    s.fail.fail_from(1);
+    let deleted = s.core.account_delete(root, "bob");
+    s.fail.fail_nth(0);
+    assert!(deleted.is_err(), "refused: {deleted:?}");
+    assert!(
+        accounts.found(|m| m.login == "bob").is_some(),
+        "the account stays"
+    );
+    s.core.owed_tick();
+    let state = |uid, login| state_of(&s.core, uid, login).map(|(s, _)| s);
+    assert_eq!(state(a, "bob"), Some(RosterState::Accepted));
+    assert_eq!(state(b, "alice"), Some(RosterState::Accepted));
+    assert!(
+        s.core.inbox_block(b, "alice", true).is_ok(),
+        "bob acts still"
+    );
+}
+
+#[test]
+fn a_login_given_again_keeps_what_its_new_account_makes_across_every_tick() {
+    for bob in [Mailbox::login("bob"), Mailbox::identified("bob", [7; 32])] {
+        let (s, accounts, _, root) = deleting(bob.clone());
+        let (a, mut ra) = messenger(&s.core, "alice");
+        let (b, mut rb) = session_of(&s.core, &bob);
+        friends(&s, a, &mut ra, b, &mut rb);
+        // Whatever a delete over a failing store leaves, the account is
+        // gone once one is answered done.
+        s.fail.fail_from(1);
+        let refused = s.core.account_delete(root, "bob").is_err();
+        s.fail.fail_nth(0);
+        if refused {
+            s.core.account_delete(root, "bob").unwrap();
+        }
+        accounts
+            .0
+            .lock()
+            .unwrap()
+            .push((bob.clone(), messaging_bits()));
+        let (b, _rb) = session_of(&s.core, &bob);
+        s.core.inbox_block(b, "alice", true).unwrap();
+        for _ in 0..3 {
+            s.core.owed_tick();
+            s.core.clock.advance(Duration::from_secs(3600));
+        }
+        assert!(
+            s.rel.is_blocked(&bob, &Mailbox::login("alice")).unwrap(),
+            "{bob:?}: the new account's block stands"
+        );
+    }
+}
+
+#[test]
+fn the_deleting_session_writes_no_relationship_once_its_account_is_gone() {
+    for bob in [Mailbox::login("bob"), Mailbox::identified("bob", [7; 32])] {
+        let (s, _, _, _) = deleting(bob.clone());
+        let (a, _ra) = messenger(&s.core, "alice");
+        let (b, _rb) = session_of(&s.core, &bob);
+        let deleter = messaging_bits().with(bit::DELETE_USERS);
+        s.core
+            .roster
+            .lock()
+            .unwrap()
+            .users
+            .get_mut(&b)
+            .unwrap()
+            .access = deleter;
+        s.core.account_delete(b, "bob").unwrap();
+        assert!(
+            s.core.roster.lock().unwrap().users.contains_key(&b),
+            "{bob:?}: connected for its reply"
+        );
+        assert!(s.core.friend_add(b, "alice", None).is_err(), "{bob:?}: ask");
+        assert!(
+            s.core.inbox_block(b, "alice", true).is_err(),
+            "{bob:?}: block"
+        );
+        assert_eq!(rows_naming(&s, &bob), [], "{bob:?}: no row");
+        assert_eq!(state_of(&s.core, a, "bob"), None, "{bob:?}");
+    }
+}
+
+#[test]
+fn an_act_that_found_an_account_before_its_delete_writes_nothing_naming_it() {
+    for act in ["block", "request"] {
+        let bob = Mailbox::login("bob");
+        let (s, _, park, root) = deleting(bob.clone());
+        let (a, _ra) = taker(&s.core, "alice");
+        let (b, _rb) = taker(&s.core, "bob");
+        if act == "request" {
+            s.core.requests_list(a).unwrap();
+            s.core.requests_list(b).unwrap();
+        }
+        // Waiting once it has found the account, before it holds anything.
+        let parked = park.arm("inbox_account");
+        let done = std::thread::scope(|t| {
+            let acting = t.spawn(|| match act {
+                "block" => s.core.inbox_block(a, "bob", true).is_ok(),
+                _ => s
+                    .core
+                    .im_send_login(a, "bob", "hi".into(), None, None, &[])
+                    .is_ok(),
+            });
+            parked.arrived();
+            s.core.account_delete(root, "bob").unwrap();
+            parked.release();
+            acting.join().unwrap()
+        });
+        assert!(!done, "{act}: refused");
+        assert_eq!(rows_naming(&s, &bob), [], "{act}: no row");
+        let alice = Requester::Account(Mailbox::login("alice"));
+        assert_eq!(
+            s.rel
+                .recipients_since(&alice, std::time::UNIX_EPOCH)
+                .unwrap(),
+            0,
+            "{act}: no request counted to it"
+        );
+    }
+}
+
+#[test]
+fn a_clear_of_what_a_deleted_account_left_waiting_holds_nothing_naming_it() {
+    let bob = Mailbox::login("bob");
+    let (s, accounts, _, _) = deleting(bob.clone());
+    let (a, _ra) = taker(&s.core, "alice");
+    let (b, _rb) = taker(&s.core, "bob");
+    s.core.requests_list(a).unwrap();
+    s.core
+        .im_send_login(b, "alice", "hi".into(), None, None, &[])
+        .unwrap();
+    // Its relationships purged and its file gone, its mail not yet.
+    s.core.end_session(b);
+    accounts.0.lock().unwrap().retain(|(m, _)| m.login != "bob");
+    s.core
+        .purge_relationships(&s.core.friend_writes(), &bob)
+        .unwrap();
+    s.core.requests_clear(a, None, None).unwrap();
+    let held = s.rel.is_held(
+        &Mailbox::login("alice"),
+        &Requester::Account(bob),
+        s.core.clock.wall(),
+    );
+    assert!(!held.unwrap(), "no hold for a later bob to meet");
 }

@@ -210,8 +210,6 @@ pub(crate) struct OwedIndex {
     /// Work whose try and whose owing both failed, written by the next
     /// sweep that can.
     unwritten: Vec<(Work, Cause, Backoff)>,
-    /// A deleted account's purge, which no row records.
-    purges: Vec<(Mailbox, Backoff)>,
 }
 
 /// A piece of work a sweep does: one an install names now, or one owed.
@@ -3189,18 +3187,6 @@ impl Core {
         if let Err(e) = self.flush_unwritten() {
             warn!("relationships: recording owed friendship work: {e}");
         }
-        let purges = {
-            let mut index = self.owed.lock().unwrap();
-            let (due, later) = index.purges.drain(..).partition(|(_, b)| b.due <= now);
-            index.purges = later;
-            due
-        };
-        for (of, last) in purges {
-            if !self.purge_relationships_held(writing, &of) {
-                let owed = (of, Backoff::after(Some(last), now));
-                self.owed.lock().unwrap().purges.push(owed);
-            }
-        }
         // Every row read is due but those whose backoff is not over, so a
         // row the index never saw, as after a restart, is due now.
         let rows = match store.owed() {
@@ -3437,14 +3423,6 @@ impl Core {
         }
     }
 
-    /// A deleted account's purge, which could not be made, tried again by
-    /// a later sweep: kept in memory alone, since the delete is not
-    /// refused for it.
-    pub(crate) fn owe_purge(&self, of: Mailbox) {
-        let owed = (of, Backoff::after(None, self.clock.unix()));
-        self.owed.lock().unwrap().purges.push(owed);
-    }
-
     /// `work` keyed where its rows are now, by the moves rotations made.
     fn resolved(
         &self,
@@ -3532,10 +3510,8 @@ impl Core {
             let backoff: BTreeMap<_, _> = index.backoff.iter().map(|(k, v)| (*k, *v)).collect();
             let mut unwritten: Vec<String> =
                 index.unwritten.iter().map(|o| format!("{o:?}")).collect();
-            let mut purges: Vec<String> = index.purges.iter().map(|o| format!("{o:?}")).collect();
             unwritten.sort();
-            purges.sort();
-            format!("{backoff:?} {unwritten:?} {purges:?}")
+            format!("{backoff:?} {unwritten:?}")
         };
         let judged: BTreeMap<_, _> = self
             .withdrawals_judged

@@ -520,6 +520,19 @@ impl RosterInner {
         }
     }
 
+    /// `uid`'s account was deleted while it stays for its reply: it takes
+    /// part no more, and writes no relationship again.
+    pub(crate) fn account_gone(&mut self, uid: Uid) {
+        let Some(sess) = self.users.get_mut(&uid) else {
+            return;
+        };
+        sess.account_gone = true;
+        if sess.messaging.take().is_some() {
+            let mailbox = sess.mailbox();
+            self.presence_leave(uid, &mailbox);
+        }
+    }
+
     /// A session taking part has left the roster, or is about to.
     pub(crate) fn presence_leave(&mut self, uid: Uid, of: &Mailbox) {
         let key = Key::of(of);
@@ -718,10 +731,12 @@ impl Core {
         Ok(me)
     }
 
-    /// Refused for a session on its way out, which acts no more: what it
-    /// wrote now could land under a key its account no longer has.
+    /// Refused for a session on its way out, or whose account was deleted
+    /// under it, which acts no more: what it wrote now could land under a
+    /// key its account no longer has.
     pub(crate) fn staying(&self, uid: Uid) -> Result<(), MessagingError> {
-        match self.roster.lock().unwrap().leaving(uid) {
+        let r = self.roster.lock().unwrap();
+        match r.leaving(uid) || r.users.get(&uid).is_some_and(|s| s.account_gone) {
             false => Ok(()),
             true => Err(MessagingError::NotEnabled),
         }
@@ -1926,74 +1941,77 @@ impl Core {
         }
     }
 
-    /// Purge `of`'s relationships, telling everyone it had a friendship
-    /// or a request with that its row is gone.
-    /// Whether it was done: one that could not be is owed to a records
-    /// tick until it is.
-    pub(crate) fn purge_relationships(&self, of: &Mailbox) -> bool {
-        self.purge_relationships_held(&self.friend_writes(), of)
-    }
-
-    /// [`Self::purge_relationships`], under the hold the caller took.
-    pub(crate) fn purge_relationships_held(
+    /// Purge the relationships of the account whose mailbox is `of`, its
+    /// bare login's among them, which a claim not yet made leaves keyed by
+    /// the login alone, as one step, telling everyone it had a friendship
+    /// or a request with that its row is gone. One that cannot be read or
+    /// written is an error, everything as it was.
+    pub(crate) fn purge_relationships(
         &self,
         _writing: &FriendWrites<'_>,
         of: &Mailbox,
-    ) -> bool {
+    ) -> Result<(), StoreError> {
         let Some(store) = self.relationships.as_ref() else {
-            return true;
+            return Ok(());
         };
         let now = self.clock.wall();
-        // Read before anything is written: a purge whose audience cannot
-        // be read is owed, and made again whole.
-        let read = || -> Result<Vec<Mailbox>, StoreError> {
-            let mut audience: Vec<Mailbox> = store
-                .relationships(of, now)?
-                .into_iter()
-                .filter(|r| {
-                    r.friendship.is_some() || r.pending_out.as_ref().is_some_and(|p| p.delivered)
-                })
-                .map(|r| r.other)
-                .collect();
-            let waiting = store.pending_in(of, now)?.into_iter();
-            audience.extend(waiting.chain(store.upgrades_to(of, now)?).map(|r| r.owner));
-            Ok(audience)
-        };
-        let audience = match read() {
-            Ok(audience) => audience,
-            Err(e) => {
-                warn!(
-                    "relationships: reading whom {}'s purge tells: {e}",
-                    of.login
-                );
-                return false;
-            }
-        };
-        if let Err(e) = store.purge(of) {
-            warn!("relationships: purging {}: {e}", of.login);
-            return false;
+        let mut purged = vec![of.clone()];
+        if of.fingerprint.is_some() {
+            purged.push(Mailbox::login(of.login.clone()));
         }
+        // Read before anything is written, so a purge whose audience cannot
+        // be read writes nothing.
+        let mut audience = Vec::new();
+        for m in &purged {
+            let rows = store.relationships(m, now)?.into_iter().filter(|r| {
+                r.friendship.is_some() || r.pending_out.as_ref().is_some_and(|p| p.delivered)
+            });
+            audience.extend(rows.map(|r| (m.clone(), r.other)));
+            // A row naming it, a block among them, goes whatever it holds.
+            let naming = store.naming(m, now)?.into_iter();
+            let waiting = naming.chain(store.pending_in(m, now)?);
+            let waiting = waiting.chain(store.upgrades_to(m, now)?);
+            audience.extend(waiting.map(|r| (m.clone(), r.owner)));
+        }
+        let parts: Vec<Part> = purged.into_iter().map(Part::Purge).collect();
+        store.write(&parts, &Report::none())?;
         // Each party to a presentation it made is judged again.
         self.unjudge_all();
         let mut r = self.roster.lock().unwrap();
-        for other in &audience {
+        // Told once each, whatever it had with them.
+        let mut told = HashSet::new();
+        for (of, other) in &audience {
             r.friends_changed(of, other, false);
-            r.tell_mailbox(
-                other,
-                Event::FriendEntry(Box::new(FriendEntry::removed(of))),
-            );
+            if told.insert(Key::of(other)) {
+                let removed = FriendEntry::removed(of);
+                r.tell_mailbox(other, Event::FriendEntry(Box::new(removed)));
+            }
         }
-        true
+        Ok(())
     }
 
-    /// [`Self::purge_relationships`], owed to a later tick where it cannot
-    /// be done now: whether it was.
-    pub(crate) fn purge_or_owe(&self, of: &Mailbox) -> bool {
-        if self.purge_relationships(of) {
-            return true;
+    /// Under the hold, whether `of`, which an act found before it took the
+    /// hold, still names that account: by its key where it has one, else
+    /// by its login. A delete holds it from its purge until its file is
+    /// gone, so a write that passes lands before the purge, which takes
+    /// it, or not at all. A guest names no account. One gone, or now
+    /// another's, reads as no account.
+    pub(crate) fn still_account(
+        &self,
+        _writing: &FriendWrites<'_>,
+        of: &Mailbox,
+    ) -> Result<(), MessagingError> {
+        let Some(directory) = self.directory.as_ref().filter(|_| of.login != "guest") else {
+            return Ok(());
+        };
+        let found = match of.fingerprint {
+            Some(fp) => directory.account_by_key(&fp),
+            None => directory.account_by_login(&of.login),
+        };
+        match found.map_err(store_failed)? {
+            Some((m, _)) if Key::of(&m) == Key::of(of) => Ok(()),
+            _ => Err(MessagingError::AccountNotFound),
         }
-        self.owe_purge(of.clone());
-        false
     }
 
     // --- Discovery -----------------------------------------------------

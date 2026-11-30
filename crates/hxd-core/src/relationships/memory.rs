@@ -501,6 +501,10 @@ impl Inner {
                 self.owed.retain(|o| o.id != *id);
                 Did::Nothing
             }
+            Part::Purge(of) => {
+                self.purge(of);
+                Did::Nothing
+            }
             #[cfg(any(test, feature = "test-support"))]
             Part::Fail => unreachable!("failed before it is applied"),
         }
