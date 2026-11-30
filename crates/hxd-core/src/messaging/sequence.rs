@@ -378,6 +378,17 @@ enum Failure {
 impl Step {
     /// Whether the step can fold two rows of a pair into one, which the
     /// fold's settling may end as the act it stands for would.
+    /// The party whose block the step makes, which drops the other's
+    /// request unsaid.
+    fn blocker(&self, p: usize) -> Option<usize> {
+        match self {
+            Step::Block | Step::BlockWithdrawal => Some(p),
+            // The other party's, which may land beside the delete.
+            Step::RacingDelete { block: true } => Some(1 - p),
+            _ => None,
+        }
+    }
+
     fn folds(&self) -> bool {
         matches!(self, Step::Link | Step::Relink | Step::Rotate { .. })
     }
@@ -2271,7 +2282,7 @@ impl Run {
         self.legal(&what);
         // A blocker's own client knows what its block ended, and a request
         // lapses without a notice (instant-messaging 3): neither is told.
-        let blocking = matches!(step, Step::Block | Step::BlockWithdrawal).then_some(p);
+        let blocking = step.blocker(p);
         // Losing the messaging bit is read live, and a crowded rotation
         // merges state written by hand, which no act told.
         // While an account links nothing, the other's roster may name it
@@ -3138,7 +3149,7 @@ pub fn run_failing_each_call(
                 // One answered as done past the failure leaves a state the
                 // model allows, each session told what it changed.
                 run.legal(&what);
-                let blocking = matches!(step, Step::Block | Step::BlockWithdrawal).then_some(p);
+                let blocking = step.blocker(p);
                 let lapsing = matches!(step, Step::Clock { .. } | Step::Messaging) || run.crowded;
                 run.shown(&what, !lapsing, blocking, step.folds());
             }
