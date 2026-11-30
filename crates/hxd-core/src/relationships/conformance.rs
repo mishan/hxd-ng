@@ -2882,6 +2882,7 @@ fn a_rotation_owes_the_judging_of_the_orphans_its_merge_leaves(s: &dyn Relations
 
 fn a_rotation_moves_owed_work_and_folds_what_it_duplicates(s: &dyn RelationshipStore) {
     let case = "a_rotation_moves_owed_work_and_folds_what_it_duplicates";
+    let by = at(100);
     let owing = [
         (Work::Judge(fp(1), fp(3)), Cause::Always),
         (Work::Judge(fp(3), fp(1)), Cause::Always),
@@ -2925,6 +2926,7 @@ fn a_rotation_moves_owed_work_and_folds_what_it_duplicates(s: &dyn RelationshipS
             },
             Cause::Always,
         ),
+        (Work::Retire { key: fp(1), by }, Cause::Unlinked),
     ];
     let ids = s.owe(&owing).unwrap();
     let rekeyed = s.rotate(&fp(1), &fp(2)).unwrap();
@@ -2974,6 +2976,7 @@ fn a_rotation_moves_owed_work_and_folds_what_it_duplicates(s: &dyn RelationshipS
                     device: fp(1),
                 }
             ),
+            at(15, Work::Retire { key: fp(2), by }),
         ],
         "{case}: keys moved, devices and causes as they were"
     );
@@ -3015,6 +3018,7 @@ fn a_rotation_moves_owed_work_and_folds_what_it_duplicates(s: &dyn RelationshipS
                     device: fp(1),
                 }
             ),
+            at(15, Work::Retire { key: fp(4), by }),
         ],
         "{case}: two hops"
     );

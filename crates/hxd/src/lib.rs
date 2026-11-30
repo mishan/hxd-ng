@@ -4480,6 +4480,8 @@ pub fn friends_retire(config: &Config, days: u64, dry_run: bool) -> Result<Vec<S
             ))
         }
     };
+    std::fs::read_dir(&config.paths.accounts)
+        .map_err(|e| format!("{}: {e}", config.paths.accounts.display()))?;
     let store = match dry_run {
         true => open_read_only(&path)?,
         false => open_inbox(config)?.ok_or("[inbox] is not configured")?,
@@ -6464,6 +6466,10 @@ sync = "full"
         }
         let unread = friends_retire(&cfg, 5, true);
         assert!(unread.is_err(), "no accounts to read: {unread:?}");
+        for dry_run in [true, false] {
+            let unread = friends_retire(&cfg, 11, dry_run);
+            assert!(unread.is_err(), "nor with none so old: {unread:?}");
+        }
         std::fs::create_dir(&cfg.paths.accounts).unwrap();
         let found = friends_retire(&cfg, 5, true).unwrap();
         assert_eq!(found.len(), 1, "{found:?}");

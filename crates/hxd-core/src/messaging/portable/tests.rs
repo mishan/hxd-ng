@@ -5930,6 +5930,36 @@ fn a_rotation_moves_the_orphans_clock_and_keeps_when() {
 }
 
 #[test]
+fn a_retire_owed_before_a_rotation_is_done_where_its_rows_went() {
+    // Owed as the command owes it, with no retention to owe it again.
+    let ([alice, bob, _], s, accounts, _, _) = befriended(false);
+    unlinked(&s, &accounts, &fp(&alice));
+    let by = s.core.clock().wall();
+    let retire = Work::Retire {
+        key: fp(&alice),
+        by,
+    };
+    s.rel.owe(&[(retire, Cause::Unlinked)]).unwrap();
+    s.core.refuse_rotated(fp(&alice));
+    s.core.owed_tick();
+    let owed: Vec<_> = s.rel.owed().unwrap().into_iter().map(|o| o.work).collect();
+    assert!(
+        matches!(owed[..], [Work::Retire { key, .. }] if key == fp(&alice)),
+        "owed, waiting on the rotation: {owed:?}"
+    );
+    let successor = person(4);
+    s.core
+        .rotate_identity(&fp(&alice), &fp(&successor))
+        .unwrap();
+    s.core.clock().advance(std::time::Duration::from_secs(3600));
+    s.core.owed_tick();
+    assert!(
+        !friends_with_alice(&s, &fp(&successor), &bob),
+        "retired where its rows went"
+    );
+}
+
+#[test]
 fn an_unlink_after_a_relink_that_kept_the_clock_counts_its_window_from_itself() {
     let ([alice, bob, _], s, accounts, _, _) = befriended(true);
     unlinked(&s, &accounts, &fp(&alice));
