@@ -834,10 +834,13 @@ impl AuthBackend for FileAuth {
 
     fn rotate_link(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Option<Account>, AuthError> {
         let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
-        // Waits for an unfinished delete of the account it links, whose
-        // purge would otherwise look for rows the rotation moved.
-        self.not_deleting(None, Some(from))
-            .map_err(AuthError::Backend)?;
+        // Waits for an unfinished delete naming either key, whatever links
+        // the source: its purge would look for rows the rotation moved
+        // out, or take rows it moved in.
+        for key in [from, to] {
+            self.not_deleting(None, Some(key))
+                .map_err(AuthError::Backend)?;
+        }
         let Some(login) = self.login_for(from)? else {
             return Ok(None);
         };
@@ -847,10 +850,6 @@ impl AuthBackend for FileAuth {
             );
             return Ok(None);
         }
-        // Into a key an unfinished delete names, whose purge would take
-        // the rows moved in, it waits as a rotation of it does.
-        self.not_deleting(None, Some(to))
-            .map_err(AuthError::Backend)?;
         self.write_link(&login, Some(*to))?;
         self.lookup(&login).map(Some)
     }
@@ -1977,6 +1976,11 @@ mod tests {
         assert!(
             auth.rotate_link(&[9; 32], &fp).is_err(),
             "nor another rotated into it"
+        );
+        let unlinked = auth.rotate_link(&[11; 32], &fp);
+        assert!(
+            unlinked.is_err(),
+            "nor a key nobody links rotated into it: {unlinked:?}"
         );
         let made =
             auth.find_or_create_linked("alice", "Alice", &fp, AccessBits::empty(), &|| Ok(()));
