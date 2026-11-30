@@ -971,7 +971,10 @@ what the guests' group holds, no more than one page of Get Message Requests hold
 `max_friend_requests`, `request_retention_days`, `request_secret`,
 the file the per-address key's secret is kept in, and
 `queue_identity_guests`, off by default, whether an approved identity
-guest's messages wait for a recipient that is not there), with
+guest's messages wait for a recipient that is not there, and
+`unlinked_retention_days`, 0 by default, never, after how long an
+identity no account links has its friendships ended and the rest but its
+blocks and withdrawals retired), with
 `requests_per_address` under `[limits]`.
 
 **Deliberate deviations from the extension**, in two groups. The first

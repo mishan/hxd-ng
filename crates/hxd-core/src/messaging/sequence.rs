@@ -78,6 +78,7 @@ use crate::{
 
 const LOGINS: [&str; 2] = ["alice", "bob"];
 const DAY: u64 = 24 * 3600;
+const RETENTION: u64 = 2 * DAY;
 
 struct Person {
     id: IdentityKey,
@@ -655,6 +656,10 @@ fn rekeyed(work: &Work, m: impl Fn(&[u8; 32]) -> [u8; 32]) -> Work {
         Work::DropPresentationsOf(k) => Work::DropPresentationsOf(m(k)),
         Work::Judge(a, b) => Work::Judge(m(a), m(b)),
         Work::Settle(k) => Work::Settle(m(k)),
+        Work::Retire { key, by } => Work::Retire {
+            key: m(key),
+            by: *by,
+        },
     }
 }
 
@@ -704,6 +709,8 @@ impl Run {
             // Some runs, friends by presentations alone, at the
             // daily bound from the start.
             requests_per_day: if start % 6 == 0 { 0 } else { 20 },
+            // Inside the clock's days, so that a run can pass it.
+            unlinked_retention: Some(Duration::from_secs(RETENTION)),
             ..MessagingPolicy::default()
         };
         let at = UNIX_EPOCH + Duration::from_secs(base);
@@ -930,7 +937,9 @@ impl Run {
         let reused = self.reused();
         if self.failing_from.is_some() {
             let before = self.pairing();
+            let orphaned = self.orphaned();
             self.core.owed_tick();
+            self.retired(orphaned);
             self.core.reconcile_due(listed);
             assert_eq!(self.reused(), reused, "{what}: a tick took a new account's");
             let after = self.pairing();
@@ -941,7 +950,11 @@ impl Run {
         }
         let before = self.pairing();
         let offered = self.stored_offers();
+        let (orphaned, kept) = (self.orphaned(), self.kept());
         self.core.owed_tick();
+        self.retired(orphaned);
+        // A tick takes no block, and nothing of a linked party's own record.
+        assert_eq!(self.kept(), kept, "{what}: a tick took a block or a record");
         self.core.reconcile_due(listed.iter().copied());
         assert_eq!(self.reused(), reused, "{what}: a tick took a new account's");
         let after = self.pairing();
@@ -2075,7 +2088,11 @@ impl Run {
         self.unlinking.clear();
         self.at_successor.clear();
         let upgrading = self.upgrading_now();
+        let orphaned = self.orphaned();
         let ok = self.act(step, p, d);
+        self.retired(orphaned);
+        let retiring =
+            (orphaned.iter().flatten()).any(|t| secs(*t) + RETENTION <= self.core.clock.unix());
         self.finished();
         self.fail.fail_nth(0);
         // Still failing for what the run asks of the core after the act.
@@ -2154,6 +2171,7 @@ impl Run {
         let lost = before.evidence == [true, true]
             && presented.iter().any(|x| !self.stands(x, &presented));
         let ends = lost
+            || retiring
             || matches!(
                 step,
                 Step::Remove { .. }
@@ -2458,6 +2476,12 @@ impl Run {
                     .all(|p| self.judged(p, &all) != Some(false))
             }
             Work::Settle(_) => self.illegal().is_none(),
+            // Retired, its clock with it, or linked again; orphaned anew
+            // since is another's.
+            Work::Retire { key, by } => {
+                let at = self.store.moved(key).unwrap();
+                self.store.orphaned(&at).unwrap().is_none_or(|t| t > *by)
+            }
         }
     }
 
@@ -2476,7 +2500,9 @@ impl Run {
                 self.covered.contains(identity) && !self.listed.identities.contains(identity)
             }
             Cause::Unlinked => match work {
-                Work::DropOffersNaming(k) | Work::DropPresentationsOf(k) => self.chain_linked(k),
+                Work::DropOffersNaming(k)
+                | Work::DropPresentationsOf(k)
+                | Work::Retire { key: k, .. } => self.chain_linked(k),
                 _ => false,
             },
             Cause::Always => false,
@@ -2616,9 +2642,67 @@ impl Run {
                 );
             }
         }
+        // Every orphan past its window retired, keeping its blocks alone.
+        let by = self.core.clock.wall() - Duration::from_secs(RETENTION);
+        assert_eq!(
+            self.store.orphans(by).unwrap(),
+            [],
+            "converged on an orphan unretired"
+        );
+        for q in (0..2).filter(|q| !self.linked(*q)) {
+            if self.store.orphaned(&self.people[q].fp()).unwrap().is_some() {
+                continue;
+            }
+            let wall = self.core.clock.wall();
+            let mine = Mailbox::identified("", self.people[q].fp());
+            for r in self.store.relationships(&mine, wall).unwrap() {
+                let blocked = crate::relationships::Relationship {
+                    blocked_at: r.blocked_at,
+                    ..crate::relationships::Relationship::new(&r.owner, &r.other)
+                };
+                assert_eq!(r, blocked, "converged on a retired {}'s row", LOGINS[q]);
+            }
+            let record = self.store.account(&mine).unwrap();
+            assert_eq!(record, Default::default(), "converged on a retired record");
+        }
         if let Some(illegal) = self.illegal() {
             panic!("converged: {illegal}");
         }
+    }
+
+    /// When each party's key, where its rows are, was orphaned.
+    fn orphaned(&self) -> [Option<std::time::SystemTime>; 2] {
+        [0, 1].map(|q| {
+            let at = self.store.moved(&self.people[q].fp()).unwrap();
+            self.store.orphaned(&at).unwrap()
+        })
+    }
+
+    /// A party orphaned `before` and orphaned no more while it links
+    /// nothing was retired: its holds went with it.
+    fn retired(&mut self, before: [Option<std::time::SystemTime>; 2]) {
+        let now = self.orphaned();
+        for q in 0..2 {
+            if before[q].is_some() && now[q].is_none() && !self.linked(q) {
+                self.holds[q] = false;
+            }
+        }
+    }
+
+    /// Each party's blocks, and a linked party's own record, but a party
+    /// whose delete a tick may finish, and the blocks of the other, which
+    /// that delete takes with the rows naming it.
+    fn kept(&self) -> Vec<String> {
+        (0..2)
+            .filter(|q| self.finishing[*q].is_none())
+            .map(|q| {
+                let m = self.mailbox(q);
+                let record = self.linked(q).then(|| self.store.account(&m).unwrap());
+                let blocks =
+                    (self.finishing[1 - q].is_none()).then(|| self.store.blocked(&m).unwrap());
+                format!("{blocks:?} {record:?}")
+            })
+            .collect()
     }
 
     /// Every presentation between any key of either party and any of the
@@ -2991,7 +3075,9 @@ fn try_attach(
 /// again, a block made and a tick, and the same past a delete that is
 /// done, a delete beside a block and beside a request, one by the
 /// account's own session, one of an account that had unlinked its
-/// identity, and one whose other party asked its bare login.
+/// identity, and one whose other party asked its bare login; and an
+/// identity unlinked past its window and retired, its friend by request
+/// told, then linked again, plain and beside its block.
 pub const FOUND: &[&[u32]] = &[
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
@@ -3071,6 +3157,12 @@ pub const FOUND: &[&[u32]] = &[
     &[1073745042, 1073742098, 1073741824],
     &[3874687208, 261891762, 2002406514],
     &[765703288, 307821876, 491316946, 2180873760, 411720786],
+    &[
+        1073742482, 1073742095, 1073742095, 1073742095, 1073741856, 1073742098,
+    ],
+    &[
+        1073741840, 1073742482, 1073742095, 1073742095, 1073742095, 1073742098, 1073741856,
+    ],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in

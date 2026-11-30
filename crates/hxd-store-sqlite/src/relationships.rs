@@ -1046,7 +1046,8 @@ fn befriend_dropping(
 const OWED_COLUMNS: &str = "id, kind, key, other, device, cause, cause_a, cause_b";
 
 /// A piece of work's columns, the id's aside: `(kind, key, other, device)`
-/// and `(cause, cause_a, cause_b)`, a key that is absent `''`. The kind
+/// and `(cause, cause_a, cause_b)`, a key that is absent `''`; a retire
+/// keeps its time, in unix seconds, where a device would be. The kind
 /// and cause numbers are on disk: never reused, and one added comes with
 /// a schema version, since a row this build cannot read fails the whole
 /// record's read.
@@ -1063,6 +1064,7 @@ fn owed_columns(work: &Work, cause: &Cause) -> OwedRow {
         Work::DropPresentationsOf(k) => (4, hex(k), none(), none()),
         Work::Judge(a, b) => (5, hex(a), hex(b), none()),
         Work::Settle(k) => (6, hex(k), none(), none()),
+        Work::Retire { key, by } => (7, hex(key), none(), unix(*by).to_string()),
     };
     let cause = match cause {
         Cause::OperatorDevice(d) => (1, hex(d), none()),
@@ -1093,6 +1095,10 @@ fn owed_from_columns(
         4 => Work::DropPresentationsOf(fp_from_hex(&key)?),
         5 => Work::Judge(fp_from_hex(&key)?, fp_from_hex(&other)?),
         6 => Work::Settle(fp_from_hex(&key)?),
+        7 => Work::Retire {
+            key: fp_from_hex(&key)?,
+            by: from_unix(device.parse().map_err(StoreError::new)?),
+        },
         n => return Err(StoreError(format!("owed work of unknown kind {n}"))),
     };
     let cause = match cause {
@@ -1243,6 +1249,40 @@ fn restamp_owed(
     Ok(merged)
 }
 
+/// The orphaned clock moved from `from` to `to`, the earlier of two kept.
+fn restamp_orphaned(tx: &Connection, from: &str, to: &str) -> Result<(), StoreError> {
+    sql(tx.execute(
+        "INSERT INTO friend_orphaned (key, since)
+              SELECT ?2, since FROM friend_orphaned WHERE key = ?1
+             ON CONFLICT (key) DO UPDATE SET since = MIN(since, excluded.since)",
+        params![from, to],
+    ))?;
+    sql(tx.execute("DELETE FROM friend_orphaned WHERE key = ?1", params![from]))?;
+    Ok(())
+}
+
+/// [`Part::Retire`] in `tx`.
+fn retire(tx: &Connection, key: &[u8; 32]) -> Result<(), StoreError> {
+    let hex = fp_hex(key);
+    let text = format!("SELECT {COLUMNS} FROM relationship WHERE owner_fp = ?1");
+    let mut lost = Vec::new();
+    for (id, mut rel) in rows(tx, &text, &[&hex])? {
+        (rel.alias, rel.pending_out, rel.ignore) = (None, None, None);
+        lost.extend(rel.approval.take());
+        write(tx, Some(id), &mut rel)?;
+    }
+    forget(tx, lost)?;
+    for text in [
+        "DELETE FROM friend_offer WHERE owner = ?1",
+        "DELETE FROM request_hold WHERE owner_fp = ?1",
+        "DELETE FROM messaging_account WHERE owner_fp = ?1",
+        "DELETE FROM friend_orphaned WHERE key = ?1",
+    ] {
+        sql(tx.execute(text, params![hex]))?;
+    }
+    Ok(())
+}
+
 /// One part of a write, as its method does it.
 fn part(tx: &Connection, part: &Part) -> Result<Did, StoreError> {
     #[allow(unreachable_patterns)]
@@ -1323,6 +1363,25 @@ fn part(tx: &Connection, part: &Part) -> Result<Did, StoreError> {
         }
         Part::Purge(of) => {
             purge(tx, of)?;
+            Did::Nothing
+        }
+        Part::Orphan(k, at) => {
+            sql(tx.execute(
+                "INSERT INTO friend_orphaned (key, since) VALUES (?1, ?2)
+                      ON CONFLICT (key) DO UPDATE SET since = excluded.since",
+                params![tail(tx, &fp_hex(k))?, unix(*at)],
+            ))?;
+            Did::Nothing
+        }
+        Part::Unorphan(k) => {
+            sql(tx.execute(
+                "DELETE FROM friend_orphaned WHERE key = ?1",
+                params![tail(tx, &fp_hex(k))?],
+            ))?;
+            Did::Nothing
+        }
+        Part::Retire(k) => {
+            retire(tx, k)?;
             Did::Nothing
         }
         _ if part.fails() => return Err(StoreError("a part of the write failed".into())),
@@ -1750,6 +1809,7 @@ impl SqliteStore {
             if portable {
                 rotate_portable(tx, from, to, &mut rekeyed)?;
                 rekeyed.owed_merged = restamp_owed(tx, from, to)?;
+                restamp_orphaned(tx, from, to)?;
                 record_move(tx, from, to)?;
                 settle_upgrades(tx, to)?;
                 for (other, record) in moving {
@@ -2566,6 +2626,32 @@ impl RelationshipStore for SqliteStore {
         self.with_tx(|tx| ids.iter().try_for_each(|id| settle(tx, *id)))
     }
 
+    fn orphaned(&self, key: &[u8; 32]) -> Result<Option<SystemTime>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let since: Option<i64> = sql(conn
+            .query_row(
+                "SELECT since FROM friend_orphaned WHERE key = ?1",
+                params![fp_hex(key)],
+                |r| r.get(0),
+            )
+            .optional())?;
+        Ok(since.map(from_unix))
+    }
+
+    fn orphans(&self, by: SystemTime) -> Result<Vec<([u8; 32], SystemTime)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = sql(conn.prepare(
+            "SELECT key, since FROM friend_orphaned WHERE since <= ?1 ORDER BY since, key",
+        ))?;
+        let rows = sql(stmt.query_map(params![unix(by)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        }))?;
+        let rows: Vec<(String, i64)> = sql(rows.collect())?;
+        (rows.into_iter())
+            .map(|(k, t)| Ok((fp_from_hex(&k)?, from_unix(t))))
+            .collect()
+    }
+
     fn moved(&self, key: &[u8; 32]) -> Result<[u8; 32], StoreError> {
         let conn = self.conn.lock().unwrap();
         fp_from_hex(&tail(&conn, &fp_hex(key))?)
@@ -2698,6 +2784,12 @@ fn purge(tx: &Connection, of: &Mailbox) -> Result<usize, StoreError> {
     let mut n = 0;
     for (text, binds) in purges(of) {
         n += sql(tx.execute(&text, params_from_iter(binds)))?;
+    }
+    if let Some(fp) = of.fingerprint.as_ref() {
+        sql(tx.execute(
+            "DELETE FROM friend_orphaned WHERE key = ?1",
+            params![fp_hex(fp)],
+        ))?;
     }
     for col in ["owner", "held"] {
         sql(tx.execute(

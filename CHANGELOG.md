@@ -9,14 +9,29 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Upgrading
 
-- The main SQLite store migrates from schema 41 to 43 on first start,
+- The main SQLite store migrates from schema 41 to 44 on first start,
   adding an empty `friend_owed` table, where friendship work a failed
   store call leaves undone is kept across restarts (work whose recording
   fails too is kept in memory until it can be written, and a restart
-  before then loses it), and an empty
+  before then loses it), an empty
   `friend_moved` table, where each identity rotation records the key
-  its friendships moved to. A build from before refuses the migrated
-  file: take a backup first if you may roll back.
+  its friendships moved to, and an empty `friend_orphaned` table, where
+  each unlink records when it left an identity's rows with no account.
+  A build from before refuses the migrated file: take a backup first if
+  you may roll back.
+
+- What an identity keeps here once its account gives up the link, its
+  friendships, approvals, requests, alias, ignores, holds and
+  messaging profile, can now be retired: `[messaging]
+  unlinked_retention_days` (`HXD_MESSAGING_UNLINKED_RETENTION_DAYS`;
+  default 0, kept for good) ends each friendship of an identity no
+  account has linked for that many days, telling the friend, and takes
+  the rest, keeping its blocks and withdrawals. A link made again before
+  then keeps everything; an identity guest, which never had an account,
+  is never retired; its mail is left to `[inbox]` retention. `hxd
+  friends retire --unlinked-for <days> [--dry-run]` does the same once,
+  or lists what it would, whatever the setting. Unlinks before this
+  release are not counted.
 
 - Pronouns: a user sets their account's with `/pronouns <text>` to the
   system account (`/pronouns clear` takes them down), and a classic

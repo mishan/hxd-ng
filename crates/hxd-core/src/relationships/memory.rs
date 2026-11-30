@@ -140,6 +140,8 @@ struct Inner {
     last_owed: OwedId,
     /// The latest move from each key, `(from, to)`.
     moved: Vec<([u8; 32], [u8; 32])>,
+    /// Each orphaned key, with when.
+    orphaned: Vec<([u8; 32], SystemTime)>,
 }
 
 #[derive(Default)]
@@ -159,7 +161,7 @@ impl MemoryRelationships {
         let i = self.inner.lock().unwrap();
         let made: std::collections::BTreeMap<_, _> = i.made.iter().collect();
         format!(
-            "{} {} {:?} {:?} {made:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {:?}",
+            "{} {} {:?} {:?} {made:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {:?} {:?}",
             i.next_seq,
             i.next_relation,
             i.rows,
@@ -173,7 +175,8 @@ impl MemoryRelationships {
             i.rotations,
             i.owed,
             i.last_owed,
-            i.moved
+            i.moved,
+            i.orphaned
         )
     }
 
@@ -340,10 +343,7 @@ impl Inner {
     }
 
     fn owe(&mut self, work: &Work, cause: &Cause) -> OwedId {
-        let work = &rekeyed(work, |k| {
-            self.tail(k)
-                .expect("moves never loop: a rotation breaks one as it records its move")
-        });
+        let work = &rekeyed(work, |k| self.resolved(k));
         if let Some(o) = (self.owed.iter()).find(|o| o.work == *work && o.cause == *cause) {
             return o.id;
         }
@@ -384,6 +384,24 @@ impl Inner {
             key = *to;
         }
         Ok(key)
+    }
+
+    fn resolved(&self, key: &[u8; 32]) -> [u8; 32] {
+        self.tail(key)
+            .expect("moves never loop: a rotation breaks one as it records its move")
+    }
+
+    /// The orphaned clock moved from `from` to `to`, the earlier of two
+    /// kept.
+    fn restamp_orphaned(&mut self, from: &[u8; 32], to: &[u8; 32]) {
+        let Some(i) = self.orphaned.iter().position(|(k, _)| k == from) else {
+            return;
+        };
+        let (_, since) = self.orphaned.remove(i);
+        match self.orphaned.iter_mut().find(|(k, _)| k == to) {
+            Some((_, kept)) => *kept = since.min(*kept),
+            None => self.orphaned.push((*to, since)),
+        }
     }
 
     /// Record that the rows at `from` moved to `dest`, which holds them
@@ -503,6 +521,21 @@ impl Inner {
             }
             Part::Purge(of) => {
                 self.purge(of);
+                Did::Nothing
+            }
+            Part::Orphan(k, at) => {
+                let k = self.resolved(k);
+                self.orphaned.retain(|(o, _)| *o != k);
+                self.orphaned.push((k, floor(*at)));
+                Did::Nothing
+            }
+            Part::Unorphan(k) => {
+                let k = self.resolved(k);
+                self.orphaned.retain(|(o, _)| *o != k);
+                Did::Nothing
+            }
+            Part::Retire(k) => {
+                self.retire(k);
                 Did::Nothing
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -1184,6 +1217,27 @@ impl Inner {
         Ended { gone, ended }
     }
 
+    fn retire(&mut self, key: &[u8; 32]) {
+        let of = Mailbox::identified("", *key);
+        let mine: Vec<Mailbox> = (self.rows.iter())
+            .filter(|r| is(&r.rel.owner, &of))
+            .map(|r| r.rel.other.clone())
+            .collect();
+        let mut lost = Vec::new();
+        for other in mine {
+            lost.extend(self.edit(&of, &other, |r| {
+                (r.alias, r.pending_out, r.ignore) = (None, None, None);
+                r.approval.take()
+            }));
+        }
+        self.forget(lost);
+        self.offers.retain(|(o, _, _)| o != key);
+        let owned = |k: &HoldKey| k.fingerprint == Some(*key);
+        self.holds.retain(|h| !owned(&h.owner));
+        self.accounts.retain(|a| !is(&a.owner, &of));
+        self.orphaned.retain(|(k, _)| k != key);
+    }
+
     fn purge(&mut self, of: &Mailbox) -> usize {
         let doomed = |r: &Relationship| is(&r.owner, of) || is(&r.other, of);
         let ids: Vec<RelationId> = self
@@ -1214,6 +1268,7 @@ impl Inner {
             self.presentations.retain(|p| p.presenter != fp);
             self.offers.retain(|(a, b, _)| *a != fp && *b != fp);
             n += had - (self.presentations.len() + self.offers.len());
+            self.orphaned.retain(|(k, _)| *k != fp);
         }
         n
     }
@@ -1762,6 +1817,23 @@ impl RelationshipStore for MemoryRelationships {
         Ok(())
     }
 
+    fn orphaned(&self, key: &[u8; 32]) -> Result<Option<SystemTime>, StoreError> {
+        let inner = self.inner.lock().unwrap();
+        Ok((inner.orphaned.iter())
+            .find(|(k, _)| k == key)
+            .map(|(_, t)| *t))
+    }
+
+    fn orphans(&self, by: SystemTime) -> Result<Vec<([u8; 32], SystemTime)>, StoreError> {
+        let inner = self.inner.lock().unwrap();
+        let mut out: Vec<_> = (inner.orphaned.iter())
+            .filter(|(_, t)| *t <= by)
+            .copied()
+            .collect();
+        out.sort_by_key(|(k, t)| (*t, *k));
+        Ok(out)
+    }
+
     fn moved(&self, key: &[u8; 32]) -> Result<[u8; 32], StoreError> {
         self.inner.lock().unwrap().tail(key)
     }
@@ -2069,6 +2141,7 @@ impl RelationshipStore for MemoryRelationships {
         let mut rekeyed = inner.rekey(|m| m.fingerprint.as_ref() == Some(from), to);
         inner.rotate_portable(from, to, &mut rekeyed);
         rekeyed.owed_merged = inner.restamp_owed(from, to);
+        inner.restamp_orphaned(from, to);
         inner.record_move(from, to);
         rekeyed.owed = owe.iter().map(|(w, c)| inner.owe(w, c)).collect();
         rekeyed.judging = inner.owe_judging(&rekeyed.dropped);
@@ -2188,6 +2261,10 @@ fn rekeyed(work: &Work, m: impl Fn(&[u8; 32]) -> [u8; 32]) -> Work {
         Work::DropPresentationsOf(k) => Work::DropPresentationsOf(m(k)),
         Work::Judge(a, b) => Work::Judge(m(a), m(b)),
         Work::Settle(k) => Work::Settle(m(k)),
+        Work::Retire { key, by } => Work::Retire {
+            key: m(key),
+            by: floor(*by),
+        },
     }
 }
 

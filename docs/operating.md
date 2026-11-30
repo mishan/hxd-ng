@@ -1333,12 +1333,26 @@ request_retention_days = 30  # how long a request waits, and a refused sender is
 queue_identity_guests = false  # an approved identity guest's messages wait
                              # for a recipient that is not there; off, they
                              # reach a session that is there or nobody
+unlinked_retention_days = 0  # days an identity's friendships outlast its
+                             # account's unlink; 0, for good. At most 3650
 ```
 
 Once it is on, an ng `msg` by `to_login`, and a classic `/msg <login>`,
 to an account that takes part and is no friend of the sender's becomes
 a message request, or is refused, rather than mail
 (instant-messaging.md §4.1).
+
+An account that gives up its identity's link leaves the identity's
+friendships and the rest it kept here keyed by the identity, for a link
+made again to find. With `unlinked_retention_days`, once an identity has
+gone that many days with no account linking it, its friendships end,
+each friend told, and its approvals, requests, alias, ignores, holds
+and messaging profile go; its blocks and withdrawals are kept, so they
+still hold if it is linked again, and the requests it sent are counted
+for as long as they always are. Its mail is `[inbox]`'s to keep.
+`hxd friends retire --unlinked-for <days>` does the same once, by the
+server's next tick, and `--dry-run` lists the identities it would
+retire.
 
 ### `[sealed]`
 

@@ -385,6 +385,10 @@ enum Command {
         suspend: bool,
     },
     LinkResetId,
+    FriendsRetire {
+        days: u64,
+        dry_run: bool,
+    },
     /// `room …`: the words after `room`.
     Room(Vec<String>),
     /// `emoji …`: the words after `emoji`.
@@ -394,6 +398,7 @@ enum Command {
 const USAGE: &str = "usage:\n  \
 hxd [--config hxd-ng.toml]\n  \
 hxd [--config …] inbox purge <login> [--fingerprint FP] [--dry-run]\n  \
+hxd [--config …] friends retire --unlinked-for <days> [--dry-run]\n  \
 hxd [--config …] news-reindex\n  \
 hxd [--config …] news feeds\n  \
 hxd [--config …] push rekey\n  \
@@ -478,6 +483,12 @@ login's next holder inherits them.\n\
 Pass --fingerprint (the value in the account's [identity] table, or\n\
 its hex) when the account file is already gone. --dry-run says how\n\
 much would go without taking it.\n\n\
+`friends retire` does what [messaging] unlinked_retention_days does,\n\
+once: each identity whose account gave up its link at least --unlinked-for\n\
+days ago, and that no account links since, has its friendships ended,\n\
+each friend told, and the rest of what it keeps goes, its blocks and\n\
+withdrawals aside. The server does it at its next tick, running or once\n\
+started. --dry-run lists them without asking for it.\n\n\
 The moderation commands act as `cli` in the audit trail, against the\n\
 database directly, so they work with the server down; a running server\n\
 sees the change on its next read. `history redact` blanks a public\n\
@@ -565,6 +576,7 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
     let mut replace = false;
     let mut next = None;
     let mut from = None;
+    let mut unlinked_for = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -673,6 +685,14 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
             "--from" => from = Some(PathBuf::from(args.next().ok_or("--from needs a path")?)),
             "--next" => next = Some(PathBuf::from(args.next().ok_or("--next needs a path")?)),
             "--all" => all = true,
+            "--unlinked-for" => {
+                unlinked_for = Some(
+                    args.next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .filter(|n| *n > 0)
+                        .ok_or("--unlinked-for needs a number of days")?,
+                );
+            }
             "--kind" => kind = Some(args.next().ok_or("--kind needs passphrase or recovery")?),
             "--outcome" => {
                 outcome = Some(
@@ -763,6 +783,9 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
     }
     if ban_for.is_some() && !matches!(words[..], ["ban", "add", _]) {
         return Err("--for belongs to `ban add`".to_string());
+    }
+    if unlinked_for.is_some() && !matches!(words[..], ["friends", "retire"]) {
+        return Err("--unlinked-for belongs to `friends retire`".to_string());
     }
     if limit.is_some() && !matches!(words[..], ["moderation", "log"]) {
         return Err("--limit belongs to `moderation log`".to_string());
@@ -1068,6 +1091,13 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
             suspend: verb == "suspend",
         },
         ["link", "reset-id"] => Command::LinkResetId,
+        ["friends", "retire"] if fingerprint.is_some() => {
+            return Err("--fingerprint belongs to `inbox purge` and `purge`".to_string())
+        }
+        ["friends", "retire"] => Command::FriendsRetire {
+            days: unlinked_for.ok_or("`friends retire` needs --unlinked-for <days>")?,
+            dry_run,
+        },
         ["inbox", "purge", login] => Command::InboxPurge {
             login: login.to_string(),
             fingerprint,
@@ -1095,6 +1125,20 @@ async fn main() {
         }
         let config = Config::load(&config_path)?;
         hxd::check_config(&config)?;
+        if let Command::FriendsRetire { days, dry_run } = &command {
+            let found = hxd::friends_retire(&config, *days, *dry_run)?;
+            for line in &found {
+                println!("{line}");
+            }
+            match dry_run {
+                true => println!("{} identities would be retired", found.len()),
+                false => println!(
+                    "{} identities to retire at the server's next tick",
+                    found.len()
+                ),
+            }
+            return Ok(());
+        }
         if let Command::InboxPurge {
             login,
             fingerprint,

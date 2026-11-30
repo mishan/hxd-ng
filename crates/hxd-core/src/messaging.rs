@@ -46,6 +46,7 @@ use crate::Core;
 mod im;
 mod portable;
 mod requests;
+mod retention;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod sequence;
@@ -95,6 +96,10 @@ pub struct MessagingPolicy {
     /// no session, as an account's do; off, they reach a session that is
     /// there or nobody, as a plain guest's do (§4.1).
     pub queue_identity_guests: bool,
+    /// How long what an identity no account links keeps is kept after
+    /// its unlink, before it is retired (`unlinked_retention_days`):
+    /// never, unless an operator says.
+    pub unlinked_retention: Option<Duration>,
 }
 
 impl Default for MessagingPolicy {
@@ -111,6 +116,7 @@ impl Default for MessagingPolicy {
             request_messages: 5,
             max_requests: 50,
             queue_identity_guests: false,
+            unlinked_retention: None,
         }
     }
 }

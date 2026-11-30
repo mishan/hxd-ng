@@ -5471,8 +5471,9 @@ fn an_unlinks_drop_is_left_owed_while_the_link_cannot_be_read() {
         .friend_ask(a, "bob", None, Some(offer(&alice, 0, &bob, now())))
         .unwrap();
     // Unlinked with its drop failing, linked again with the settling after
-    // the link failing: owed, and moot.
-    s.fail.fail_next("write");
+    // the link failing: owed, and moot. The unlink's own write is the
+    // first.
+    s.fail.fail_nth_of("write", 2);
     unlinked(&s, &accounts, &fp(&alice));
     assert_eq!(s.fail.failed(), Some("write"));
     s.fail.fail_next("owed");
@@ -5511,7 +5512,7 @@ fn a_rotation_moves_no_link_while_an_unlinks_drop_cannot_be_judged() {
         .friend_ask(a, "bob", None, Some(offer(&alice, 0, &bob, now())))
         .unwrap();
     // An unlink's drop owed, and moot once she links again.
-    s.fail.fail_next("write");
+    s.fail.fail_nth_of("write", 2);
     unlinked(&s, &accounts, &fp(&alice));
     s.fail.fail_next("owed");
     let relinked = s.core.friendships_linking(&fp(&alice), || {
@@ -5687,4 +5688,269 @@ fn a_link_made_again_keeps_its_presentations_while_a_rotation_moves_its_link() {
             .is_some(),
         "the relinked account's presentation kept"
     );
+}
+
+const WINDOW: std::time::Duration = std::time::Duration::from_secs(30 * DAY);
+
+/// Alice friends with Bob and Carol by plain requests, each on a device
+/// of a linked identity, on a server keeping what an unlinked identity
+/// leaves for [`WINDOW`], or forever without `retention`: the people,
+/// the server, its directory and the switch that makes it unreadable, and
+/// Bob's and Carol's sessions.
+#[allow(clippy::type_complexity)]
+fn befriended(
+    retention: bool,
+) -> (
+    [Person; 3],
+    Server,
+    Switch,
+    Arc<AtomicBool>,
+    [(Uid, Events); 2],
+) {
+    let people = [person(1), person(2), person(3)];
+    let accounts = Switch(Arc::new(std::sync::Mutex::new(
+        (["alice", "bob", "carol"].iter().zip(&people))
+            .map(|(l, p)| (Mailbox::identified(*l, fp(p)), messaging_bits()))
+            .collect(),
+    )));
+    let unreadable = Arc::new(AtomicBool::new(false));
+    let policy = MessagingPolicy {
+        unlinked_retention: retention.then_some(WINDOW),
+        ..policy()
+    };
+    let dir = Unreadable(accounts.clone(), unreadable.clone());
+    let s = server_of(dir, policy, InboxPolicy::default(), None);
+    let (a, _) = device(&s.core, "alice", &people[0], 0);
+    let others = [("bob", &people[1]), ("carol", &people[2])].map(|(login, who)| {
+        let (uid, mut rx) = device(&s.core, login, who, 0);
+        s.core.friend_ask(a, login, None, None).unwrap();
+        s.core.friend_answer(uid, "alice", true, None).unwrap();
+        drain(&mut rx);
+        (uid, rx)
+    });
+    (people, s, accounts, unreadable, others)
+}
+
+/// Whether `who`'s rows hold a friendship with Alice's identity.
+fn friends_with_alice(s: &Server, alice: &[u8; 32], who: &Person) -> bool {
+    let them = Mailbox::identified("", fp(who));
+    let row = (s.rel).relationship(
+        &them,
+        &Mailbox::identified("", *alice),
+        std::time::UNIX_EPOCH,
+    );
+    row.unwrap().is_some_and(|r| r.friendship.is_some())
+}
+
+#[test]
+fn an_orphan_past_its_window_is_retired_and_its_friends_told_but_its_blocks_kept() {
+    let ([alice, bob, carol], s, accounts, _, [(_, mut rb), (_, mut rc)]) = befriended(true);
+    let a = Mailbox::identified("alice", fp(&alice));
+    let stranger = Mailbox::identified("", [9; 32]);
+    s.rel
+        .set_blocked(&a, &stranger, true, s.core.clock().wall())
+        .unwrap();
+    s.rel
+        .update_account(
+            &a,
+            &crate::relationships::AccountUpdate {
+                status_text: Some(Some("away".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    unlinked(&s, &accounts, &fp(&alice));
+    s.core
+        .clock()
+        .advance(WINDOW - std::time::Duration::from_secs(60));
+    s.core.owed_tick();
+    assert!(
+        friends_with_alice(&s, &fp(&alice), &bob),
+        "kept inside its window"
+    );
+    s.core.clock().advance(std::time::Duration::from_secs(120));
+    s.core.owed_tick();
+    for (who, rx) in [(&bob, &mut rb), (&carol, &mut rc)] {
+        assert!(!friends_with_alice(&s, &fp(&alice), who), "retired");
+        let removed = told(rx)
+            .iter()
+            .filter(|t| t.0 == "alice" && t.1 == RosterState::Removed)
+            .count();
+        assert_eq!(removed, 1, "told once");
+    }
+    assert!(s.rel.is_blocked(&a, &stranger).unwrap(), "its block kept");
+    assert_eq!(
+        s.rel.account(&a).unwrap(),
+        Default::default(),
+        "its record gone"
+    );
+    assert_eq!(s.rel.orphaned(&fp(&alice)).unwrap(), None, "and its clock");
+    assert_eq!(s.rel.owed().unwrap(), [], "nothing left owed");
+}
+
+#[test]
+fn an_orphan_relinked_one_never_unlinked_or_a_server_keeping_them_is_never_retired() {
+    let past = WINDOW + std::time::Duration::from_secs(60);
+    // Linked again inside its window.
+    let ([alice, bob, _], s, accounts, _, _) = befriended(true);
+    unlinked(&s, &accounts, &fp(&alice));
+    let relinked = s.core.friendships_linking(&fp(&alice), || {
+        accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
+        Ok::<_, StoreError>(())
+    });
+    assert!(relinked.is_ok());
+    assert_eq!(
+        s.rel.orphaned(&fp(&alice)).unwrap(),
+        None,
+        "the clock forgotten"
+    );
+    s.core.clock().advance(past);
+    s.core.owed_tick();
+    assert!(friends_with_alice(&s, &fp(&alice), &bob), "relinked");
+    // An identity guest's rows, which no unlink left: never orphaned.
+    let guest = Mailbox::identified("", [9; 32]);
+    let b = Mailbox::identified("bob", fp(&bob));
+    s.rel.approve(&guest, &b, s.core.clock().wall()).unwrap();
+    s.core.clock().advance(past);
+    s.core.owed_tick();
+    assert!(
+        s.rel
+            .relationship(&guest, &b, s.core.clock().wall())
+            .unwrap()
+            .is_some_and(|r| r.approval.is_some()),
+        "a guest"
+    );
+    // Retention off, as by default.
+    let ([alice, bob, _], s, accounts, _, _) = befriended(false);
+    unlinked(&s, &accounts, &fp(&alice));
+    s.core.clock().advance(past);
+    s.core.owed_tick();
+    assert!(friends_with_alice(&s, &fp(&alice), &bob), "kept by default");
+    assert!(
+        s.rel.orphaned(&fp(&alice)).unwrap().is_some(),
+        "though clocked"
+    );
+}
+
+#[test]
+fn an_orphan_is_retired_only_on_what_can_be_read() {
+    let ([alice, bob, _], s, accounts, unreadable, _) = befriended(true);
+    unlinked(&s, &accounts, &fp(&alice));
+    s.core
+        .clock()
+        .advance(WINDOW + std::time::Duration::from_secs(60));
+    unreadable.store(true, Ordering::SeqCst);
+    s.core.owed_tick();
+    assert!(
+        friends_with_alice(&s, &fp(&alice), &bob),
+        "the directory unread"
+    );
+    unreadable.store(false, Ordering::SeqCst);
+    for read in ["orphans", "orphaned"] {
+        s.fail.fail_next(read);
+        s.core.owed_tick();
+        assert_eq!(s.fail.failed(), Some(read));
+        assert!(friends_with_alice(&s, &fp(&alice), &bob), "{read} unread");
+        s.core.clock().advance(std::time::Duration::from_secs(3600));
+    }
+    // A rotation away from it that has moved its link and not its rows.
+    s.core.refuse_rotated(fp(&alice));
+    s.core.owed_tick();
+    assert!(
+        friends_with_alice(&s, &fp(&alice), &bob),
+        "its rotation unfinished"
+    );
+}
+
+#[test]
+fn a_retire_cut_short_is_owed_and_finished_by_the_server_started_after() {
+    let ([alice, bob, carol], s, accounts, unreadable, _) = befriended(true);
+    unlinked(&s, &accounts, &fp(&alice));
+    s.core
+        .clock()
+        .advance(WINDOW + std::time::Duration::from_secs(60));
+    // The owe, the first ending, then the store gone.
+    s.fail.fail_nth_of("write", 3);
+    s.core.owed_tick();
+    let ended = [&bob, &carol].map(|w| !friends_with_alice(&s, &fp(&alice), w));
+    assert_eq!(ended.iter().filter(|e| **e).count(), 1, "one pair ended");
+    let owed: Vec<_> = s.rel.owed().unwrap().into_iter().map(|o| o.work).collect();
+    assert!(
+        matches!(owed[..], [Work::Retire { .. }]),
+        "the rest owed: {owed:?}"
+    );
+    s.fail.fail_nth(0);
+    let core = Core::new()
+        .with_inbox(
+            s.inbox.clone(),
+            Arc::new(Unreadable(accounts, unreadable)),
+            InboxPolicy::default(),
+        )
+        .with_relationships(s.fail.clone())
+        .with_messaging(MessagingPolicy {
+            unlinked_retention: Some(WINDOW),
+            ..policy()
+        })
+        .with_record_cache(s.core.record_cache().expect("a record cache"));
+    core.clock()
+        .advance(WINDOW + std::time::Duration::from_secs(60));
+    let s = Server {
+        core: Arc::new(core),
+        ..s
+    };
+    s.core.owed_tick();
+    assert!(!friends_with_alice(&s, &fp(&alice), &bob), "finished");
+    assert!(!friends_with_alice(&s, &fp(&alice), &carol), "finished");
+    assert_eq!(s.rel.owed().unwrap(), [], "nothing left owed");
+}
+
+#[test]
+fn a_rotation_moves_the_orphans_clock_and_keeps_when() {
+    let ([alice, bob, _], s, accounts, _, _) = befriended(true);
+    unlinked(&s, &accounts, &fp(&alice));
+    let since = s.rel.orphaned(&fp(&alice)).unwrap().expect("clocked");
+    s.core.clock().advance(WINDOW / 2);
+    let successor = person(4);
+    s.core
+        .rotate_identity(&fp(&alice), &fp(&successor))
+        .unwrap();
+    assert_eq!(
+        s.rel.orphaned(&fp(&successor)).unwrap(),
+        Some(since),
+        "moved, when kept"
+    );
+    s.core
+        .clock()
+        .advance(WINDOW / 2 + std::time::Duration::from_secs(60));
+    s.core.owed_tick();
+    assert!(
+        !friends_with_alice(&s, &fp(&successor), &bob),
+        "retired on its first window"
+    );
+}
+
+#[test]
+fn an_unlink_after_a_relink_that_kept_the_clock_counts_its_window_from_itself() {
+    let ([alice, bob, _], s, accounts, _, _) = befriended(true);
+    unlinked(&s, &accounts, &fp(&alice));
+    s.fail.fail_next("owed");
+    let relinked = s.core.friendships_linking(&fp(&alice), || {
+        accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
+        Ok::<_, StoreError>(())
+    });
+    assert!(relinked.is_ok());
+    assert!(s.rel.orphaned(&fp(&alice)).unwrap().is_some(), "kept");
+    s.core.clock().advance(WINDOW);
+    unlinked(&s, &accounts, &fp(&alice));
+    s.core.clock().advance(WINDOW / 2);
+    s.core.owed_tick();
+    assert!(
+        friends_with_alice(&s, &fp(&alice), &bob),
+        "inside its window"
+    );
+    s.core
+        .clock()
+        .advance(WINDOW / 2 + std::time::Duration::from_secs(60));
+    s.core.owed_tick();
+    assert!(!friends_with_alice(&s, &fp(&alice), &bob), "past it");
 }
