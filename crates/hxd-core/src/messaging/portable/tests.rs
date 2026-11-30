@@ -5105,7 +5105,7 @@ fn started_again(s: &Server, accounts: &Switch) -> Core {
         )
         .with_relationships(s.fail.clone())
         .with_messaging(policy())
-        .with_record_cache(Arc::new(MemoryRecordCache::default()))
+        .with_record_cache(s.core.record_cache().expect("a record cache"))
 }
 
 #[test]
@@ -5141,9 +5141,13 @@ fn presentations_an_unlink_could_not_drop_are_dropped_where_a_rotation_moved_the
     );
 }
 
-#[test]
-fn an_orphan_whose_judging_was_owed_is_judged_where_a_rotation_moved_it() {
-    let (mut alice, bob, carol, successor) = (person(1), person(2), person(3), person(4));
+/// Bob's presentation, held by Alice's taking alone after her reset,
+/// orphaned by her removal of him by fingerprint, with `arm` set on the
+/// store just before it.
+fn orphaned_by_removal(
+    arm: impl FnOnce(&crate::relationships::failing::Failing),
+) -> (Person, Person, Server, Switch) {
+    let (mut alice, bob, carol) = (person(1), person(2), person(3));
     let accounts = Switch(Arc::new(std::sync::Mutex::new(vec![
         (Mailbox::identified("alice", fp(&alice)), messaging_bits()),
         (Mailbox::identified("bob", fp(&bob)), messaging_bits()),
@@ -5173,9 +5177,18 @@ fn an_orphan_whose_judging_was_owed_is_judged_where_a_rotation_moved_it() {
     assert!(ok_all(&held));
     let renewed = enroll(&mut alice, 1);
     let (a2, _) = device(&s.core, "alice", &alice, renewed);
-    s.fail.fail_next("presentation");
+    arm(&s.fail);
     assert_eq!(s.core.friend_remove_by_key(a2, &fp(&bob), None), Ok(()));
+    let alices = s.rel.presentation(&fp(&alice), &fp(&bob)).unwrap();
+    assert!(alices.is_none(), "dropped");
+    (alice, bob, s, accounts)
+}
+
+#[test]
+fn an_orphan_whose_judging_was_owed_is_judged_where_a_rotation_moved_it() {
+    let (alice, bob, s, accounts) = orphaned_by_removal(|f| f.fail_next("presentation"));
     assert_eq!(s.fail.failed(), Some("presentation"));
+    let successor = person(4);
 
     // Bob's, held by Alice's taking alone, moves with her rotation, which
     // a start judges nothing of.
@@ -5189,6 +5202,72 @@ fn an_orphan_whose_judging_was_owed_is_judged_where_a_rotation_moved_it() {
     s.core.clock().advance(std::time::Duration::from_secs(61));
     s.core.owed_tick();
     assert!(bobs().is_none(), "judged where the rotation moved it");
+}
+
+#[test]
+fn an_orphans_judging_is_owed_by_its_drop_whatever_fails_after() {
+    let (alice, bob, s, accounts) = orphaned_by_removal(|f| f.fail_all_after("write"));
+    s.fail.fail_nth(0);
+    let bobs = || s.rel.presentation(&fp(&bob), &fp(&alice)).unwrap();
+    assert!(bobs().is_some());
+    started_again(&s, &accounts).owed_tick();
+    assert!(bobs().is_none(), "judged by the server started after");
+}
+
+#[test]
+fn an_orphan_a_rotations_merge_left_is_owed_by_the_rotation_whatever_fails_after() {
+    // The successor already holds a presentation of Bob, so Alice's moved
+    // one goes, leaving Bob's held by his own taking alone after her reset.
+    let (alice, bob, successor) = (person(1), person(2), person(4));
+    let accounts = Switch(Arc::new(std::sync::Mutex::new(vec![
+        (Mailbox::identified("alice", fp(&alice)), messaging_bits()),
+        (Mailbox::identified("bob", fp(&bob)), messaging_bits()),
+    ])));
+    let s1 = linked(&[("alice", &fp(&alice)), ("bob", &fp(&bob))]);
+    let (_, _, _, _, f) = made(&s1, &alice, &bob);
+    let s = server_of(accounts.clone(), policy(), InboxPolicy::default(), None);
+    let t = s.core.clock().unix();
+    let (a, _) = device(&s.core, "alice", &alice, 1);
+    let (_, first) = s
+        .core
+        .friendships_present(a, vec![], vec![f.clone()])
+        .unwrap();
+    assert!(ok_all(&first));
+    s.core.clock().advance(std::time::Duration::from_secs(10));
+    reset(&s, &alice, 1, t + 5);
+    let (b, _) = device(&s.core, "bob", &bob, 1);
+    let (_, held) = s.core.friendships_present(b, vec![], vec![f]).unwrap();
+    assert!(ok_all(&held));
+    let theirs = accept(&offer(&successor, 0, &bob, now() - 30), &bob, 0, now() - 30);
+    let at = super::unix_time(t);
+    s.rel
+        .present(&Presentation {
+            presenter: fp(&successor),
+            other: fp(&bob),
+            names: [fp(&successor), fp(&bob)],
+            pair: pair_of(&successor, &bob),
+            hash: hash(&theirs),
+            friendship: Some(theirs.clone()),
+            reset: None,
+            device: Fingerprint::of(&successor.devices[0].0.public()).0,
+            edge: None,
+            at,
+            taken: at,
+        })
+        .unwrap();
+
+    accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
+    s.fail.fail_all_after("rotate");
+    s.core
+        .rotate_identity(&fp(&alice), &fp(&successor))
+        .unwrap();
+    s.fail.fail_nth(0);
+    let successors = s.rel.presentation(&fp(&successor), &fp(&bob)).unwrap();
+    assert_eq!(successors.map(|p| p.hash), Some(hash(&theirs)), "merged");
+    let bobs = || s.rel.presentation(&fp(&bob), &fp(&successor)).unwrap();
+    assert!(bobs().is_some());
+    started_again(&s, &accounts).owed_tick();
+    assert!(bobs().is_none(), "judged by the server started after");
 }
 
 #[test]

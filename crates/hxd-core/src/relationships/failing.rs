@@ -69,6 +69,10 @@ enum Plan {
     /// called: whether one was.
     #[cfg(test)]
     ReadsAfter(&'static str, bool),
+    /// Every call fails once a write whose name starts with this has been
+    /// called: whether one was.
+    #[cfg(test)]
+    AllAfter(&'static str, bool),
 }
 
 pub(crate) struct Failing {
@@ -186,6 +190,14 @@ impl Failing {
         *self.plan.lock().unwrap() = Plan::ReadsAfter(write, false);
     }
 
+    /// Every call after the first write named `write`, or a longer name
+    /// starting with it, fails, until the plan is set again: what an act
+    /// leaves when its own write is the last that lands.
+    #[cfg(test)]
+    pub(crate) fn fail_all_after(&self, write: &'static str) {
+        *self.plan.lock().unwrap() = Plan::AllAfter(write, false);
+    }
+
     /// The next `write` fails after `k` of its parts, if it has as many.
     pub(crate) fn fail_write_part(&self, k: usize) {
         self.calls.lock().unwrap().clear();
@@ -245,6 +257,15 @@ impl Failing {
                     *self.failed.lock().unwrap() = Some(method);
                     return Err(StoreError(format!("{method} failed")));
                 }
+                false
+            }
+            #[cfg(test)]
+            Plan::AllAfter(write, written) => {
+                if *written {
+                    *self.failed.lock().unwrap() = Some(method);
+                    return Err(StoreError(format!("{method} failed")));
+                }
+                *written = !READS.contains(&method) && method.starts_with(*write);
                 false
             }
         };
