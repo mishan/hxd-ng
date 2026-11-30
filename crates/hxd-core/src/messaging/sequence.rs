@@ -1930,6 +1930,9 @@ impl Run {
     /// alice's first.
     fn told(&mut self) -> [[Vec<RosterState>; 3]; 2] {
         let mut out: [[Vec<RosterState>; 3]; 2] = Default::default();
+        // While an account links nothing, the other's roster may name it
+        // twice; what its bare login's entry is told is not the pair's.
+        let bare = [!self.linked(0), !self.linked(1)];
         for (p, told) in out.iter_mut().enumerate() {
             for (slot, out) in told.iter_mut().enumerate() {
                 let rx = if slot < 2 {
@@ -1948,7 +1951,9 @@ impl Run {
                                     LOGINS[p]
                                 );
                             }
-                            out.push(e.state);
+                            if !(bare[1 - p] && e.fingerprint.is_none()) {
+                                out.push(e.state);
+                            }
                             *view = View::of(&e);
                         }
                         Event::FriendRequest { login, offer, .. } if login == LOGINS[1 - p] => {
@@ -2936,8 +2941,8 @@ fn try_attach(
 /// and a delete whose purge could not be written, its login then given
 /// again, a block made and a tick, and the same past a delete that is
 /// done, a delete beside a block and beside a request, one by the
-/// account's own session, and one of an account that had unlinked its
-/// identity.
+/// account's own session, one of an account that had unlinked its
+/// identity, and one whose other party asked its bare login.
 pub const FOUND: &[&[u32]] = &[
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
@@ -3016,6 +3021,7 @@ pub const FOUND: &[&[u32]] = &[
     &[1073745170, 1073742098],
     &[1073745042, 1073742098, 1073741824],
     &[3874687208, 261891762, 2002406514],
+    &[765703288, 307821876, 491316946, 2180873760, 411720786],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
