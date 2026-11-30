@@ -228,6 +228,10 @@ pub struct NewMessage {
     /// to. `None` when the sender had no account of its own — a guest,
     /// whose `guest` login several people share.
     pub sender: Option<Mailbox>,
+    /// The identity the sending session proved, where it proved one
+    /// (`UserSession::proved`): unlike `sender`'s fingerprint, never the
+    /// account's link alone.
+    pub sender_proved: Option<[u8; 32]>,
     /// The sender's nickname as displayed when it was sent. Nicks are
     /// neither unique nor stable, so this is presentation, not identity.
     pub sender_nick: String,
@@ -267,6 +271,8 @@ pub struct StoredMessage {
     pub cursor: Cursor,
     pub recipient: Mailbox,
     pub sender: Option<Mailbox>,
+    /// [`NewMessage::sender_proved`].
+    pub sender_proved: Option<[u8; 32]>,
     pub sender_nick: String,
     pub body: String,
     pub sent_at: SystemTime,

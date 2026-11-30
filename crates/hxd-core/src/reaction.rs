@@ -2516,6 +2516,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let logged = log.append(&crate::history::NewLine {
+            from_proved: None,
             channel: 0,
             ghost: None,
             from_nick: "x".into(),
@@ -2594,6 +2595,7 @@ mod tests {
         log.tombstone(gone, "mod", SystemTime::now()).unwrap();
         let logged = log
             .append(&crate::history::NewLine {
+                from_proved: None,
                 channel: 0,
                 ghost: None,
                 from_nick: "x".into(),

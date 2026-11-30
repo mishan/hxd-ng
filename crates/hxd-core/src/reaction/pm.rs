@@ -415,6 +415,7 @@ mod tests {
             friendship: Option<SentOn>,
         ) -> (MessageRef, u64, MessageId) {
             let m = NewMessage {
+                sender_proved: None,
                 recipient: to,
                 sender: Some(from),
                 sender_nick: "someone".into(),

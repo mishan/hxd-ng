@@ -302,6 +302,13 @@ however it goes: a redaction deletes them with its words, and a
 trigger deletes them with the row on retention and a room's deletion,
 since this database enforces no foreign keys.
 
+Schema v45 adds `proved_fp`: the identity the sending session proved,
+by logging in with it, proving a device or resuming a session that did.
+`login_fp` is the sender's mailbox key, which for a password session of
+a linked account is the link alone; `proved_fp` is NULL there. It is
+set when the line is logged and never after, and lines from before v45
+have none. Like `login_fp`, it crosses no wire.
+
 `AUTOINCREMENT` costs a `sqlite_sequence` row and buys the spec's one
 guarantee: an id is never reused, so a client's cursor from last week
 still means what it meant. Plain `INTEGER PRIMARY KEY` can hand out a

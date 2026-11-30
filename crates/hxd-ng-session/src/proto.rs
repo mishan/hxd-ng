@@ -1563,6 +1563,7 @@ mod tests {
             ),
         ] {
             let row = hxd_core::StoredMessage {
+                sender_proved: None,
                 id: 1,
                 reference: [4; 16],
                 cursor: 1,

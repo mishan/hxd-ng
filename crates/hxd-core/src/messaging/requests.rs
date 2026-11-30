@@ -74,6 +74,8 @@ struct Sending {
     /// It is on the classic wire, which need not understand requests,
     /// nor hold `AccessMessaging`, to send one (§4.1).
     classic: bool,
+    /// [`Me::proved`].
+    proved: Option<[u8; 32]>,
 }
 
 impl Core {
@@ -214,6 +216,7 @@ impl Core {
                     takes_part: s.messaging.is_some(),
                     understands: s.messaging.as_ref().is_some_and(|m| m.understands_requests),
                     classic: s.reads_on_delivery,
+                    proved: s.proved(),
                 },
                 guest && s.guest.approved.contains(&Key::of(&them)),
             )
@@ -319,6 +322,7 @@ impl Core {
             takes_part: true,
             understands: me.understands,
             classic: false,
+            proved: me.proved,
         };
         let emoji = self.emoji_keep(emoji);
         self.route(uid, sending, them, friend, &text, &guid, &None, &re, &emoji)
@@ -341,6 +345,7 @@ impl Core {
         let me = Me {
             mailbox: sending.mailbox.clone(),
             understands: sending.understands,
+            proved: sending.proved,
         };
         // A block reads as no account at all, before any bound.
         if rel.is_blocked(&them, &me.mailbox).map_err(store_failed)? {
@@ -572,6 +577,7 @@ impl Core {
         let pushed = inbox
             .push(
                 &NewMessage {
+                    sender_proved: sending.proved,
                     recipient: them.clone(),
                     sender: Some(me.clone()),
                     sender_nick: nick,

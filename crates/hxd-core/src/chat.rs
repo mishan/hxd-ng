@@ -59,6 +59,7 @@ struct Sender {
     /// answers `no_such_user`. Handing that login to a client as the
     /// sender is handing it a reply button that cannot work.
     reply_login: Option<String>,
+    proved: Option<[u8; 32]>,
     /// What this sender's uploads are held under, and half of the set a
     /// message with an image captures: the sender's mailbox where there
     /// is one, and the session itself for a plain guest
@@ -90,6 +91,7 @@ impl Sender {
             },
             mailbox,
             reply_login: sess.has_inbox.then(|| sess.login.clone()),
+            proved: sess.proved(),
             live_only: false,
         })
     }
@@ -435,6 +437,7 @@ pub(crate) struct Staged {
     shown: Option<UserInfo>,
     login: Option<String>,
     fingerprint: Option<[u8; 32]>,
+    proved: Option<[u8; 32]>,
     /// The sending session; `None` for a linked server's user, a ghost,
     /// which has no session and attaches no media.
     principal: Option<crate::media::Principal>,
@@ -469,6 +472,7 @@ impl Staged {
             shown: None,
             login: None,
             fingerprint: None,
+            proved: None,
             principal: None,
             ghost: Some(key),
             text,
@@ -1152,7 +1156,7 @@ impl Core {
                     continue;
                 }
             }
-            let (info, login, fingerprint, principal) = {
+            let (info, login, fingerprint, proved, principal) = {
                 let r = self.roster.lock().unwrap();
                 let Some(sess) = r.users.get(&from) else {
                     results[i] = Some(Err(ChatError::NoSuchUser));
@@ -1166,6 +1170,7 @@ impl Core {
                     sess.info.clone(),
                     (sess.login != "guest").then(|| sess.login.clone()),
                     sess.identity,
+                    sess.proved(),
                     crate::media::Principal::Session {
                         uid: from,
                         serial: sess.serial,
@@ -1190,6 +1195,7 @@ impl Core {
                 shown: None,
                 login,
                 fingerprint,
+                proved,
                 principal: Some(principal),
                 ghost: None,
                 text,
@@ -1352,6 +1358,7 @@ impl Core {
                             None => s.info.nick.clone(),
                         };
                         NewLine {
+                            from_proved: s.proved,
                             channel: room,
                             ghost: s.ghost,
                             from_nick,
@@ -2946,6 +2953,7 @@ impl Core {
         let pushed = store
             .push(
                 &NewMessage {
+                    sender_proved: sender.proved,
                     recipient: to.mailbox.clone(),
                     sender: sender.mailbox,
                     sender_nick: sender.nick,
@@ -5512,6 +5520,7 @@ mod tests {
         let log = Arc::new(ForgetfulLog(Default::default()));
         let id = log
             .append(&NewLine {
+                from_proved: None,
                 home_key: None,
                 home: None,
                 re: None,

@@ -918,6 +918,7 @@ fn a_claim_restamps_what_was_sent_on_a_friendship_it_merged() {
     s.inbox
         .push(
             &NewMessage {
+                sender_proved: None,
                 recipient: bob.clone(),
                 sender: Some(alice.clone()),
                 sender_nick: "alice".into(),
@@ -2105,6 +2106,15 @@ fn a_classic_party_is_sent_an_approval_as_private_messages() {
 // --- Blocks, flushes and presence races ----------------------------------
 
 fn attach_identified(core: &Core, login: &str, fp: [u8; 32]) -> (Uid, Events) {
+    attach_identified_on(core, login, fp, crate::Transport::default())
+}
+
+fn attach_identified_on(
+    core: &Core,
+    login: &str,
+    fp: [u8; 32],
+    transport: crate::Transport,
+) -> (Uid, Events) {
     let (uid, rx) = core
         .attach(AttachInfo {
             account: None,
@@ -2115,7 +2125,7 @@ fn attach_identified(core: &Core, login: &str, fp: [u8; 32]) -> (Uid, Events) {
             login: login.to_string(),
             addr: Some("10.0.0.7".parse().unwrap()),
             can_detach: true,
-            transport: crate::Transport::default(),
+            transport,
             has_inbox: true,
             attach_news: false,
             set_avatar: false,
@@ -2199,6 +2209,7 @@ fn a_backlog_the_flush_must_skip_never_starves_private_mail() {
             s.rel.befriend(&alice, &bob, now).unwrap()
         };
         let row = |body: String, n: usize, friendship| NewMessage {
+            sender_proved: None,
             recipient: bob.clone(),
             sender: Some(alice.clone()),
             sender_nick: "alice".into(),
@@ -2416,6 +2427,7 @@ fn a_request_to_a_full_mailbox_is_dropped_and_counted() {
         s.inbox
             .push(
                 &NewMessage {
+                    sender_proved: None,
                     recipient: Mailbox::login("bob"),
                     sender: None,
                     sender_nick: "someone".into(),
@@ -2520,6 +2532,7 @@ fn a_rotation_into_a_key_rotated_on_moves_everything_where_the_rows_went() {
     s.inbox
         .push(
             &NewMessage {
+                sender_proved: None,
                 recipient: Mailbox::identified("alice", first),
                 sender: Some(bob.clone()),
                 sender_nick: "bob".into(),
@@ -2557,6 +2570,7 @@ fn a_rotation_overtaken_by_its_successors_moves_everything_to_one_key() {
     s.inbox
         .push(
             &NewMessage {
+                sender_proved: None,
                 recipient: Mailbox::identified("alice", first),
                 sender: Some(bob.clone()),
                 sender_nick: "bob".into(),
@@ -3067,6 +3081,7 @@ fn an_approvals_backlog_never_starves_a_friends_im() {
         s.inbox
             .push(
                 &NewMessage {
+                    sender_proved: None,
                     recipient: bob.clone(),
                     sender: Some(alice.clone()),
                     sender_nick: "alice".into(),
@@ -5634,4 +5649,135 @@ fn mail_to_a_session_by_its_own_key_reaches_an_account_that_links_none() {
     assert!(sent.is_ok(), "{sent:?}");
     let stored: Vec<_> = s.inbox.all().into_iter().map(|m| m.recipient).collect();
     assert_eq!(stored, [Mailbox::identified("bob", [4u8; 32])]);
+}
+
+/// Every line and message a session makes keeps the identity the session
+/// proved when it was made: none for a password session of a linked
+/// account, whose link is not a proof, and the key for one that logged
+/// in with it or has since proved a device, and keeps it across a
+/// resume.
+#[test]
+fn what_a_session_makes_keeps_the_identity_it_proved_and_no_other() {
+    use crate::history::ChatLog;
+    let key = |n: u8| [n; 32];
+    let tag = crate::roster::IdentityTag {
+        fingerprint: key(1),
+        device: [9; 32],
+        handle: None,
+        quiet_until: None,
+        signs: false,
+        can_sign: true,
+        device_expires: 0,
+        device_epoch: 0,
+        sealed: None,
+        device_cert: None,
+    };
+    let proved = crate::Transport {
+        identity: Some(tag.clone()),
+        ..Default::default()
+    };
+    for (case, transport, proves_later, kept) in [
+        (
+            "a password session",
+            crate::Transport::default(),
+            false,
+            None,
+        ),
+        ("an identity login", proved, false, Some(key(1))),
+        (
+            "a device proved",
+            crate::Transport::default(),
+            true,
+            Some(key(1)),
+        ),
+    ] {
+        let mail_only = AccessBits::empty().with(bit::SEND_MSGS);
+        let dir = Directory(vec![
+            (Mailbox::identified("alice", key(1)), messaging_bits()),
+            (Mailbox::identified("bob", key(2)), messaging_bits()),
+            (Mailbox::identified("carol", key(3)), messaging_bits()),
+            (Mailbox::identified("dave", key(4)), mail_only),
+        ]);
+        let rel = Arc::new(MemoryRelationships::new());
+        let inbox = Arc::new(MemoryStore::gated(rel.clone()));
+        let fail = Arc::new(crate::relationships::failing::Failing::new(rel.clone()));
+        let log = Arc::new(crate::history::MemoryLog::default());
+        let core = Core::new()
+            .with_inbox(inbox.clone(), Arc::new(dir), InboxPolicy::default())
+            .with_relationships(fail.clone())
+            .with_messaging(policy())
+            .with_history(log.clone(), crate::history::HistoryPolicy::default());
+        let s = Server {
+            core: Arc::new(core),
+            rel,
+            fail,
+            inbox,
+        };
+        let (a, mut ra) = attach_identified_on(&s.core, "alice", key(1), transport);
+        s.core.friends_roster(a).unwrap();
+        if proves_later {
+            assert!(s.core.device_proved(a, tag.clone()), "{case}");
+        }
+        let (b, mut rb) = attach_identified(&s.core, "bob", key(2));
+        s.core.friends_roster(b).unwrap();
+        let (c, _rc) = attach_identified(&s.core, "carol", key(3));
+        friends(&s, a, &mut ra, b, &mut rb);
+        for uid in [a, c] {
+            s.core
+                .set_presence(
+                    uid,
+                    PresenceUpdate {
+                        takes_requests: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let heard = s.core.im_send(b, "alice", "hi".into(), None, None).unwrap();
+        s.core.end_session(b);
+        assert!(s.core.connection_lost(a, 4), "{case}: detached");
+        assert!(
+            !matches!(s.core.resume(a, 0), crate::Resume::Gone),
+            "{case}: resumed"
+        );
+
+        s.core.chat_public(a, "a line".into(), 0, None).unwrap();
+        s.core.im_ack(a, "bob", &heard.guid, true).unwrap();
+        s.core
+            .im_send(a, "bob", "an im".into(), None, None)
+            .unwrap();
+        send(&s.core, a, "carol", "a request").unwrap();
+        send(&s.core, a, "dave", "mail").unwrap();
+
+        let page = log
+            .query(&crate::history::HistoryQuery {
+                channel: 0,
+                before: None,
+                after: None,
+                limit: 50,
+            })
+            .unwrap();
+        let mut made: Vec<(String, Option<[u8; 32]>)> = page
+            .lines
+            .into_iter()
+            .map(|l| (l.text, l.from_proved))
+            .collect();
+        made.extend(
+            s.inbox
+                .all()
+                .into_iter()
+                .filter(|m| m.sender.as_ref().is_some_and(|m| m.login == "alice"))
+                .map(|m| match m.kind {
+                    MessageKind::Message => (m.body, m.sender_proved),
+                    _ => ("a receipt".into(), m.sender_proved),
+                }),
+        );
+        made.sort();
+        let want: Vec<(String, Option<[u8; 32]>)> =
+            ["a line", "a receipt", "a request", "an im", "mail"]
+                .into_iter()
+                .map(|t| (t.into(), kept))
+                .collect();
+        assert_eq!(made, want, "{case}");
+    }
 }

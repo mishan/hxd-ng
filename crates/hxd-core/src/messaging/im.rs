@@ -384,6 +384,7 @@ impl Core {
         let pushed = store
             .push(
                 &NewMessage {
+                    sender_proved: me.proved,
                     recipient: them.clone(),
                     sender: Some(me.mailbox.clone()),
                     sender_nick: nick.clone(),
@@ -722,6 +723,7 @@ impl Core {
             store
                 .push(
                     &NewMessage {
+                        sender_proved: me.proved,
                         recipient: sender,
                         sender: Some(me.mailbox),
                         sender_nick: nick,
