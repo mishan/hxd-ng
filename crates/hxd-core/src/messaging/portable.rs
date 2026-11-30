@@ -1559,6 +1559,62 @@ impl Core {
         );
     }
 
+    /// Whether the lists installed refuse the stored `offer` between
+    /// `parties`, the offerer first, as the drops a revocation owes would
+    /// take it: its device the operator's, or a registrar's under an
+    /// identity whose chain the offerer's key is on, or a key whose rows
+    /// moved to either party revoked. A drop that failed is owed, and
+    /// until it runs this alone keeps the offer from being made evidence.
+    /// It relies on a list installed carrying an unread identity's entries
+    /// from the last, as the drops owed for them stay owed.
+    fn offer_refused(
+        &self,
+        store: &Arc<dyn RelationshipStore>,
+        offer: &[u8],
+        parties: [[u8; 32]; 2],
+    ) -> Result<bool, MessagingError> {
+        let Some(device) = Offer::check(offer, STORED, &[], zero_floor)
+            .ok()
+            .and_then(|o| DeviceCert::parse(&o.cert).ok())
+            .map(|c| Fingerprint::of(&c.device).0)
+        else {
+            return Ok(false);
+        };
+        let (operator, under, identities) = {
+            let r = self.revoked.read().unwrap();
+            let under: Vec<[u8; 32]> = (r.published.devices.iter())
+                .filter(|(_, d)| *d == device)
+                .map(|(i, _)| *i)
+                .collect();
+            let ids: Vec<[u8; 32]> = (r.local.identities.iter())
+                .chain(&r.published.identities)
+                .copied()
+                .collect();
+            (r.local.devices.contains(&device), under, ids)
+        };
+        if operator {
+            return Ok(true);
+        }
+        for i in under {
+            if self
+                .chain_keys(store, i)
+                .map_err(store_failed)?
+                .contains(&parties[0])
+            {
+                return Ok(true);
+            }
+        }
+        if identities.iter().any(|k| parties.contains(k)) {
+            return Ok(true);
+        }
+        for k in identities {
+            if parties.contains(&store.moved(&k).map_err(store_failed)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// An 805 that accepts with a friendship (§4.1): checked against the
     /// offer stored, the acceptance the caller's own act, then recorded as
     /// presented by both, each by the device that signed its half, and the
@@ -1600,6 +1656,9 @@ impl Core {
         let offerer = DeviceCert::parse(&f.offer.cert)
             .map(|c| Fingerprint::of(&c.device).0)
             .map_err(|_| MessagingError::BadSignature)?;
+        if self.offer_refused(store, &offered.offer, [theirs, mine])? {
+            return Err(MessagingError::BadSignature);
+        }
         let rows = [(mine, theirs, device.key), (theirs, mine, offerer)];
         let mut olds = Vec::new();
         for (presenter, other, _) in rows {
@@ -2798,6 +2857,11 @@ impl Core {
                     }
                     Some(p) if below => p.offer.clone(),
                     _ => None,
+                };
+                // One the lists refuse is taken as its owed drop leaves it.
+                let upgrade = match upgrade {
+                    Some(o) if self.offer_refused(store, &o.offer, [theirs, mine])? => None,
+                    o => o,
                 };
                 // What is stored of it is not held either, and goes now
                 // rather than at the next judging; the record takes the

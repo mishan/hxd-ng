@@ -3077,7 +3077,9 @@ fn try_attach(
 /// account's own session, one of an account that had unlinked its
 /// identity, and one whose other party asked its bare login; and an
 /// identity unlinked past its window and retired, its friend by request
-/// told, then linked again, plain and beside its block.
+/// told, then linked again, plain and beside its block; and an offer
+/// accepted while the drop a registrar's revocation of its device owed is
+/// still owed.
 pub const FOUND: &[&[u32]] = &[
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
@@ -3163,6 +3165,8 @@ pub const FOUND: &[&[u32]] = &[
     &[
         1073741840, 1073742482, 1073742095, 1073742095, 1073742095, 1073742098, 1073741856,
     ],
+    &[1274711264, 640088186, 342570948],
+    &[371705310, 1274711264, 640088186, 342570948, 0, 0],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
