@@ -462,6 +462,8 @@ pub enum Part {
     SetPendingOut(Mailbox, Mailbox, Option<PendingOut>),
     Owe(Work, Cause),
     Settle(OwedId),
+    /// [`RelationshipStore::purge`] in the write's step.
+    Purge(Mailbox),
     /// Fails the write where it stands, for a test of all or nothing.
     #[cfg(any(test, feature = "test-support"))]
     Fail,

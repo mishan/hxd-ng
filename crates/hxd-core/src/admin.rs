@@ -371,6 +371,10 @@ impl Core {
         let actor_login = self.login_of(uid)?;
         let _writing = self.begin_account_write();
         let gated = self.gated_roles();
+        // One hold from before the account goes until what goes with it
+        // has gone: an act, or a rotation, that found it before either
+        // lands first, and is purged, or finds it gone.
+        let friends = self.friend_writes();
         let deleted = std::cell::Cell::new(None);
         admin.delete_account(login, &|account| {
             if beyond(
@@ -386,14 +390,68 @@ impl Core {
             }));
             Ok(())
         })?;
-        let login = login.to_ascii_lowercase();
-        self.end_account(|l| l == login, Some(uid));
-        // So that whoever is given the login next inherits none of it
+        // Made: the rest goes now, or, where a store fails, from the
+        // owed-work tick, the login and its identity held meanwhile, so
+        // whoever is given them next inherits none of it
         // (`docs/private-messages.md` §4).
         if let Some(mailbox) = deleted.take() {
-            self.inbox_purge(&mailbox);
+            self.finish_delete_of(admin, friends, &mailbox, Some(uid));
         }
         Ok(())
+    }
+
+    /// Finish the deletes a stop or a failing store left unfinished
+    /// ([`AccountAdmin::unfinished_deletes`]), each as
+    /// [`Self::account_delete`] finishes its own; one that fails again
+    /// stays listed for the next owed-work tick. Store I/O, so off the
+    /// reactor.
+    pub fn finish_deletes(&self) {
+        let Some(admin) = self.admin.as_deref() else {
+            return;
+        };
+        // Listed under the hold a delete takes, so one under way is
+        // finished by the delete itself.
+        let _writing = self
+            .account_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let unfinished = admin.unfinished_deletes();
+        if !unfinished.is_empty() {
+            self.account_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        for account in unfinished {
+            let mailbox = crate::inbox::Mailbox {
+                login: account.login.clone(),
+                fingerprint: account.identity.fingerprint,
+            };
+            self.finish_delete_of(admin, self.friend_writes(), &mailbox, None);
+        }
+    }
+
+    /// What goes with the deleted account `of` taken, in order: its
+    /// relationships, its sessions but `keep`, its mail, and last its
+    /// listing as unfinished, which stays while any of it fails.
+    fn finish_delete_of(
+        &self,
+        admin: &dyn AccountAdmin,
+        friends: crate::messaging::FriendWrites<'_>,
+        of: &crate::inbox::Mailbox,
+        keep: Option<Uid>,
+    ) {
+        let purged = self.purge_relationships(&friends, of);
+        self.end_account(|l| l == of.login, keep);
+        drop(friends);
+        if let Err(e) = purged {
+            tracing::warn!(login = %of.login, "a delete finishes later: {e}");
+            return;
+        }
+        if self.purge_mail(of).is_none() {
+            return;
+        }
+        if let Err(e) = admin.finish_delete(&of.login) {
+            tracing::warn!(login = %of.login, "a delete finishes later: {e}");
+        }
     }
 
     /// The backend, for a session holding `need`. A server without one
@@ -512,9 +570,13 @@ impl Core {
     }
 
     /// Disconnect every session logged in as a login `gone` names but
-    /// `keep`.
+    /// `keep`, which stays connected for its reply, its relationships ended
+    /// with its account.
     fn end_account(&self, gone: impl Fn(&str) -> bool, keep: Option<Uid>) -> usize {
         let mut r = self.roster.lock().unwrap();
+        if let Some(keep) = keep.filter(|u| r.users.get(u).is_some_and(|s| gone(&s.login))) {
+            r.account_gone(keep);
+        }
         let ended: Vec<Uid> = r
             .users
             .iter()

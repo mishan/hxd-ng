@@ -68,6 +68,8 @@ pub fn run(new_store: &dyn Fn() -> Box<dyn RelationshipStore>) {
     an_ask_counts_its_request_in_the_same_step(&*new_store());
     #[cfg(any(test, feature = "test-support"))]
     a_write_is_whole_or_not_at_all_and_reports_what_it_left(&*new_store());
+    #[cfg(any(test, feature = "test-support"))]
+    a_purge_in_a_write_takes_both_mailboxes_or_neither(&*new_store());
     an_older_cutoff_kept_by_an_ending_still_holds_the_owner_to_its_cap(&*new_store());
     a_block_ends_the_requests_and_approvals_either_way(&*new_store());
     owed_work_is_one_piece_per_owe_until_settled(&*new_store());
@@ -2084,6 +2086,41 @@ fn a_reset_record_lapses_unless_an_offer_waits_on_it(s: &dyn RelationshipStore) 
         s.presentation(&fp(7), &fp(8)).unwrap(),
         Some(presentation(7, 8, 7, 7)),
         "{case}: evidence untouched"
+    );
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn a_purge_in_a_write_takes_both_mailboxes_or_neither(s: &dyn RelationshipStore) {
+    use super::Part;
+    let case = "a_purge_in_a_write_takes_both_mailboxes_or_neither";
+    let (keyed, bare, bob) = (
+        Mailbox::identified("dave", fp(4)),
+        Mailbox::login("dave"),
+        Mailbox::login("bob"),
+    );
+    s.befriend(&keyed, &bob, at(1)).unwrap();
+    s.set_blocked(&bob, &bare, true, at(1)).unwrap();
+    let purge = |fail: bool| {
+        let mut parts = vec![Part::Purge(keyed.clone()), Part::Purge(bare.clone())];
+        if fail {
+            parts.push(Part::Fail);
+        }
+        s.write(&parts, &Report::none())
+    };
+    assert!(purge(true).is_err(), "{case}: failed");
+    assert!(
+        s.relationship(&bob, &keyed, at(2)).unwrap().is_some()
+            && s.is_blocked(&bob, &bare).unwrap(),
+        "{case}: neither purged"
+    );
+    purge(false).unwrap();
+    assert!(
+        s.relationship(&bob, &keyed, at(2)).unwrap().is_none(),
+        "{case}: the identified mailbox"
+    );
+    assert!(
+        !s.is_blocked(&bob, &bare).unwrap(),
+        "{case}: the bare login"
     );
 }
 

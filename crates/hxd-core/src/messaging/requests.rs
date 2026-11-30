@@ -462,7 +462,8 @@ impl Core {
         // Under the lock a block's cleanup takes, so a block made since
         // `route` looked is seen here or deletes what this stores, and
         // the bounds are read and the ledger written as one.
-        let _writing = self.friend_act(uid)?;
+        let writing = self.friend_act(uid)?;
+        self.still_account(&writing, them)?;
         if rel.is_blocked(them, me).map_err(store_failed)? {
             return Err(MessagingError::AccountNotFound);
         }
@@ -611,7 +612,9 @@ impl Core {
         let inbox = self.inbox_store()?;
         let now = self.clock.wall();
         // Under the lock a block's cleanup takes, as a request is stored.
-        let _writing = self.friend_act(uid)?;
+        let writing = self.friend_act(uid)?;
+        self.still_account(&writing, them)
+            .map_err(|_| MessagingError::NoSuchRequest)?;
         if rel.is_blocked(them, me).map_err(store_failed)?
             || rel.is_blocked(me, them).map_err(store_failed)?
         {
@@ -819,7 +822,9 @@ impl Core {
                 self.approve_requests(uid, &me.mailbox, &them)?;
             }
             RequestAction::Delete if waiting => {
-                let _writing = self.friend_act(uid)?;
+                let writing = self.friend_act(uid)?;
+                self.still_account(&writing, &them)
+                    .map_err(|_| MessagingError::NoSuchRequest)?;
                 inbox
                     .delete_requests(&me.mailbox, &them)
                     .map_err(store_failed)?;
@@ -827,7 +832,9 @@ impl Core {
                 self.requests_changed(&me.mailbox);
             }
             RequestAction::End => {
-                let _writing = self.friend_act(uid)?;
+                let writing = self.friend_act(uid)?;
+                self.still_account(&writing, &them)
+                    .map_err(|_| MessagingError::NoSuchRequest)?;
                 rel.end_approval(&me.mailbox, &them)
                     .map_err(store_failed)?
                     .ok_or(MessagingError::NoSuchRequest)?;
@@ -1077,7 +1084,7 @@ impl Core {
         let inbox = self.inbox_store()?;
         let now = self.clock.wall();
         let names = self.names_identities(uid);
-        let _writing = self.friend_act(uid)?;
+        let writing = self.friend_act(uid)?;
         let within = |t: SystemTime| since.is_none_or(|s| t >= s) && before.is_none_or(|b| t < b);
         let mut cleared = Cleared::default();
         let guests = Mailbox::login("guest");
@@ -1116,7 +1123,13 @@ impl Core {
             inbox
                 .delete_requests(&me.mailbox, &from)
                 .map_err(store_failed)?;
-            self.hold_sender(&me.mailbox, &from)?;
+            // What a deleted account left waiting goes, and holds nothing
+            // a later holder of its login would meet.
+            match self.still_account(&writing, &from) {
+                Ok(()) => self.hold_sender(&me.mailbox, &from)?,
+                Err(MessagingError::AccountNotFound) => {}
+                Err(e) => return Err(e),
+            }
             cleared.deleted += 1;
         }
         for theirs in rel.pending_in(&me.mailbox, now).map_err(store_failed)? {

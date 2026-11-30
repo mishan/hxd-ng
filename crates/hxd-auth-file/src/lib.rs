@@ -825,6 +825,8 @@ impl AuthBackend for FileAuth {
         if let Some(other) = self.find_by_fingerprint(fingerprint)? {
             return Ok(LinkOutcome::Taken(other));
         }
+        self.not_deleting(None, Some(fingerprint))
+            .map_err(AuthError::Backend)?;
         check()?;
         self.write_link(&account.login, Some(*fingerprint))?;
         Ok(LinkOutcome::Linked(self.lookup(&account.login)?))
@@ -832,6 +834,13 @@ impl AuthBackend for FileAuth {
 
     fn rotate_link(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Option<Account>, AuthError> {
         let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
+        // Waits for an unfinished delete naming either key, whatever links
+        // the source: its purge would look for rows the rotation moved
+        // out, or take rows it moved in.
+        for key in [from, to] {
+            self.not_deleting(None, Some(key))
+                .map_err(AuthError::Backend)?;
+        }
         let Some(login) = self.login_for(from)? else {
             return Ok(None);
         };
@@ -874,6 +883,14 @@ impl AuthBackend for FileAuth {
         if let Some(existing) = self.find_by_fingerprint(fingerprint)? {
             return Ok((existing, false));
         }
+        self.not_deleting(None, Some(fingerprint))
+            .map_err(AuthError::Backend)?;
+        let deleting: Vec<String> = self
+            .tombstones()
+            .map_err(AuthError::Backend)?
+            .into_iter()
+            .map(|(login, _)| login)
+            .collect();
         check()?;
         let base: String = proposed
             .to_ascii_lowercase()
@@ -919,6 +936,7 @@ impl AuthBackend for FileAuth {
             if !valid_login(&candidate)
                 || is_reserved_login(&candidate)
                 || self.is_reserved(&candidate)
+                || deleting.contains(&candidate)
             {
                 candidate = format!("{base}-{n}");
                 continue;
@@ -990,6 +1008,10 @@ impl AccountAdmin for FileAuth {
             Err(e) => return Err(failed(&e)),
         };
         let existing = old.as_deref().map(read).transpose()?;
+        if existing.is_none() {
+            self.not_deleting(Some(&login), None)
+                .map_err(AdminError::Backend)?;
+        }
         let mut doc: toml_edit::DocumentMut = match &old {
             Some(text) => text.parse().map_err(|e| failed(&e))?,
             None => toml_edit::DocumentMut::new(),
@@ -1276,16 +1298,116 @@ impl AccountAdmin for FileAuth {
     ) -> Result<(), AdminError> {
         let login = admin_login(login)?;
         let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
-        check(&self.read_account(&login)?)?;
-        let path = self.dir.join(format!("{login}.toml"));
-        std::fs::remove_file(&path).map_err(|e| match e.kind() {
+        let account = self.read_account(&login)?;
+        // An earlier delete of the login is finished first, its file kept.
+        self.not_deleting(Some(&login), None)
+            .map_err(AdminError::Backend)?;
+        check(&account)?;
+        // From here the delete is made: the account is out of every
+        // reader's sight, and listed unfinished until the core has taken
+        // everything that goes with it and calls `finish_delete`.
+        let (path, aside) = (
+            self.dir.join(format!("{login}.toml")),
+            self.tombstone(&login),
+        );
+        std::fs::rename(&path, &aside).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => AdminError::NoSuchAccount,
             _ => AdminError::Backend(format!("{}: {e}", path.display())),
         })
     }
+
+    fn unfinished_deletes(&self) -> Vec<Account> {
+        let roles = self.roles();
+        let found = self.tombstones().unwrap_or_else(|e| {
+            tracing::warn!("unfinished deletes: {e}");
+            Vec::new()
+        });
+        let mut out = Vec::new();
+        for (login, file) in found {
+            match file {
+                Ok(file) => out.push(file.into_account(login, &roles)),
+                Err(e) => tracing::warn!(
+                    "{e}; its delete waits for it to read, and until then no identity is linked"
+                ),
+            }
+        }
+        out
+    }
+
+    fn finish_delete(&self, login: &str) -> Result<(), AdminError> {
+        let aside = self.tombstone(login);
+        match std::fs::remove_file(&aside) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(AdminError::Backend(format!("{}: {e}", aside.display())))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl FileAuth {
+    /// Where a delete puts `login`'s file while what goes with it goes:
+    /// a name no read, scan or lookup of accounts takes for one.
+    fn tombstone(&self, login: &str) -> PathBuf {
+        self.dir.join(format!("{login}.toml.deleting"))
+    }
+
+    /// Every delete a crash or a failed move left unfinished, by login,
+    /// with its file as it last read.
+    #[allow(clippy::type_complexity)]
+    fn tombstones(&self) -> Result<Vec<(String, Result<AccountFile, AuthError>)>, String> {
+        let failed = |e: std::io::Error| format!("{}: {e}", self.dir.display());
+        // A scan cut short could miss a delete and let its login or key go
+        // to someone else, so any entry the listing fails on fails it all.
+        let names = std::fs::read_dir(&self.dir)
+            .map_err(failed)?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(failed)?;
+        let logins = names
+            .into_iter()
+            .filter_map(|n| n.strip_suffix(".toml.deleting").map(str::to_owned));
+        Ok(logins
+            .filter(|login| valid_login(login))
+            .map(|login| {
+                let path = self.tombstone(&login);
+                let file = std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|t| toml::from_str(&t).map_err(|e| e.message().to_owned()))
+                    .map_err(|e| AuthError::Backend(format!("{}: {e}", path.display())));
+                (login, file)
+            })
+            .collect())
+    }
+
+    /// Refused while a delete of `login`, or of an account linking
+    /// `fingerprint`, is unfinished: an account made or linked in its
+    /// place would be taken by the rest of it.
+    fn not_deleting(
+        &self,
+        login: Option<&str>,
+        fingerprint: Option<&[u8; 32]>,
+    ) -> Result<(), String> {
+        for (gone, file) in self.tombstones()? {
+            let linked = match (&file, fingerprint) {
+                (Ok(f), Some(fp)) => {
+                    f.identity
+                        .fingerprint
+                        .as_deref()
+                        .and_then(hl_identity::Fingerprint::parse)
+                        == Some(hl_identity::Fingerprint(*fp))
+                }
+                // Unread, it may link any key.
+                (Err(_), Some(_)) => true,
+                _ => false,
+            };
+            if login == Some(gone.as_str()) || linked {
+                return Err(format!("{gone}: the delete of this account is unfinished"));
+            }
+        }
+        Ok(())
+    }
+
     /// Every account holding role `name`, all of them for `everyone`, as
     /// `roles` resolves them.
     fn holders(&self, name: &str, roles: &Roles) -> Result<Vec<Account>, AdminError> {
@@ -1813,6 +1935,74 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let auth = FileAuth::new(td.path());
         (td, auth)
+    }
+
+    #[test]
+    fn a_refused_delete_moves_nothing_and_a_made_one_holds_its_login_and_key_until_finished() {
+        let (td, auth) = backend();
+        let fp = [7u8; 32];
+        let text = format!(
+            "password = \"x\"\n[identity]\nfingerprint = \"{}\"\n",
+            hl_identity::Fingerprint(fp)
+        );
+        write(td.path(), "alice.toml", &text);
+        write(td.path(), "bob.toml", "password = \"y\"\n");
+        let refused = auth.delete_account("alice", &|_| Err(AdminError::Outranked));
+        assert!(refused.is_err());
+        assert!(auth.read_account("alice").is_ok(), "nothing moved");
+        assert_eq!(auth.unfinished_deletes(), [], "nothing left halfway");
+
+        auth.delete_account("alice", &|_| Ok(())).unwrap();
+        assert!(auth.read_account("alice").is_err(), "gone to every reader");
+        let aside = td.path().join("alice.toml.deleting");
+        let listed = auth.unfinished_deletes();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].identity.fingerprint, Some(fp), "its key read");
+        let edit = AccountEdit {
+            login: "alice".into(),
+            password: Some("z".into()),
+            ..Default::default()
+        };
+        assert!(
+            auth.write_account(&edit, &|_, _| Ok(())).is_err(),
+            "its login held"
+        );
+        let link = auth.link_identity("bob", &fp, &|| Ok(()));
+        assert!(link.is_err(), "its key held: {link:?}");
+        assert!(
+            auth.rotate_link(&fp, &[8; 32]).is_err(),
+            "nor its key rotated"
+        );
+        let carol = format!(
+            "password = \"c\"\n[identity]\nfingerprint = \"{}\"\n",
+            hl_identity::Fingerprint([9; 32])
+        );
+        write(td.path(), "carol.toml", &carol);
+        assert!(
+            auth.rotate_link(&[9; 32], &fp).is_err(),
+            "nor another rotated into it"
+        );
+        let unlinked = auth.rotate_link(&[11; 32], &fp);
+        assert!(
+            unlinked.is_err(),
+            "nor a key nobody links rotated into it: {unlinked:?}"
+        );
+        let made =
+            auth.find_or_create_linked("alice", "Alice", &fp, AccessBits::empty(), &|| Ok(()));
+        assert!(made.is_err(), "nor an account made for its key: {made:?}");
+        write(td.path(), "alice.toml", "password = \"w\"\n");
+        let again = auth.delete_account("alice", &|_| Ok(()));
+        assert!(
+            again.is_err(),
+            "the earlier delete is not lost to a later one"
+        );
+        std::fs::remove_file(td.path().join("alice.toml")).unwrap();
+        auth.finish_delete("alice").unwrap();
+        assert!(!aside.exists());
+        assert!(
+            auth.write_account(&edit, &|_, _| Ok(())).is_ok(),
+            "free again"
+        );
     }
 
     #[test]

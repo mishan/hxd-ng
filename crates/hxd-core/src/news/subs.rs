@@ -365,13 +365,16 @@ impl Core {
         Ok(())
     }
 
-    pub(crate) fn news_subs_purge(&self, of: &Mailbox) {
+    /// Whether it was done.
+    pub(crate) fn news_subs_purge(&self, of: &Mailbox) -> bool {
         self.forget_news_budget(of);
-        if let Some(store) = self.news.as_ref() {
-            if let Err(e) = store.subs_purge(of) {
-                warn!("news: purging {}'s subscriptions: {e}", of.login);
-            }
-        }
+        let Some(store) = self.news.as_ref() else {
+            return true;
+        };
+        store
+            .subs_purge(of)
+            .map_err(|e| warn!("news: purging {}'s subscriptions: {e}", of.login))
+            .is_ok()
     }
 
     /// Everything a post owes after it is stored: telling everyone it is

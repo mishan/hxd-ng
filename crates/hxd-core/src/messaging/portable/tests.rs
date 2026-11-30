@@ -4744,8 +4744,10 @@ fn every_party_an_upgrade_waits_from_is_told_when_it_goes() {
     assert!(removed(&mut ra), "a block");
     // Bob's account purged.
     let (_, bob, s, mut ra) = upgrade_waiting();
-    s.core
-        .purge_relationships(&Mailbox::identified("bob", fp(&bob)));
+    let writing = s.core.friend_writes();
+    let bob = Mailbox::identified("bob", fp(&bob));
+    s.core.purge_relationships(&writing, &bob).unwrap();
+    drop(writing);
     assert!(removed(&mut ra), "a purge");
 }
 
@@ -4790,27 +4792,6 @@ fn a_block_whose_reads_fail_writes_nothing_and_one_that_takes_an_upgrade_tells_i
             break;
         }
     }
-}
-
-#[test]
-fn a_deleted_accounts_purge_that_cannot_be_done_is_owed_until_it_is() {
-    let (alice, bob, s, _) = upgrade_waiting();
-    let (ma, mb) = mailboxes(&alice, &bob);
-    let rows = || {
-        s.rel
-            .relationships(&ma, s.core.clock().wall())
-            .unwrap()
-            .len()
-    };
-    assert!(rows() > 0);
-    s.fail.fail_next("relationships");
-    s.core.inbox_purge(&ma);
-    assert_eq!(s.fail.failed(), Some("relationships"));
-    assert!(rows() > 0, "nothing purged yet");
-    s.core.clock().advance(std::time::Duration::from_secs(61));
-    s.core.owed_tick();
-    assert_eq!(rows(), 0, "purged once owed");
-    let _ = mb;
 }
 
 #[test]

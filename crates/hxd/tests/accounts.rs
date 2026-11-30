@@ -74,6 +74,15 @@ async fn start_with(roles: Option<&str>) -> Running {
 /// As [`start_with`], sending `user_changed` for at most `bulk_rows`
 /// rows one change alters.
 async fn start_bulk(roles: Option<&str>, bulk_rows: usize) -> Running {
+    start_core(roles, bulk_rows, |core, _| core).await
+}
+
+/// As [`start_bulk`], the core made by `with` from the accounts.
+async fn start_core(
+    roles: Option<&str>,
+    bulk_rows: usize,
+    with: impl FnOnce(Core, Arc<hxd_auth_file::FileAuth>) -> Core,
+) -> Running {
     let accounts = tempfile::tempdir().unwrap();
     std::fs::write(
         accounts.path().join("guest.toml"),
@@ -96,7 +105,7 @@ async fn start_bulk(roles: Option<&str>, bulk_rows: usize) -> Running {
         core = core.with_system(hxd_core::SystemPolicy::default());
     }
     let files = Arc::new(files);
-    let core = Arc::new(core.with_admin(files.clone()));
+    let core = Arc::new(with(core.with_admin(files.clone()), files.clone()));
     if roles.is_some() {
         core.start_system_session().unwrap();
     }
@@ -609,6 +618,154 @@ async fn a_masked_session_is_told_without_what_its_mask_denies_through_an_edit()
         })
         .await;
     assert!(told.is_ok(), "{told:?}");
+}
+
+/// A server keeping relationships in a SQLite file, `inbox.db` in the
+/// directory answered beside it, with `eve` a friend of `editor`.
+async fn befriended() -> (
+    Running,
+    Arc<hxd_store_sqlite::SqliteStore>,
+    tempfile::TempDir,
+) {
+    use hxd_core::inbox::Mailbox;
+    use hxd_core::RelationshipStore;
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().join("inbox.db");
+    let store = Arc::new(hxd_store_sqlite::SqliteStore::open(&path, Default::default()).unwrap());
+    let messaging = hxd_core::messaging::MessagingPolicy {
+        enabled: true,
+        ..Default::default()
+    };
+    let server = start_core(None, hxd_core::admin::BULK_ROWS, |core, files| {
+        core.with_inbox(store.clone(), files, Default::default())
+            .with_relationships(store.clone())
+            .with_messaging(messaging)
+    })
+    .await;
+    write(server.accounts.path(), "eve", "password = \"pw\"\n");
+    let (eve, editor) = (Mailbox::login("eve"), Mailbox::login("editor"));
+    store
+        .befriend(&eve, &editor, std::time::SystemTime::now())
+        .unwrap();
+    (server, store, db)
+}
+
+fn befriending(store: &hxd_store_sqlite::SqliteStore) -> bool {
+    use hxd_core::inbox::Mailbox;
+    use hxd_core::RelationshipStore;
+    let (eve, editor) = (Mailbox::login("eve"), Mailbox::login("editor"));
+    let now = std::time::SystemTime::now();
+    store.relationship(&editor, &eve, now).unwrap().is_some()
+}
+
+#[tokio::test]
+async fn a_delete_whose_purge_cannot_be_made_is_made_and_finished_by_a_later_tick() {
+    let (server, store, db) = befriended().await;
+    let path = db.path().join("inbox.db");
+    let aside = server.accounts.path().join("eve.toml.deleting");
+    let mut classic_admin = classic(&server, "admin", "pw").await;
+    let (mut ng_admin, _) = ng::Client::account(server.ng, "admin", "pw", "root")
+        .await
+        .unwrap();
+    // Another writer holds the database past the purge's wait, which
+    // the answers wait out.
+    classic_admin.rx.timeout = Duration::from_secs(20);
+    ng_admin.rx.timeout = Duration::from_secs(20);
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let delete = [(tag::LOGIN, xor(b"eve"))];
+    classic_admin.call(ACCOUNT_DELETE, &delete).await.unwrap();
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(
+        !server.file("eve").exists() && aside.exists(),
+        "made, not finished"
+    );
+    assert!(befriending(&store), "its friendship not yet purged");
+    assert!(
+        legacy::Client::login_at(server.legacy, &Login::account("eve", "eve", "pw"))
+            .await
+            .is_err(),
+        "nobody logs in to it"
+    );
+    let made = ng_admin.request("account_create", json!({ "login": "eve" }));
+    assert_eq!(refused_ng(made.await), "server_error", "its login held");
+
+    let core = server.core.clone();
+    tokio::task::spawn_blocking(move || core.owed_tick())
+        .await
+        .unwrap();
+    assert!(!befriending(&store), "purged by the tick");
+    assert!(!aside.exists(), "finished");
+    ng_admin
+        .request("account_create", json!({ "login": "eve" }))
+        .await
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_delete_whose_file_cannot_be_moved_is_refused_with_everything_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let (server, store, _db) = befriended().await;
+    let mut admin = classic(&server, "admin", "pw").await;
+    let dir = server.accounts.path();
+    let mode = |m| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+    // Root writes whatever the mode says: there is nothing to deny it.
+    let uid = std::process::Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        eprintln!("not run as root, whom no permission denies");
+        return;
+    }
+    mode(0o555);
+    let deleted = admin
+        .call(ACCOUNT_DELETE, &[(tag::LOGIN, xor(b"eve"))])
+        .await;
+    mode(0o755);
+    refused(deleted);
+    assert!(server.file("eve").exists(), "the account stays");
+    assert!(befriending(&store), "and its friendship");
+}
+
+#[tokio::test]
+async fn a_delete_a_stop_left_after_the_account_went_is_finished_at_start() {
+    use hxd_core::inbox::{Mailbox, MessageKind, NewMessage};
+    use hxd_core::{AccountAdmin, MessageStore};
+    let (server, store, _db) = befriended().await;
+    let eve = Mailbox::login("eve");
+    let mail = NewMessage {
+        recipient: eve.clone(),
+        sender: Some(Mailbox::login("editor")),
+        sender_nick: "editor".into(),
+        body: "waiting".into(),
+        sent_at: std::time::SystemTime::now(),
+        guid: None,
+        kind: MessageKind::Message,
+        media: None,
+        signed: None,
+        friendship: None,
+        sender_address: None,
+        re: None,
+        emoji: None,
+    };
+    store.push(&mail, 10).unwrap();
+    // The backend's step alone, as a stop right after it leaves it.
+    let files = hxd_auth_file::FileAuth::new(server.accounts.path());
+    files.delete_account("eve", &|_| Ok(())).unwrap();
+    let aside = server.accounts.path().join("eve.toml.deleting");
+    assert!(aside.exists(), "held until finished");
+    let mut admin = classic(&server, "admin", "pw").await;
+    let made = user("eve", Some("pw"), "Eve", AccessBits::empty());
+    refused(admin.call(ACCOUNT_CREATE, &made).await);
+
+    // As the binary starts.
+    let core = server.core.clone();
+    tokio::task::spawn_blocking(move || core.finish_deletes())
+        .await
+        .unwrap();
+    assert!(!befriending(&store), "its relationships purged");
+    assert_eq!(store.pending_count(&eve).unwrap(), 0, "its mail gone");
+    assert!(!aside.exists(), "finished");
+    admin.call(ACCOUNT_CREATE, &made).await.unwrap();
 }
 
 fn refused_ng(result: hxd_testclient::Result<serde_json::Value>) -> String {

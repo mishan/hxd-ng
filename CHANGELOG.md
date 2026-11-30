@@ -378,6 +378,23 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Fixed
 
+- Deleting an account (the classic user editor, ng `account_delete`)
+  now moves its file aside to `<login>.toml.deleting`, then removes its
+  friendships, requests, blocks and holds, ends its sessions and takes
+  its mail, and only then removes the file aside. A delete is refused,
+  with nothing changed, only before the move: where the actor may not
+  delete it or the accounts directory does not let the file be moved.
+  Once moved, the delete is made and answered done on both wires: the
+  account is gone and cannot log in, and what a failing store left of
+  it is finished at the next start or by the minute's owed-work tick.
+  Until then no account can be made under its login, none linked to the
+  identity it named, and no rotation of that identity moves. A delete
+  used to remove the file first and owe the purge to a later tick, which
+  a new account given the same login could meet and lose its own rows
+  to. An act by another user that found the account just before it
+  went no longer writes a row naming it, and the deleting session, kept
+  connected for its reply, writes none under it.
+
 - An account holding `cant_be_disconnected` stays protected from a
   moderator's redaction, image revocation, purge (a kick's included),
   news delete and reaction clear while its account file cannot be read

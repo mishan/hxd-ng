@@ -1360,6 +1360,9 @@ pub(crate) struct UserSession {
     pub(crate) messaging: Option<crate::messaging::SessionState>,
     /// For a guest, who it asked and who let it in.
     pub(crate) guest: crate::messaging::GuestRequests,
+    /// Its account was deleted under it: it writes no relationship again
+    /// ([`Core::staying`]).
+    pub(crate) account_gone: bool,
     /// What a device entry calls it: random, so it says nothing of how
     /// many logins came before it, unique among live sessions, and kept
     /// by a resume or a takeover, which reattach this session.
@@ -2152,7 +2155,8 @@ pub struct Core {
     pub(crate) admin: Option<Arc<dyn crate::account::AccountAdmin>>,
     /// Held by an account write, delete or reload from its file I/O
     /// through telling the account's sessions, so no two land out of
-    /// order. Never with the roster lock held.
+    /// order. Taken before `friend_writes`, and never with the roster lock
+    /// held.
     pub(crate) account_writes: Mutex<()>,
     /// Bumped by each of those as it begins, so a login that read it
     /// before authenticating can tell an edit landed before its session
@@ -2920,6 +2924,7 @@ impl Core {
                 system: info.system,
                 identity: info.identity,
                 proved_late: false,
+                account_gone: false,
                 history_refill: Instant::now(),
                 history_tokens: 10.0,
                 search_refill: Instant::now(),
@@ -3596,7 +3601,7 @@ pub(crate) fn test_attach_on(
     (uid, rx)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_attach_info(nick: &str, access: AccessBits) -> AttachInfo {
     AttachInfo {
         account: None,
