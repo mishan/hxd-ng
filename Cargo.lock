@@ -1680,6 +1680,7 @@ dependencies = [
  "hl-private-file",
  "hl-tunnel",
  "http-body-util",
+ "hxd-auth-file",
  "hxd-core",
  "hxd-fetch",
  "hxd-files",

@@ -3773,12 +3773,11 @@ impl Core {
     }
 
     /// [`Self::inbox_purge`], `None` where the mail's, the subscriptions'
-    /// or the devices' store failed. Reactions are forgotten at the
-    /// desk, which logs a failure there.
+    /// or the devices' store failed, or the chat log its reactions.
     pub(crate) fn purge_mail(&self, of: &Mailbox) -> Option<usize> {
-        self.forget_reactions(of, Duration::MAX);
+        let forgot = self.forget_reactions(of, Duration::MAX);
         self.forget_waiting_reactions(of);
-        let rest = self.news_subs_purge(of) & self.devices_purge(of);
+        let rest = forgot & self.news_subs_purge(of) & self.devices_purge(of);
         let mail = match self.inbox.as_ref() {
             None => 0,
             Some(store) => store

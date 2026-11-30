@@ -848,10 +848,12 @@ fn a_claim_that_folds_a_block_beside_a_friendship_ends_it() {
 
 #[test]
 fn a_claim_settles_a_fold_in_a_row_that_names_it_alone() {
-    // Told as a block is: a request alice was never shown goes unsaid.
-    for (delivered, told) in [
-        (true, vec![("bob".into(), RosterState::Removed)]),
-        (false, vec![]),
+    // Told as a block is: a request alice was never shown goes unsaid,
+    // and an upgrade she had waiting for bob is said.
+    for (upgrade, delivered, told) in [
+        (false, true, vec![("bob".into(), RosterState::Removed)]),
+        (false, false, vec![]),
+        (true, false, vec![("bob".into(), RosterState::Removed)]),
     ] {
         let alice_fp = Mailbox::identified("alice", [7u8; 32]);
         let dir = Directory(vec![
@@ -861,8 +863,9 @@ fn a_claim_settles_a_fold_in_a_row_that_names_it_alone() {
         let s = server_of(dir, policy(), InboxPolicy::default(), None);
         let bob = Mailbox::login("bob");
         let now = s.core.clock.wall();
-        // Bob blocked alice's identity and asked her login: linking makes
-        // the two one row of his, and she has none.
+        // Bob blocked alice's identity, and he asked her login or her
+        // login had an upgrade waiting for him: linking folds the login's
+        // rows into the identity's.
         s.rel.set_blocked(&bob, &alice_fp, true, now).unwrap();
         let asked = PendingOut {
             sent_at: now,
@@ -870,11 +873,15 @@ fn a_claim_settles_a_fold_in_a_row_that_names_it_alone() {
             delivered,
             note: None,
             offer: None,
-            upgrade: false,
+            upgrade,
         };
-        (s.rel)
-            .set_pending_out(&bob, &Mailbox::login("alice"), Some(&asked))
-            .unwrap();
+        let alice = Mailbox::login("alice");
+        let (from, to) = if upgrade {
+            (&alice, &bob)
+        } else {
+            (&bob, &alice)
+        };
+        s.rel.set_pending_out(from, to, Some(&asked)).unwrap();
         let (a, mut ra) = attach_identified(&s.core, "alice", [7u8; 32]);
         s.core.friends_roster(a).unwrap();
         drain(&mut ra);
@@ -884,8 +891,14 @@ fn a_claim_settles_a_fold_in_a_row_that_names_it_alone() {
         let row = s.rel.relationship(&bob, &alice_fp, now).unwrap().unwrap();
         assert!(row.blocked_at.is_some(), "the block");
         assert_eq!(row.pending_out, None, "the request beside it");
+        let hers = s.rel.relationship(&alice_fp, &bob, now).unwrap();
+        assert_eq!(hers.and_then(|r| r.pending_out), None, "and hers");
         assert_eq!(s.rel.owed().unwrap(), [], "the settling");
-        assert_eq!(entries(&drain(&mut ra)), told, "delivered: {delivered}");
+        assert_eq!(
+            entries(&drain(&mut ra)),
+            told,
+            "upgrade: {upgrade}, delivered: {delivered}"
+        );
         let blocker: Vec<_> = entries(&drain(&mut rb))
             .into_iter()
             .map(|(l, _)| l)
@@ -5178,6 +5191,14 @@ impl crate::account::AccountAdmin for Deletable {
 /// A server whose `root` may delete accounts, with `alice` and `bob`,
 /// bob by `bob` as its mailbox, and `root`'s session.
 fn deleting(bob: Mailbox) -> (Server, Arc<Deletable>, Arc<Park>, Uid) {
+    deleting_with(bob, |core| core)
+}
+
+/// [`deleting`], its core built on by `with`.
+fn deleting_with(
+    bob: Mailbox,
+    with: impl FnOnce(Core) -> Core,
+) -> (Server, Arc<Deletable>, Arc<Park>, Uid) {
     let root = messaging_bits().with(bit::DELETE_USERS);
     let park = Arc::new(Park::default());
     let accounts = Arc::new(Deletable(
@@ -5199,7 +5220,7 @@ fn deleting(bob: Mailbox) -> (Server, Arc<Deletable>, Arc<Park>, Uid) {
         .with_messaging(policy())
         .with_admin(accounts.clone());
     let s = Server {
-        core: Arc::new(core),
+        core: Arc::new(with(core)),
         rel,
         fail,
         inbox,
@@ -5245,6 +5266,28 @@ fn a_delete_whose_purge_fails_is_made_and_finished_by_a_later_tick() {
     s.core.owed_tick();
     assert_eq!(state(a, "bob"), None, "finished by the tick");
     assert_eq!(accounts.unfinished_deletes(), [], "and listed no more");
+}
+
+#[test]
+fn a_delete_whose_reactions_cannot_be_forgotten_is_finished_by_a_later_tick() {
+    use crate::account::AccountAdmin;
+    use crate::history::{conformance, ChatLog};
+    let log = Arc::new(crate::history::faulty::FaultyLog::default());
+    let (s, accounts, _, root) = deleting_with(Mailbox::login("bob"), |core| {
+        core.with_history(log.clone(), Default::default())
+    });
+    let line = log.append(&conformance::line(1)).unwrap();
+    conformance::react(&*log, &Mailbox::login("bob"), line, "\u{1F44D}", true, 1);
+    let held = || log.reactors_on(&[line]).unwrap().len();
+    log.fail("forget_reactions", true);
+    s.core.account_delete(root, "bob").unwrap();
+    assert!(accounts.found(|m| m.login == "bob").is_none(), "gone");
+    assert_eq!(accounts.unfinished_deletes().len(), 1, "unfinished");
+    assert_eq!(held(), 1, "its reaction kept");
+    log.fail("forget_reactions", false);
+    s.core.owed_tick();
+    assert_eq!(accounts.unfinished_deletes(), [], "finished by the tick");
+    assert_eq!(held(), 0, "with its reaction");
 }
 
 #[test]

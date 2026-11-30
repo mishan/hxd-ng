@@ -4647,14 +4647,23 @@ pub async fn presence_flusher(core: Arc<Core>) {
 }
 
 /// Tries again, every `every`, the friendship work a failed store call
-/// left owed (`hxd_core::Core::owed_tick`).
-pub async fn owed_ticker(core: Arc<Core>, every: Duration) {
+/// left owed (`hxd_core::Core::owed_tick`), and with `identity` the
+/// rotations left pending (`hxd_ng_session::IdentityState::owed_tick`).
+pub async fn owed_ticker(
+    core: Arc<Core>,
+    identity: Option<Arc<hxd_ng_session::IdentityState>>,
+    every: Duration,
+) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let core = core.clone();
-        let _ = crate::spawn_blocking("prune", move || core.owed_tick()).await;
+        let (core, identity) = (core.clone(), identity.clone());
+        let _ = crate::spawn_blocking("prune", move || match identity {
+            Some(identity) => identity.owed_tick(),
+            None => core.owed_tick(),
+        })
+        .await;
     }
 }
 

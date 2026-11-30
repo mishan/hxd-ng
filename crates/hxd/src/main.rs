@@ -1751,6 +1751,7 @@ async fn main() {
         // work too.
         tokio::spawn(hxd::owed_ticker(
             ctx.core.clone(),
+            ng_ctx.as_ref().and_then(|n| n.identity.clone()),
             std::time::Duration::from_secs(60),
         ));
         let link_status = config.link.as_ref().map(hxd::link::status_path);

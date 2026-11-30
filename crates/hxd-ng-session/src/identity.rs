@@ -2624,6 +2624,15 @@ impl IdentityState {
         anchors.moved(&from);
     }
 
+    /// The core's owed work ([`hxd_core::Core::owed_tick`]), then every
+    /// rotation whose moves have not all landed, so that one an
+    /// unfinished delete held up lands once the delete is finished. Store
+    /// work, so called off the reactor.
+    pub fn owed_tick(&self) {
+        self.core.owed_tick();
+        self.finish_rotations(None, false);
+    }
+
     /// [`Self::finish_rotation`] for each rotation, landing on `to` or
     /// anywhere, whose moves have not all landed.
     fn finish_rotations(&self, to: Option<&Fingerprint>, at_start: bool) {
@@ -4191,6 +4200,40 @@ mod tests {
         assert!(anchors.unmoved(None).is_empty(), "done");
         assert_eq!(linked(&auth), Some(b.0), "the link moved");
         assert_eq!(friends.moved(&a.0).unwrap(), b.0, "the rest moved");
+    }
+
+    #[test]
+    fn a_rotation_an_unfinished_delete_held_up_is_finished_by_the_owed_tick() {
+        use hxd_core::AuthBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        let (a, b) = (Fingerprint([1; 32]), Fingerprint([2; 32]));
+        let file =
+            |fp: Fingerprint| format!("password = \"pw\"\n[identity]\nfingerprint = \"{fp}\"\n");
+        std::fs::write(accounts.join("alice.toml"), file(a)).unwrap();
+        // Bob's delete, made and not finished, of an account linking the
+        // key alice's rotates to.
+        std::fs::write(accounts.join("bob.toml.deleting"), file(b)).unwrap();
+        let files = Arc::new(hxd_auth_file::FileAuth::new(&accounts));
+        let core = hxd_core::Core::new().with_admin(files.clone());
+        let cfg = IdentityConfig {
+            anchors: Some(dir.path().join("successors")),
+            hosts: vec![TEST_HOST.into()],
+            ..Default::default()
+        };
+        let st = IdentityState::new(
+            ServerKey::from_seed(&[5u8; 32]),
+            cfg,
+            files.clone(),
+            Arc::new(core),
+        );
+        assert!(st.anchors.as_ref().unwrap().rotate(&a, &b, None));
+        st.finish_rotations(None, false);
+        let linking = || files.find_by_fingerprint(&b.0).unwrap().map(|x| x.login);
+        assert_eq!(linking(), None, "held by the delete");
+        st.owed_tick();
+        assert_eq!(linking().as_deref(), Some("alice"), "landed by the tick");
     }
 
     /// Z->A and A->B, whose links could not move, pending behind B->C,

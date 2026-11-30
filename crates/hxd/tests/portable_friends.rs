@@ -226,7 +226,12 @@ async fn configured_again(dir: &Path, every: Duration) -> Server {
     let core = ctx.core.clone();
     let stop = vec![
         tokio::spawn(hxd::presence_flusher(core.clone())).abort_handle(),
-        tokio::spawn(hxd::owed_ticker(core.clone(), every)).abort_handle(),
+        tokio::spawn(hxd::owed_ticker(
+            core.clone(),
+            ng_ctx.identity.clone(),
+            every,
+        ))
+        .abort_handle(),
         tokio::spawn(hxd_session::serve(l1, ctx)).abort_handle(),
         tokio::spawn(hxd_ng_session::serve(l2, ng_ctx)).abort_handle(),
     ];
