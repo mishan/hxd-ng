@@ -1498,45 +1498,15 @@ impl Core {
         // runs, and dropped by it, or refused after.
         let _writing = self.friend_writes();
         let me = self.messenger(uid)?;
-        let device = withdraw
-            .as_ref()
-            .map(|_| self.device_act(uid).map(|(_, d)| d));
+        let withdraw = withdraw.map(|w| (w, self.device_act(uid).map(|(_, d)| d)));
         let them = self.other(&me, login)?;
         let store = self.friends_store()?;
         let now = self.clock.wall();
-        let p = self.messaging_policy;
         let mine = store
             .relationship(&me.mailbox, &them, now)
             .map_err(store_failed)?;
         if mine.as_ref().is_some_and(|m| m.friendship.is_some()) {
-            // What it ends here alone, read first: written with a
-            // withdrawal that does not end the friendship, in its step.
-            let mut end = self
-                .end_here(store, &me.mailbox, &them, &[])
-                .map_err(store_failed)?;
-            end.friendship = true;
-            end.hold = Some(now + p.request_retention);
-            let taken = match (withdraw, device) {
-                (Some(bytes), Some(Ok(device))) => self
-                    .take_withdrawal(store, &me.mailbox, &device, &them, bytes, Some(end.clone()))
-                    .map(Some),
-                (_, Some(Err(e))) => Err(e),
-                _ => Ok(None),
-            };
-            // A refused withdrawal ends the friendship here alone; a
-            // store's failure, nothing, so a retry finds it still there.
-            match taken {
-                Err(MessagingError::ServerError) => return Err(MessagingError::ServerError),
-                Ok(Some(_)) => return Ok(()),
-                _ => {}
-            }
-            let (ended, left) = self
-                .end_friendship(store, &me.mailbox, &them, &end)
-                .map_err(store_failed)?;
-            if ended.ended.is_some() {
-                self.edge_ended_left(&left, None);
-            }
-            return taken.map(|_| ());
+            return self.unfriend_here(store, &me.mailbox, &them, withdraw);
         }
         if let Some(sent) = mine.and_then(|m| m.pending_out) {
             let cancel = Ending {
@@ -1559,6 +1529,52 @@ impl Core {
             return self.decline(store, &me.mailbox, &them, now);
         }
         Err(MessagingError::NotFriends)
+    }
+
+    /// `me` ending its friendship with `them` here, as Remove Friend (803)
+    /// does, with the withdrawal it carries, if any, and the device-act
+    /// gate's answer for it.
+    fn unfriend_here(
+        &self,
+        store: &Arc<dyn RelationshipStore>,
+        me: &Mailbox,
+        them: &Mailbox,
+        withdraw: Option<(Vec<u8>, Result<portable::Device, MessagingError>)>,
+    ) -> Result<(), MessagingError> {
+        // What it ends here alone, read first: written with a withdrawal
+        // that does not end the friendship, in its step.
+        let mut end = self.end_here(store, me, them, &[]).map_err(store_failed)?;
+        end.friendship = true;
+        end.hold = Some(self.clock.wall() + self.messaging_policy.request_retention);
+        let taken = match withdraw {
+            Some((bytes, Ok(device))) => self
+                .take_withdrawal(store, me, &device, them, bytes, Some(end.clone()))
+                .map(Some),
+            Some((_, Err(e))) => Err(e),
+            None => Ok(None),
+        };
+        // A refused withdrawal ends the friendship here alone; a store's
+        // failure, nothing, so a retry finds it still there.
+        match taken {
+            Err(MessagingError::ServerError) => return Err(MessagingError::ServerError),
+            Ok(Some(_)) => return Ok(()),
+            _ => {}
+        }
+        let (ended, left) = self
+            .end_friendship(store, me, them, &end)
+            .map_err(store_failed)?;
+        // By the rows' mailboxes: `them` may name the friend by its key
+        // alone.
+        if let Some(e) = ended.ended {
+            self.edge_ended_left(
+                &Left {
+                    pair: e.parties,
+                    ..left
+                },
+                None,
+            );
+        }
+        taken.map(|_| ())
     }
 
     /// Set or clear the caller's alias for a friend.

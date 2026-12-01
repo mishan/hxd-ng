@@ -14,7 +14,9 @@ use hl_identity::{
 };
 use sha2::{Digest, Sha256};
 
-use super::super::tests::{messaging_bits, policy, server_of, Directory, Server};
+use super::super::tests::{
+    messaging_bits, messenger, policy, server, server_of, Directory, Server,
+};
 use super::super::*;
 use crate::identity_records::{CachedList, KeptEpoch, MemoryRecordCache, RecordCache};
 use crate::inbox::{Mailbox, StoreError};
@@ -635,11 +637,6 @@ fn every_friendship_act_is_refused_to_a_session_that_did_not_prove_a_device() {
     );
     assert_eq!(
         s.core
-            .block_withdrawing(plain, "alice", withdraw(&bob, 0, &alice, now())),
-        denied
-    );
-    assert_eq!(
-        s.core
             .friendships_present(plain, vec![], vec![f.clone()])
             .map(|_| ()),
         denied,
@@ -671,6 +668,12 @@ fn every_friendship_act_is_refused_to_a_session_that_did_not_prove_a_device() {
         )
         .unwrap();
     assert!(row.is_none_or(|r| r.friendship.is_none()), "removed here");
+    // And a block, made all the same.
+    assert_eq!(
+        s.core
+            .block_withdrawing(plain, "alice", withdraw(&bob, 0, &alice, now())),
+        (denied, Ok(()))
+    );
 }
 
 #[test]
@@ -945,8 +948,8 @@ fn a_blocks_withdrawal_tells_nothing_of_a_blocker() {
     let (b, _) = device(&s.core, "bob", &bob, 0);
     s.core.inbox_block(b, "alice", true).unwrap();
     let w = withdraw(&alice, 0, &bob, now());
-    assert_eq!(s.core.block_withdrawing(a, "bob", w.clone()), Ok(()));
-    assert_eq!(s.core.block_withdrawing(a, "nobody", w), Ok(()));
+    assert_eq!(s.core.block_withdrawing(a, "bob", w.clone()).0, Ok(()));
+    assert_eq!(s.core.block_withdrawing(a, "nobody", w).0, Ok(()));
 }
 
 #[test]
@@ -1932,7 +1935,7 @@ fn a_withdrawal_whose_floor_cannot_be_read_is_a_server_error() {
         let w = withdraw(&alice, renewed, &bob, now());
         for w in [withdraw(&alice, 0, &bob, now()), w.clone()] {
             let got = if block {
-                s.core.block_withdrawing(a, "bob", w)
+                s.core.block_withdrawing(a, "bob", w).0
             } else {
                 s.core.friend_unfriend(a, "bob", Some(w))
             };
@@ -1943,7 +1946,7 @@ fn a_withdrawal_whose_floor_cannot_be_read_is_a_server_error() {
         // Once the records read, the same withdrawal ends it, and is told.
         cache.fail.store(false, Ordering::Relaxed);
         let got = if block {
-            s.core.block_withdrawing(a, "bob", w.clone())
+            s.core.block_withdrawing(a, "bob", w.clone()).0
         } else {
             s.core.friend_unfriend(a, "bob", Some(w.clone()))
         };
@@ -2549,6 +2552,210 @@ fn a_removal_by_fingerprint_of_one_outside_messaging_ends_the_friendship_here() 
 }
 
 #[test]
+fn a_withdrawal_a_removal_or_a_block_carries_is_taken_whoever_the_directory_names() {
+    let cases = [
+        ("by key", true, true),
+        ("by key", true, false),
+        ("by key", false, true),
+        ("by key", false, false),
+        ("block", true, true),
+        ("block", true, false),
+    ];
+    for (act, friends, good) in cases {
+        let case = format!("{act}, friends {friends}, good {good}");
+        let (alice, bob) = (person(1), person(2));
+        let (s, dir) = switched(policy(), &[("alice", &fp(&alice)), ("bob", &fp(&bob))]);
+        let (a, _) = device(&s.core, "alice", &alice, 0);
+        let f = if friends {
+            made(&s, &alice, &bob).4
+        } else {
+            let f = accept(&offer(&alice, 0, &bob, now() - 60), &bob, 0, now() - 60);
+            s.core
+                .friendships_present(a, vec![], vec![f.clone()])
+                .unwrap();
+            f
+        };
+        // Bob's account takes no part any more.
+        dir.0.lock().unwrap()[1].1 = crate::AccessBits::empty();
+        // A bad one is Bob's, not the remover's own.
+        let w = match good {
+            true => withdraw(&alice, 0, &bob, now()),
+            false => withdraw(&bob, 0, &alice, now()),
+        };
+        let removed = match act {
+            "by key" => s.core.friend_remove_by_key(a, &fp(&bob), Some(w.clone())),
+            _ => s.core.block_withdrawing(a, "bob", w.clone()).0,
+        };
+        let pair = Pair::new(Fingerprint(fp(&alice)), Fingerprint(fp(&bob))).hash();
+        let signed = (s.rel.withdrawals(&pair).unwrap().into_iter())
+            .any(|h| h.withdrawal.as_ref() == Some(&w));
+        assert_eq!(removed.is_ok(), good, "{case}: {removed:?}");
+        assert_eq!(signed, good, "{case}: held");
+        assert_eq!(friendship_of(&s, &alice, &bob), None, "{case}");
+        assert!(
+            s.rel
+                .presentation(&fp(&alice), &fp(&bob))
+                .unwrap()
+                .is_none(),
+            "{case}: the removal stands"
+        );
+        if !good {
+            assert_eq!(removed, Err(MessagingError::BadSignature), "{case}");
+        } else if act == "by key" {
+            // Handed on to Bob's devices once he takes part again.
+            dir.0.lock().unwrap()[1].1 = messaging_bits();
+            let (b1, _) = device(&s.core, "bob", &bob, 1);
+            let (_, again) = s.core.friendships_present(b1, vec![], vec![f]).unwrap();
+            assert_eq!(again[0].outcome, Presented::Withdrawn(Some(w)), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_removal_by_fingerprint_that_fails_with_its_withdrawal_changes_nothing() {
+    for k in 1.. {
+        let (alice, bob) = (person(1), person(2));
+        let s = linked(&[("alice", &fp(&alice)), ("bob", &fp(&bob))]);
+        let (a, _) = device(&s.core, "alice", &alice, 0);
+        let f = accept(&offer(&alice, 0, &bob, now() - 60), &bob, 0, now() - 60);
+        s.core.friendships_present(a, vec![], vec![f]).unwrap();
+        let pair = Pair::new(Fingerprint(fp(&alice)), Fingerprint(fp(&bob))).hash();
+        s.fail.fail_nth(k);
+        let removed =
+            s.core
+                .friend_remove_by_key(a, &fp(&bob), Some(withdraw(&alice, 0, &bob, now())));
+        let Some(failed) = s.fail.failed() else {
+            assert_eq!(removed, Ok(()));
+            break;
+        };
+        s.fail.fail_nth(0);
+        let presented = s.rel.presentation(&fp(&alice), &fp(&bob)).unwrap();
+        let kept = s.rel.withdrawals(&pair).unwrap();
+        match removed {
+            Ok(()) => assert!(presented.is_none() && !kept.is_empty(), "{failed}"),
+            Err(e) => {
+                assert_eq!(e, MessagingError::ServerError, "{failed}");
+                assert!(presented.is_some() && kept.is_empty(), "{failed}: changed");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_withdrawal_from_a_session_that_cannot_make_one_is_refused_as_by_login() {
+    // A blocker with no inbox, as a plain block is.
+    let (alice, bob) = (person(1), person(2));
+    let s = linked(&[("alice", &fp(&alice)), ("bob", &fp(&bob))]);
+    let (a, ..) = made(&s, &alice, &bob);
+    s.core
+        .roster
+        .lock()
+        .unwrap()
+        .users
+        .get_mut(&a)
+        .unwrap()
+        .has_inbox = false;
+    let blocked = s
+        .core
+        .block_withdrawing(a, "bob", withdraw(&alice, 0, &bob, now()));
+    assert_eq!(blocked.1, Err(crate::ChatError::NoInbox));
+    assert!(friendship_of(&s, &alice, &bob).is_some(), "nothing blocked");
+
+    // A removal by key from an account linking no identity.
+    let s = server(&["alice", "bob"]);
+    let (a, _) = messenger(&s.core, "alice");
+    let w = withdraw(&alice, 0, &bob, now());
+    assert_eq!(
+        s.core.friend_remove_by_key(a, &fp(&bob), Some(w)),
+        Err(MessagingError::NotDeviceProved)
+    );
+}
+
+#[test]
+fn a_signed_block_answers_the_block_it_made_whatever_fails_after() {
+    for friends in [true, false] {
+        let (alice, bob) = (person(1), person(2));
+        let s = linked(&[("alice", &fp(&alice)), ("bob", &fp(&bob))]);
+        let (a, mut ra, b) = if friends {
+            let (a, ra, b, ..) = made(&s, &alice, &bob);
+            (a, ra, b)
+        } else {
+            let (a, ra) = device(&s.core, "alice", &alice, 0);
+            let (b, _) = device(&s.core, "bob", &bob, 0);
+            let f = accept(&offer(&alice, 0, &bob, now() - 60), &bob, 0, now() - 60);
+            s.core.friendships_present(a, vec![], vec![f]).unwrap();
+            // A stranger's message waits as a request.
+            let takes = PresenceUpdate {
+                takes_requests: Some(true),
+                ..Default::default()
+            };
+            for uid in [a, b] {
+                s.core.set_presence(uid, takes.clone()).unwrap();
+            }
+            s.core
+                .msg_login(b, "alice", "hi".into(), None, None)
+                .unwrap();
+            assert_eq!(s.core.requests_list(a).unwrap().requests.len(), 1);
+            // Whatever reads or writes after the block's own write fails.
+            s.fail.fail_all_after("write");
+            (a, ra, b)
+        };
+        drain(&mut ra);
+        let blocked = s
+            .core
+            .block_withdrawing(a, "bob", withdraw(&alice, 0, &bob, now()));
+        s.fail.fail_nth(0);
+        assert_eq!(blocked, (Ok(()), Ok(())), "friends {friends}");
+        let (ma, mb) = (
+            Mailbox::identified("alice", fp(&alice)),
+            Mailbox::identified("bob", fp(&bob)),
+        );
+        assert!(s.rel.is_blocked(&ma, &mb).unwrap(), "friends {friends}");
+        assert!(s.core.requests_list(a).unwrap().requests.is_empty());
+        assert!(s.core.requests_list(b).unwrap().requests.is_empty());
+        let heard: Vec<RosterState> = (told(&mut ra).into_iter())
+            .filter(|(login, ..)| login == "bob")
+            .map(|(_, state, ..)| state)
+            .collect();
+        assert_eq!(
+            heard,
+            [RosterState::Blocked],
+            "friends {friends}: told once"
+        );
+    }
+}
+
+#[test]
+fn a_requests_offer_is_told_as_a_roster_read_shows_it_whoever_the_directory_names() {
+    let (alice, bob) = (person(1), person(2));
+    let (s, dir) = switched(policy(), &[("alice", &fp(&alice)), ("bob", &fp(&bob))]);
+    let (a, _) = device(&s.core, "alice", &alice, 0);
+    let (b, mut rb) = device(&s.core, "bob", &bob, 0);
+    // Bob holds his half of an old friendship, then Alice asks again.
+    let old = accept(&offer(&alice, 0, &bob, now() - 3600), &bob, 0, now() - 3600);
+    s.core.friendships_present(b, vec![], vec![old]).unwrap();
+    let o = offer(&alice, 0, &bob, now());
+    s.core.friend_ask(a, "bob", None, Some(o.clone())).unwrap();
+    dir.0.lock().unwrap()[0].1 = crate::AccessBits::empty();
+    drain(&mut rb);
+    // Bob withdraws the old one, which tells him Alice's entry again.
+    let w = withdraw_at(&bob, 0, &alice, now() - 60, now());
+    let (taken, _) = s.core.friendships_present(b, vec![w], vec![]).unwrap();
+    assert!(ok_all(&taken));
+    let offered = |e: &FriendEntry| (e.state, e.offer.clone());
+    let told: Vec<_> = (drain(&mut rb).into_iter())
+        .filter_map(|e| match e {
+            Event::FriendEntry(e) if e.login == "alice" => Some(offered(&e)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, [(RosterState::PendingIn, Some(o))]);
+    let read = s.core.friends_roster(b).unwrap();
+    let read = read.iter().find(|e| e.login == "alice").map(offered);
+    assert_eq!(read.as_ref(), told.last());
+}
+
+#[test]
 fn a_reset_of_both_presentations_ends_the_pair_in_one_step() {
     for on_presenting in [false, true] {
         let (alice, bob) = (person(1), person(2));
@@ -2792,7 +2999,6 @@ fn a_block_withdrawing_is_blocked_with_what_it_ends() {
     let _ = s
         .core
         .block_withdrawing(a, "bob", withdraw(&alice, 0, &bob, now()));
-    let _ = s.core.inbox_block(a, "bob", true);
     assert_eq!(
         s.rel.is_blocked(&ma, &mb).unwrap(),
         friendship_of(&s, &alice, &bob).is_none(),
@@ -4882,7 +5088,7 @@ fn a_signed_block_that_takes_an_upgrade_tells_its_sender() {
     let (alice, bob, s, mut ra) = upgrade_waiting();
     let (b, _) = device(&s.core, "bob", &bob, 0);
     let w = withdraw(&bob, 0, &alice, now());
-    s.core.block_withdrawing(b, "alice", w).unwrap();
+    assert_eq!(s.core.block_withdrawing(b, "alice", w), (Ok(()), Ok(())));
     assert!(
         told(&mut ra)
             .iter()

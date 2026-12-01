@@ -544,12 +544,12 @@ pub(crate) fn act(core: &Core, uid: Uid, enc: TextEncoding, friendships: bool, o
             core.friend_answer(uid, &login, accept, friendship)
                 .map(|_| ()),
         ),
-        // The block stands whatever becomes of the withdrawal before it,
-        // whose refusal is the answer, for the client to sign afresh for
-        // its other servers (§4.3).
         Op::Block(login, on, withdraw) => {
-            let taken = withdraw.map_or(Ok(()), |w| core.block_withdrawing(uid, &login, w));
-            match core.inbox_block(uid, &login, on) {
+            let (taken, blocked) = match withdraw {
+                Some(w) => core.block_withdrawing(uid, &login, w),
+                None => (Ok(()), core.inbox_block(uid, &login, on)),
+            };
+            match blocked {
                 // A Login nobody holds is answered as any other, so that a
                 // block never confirms that a Login exists.
                 Ok(()) | Err(ChatError::NoSuchUser) => done(taken),

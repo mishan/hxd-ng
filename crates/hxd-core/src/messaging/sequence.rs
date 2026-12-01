@@ -1157,7 +1157,10 @@ impl Run {
             Step::BlockWithdrawal => {
                 let w = me.withdraw(d, them, now, now);
                 self.carried = Some((p, w.clone()));
-                core.block_withdrawing(uid, other, w).is_ok()
+                let (taken, blocked) = core.block_withdrawing(uid, other, w);
+                // A refused withdrawal is answered over the block.
+                self.refused_over = taken.is_err() && blocked.is_ok();
+                taken.is_ok() && blocked.is_ok()
             }
             Step::Block => core.inbox_block(uid, other, true).is_ok(),
             Step::Unblock => core.inbox_block(uid, other, false).is_ok(),
@@ -2252,14 +2255,12 @@ impl Run {
         }
 
         // A hold where a removal or a withdrawal that ended both sides'
-        // evidence placed one, and nowhere else.
+        // evidence placed one, and nowhere else: a block whose withdrawal
+        // is refused is a plain one.
         let holding = matches!(
             step,
-            Step::Remove { .. }
-                | Step::BlockWithdrawal
-                | Step::PresentWithdrawal { .. }
-                | Step::RemoveByKey
-        );
+            Step::Remove { .. } | Step::PresentWithdrawal { .. } | Step::RemoveByKey
+        ) || (matches!(step, Step::BlockWithdrawal) && !self.refused_over);
         let left = (0..2).any(|q| before.evidence[q] && after.evidence[q]);
         if holding && ended && !left {
             self.holds[p] = true;
@@ -3077,9 +3078,10 @@ fn try_attach(
 /// account's own session, one of an account that had unlinked its
 /// identity, and one whose other party asked its bare login; and an
 /// identity unlinked past its window and retired, its friend by request
-/// told, then linked again, plain and beside its block; and an offer
+/// told, then linked again, plain and beside its block; an offer
 /// accepted while the drop a registrar's revocation of its device owed is
-/// still owed.
+/// still owed; and a signed block of a friend that left messaging, and
+/// one whose withdrawal a floor refuses.
 pub const FOUND: &[&[u32]] = &[
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
@@ -3167,6 +3169,8 @@ pub const FOUND: &[&[u32]] = &[
     ],
     &[1274711264, 640088186, 342570948],
     &[371705310, 1274711264, 640088186, 342570948, 0, 0],
+    &[3475205844, 2849859574],
+    &[458627018, 380653011, 2949718422],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in

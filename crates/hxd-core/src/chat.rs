@@ -3848,7 +3848,10 @@ impl Core {
     }
 
     /// The store and the mailbox behind a session, when both exist.
-    fn inbox_of(&self, uid: Uid) -> Result<(&Arc<dyn MessageStore>, Mailbox), ChatError> {
+    pub(crate) fn inbox_of(
+        &self,
+        uid: Uid,
+    ) -> Result<(&Arc<dyn MessageStore>, Mailbox), ChatError> {
         let store = self.inbox.as_ref().ok_or(ChatError::NoInbox)?;
         let r = self.roster.lock().unwrap();
         let sess = r

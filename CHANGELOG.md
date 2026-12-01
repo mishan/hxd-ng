@@ -651,6 +651,27 @@ as AGENTS.md's "Releasing" describes it.
   successor to a registrar's records. Rolled back, a build from before
   this release keeps the plain line and drops the `next` one, so after
   upgrading again that successor too is left to a registrar's records.
+- A signed withdrawal was dropped by Remove Friend (803) naming the
+  friend by fingerprint where no account linked the friend's key or its
+  account no longer took part in messaging, and by Block User (806, ng
+  `block` with `withdraw`) where it no longer took part: the friendship
+  ended here, but the withdrawal was neither checked nor kept, so a bad
+  one was answered OK and a good one was never handed on to the
+  friend's other devices. Both now take it as a removal by login does,
+  answering its refusal over the removal or the block; an 803 by
+  fingerprint with no friendship here takes it as Present Friendships
+  does.
+- Block User (806) carrying a withdrawal made the block twice, telling
+  the blocker twice, and a failure in the second answered an error over
+  the block the first had already made. The block is now made once, with
+  the requests between the two deleted, a withdrawal refused for a
+  store's failure leaves nothing blocked, and an account with no inbox
+  is refused it as a plain block, where it used to be blocked and told
+  "no inbox".
+- The offer a pending friend request carries was shown when the request
+  was told but dropped from the next Get Roster once the sender's
+  account stopped taking part; both now show it while the request
+  stands.
 
 ## [0.3.0] - 2026-11-05
 
