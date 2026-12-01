@@ -2243,10 +2243,12 @@ impl Run {
         }
 
         // An edge is never made active by presentations the lists refuse,
-        // whether or not their drop has run. An acceptance of a frozen
-        // identity's offer still is, which no list drops.
+        // whether or not their drop has run; one made with evidence one way
+        // alone is a request's and stands on none. An answer still makes
+        // one over a frozen identity's: no drop takes it.
         let accepting = matches!(step, Step::Answer { friendship: true });
-        if before.friendship.is_none() && after.friendship.is_some() {
+        let made = before.friendship.is_none() && after.friendship.is_some();
+        if made && after.evidence == [true, true] {
             for x in self.presentations() {
                 assert!(
                     !x.evidence() || !self.refused(&x, !accepting),
@@ -3336,6 +3338,7 @@ pub const FOUND: &[&[u32]] = &[
     &[1073741872, 1073741970, 1912605714, 2415919119],
     &[755081541, 1454575227, 625189259, 2432646855],
     &[166362467, 3403699816, 2543088743, 2493859771, 3998193951],
+    &[1748537685, 4009944602, 3009119840, 1480764924, 1116430020],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
@@ -3371,6 +3374,9 @@ pub const FOUND_CROWDED: &[(u32, &[u32])] = &[
     // A presentation by a device revoked while its drop was owed.
     (21, &[1093690429, 1851447835, 2830665326, 1468163519]),
     (5, &[816715995, 110443947, 1747582415, 1503044863]),
+    // Bob presents beside a frozen Alice's copy after a reset record was
+    // kept: dropping her copy would leave his not held.
+    (1, &[3461937691, 145952915, 1114862911]),
 ];
 
 /// Run `steps` against a store from `new_store`, each step held to the
