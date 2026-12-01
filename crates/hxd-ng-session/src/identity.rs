@@ -2575,12 +2575,8 @@ impl IdentityState {
         let Some(anchors) = &self.anchors else {
             return;
         };
-        if let Some(record) = anchors.record(&from) {
-            if let Err(e) = self.core.keep_rotation_record(&record) {
-                tracing::warn!(predecessor = %from.short(), "rotation: its record not kept: {e}");
-                return;
-            }
-            anchors.kept(&from);
+        if !self.keep_record(anchors, &from) {
+            return;
         }
         let lands = |to: &[u8; 32]| anchors.lands(&Fingerprint(*to)).0;
         // Under the core's hold, so a rotation it lands through recorded
@@ -2607,7 +2603,27 @@ impl IdentityState {
             tracing::warn!(predecessor = %from.short(), "rotation: what it moves did not all move: {e}");
             return;
         }
-        anchors.moved(&from);
+        // A record a showing noted while the moves ran is kept before they
+        // are noted done.
+        while !anchors.moved(&from) {
+            if !self.keep_record(anchors, &from) {
+                return;
+            }
+        }
+    }
+
+    /// Keep the record `from`'s rotation holds, if it holds one: false
+    /// where the store refuses it.
+    fn keep_record(&self, anchors: &Anchors, from: &Fingerprint) -> bool {
+        let Some(record) = anchors.record(from) else {
+            return true;
+        };
+        if let Err(e) = self.core.keep_rotation_record(&record) {
+            tracing::warn!(predecessor = %from.short(), "rotation: its record not kept: {e}");
+            return false;
+        }
+        anchors.kept(from);
+        true
     }
 
     /// The core's owed work ([`hxd_core::Core::owed_tick`]), then every
@@ -2791,7 +2807,7 @@ const ANCHORS_HEADER: &str = "\
 # Deleting a line un-anchors that identity; that is the attack.
 # A rotation accepted: <predecessor fingerprint> => <successor fingerprint>,
 # then again, ending in the word moved, once everything it moves has moved.
-# Until then, its record: <predecessor> => <successor> record <base64url>.
+# Until then, its record: <predecessor> => record <successor> <base64url>.
 # A rotation held, refusing the predecessor and moving nothing, ends in held.
 # A successor's commitment is its rotation's: <fingerprint> = next <successor>,
 # beside the line above; any other line for a successor is not its anchor.
@@ -2819,13 +2835,25 @@ impl Anchors {
                     }
                     if let Some((from, to)) = line.split_once("=>") {
                         let to = to.trim();
-                        if let Some((to, record)) = to.split_once(" record ") {
+                        // Never `<from> => <to> ...`, whose cut-short prefix
+                        // would read as the rotation without its record.
+                        let record = to.strip_prefix("record ").and_then(|r| r.split_once(' '));
+                        if let Some((to, record)) = record {
+                            // A line cut short can still decode: one that is
+                            // not the rotation it names is no record of it.
+                            let rotation = |r: &[u8]| {
+                                hl_identity::Rotation::parse(r).ok().map(|r| {
+                                    (Fingerprint::of(&r.identity), Fingerprint::of(&r.successor))
+                                })
+                            };
                             match (
                                 Fingerprint::parse(from.trim()),
                                 Fingerprint::parse(to.trim()),
                                 unb64(record.trim()),
                             ) {
-                                (Some(from), Some(to), Some(record)) => {
+                                (Some(from), Some(to), Some(record))
+                                    if rotation(&record) == Some((from, to)) =>
+                                {
                                     records.entry(from).or_insert((to, record));
                                 }
                                 _ => {
@@ -2991,10 +3019,10 @@ impl Anchors {
                     Moves::Done => " moved",
                     Moves::Held => " held",
                 };
-                text.push_str(&format!("{from} => {to}{moves}\n"));
                 if let Some(r) = records.get(from) {
-                    text.push_str(&format!("{from} => {to} record {}\n", b64(r)));
+                    text.push_str(&format!("{from} => record {to} {}\n", b64(r)));
                 }
+                text.push_str(&format!("{from} => {to}{moves}\n"));
             }
             if let Err(e) = hl_private_file::replace(&path, text.as_bytes()) {
                 tracing::warn!("{}: {e}; successor anchors not compacted", path.display());
@@ -3109,7 +3137,7 @@ impl Anchors {
             return;
         }
         let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
-        let line = format!("{from} => {to} record {}\n", b64(record));
+        let line = format!("{from} => record {to} {}\n", b64(record));
         if let Err(e) = append_private(&self.path, &line) {
             tracing::error!(
                 "{}: {e}; a rotation's record not persisted",
@@ -3119,24 +3147,29 @@ impl Anchors {
     }
 
     /// Note that `from`'s rotation has moved all it moves.
-    fn moved(&self, from: &Fingerprint) {
+    /// False, noting nothing, while it holds a record not yet kept, which
+    /// [`Anchors::note_record`] may have given it since its finish read it.
+    fn moved(&self, from: &Fingerprint) -> bool {
         let to = {
             let mut rotated = self.rotated.lock().unwrap_or_else(|e| e.into_inner());
+            let records = self.records.lock().unwrap_or_else(|e| e.into_inner());
             match rotated.get_mut(from) {
+                _ if records.contains_key(from) => return false,
                 Some((to, m)) if *m == Moves::Pending => {
                     *m = Moves::Done;
                     *to
                 }
-                _ => return,
+                _ => return true,
             }
         };
         if !self.writable {
-            return;
+            return true;
         }
         let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
         if let Err(e) = append_private(&self.path, &format!("{from} => {to} moved\n")) {
             tracing::error!("{}: {e}; a rotation's moves not noted", self.path.display());
         }
+        true
     }
 
     /// Record `from`'s rotation to `to`, with `next` as `to`'s
@@ -3207,10 +3240,12 @@ impl Anchors {
         let mut lines = next.map_or(String::new(), |n| {
             format!("{to} = {}\n{to} = next {}\n", b64(&n), b64(&n))
         });
-        lines.push_str(&format!("{from} => {to}\n"));
+        // The record first: a write cut short leaves no rotation line
+        // without it.
         if let Some(r) = record {
-            lines.push_str(&format!("{from} => {to} record {}\n", b64(r)));
+            lines.push_str(&format!("{from} => record {to} {}\n", b64(r)));
         }
+        lines.push_str(&format!("{from} => {to}\n"));
         if let Err(e) = append_private(&self.path, &lines) {
             tracing::error!("{}: {e}; rotation not persisted", self.path.display());
         }
@@ -4182,6 +4217,92 @@ mod tests {
 
     fn linked(auth: &MemAuth) -> Option<[u8; 32]> {
         auth.lookup("alice").unwrap().identity.fingerprint
+    }
+
+    #[test]
+    fn a_record_held_while_its_rotation_moves_is_kept_before_it_is_noted_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (k0, k1) = (
+            IdentityKey::from_seed(&[1; 32]),
+            IdentityKey::from_seed(&[2; 32]),
+        );
+        let (f0, f1) = (k0.fingerprint(), k1.fingerprint());
+        let record = hl_identity::Rotation {
+            identity: k0.public(),
+            successor: k1.public(),
+            time: now_unix(),
+            next: None,
+        }
+        .sign(&k0, &k1)
+        .unwrap();
+        let (st, auth, friends) = rotating_state(
+            &[f0, f1],
+            true,
+            IdentityConfig::default(),
+            dir.path().join("successors"),
+        );
+        let anchors = st.anchors.as_ref().unwrap();
+        let (arrive, arrived) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        *auth.park_link.lock().unwrap() = Some((arrive, wait));
+        std::thread::scope(|t| {
+            let finishing = t.spawn(|| st.finish_rotation(f0, f1, false));
+            arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+            // As a showing whose own keep the store refused holds it.
+            anchors.note_record(&f0, &f1, &record);
+            go.send(()).unwrap();
+            finishing.join().unwrap();
+        });
+        assert_eq!(linked(&auth), Some(f1.0), "it moved");
+        assert_eq!(friends.rotation_from(&f0.0).unwrap(), Some((f1.0, record)));
+        assert!(anchors.unmoved(None).is_empty());
+    }
+
+    #[test]
+    fn a_write_cut_short_on_file_never_loads_a_rotation_without_its_whole_record() {
+        let (k0, k1) = (
+            IdentityKey::from_seed(&[1; 32]),
+            IdentityKey::from_seed(&[2; 32]),
+        );
+        let (f0, f1) = (k0.fingerprint(), k1.fingerprint());
+        let record = hl_identity::Rotation {
+            identity: k0.public(),
+            successor: k1.public(),
+            time: now_unix(),
+            next: None,
+        }
+        .sign(&k0, &k1)
+        .unwrap();
+        for write in ["rotated with it", "noted after"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("successors");
+            if write == "noted after" {
+                assert!(Anchors::load(path.clone()).rotate(&f0, &f1, None, None));
+            }
+            let before = std::fs::read(&path).map_or(0, |b| b.len());
+            let anchors = Anchors::load(path.clone());
+            match write {
+                "noted after" => anchors.note_record(&f0, &f1, &record),
+                _ => assert!(anchors.rotate(&f0, &f1, Some([3; 32]), Some(&record))),
+            }
+            let whole = std::fs::read(&path).unwrap();
+            for cut in before..=whole.len() {
+                let cut_path = dir.path().join(format!("cut-{cut}"));
+                std::fs::write(&cut_path, &whole[..cut]).unwrap();
+                let anchors = Anchors::load(cut_path);
+                let held = anchors.record(&f0);
+                assert!(
+                    held.as_ref().is_none_or(|r| *r == record),
+                    "{write}, cut at {cut}: a record cut short"
+                );
+                if write == "rotated with it" && anchors.rotated(&f0).is_some() {
+                    assert!(held.is_some(), "{write}, cut at {cut}: no record");
+                }
+                if cut == whole.len() {
+                    assert!(held.is_some(), "{write}: the whole file holds it");
+                }
+            }
+        }
     }
 
     #[test]

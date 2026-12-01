@@ -885,7 +885,7 @@ to run on a server that also serves the legacy port.
   rotation it accepts is a line there too, `<predecessor> => <successor>`,
   and its `next` a line `<successor> = next <commitment>`, the only line
   a rotation's successor is anchored by; its record, until what it moves
-  has moved, `<predecessor> => <successor> record <record>`.
+  has moved, `<predecessor> => record <successor> <record>`.
 - **Who gets anchored.** Only an identity with *standing* on this server:
   one with an account here (linked or created) or an attestation the
   server accepted. Anchoring every card that ever authenticated
