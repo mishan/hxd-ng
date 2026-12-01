@@ -1160,9 +1160,9 @@ impl Core {
         // The gate is asked under the lock a revocation's or an unlink's
         // cleanup takes, so what it admits is recorded before that cleanup
         // runs, and dropped by it, or refused after.
-        let _writing = self.friend_writes();
+        let writing = self.friend_writes();
         let mut tidy = Vec::new();
-        let asked = self.friend_ask_tidying(uid, login, note, offer, &mut tidy);
+        let asked = self.friend_ask_tidying(&writing, uid, login, note, offer, &mut tidy);
         if asked.is_ok() {
             if let Ok(store) = self.friends_store() {
                 self.tidy(store, tidy);
@@ -1175,6 +1175,7 @@ impl Core {
     /// left in `tidy` for once it is done.
     fn friend_ask_tidying(
         &self,
+        writing: &FriendWrites<'_>,
         uid: Uid,
         login: &str,
         note: Option<String>,
@@ -1262,7 +1263,7 @@ impl Core {
             return Err(MessagingError::RosterFull);
         }
         if crossing {
-            self.befriend(store, &me.mailbox, &them, now)?;
+            self.befriend(writing, store, &me.mailbox, &them, now)?;
             return Ok(RosterState::Accepted);
         }
 
@@ -1362,7 +1363,7 @@ impl Core {
         // The gate is asked under the lock a revocation's or an unlink's
         // cleanup takes, so what it admits is recorded before that cleanup
         // runs, and dropped by it, or refused after.
-        let _writing = self.friend_writes();
+        let writing = self.friend_writes();
         let (me, device) = match friendship {
             Some(_) if accept => self.device_act(uid).map(|(me, d)| (me, Some(d)))?,
             _ => (self.messenger(uid)?, None),
@@ -1407,7 +1408,15 @@ impl Core {
             let made = match (friendship.filter(|_| accept), device) {
                 (Some(bytes), Some(device)) => {
                     let offered = upgrade.expect("checked above");
-                    self.made_here(store, &me.mailbox, &device, &them, &offered, bytes)?;
+                    self.made_here(
+                        &writing,
+                        store,
+                        &me.mailbox,
+                        &device,
+                        &them,
+                        &offered,
+                        bytes,
+                    )?;
                     true
                 }
                 _ if friends => {
@@ -1465,10 +1474,18 @@ impl Core {
                     }
                     None => return Err(MessagingError::BadSignature),
                 };
-                self.made_here(store, &me.mailbox, &device, &them, &offered, bytes)?;
+                self.made_here(
+                    &writing,
+                    store,
+                    &me.mailbox,
+                    &device,
+                    &them,
+                    &offered,
+                    bytes,
+                )?;
             }
             _ => {
-                self.befriend(store, &me.mailbox, &them, now)?;
+                self.befriend(&writing, store, &me.mailbox, &them, now)?;
             }
         }
         Ok(RosterState::Accepted)
@@ -1612,13 +1629,14 @@ impl Core {
     /// each other that is held, and under the id one of them kept.
     fn befriend(
         &self,
+        writing: &FriendWrites<'_>,
         store: &Arc<dyn RelationshipStore>,
         a: &Mailbox,
         b: &Mailbox,
         now: SystemTime,
     ) -> Result<RelationId, MessagingError> {
         let (gone, kept) = self.unheld_between(store, a, b).map_err(store_failed)?;
-        self.befriend_as(store, a, b, now, kept, &gone)
+        self.befriend_as(writing, store, a, b, now, kept, &gone)
     }
 
     /// Make `a` and `b` friends, under `id` where the pair had a
@@ -1626,8 +1644,10 @@ impl Core {
     /// proposals/portable-friends.md` §4.3), dropping in the same step the
     /// presentations of the pair that `drop` made. Either way the offers
     /// between them go: the first acceptance answers them all.
+    #[allow(clippy::too_many_arguments)]
     fn befriend_as(
         &self,
+        writing: &FriendWrites<'_>,
         store: &Arc<dyn RelationshipStore>,
         a: &Mailbox,
         b: &Mailbox,
@@ -1655,7 +1675,7 @@ impl Core {
         if !drop.is_empty() {
             self.unjudge(store, [a.fingerprint, b.fingerprint].into_iter().flatten());
         }
-        self.befriended(&left[0], id, &approvals);
+        self.befriended(writing, &left[0], id, &approvals);
         Ok(id)
     }
 
@@ -1669,11 +1689,17 @@ impl Core {
 
     /// What follows `a` and `b` being made friends under `id`, in place of
     /// the `approvals` it ended: presence, their entries, and what waited.
-    fn befriended(&self, left: &Left, id: RelationId, approvals: &[RelationId]) {
+    fn befriended(
+        &self,
+        writing: &FriendWrites<'_>,
+        left: &Left,
+        id: RelationId,
+        approvals: &[RelationId],
+    ) {
         let [a, b] = &left.pair;
         self.roster.lock().unwrap().friends_changed(a, b, true);
         self.tell_left(left, [true, true]);
-        self.friendship_releases(a, b, id, approvals);
+        self.friendship_releases(writing, a, b, id, approvals);
     }
 
     /// `me` declines `them`'s friend request: both told it is gone, and

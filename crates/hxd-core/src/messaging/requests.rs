@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use super::im::understands_requests;
-use super::{store_failed, Key, Me, MessagingError};
+use super::{store_failed, FriendWrites, Key, Me, MessagingError};
 use crate::chat::{ChatError, MsgOutcome, SignedMsg};
 use crate::emoji::{EmojiRef, EmojiRefs};
 use crate::inbox::{Found, Mailbox, MessageGuid, MessageKind, NewMessage, Pushed, StoredMessage};
@@ -634,7 +634,7 @@ impl Core {
             .release_requests(me, them, id, self.requests_since())
             .map_err(store_failed)?;
         self.requests_changed(me);
-        self.im_deliver(me, None, 0, true);
+        self.im_deliver(&writing, me, None, 0, true);
         Ok(id)
     }
 
@@ -643,6 +643,7 @@ impl Core {
     /// messages too (§4.3, §4.6). Called once the friendship is made.
     pub(crate) fn friendship_releases(
         &self,
+        writing: &FriendWrites<'_>,
         a: &Mailbox,
         b: &Mailbox,
         friendship: crate::RelationId,
@@ -665,8 +666,8 @@ impl Core {
             }
             Err(e) => tracing::warn!("inbox: releasing onto a friendship: {e}"),
         }
-        self.im_deliver(a, None, 0, false);
-        self.im_deliver(b, None, 0, false);
+        self.im_deliver(writing, a, None, 0, false);
+        self.im_deliver(writing, b, None, 0, false);
     }
 
     /// The caller's message requests and approvals (§4.5). Listing makes
@@ -867,7 +868,7 @@ impl Core {
         // Under the lock a request is stored with, as an account's answer
         // is: an approval ended and its hold written are one act to a
         // reply that would let the guest in again.
-        let _writing = self.friend_act(uid)?;
+        let writing = self.friend_act(uid)?;
         let rel = self.friends_store()?;
         let inbox = self.inbox_store()?;
         let waiting = self
@@ -910,7 +911,7 @@ impl Core {
                     }
                 }
                 self.requests_changed_from(me, group);
-                self.flush_mailbox(me);
+                self.flush_mailbox(&writing, me);
             }
             RequestAction::Delete if waiting => {
                 inbox.delete_requests(me, group).map_err(store_failed)?;
@@ -1007,7 +1008,7 @@ impl Core {
         if replier().is_none() {
             return;
         }
-        let Ok(_writing) = self.friend_act(from) else {
+        let Ok(writing) = self.friend_act(from) else {
             return;
         };
         let Some((me, group)) = replier() else {
@@ -1052,7 +1053,7 @@ impl Core {
         }
         if handed > 0 {
             self.requests_changed_from(&me, &group);
-            self.flush_mailbox(&me);
+            self.flush_mailbox(&writing, &me);
         }
     }
 

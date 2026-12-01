@@ -3146,9 +3146,12 @@ impl Core {
     }
 
     /// Hand every attached session of `mailbox` its waiting mail, as a
-    /// message by login is handed over. Called under `friend_writes`, as
-    /// [`Self::flush_inbox`] takes it.
-    pub(crate) fn flush_mailbox(&self, mailbox: &Mailbox) {
+    /// message by login is handed over.
+    pub(crate) fn flush_mailbox(
+        &self,
+        _writing: &crate::messaging::FriendWrites<'_>,
+        mailbox: &Mailbox,
+    ) {
         self.flush_to(
             Target::Named {
                 uid: None,

@@ -4836,7 +4836,8 @@ fn a_queued_approval_message_beside_a_block_stays_the_approvals() {
         .unwrap();
     let (_plain, mut rplain) = messenger(&s.core, "bob");
     let (_aware, _raware) = taker(&s.core, "bob");
-    s.core.im_deliver(&bob, None, 0, true);
+    s.core
+        .im_deliver(&s.core.friend_writes(), &bob, None, 0, true);
     assert!(ims(&drain(&mut rplain)).is_empty());
 }
 

@@ -20,7 +20,7 @@ use std::time::SystemTime;
 
 use tracing::warn;
 
-use super::{is_messenger, store_failed, Key, Me, MessagingError, Presence};
+use super::{is_messenger, store_failed, FriendWrites, Key, Me, MessagingError, Presence};
 use crate::access::bit;
 use crate::chat::{sessions_of, SignedMsg};
 use crate::inbox::{
@@ -448,7 +448,14 @@ impl Core {
             Pushed::Full => return Err(MessagingError::QueueFull),
         };
         let delivered = self
-            .im_deliver_held(&flushing, them, fresh.then_some(id), uid, approval)
+            .im_deliver_held(
+                &writing,
+                &flushing,
+                them,
+                fresh.then_some(id),
+                uid,
+                approval,
+            )
             .contains(&id)
             && !approval;
         drop(flushing);
@@ -467,22 +474,23 @@ impl Core {
     /// messenger session, what an approval carries to those that
     /// understand requests alone, or, where it has none, to every attached
     /// session as private messages. `under_approval` says an approval's
-    /// rows may be among them. Returns the ids handed over. Called under
-    /// `friend_writes`, so no relation the gate read ends before the tell.
+    /// rows may be among them. Returns the ids handed over.
     pub(crate) fn im_deliver(
         &self,
+        writing: &FriendWrites<'_>,
         to: &Mailbox,
         fresh: Option<MessageId>,
         sender: Uid,
         under_approval: bool,
     ) -> Vec<MessageId> {
         let flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
-        self.im_deliver_held(&flushing, to, fresh, sender, under_approval)
+        self.im_deliver_held(writing, &flushing, to, fresh, sender, under_approval)
     }
 
     /// [`Self::im_deliver`], for a caller already holding `flushing`.
     fn im_deliver_held(
         &self,
+        _writing: &FriendWrites<'_>,
         flushing: &crate::instrument::TimedGuard<'_, crate::roster::InboxFlush>,
         to: &Mailbox,
         fresh: Option<MessageId>,
