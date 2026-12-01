@@ -2095,11 +2095,20 @@ impl Run {
         self.at_successor.clear();
         let upgrading = self.upgrading_now();
         let orphaned = self.orphaned();
+        let finishing = self.finishing.clone();
         let ok = self.act(step, p, d);
         self.retired(orphaned);
         let retiring =
             (orphaned.iter().flatten()).any(|t| secs(*t) + RETENTION <= self.core.clock.unix());
         self.finished();
+        // An account that linked nothing leaves the identity's rows, so
+        // its purge ends nothing of the pair.
+        let purging = (0..2).any(|q| {
+            let linked = finishing[q]
+                .as_ref()
+                .is_some_and(|m| m.fingerprint.is_some());
+            linked && self.finishing[q].is_none()
+        });
         self.fail.fail_nth(0);
         // Still failing for what the run asks of the core after the act.
         if self.failing_from.is_some() {
@@ -2172,12 +2181,15 @@ impl Run {
         // presentation, which judges the other party's (§6), ends an edge
         // that was not its presentations' alone. Any step may end one that
         // was, once the evidence it stood on no longer stands, and no other
-        // step while it does.
+        // step while it does; and any step may end one whose party's
+        // delete of a linked account, left unfinished by a store, it
+        // finishes.
         let ended = before.friendship.is_some() && after.friendship != before.friendship;
         let lost = before.evidence == [true, true]
             && presented.iter().any(|x| !self.stands(x, &presented));
         let ends = lost
             || retiring
+            || purging
             || matches!(
                 step,
                 Step::Remove { .. }
@@ -3092,8 +3104,11 @@ fn try_attach(
 /// identity unlinked past its window and retired, its friend by request
 /// told, then linked again, plain and beside its block; an offer
 /// accepted while the drop a registrar's revocation of its device owed is
-/// still owed; and a signed block of a friend that left messaging, and
-/// one whose withdrawal a floor refuses.
+/// still owed; a signed block of a friend that left messaging, and one
+/// whose withdrawal a floor refuses; and a restart finishing a delete
+/// whose purge could not be written, of a friend by request, of one whose
+/// presentation stood one way, and of an account that had unlinked its
+/// identity.
 pub const FOUND: &[&[u32]] = &[
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
@@ -3186,6 +3201,9 @@ pub const FOUND: &[&[u32]] = &[
     &[
         1073742003, 1073742002, 1073742130, 1073742055, 1073741967, 1073741875,
     ],
+    &[2214653258, 1912607678, 2161286258, 3949815794],
+    &[1913269522, 1879048192, 2257506194],
+    &[1073741970, 1912605714, 2415919506],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
