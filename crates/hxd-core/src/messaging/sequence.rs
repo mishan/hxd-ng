@@ -1892,14 +1892,17 @@ impl Run {
     }
 
     /// What a party whose account was made again holds that no tick may
-    /// take: its blocks either way and its own record.
+    /// take: its own record, and its blocks either way unless the other
+    /// party's delete of a linked account is unfinished, since that takes
+    /// them with the rows naming it.
     fn reused(&self) -> Vec<String> {
         (0..2)
             .filter(|q| self.recreated[*q])
             .map(|q| {
                 let (me, them) = (self.mailbox(q), self.mailbox(1 - q));
-                let blocks =
-                    [(&me, &them), (&them, &me)].map(|(x, y)| self.store.is_blocked(x, y).unwrap());
+                let blocks = (!self.purging(1 - q)).then(|| {
+                    [(&me, &them), (&them, &me)].map(|(x, y)| self.store.is_blocked(x, y).unwrap())
+                });
                 format!("{blocks:?} {:?}", self.store.account(&me).unwrap())
             })
             .collect()
@@ -2095,11 +2098,20 @@ impl Run {
         self.at_successor.clear();
         let upgrading = self.upgrading_now();
         let orphaned = self.orphaned();
+        let finishing = self.finishing.clone();
         let ok = self.act(step, p, d);
         self.retired(orphaned);
         let retiring =
             (orphaned.iter().flatten()).any(|t| secs(*t) + RETENTION <= self.core.clock.unix());
         self.finished();
+        // An account that linked nothing leaves the identity's rows, so
+        // its purge ends nothing of the pair.
+        let purging = (0..2).any(|q| {
+            let linked = finishing[q]
+                .as_ref()
+                .is_some_and(|m| m.fingerprint.is_some());
+            linked && self.finishing[q].is_none()
+        });
         self.fail.fail_nth(0);
         // Still failing for what the run asks of the core after the act.
         if self.failing_from.is_some() {
@@ -2172,12 +2184,15 @@ impl Run {
         // presentation, which judges the other party's (§6), ends an edge
         // that was not its presentations' alone. Any step may end one that
         // was, once the evidence it stood on no longer stands, and no other
-        // step while it does.
+        // step while it does; and any step may end one whose party's
+        // delete of a linked account, left unfinished by a store, it
+        // finishes.
         let ended = before.friendship.is_some() && after.friendship != before.friendship;
         let lost = before.evidence == [true, true]
             && presented.iter().any(|x| !self.stands(x, &presented));
         let ends = lost
             || retiring
+            || purging
             || matches!(
                 step,
                 Step::Remove { .. }
@@ -2704,18 +2719,25 @@ impl Run {
 
     /// Each party's blocks, and a linked party's own record, but a party
     /// whose delete a tick may finish, and the blocks of the other, which
-    /// that delete takes with the rows naming it.
+    /// that delete takes with the rows naming it if it linked its identity.
     fn kept(&self) -> Vec<String> {
         (0..2)
             .filter(|q| self.finishing[*q].is_none())
             .map(|q| {
                 let m = self.mailbox(q);
                 let record = self.linked(q).then(|| self.store.account(&m).unwrap());
-                let blocks =
-                    (self.finishing[1 - q].is_none()).then(|| self.store.blocked(&m).unwrap());
+                let blocks = (!self.purging(1 - q)).then(|| self.store.blocked(&m).unwrap());
                 format!("{blocks:?} {record:?}")
             })
             .collect()
+    }
+
+    /// Whether `q` has a delete under way that takes its identity's rows:
+    /// one that linked nothing leaves them.
+    fn purging(&self, q: usize) -> bool {
+        self.finishing[q]
+            .as_ref()
+            .is_some_and(|m| m.fingerprint.is_some())
     }
 
     /// Every presentation between any key of either party and any of the
@@ -3092,8 +3114,14 @@ fn try_attach(
 /// identity unlinked past its window and retired, its friend by request
 /// told, then linked again, plain and beside its block; an offer
 /// accepted while the drop a registrar's revocation of its device owed is
-/// still owed; and a signed block of a friend that left messaging, and
-/// one whose withdrawal a floor refuses.
+/// still owed; a signed block of a friend that left messaging, and one
+/// whose withdrawal a floor refuses; a restart finishing a delete whose
+/// purge could not be written, of a friend by request, of one whose
+/// presentation stood one way, and of an account that had unlinked its
+/// identity; an account made again whose block of the other party goes
+/// with that party's delete, finished by a tick; and the other party's
+/// block of an account that then unlinked its identity, kept by the tick
+/// finishing its delete.
 pub const FOUND: &[&[u32]] = &[
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
@@ -3186,6 +3214,11 @@ pub const FOUND: &[&[u32]] = &[
     &[
         1073742003, 1073742002, 1073742130, 1073742055, 1073741967, 1073741875,
     ],
+    &[2214653258, 1912607678, 2161286258, 3949815794],
+    &[1913269522, 1879048192, 2257506194],
+    &[1073741970, 1912605714, 2415919506],
+    &[1595661810, 2412247858, 3331209008, 1912602624, 1149357522],
+    &[1073741872, 1073741970, 1912605714, 2415919119],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
