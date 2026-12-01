@@ -3131,7 +3131,7 @@ impl Core {
     /// has no room for it; where `them`'s has none it stays inactive,
     /// unanswered. A presentation stored here counts only where its
     /// friendship stands at the floors, as it must where presented now
-    /// (§6). Reads alone.
+    /// (§6), and its device is not one the lists refuse. Reads alone.
     #[allow(clippy::too_many_arguments)]
     fn activation(
         &self,
@@ -3151,6 +3151,13 @@ impl Core {
             return Ok(Activation::Already);
         }
         let rows: Vec<Presentation> = mine.iter().chain(theirs).cloned().collect();
+        // Evidence of nothing even before its drop, which may be owed and
+        // backing off, has run.
+        for p in &rows {
+            if self.refused_presentation(store, p)? {
+                return Ok(Activation::None);
+            }
+        }
         let stands = rows.iter().all(|p| {
             p.friendship
                 .as_deref()
@@ -3338,6 +3345,30 @@ impl Core {
             Ok(()) => self.unjudge(store, [from, to]),
             Err(e) => warn!("relationships: keeping a rotation record: {e}"),
         }
+    }
+
+    /// Whether the lists refuse `p`, whatever its certificate's epoch: its
+    /// presenter revoked, frozen or rotated away from, or its device
+    /// revoked under its presenter or a key that rotated to it, as
+    /// [`Self::drop_device_presentations`] finds it.
+    fn refused_presentation(
+        &self,
+        store: &Arc<dyn RelationshipStore>,
+        p: &Presentation,
+    ) -> Result<bool, StoreError> {
+        let revoking = {
+            let r = self.revoked.read().unwrap();
+            if r.refuses_made(&p.presenter, &p.device) {
+                return Ok(true);
+            }
+            r.revoked_under(&p.device)
+        };
+        for i in revoking {
+            if self.chain_keys(store, i)?.contains(&p.presenter) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// What `device` presented, for `identity` or a key it rotated to

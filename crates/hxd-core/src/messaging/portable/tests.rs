@@ -2180,7 +2180,7 @@ fn crowded(
     people: [&Person; 5],
     max: usize,
     crowd: impl Fn(&Server, Uid, Uid),
-) -> (Server, Uid, Events, Uid) {
+) -> (Server, Uid, Events, Uid, Switch) {
     let tight = MessagingPolicy {
         max_roster: max,
         ..policy()
@@ -2188,11 +2188,11 @@ fn crowded(
     let logins = ["alice", "bob", "carol", "dave", "erin"];
     let fps = people.map(fp);
     let accounts: Vec<(&str, &[u8; 32])> = logins.iter().copied().zip(fps.iter()).collect();
-    let s = linked_with(tight, &accounts);
+    let (s, dir) = switched(tight, &accounts);
     let (a, ra) = device(&s.core, "alice", people[0], 0);
     let (c, _) = device(&s.core, "carol", people[2], 0);
     crowd(&s, a, c);
-    (s, a, ra, c)
+    (s, a, ra, c, dir)
 }
 
 /// `with` and Alice present the friendship they made elsewhere.
@@ -2243,7 +2243,7 @@ fn a_pair_a_full_roster_left_inactive_is_made_friends_once_it_has_room() {
         ),
     ];
     for (case, crowd, room) in cases {
-        let (s, a, mut ra, c) = crowded([&alice, &bob, &carol, &dave, &erin], 1, crowd);
+        let (s, a, mut ra, c, _) = crowded([&alice, &bob, &carol, &dave, &erin], 1, crowd);
         let mut rb = presented_by_both(&s, &alice, &bob, "bob");
         s.core.owed_tick();
         assert!(presented_both_ways(&s, &alice, &bob), "{case}");
@@ -2270,10 +2270,111 @@ fn a_pair_a_full_roster_left_inactive_is_made_friends_once_it_has_room() {
 }
 
 #[test]
+fn a_presentation_the_lists_refuse_makes_no_friends() {
+    let (alice, bob, carol, dave, erin) = (person(1), person(2), person(3), person(4), person(5));
+    let successor = person(6);
+    let key = |who: &Person, d: usize| Fingerprint::of(&who.devices[d].0.public()).0;
+    let kinds = [
+        "operator",
+        "published",
+        "published, then rotated away",
+        "operator identity",
+        "published identity",
+        "frozen",
+    ];
+    for how in kinds {
+        for by_tick in [true, false] {
+            let case = format!("{how}, {}", if by_tick { "the tick" } else { "presenting" });
+            let block = |s: &Server, a: Uid, _: Uid| s.core.inbox_block(a, "carol", true).unwrap();
+            let people = [&alice, &bob, &carol, &dave, &erin];
+            let (s, a, _, _, dir) = crowded(people, 1, block);
+            presented_by_both(&s, &alice, &bob, "bob");
+            // The refused party's presenting device, its drop failing and
+            // owed: Alice's device 1, or Bob's device 0 under the key he
+            // rotated from; or Alice's identity revoked or frozen, which
+            // drops nothing she presented.
+            let (them, presenter) = if how == "published, then rotated away" {
+                s.core.keep_rotation_record(&rotation(&bob, &successor));
+                dir.0.lock().unwrap()[1].0 = Mailbox::identified("bob", fp(&successor));
+                s.core.rotate_identity(&fp(&bob), &fp(&successor)).unwrap();
+                (&successor, (&alice, 1))
+            } else {
+                (&bob, (&bob, 0))
+            };
+            // Room on Alice's roster, which no act judges the pair for.
+            s.core.inbox_block(a, "carol", false).unwrap();
+            s.fail.fail_next("presented_by");
+            match how {
+                "operator" => drop(s.core.set_revocations(Revocations {
+                    devices: [key(&alice, 1)].into(),
+                    ..Default::default()
+                })),
+                "published" => drop(s.core.set_published_revocations(Published {
+                    devices: [(fp(&alice), key(&alice, 1))].into(),
+                    ..Default::default()
+                })),
+                "operator identity" => drop(s.core.set_revocations(Revocations {
+                    identities: [fp(&alice)].into(),
+                    ..Default::default()
+                })),
+                "published identity" => drop(s.core.set_published_revocations(Published {
+                    identities: [fp(&alice)].into(),
+                    ..Default::default()
+                })),
+                "frozen" => drop(s.core.set_published_revocations(Published {
+                    unrevoked: [fp(&alice)].into(),
+                    ..Default::default()
+                })),
+                _ => drop(s.core.set_published_revocations(Published {
+                    devices: [(fp(&bob), key(&bob, 0))].into(),
+                    ..Default::default()
+                })),
+            }
+            if by_tick {
+                s.core.owed_tick();
+            } else {
+                // The party whose device stands presents what it holds.
+                let (who, d) = presenter;
+                let other = if std::ptr::eq(who, &alice) {
+                    them
+                } else {
+                    &alice
+                };
+                let held = s.rel.presentation(&fp(who), &fp(other)).unwrap();
+                let f = held.and_then(|p| p.friendship).unwrap();
+                let login = if std::ptr::eq(who, &alice) {
+                    "alice"
+                } else {
+                    "bob"
+                };
+                let (uid, _) = device(&s.core, login, who, d);
+                let (_, done) = s.core.friendships_present(uid, vec![], vec![f]).unwrap();
+                assert!(ok_all(&done), "{case}");
+            }
+            assert!(
+                presented_both_ways(&s, &alice, them),
+                "{case}: still stored"
+            );
+            assert_eq!(friendship_of(&s, &alice, them), None, "{case}");
+
+            // Lifted, the lists refuse nothing and the walk makes them
+            // friends.
+            s.core.set_revocations(Revocations::default());
+            s.core.set_published_revocations(Published {
+                covered: [fp(&alice), fp(&bob)].into(),
+                ..Default::default()
+            });
+            s.core.owed_tick();
+            assert!(friendship_of(&s, &alice, them).is_some(), "{case}: lifted");
+        }
+    }
+}
+
+#[test]
 fn a_pair_waiting_is_never_made_friends_across_a_block() {
     let (alice, bob, carol, dave, erin) = (person(1), person(2), person(3), person(4), person(5));
     let block = |s: &Server, a: Uid, _: Uid| s.core.inbox_block(a, "carol", true).unwrap();
-    let (s, a, _, _) = crowded([&alice, &bob, &carol, &dave, &erin], 1, block);
+    let (s, a, _, _, _) = crowded([&alice, &bob, &carol, &dave, &erin], 1, block);
     presented_by_both(&s, &alice, &bob, "bob");
     // A block no act wrote, as a rotation's merge yet to run leaves one.
     let (x, y) = (
@@ -2311,7 +2412,7 @@ fn of_pairs_waiting_on_one_place_the_first_held_takes_it() {
             s.core.inbox_block(a, login, true).unwrap();
         }
     };
-    let (s, a, _, _) = crowded([&alice, &bob, &carol, &dave, &erin], 2, block);
+    let (s, a, _, _, _) = crowded([&alice, &bob, &carol, &dave, &erin], 2, block);
     presented_by_both(&s, &alice, first, logins[0]);
     s.core.clock().advance(std::time::Duration::from_secs(60));
     presented_by_both(&s, &alice, second, logins[1]);

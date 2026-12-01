@@ -171,6 +171,23 @@ impl Refused {
             || self.rotated.contains(&cert.identity)
     }
 
+    /// Whether the lists refuse what `device` made under `identity`,
+    /// whatever its certificate's epoch.
+    pub(crate) fn refuses_made(&self, identity: &[u8; 32], device: &[u8; 32]) -> bool {
+        self.local.is_revoked(identity, device)
+            || self.published.is_revoked(identity, device)
+            || self.rotated.contains(identity)
+    }
+
+    /// The identities whose published revocations name `device`, which
+    /// refuse what it made under a key they rotated to as well.
+    pub(crate) fn revoked_under(&self, device: &[u8; 32]) -> Vec<[u8; 32]> {
+        (self.published.devices.iter())
+            .filter(|(_, d)| d == device)
+            .map(|(i, _)| *i)
+            .collect()
+    }
+
     /// Was `d` registered by a key the lists refuse now: a device's own
     /// row, filed under its fingerprint, in a mailbox its identity's
     /// revocation or the device's reaches? A password device's never is.

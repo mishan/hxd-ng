@@ -488,9 +488,10 @@ kept and the presenter answered `RosterFull`, its own count. Past the
 other party's, the presenter is answered `OK`, since the other party's
 roster is not the presenter's business, and the edge becomes active when
 the other party next presents or has room. Either way the server makes
-it active at a later pass once both rosters have room, without either
-party presenting again. Presenting again for an edge already active is
-never `RosterFull`. An inactive presentation is shown
+it active at a later pass once both rosters have room, neither party
+blocks the other and neither presentation's device or identity is
+revoked or frozen, without either party presenting again. Presenting again for an edge
+already active is never `RosterFull`. An inactive presentation is shown
 to nobody and does not count toward the cap, so that a cap's answer says
 nothing of a hidden party. Inactive presentations are bounded on their
 own, at `MaxRosterSize` per presenting account; past it a presentation

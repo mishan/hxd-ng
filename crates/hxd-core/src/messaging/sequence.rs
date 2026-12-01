@@ -2242,6 +2242,19 @@ impl Run {
             }
         }
 
+        // An edge is never made active by presentations the lists refuse,
+        // whether or not their drop has run. An acceptance of a frozen
+        // identity's offer still is, which no list drops.
+        let accepting = matches!(step, Step::Answer { friendship: true });
+        if before.friendship.is_none() && after.friendship.is_some() {
+            for x in self.presentations() {
+                assert!(
+                    !x.evidence() || !self.refused(&x, !accepting),
+                    "{what}: made friends on a presentation the lists refuse"
+                );
+            }
+        }
+
         // An edge made active by presentations keeps its evidence both
         // ways while it is active; one a request made active again under
         // its id, beside one party's alone, is local.
@@ -2483,6 +2496,15 @@ impl Run {
             && self.chain_linked(&p.presenter)
             && !self.unlinking.iter().any(|k| chain.contains(k))
             && self.judged(p, all) != Some(false)
+    }
+
+    /// Whether the lists installed refuse `p`'s device or its presenter,
+    /// counting a frozen presenter only with `frozen`.
+    fn refused(&self, p: &Presentation, frozen: bool) -> bool {
+        let l = &self.listed;
+        self.device_revoked(l, p)
+            || l.identities.contains(&p.presenter)
+            || frozen && l.unrevoked.contains(&p.presenter)
     }
 
     /// Whether the operator revoked `p`'s presenting device, or `listed`
@@ -2770,9 +2792,10 @@ impl Run {
             panic!("converged: {illegal}");
         }
         // Nothing waits on a party presenting again, nor on a roster
-        // that has room.
+        // that has room, where the lists refuse neither presentation.
         let shown = self.presentations();
-        let held = shown.len() == 2 && shown.iter().all(|p| self.held(p, &shown));
+        let held = shown.len() == 2
+            && (shown.iter()).all(|p| self.held(p, &shown) && !self.refused(p, true));
         let wall = self.core.clock.wall();
         let room = |q: usize| {
             let (me, other) = (self.mailbox(q), self.mailbox(1 - q));
@@ -3311,6 +3334,8 @@ pub const FOUND: &[&[u32]] = &[
     &[1073741970, 1912605714, 2415919506],
     &[1595661810, 2412247858, 3331209008, 1912602624, 1149357522],
     &[1073741872, 1073741970, 1912605714, 2415919119],
+    &[755081541, 1454575227, 625189259, 2432646855],
+    &[166362467, 3403699816, 2543088743, 2493859771, 3998193951],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
@@ -3343,6 +3368,9 @@ pub const FOUND_CROWDED: &[(u32, &[u32])] = &[
         1,
         &[1073741970, 1073742098, 1073744926, 1073741831, 1073741839],
     ),
+    // A presentation by a device revoked while its drop was owed.
+    (21, &[1093690429, 1851447835, 2830665326, 1468163519]),
+    (5, &[816715995, 110443947, 1747582415, 1503044863]),
 ];
 
 /// Run `steps` against a store from `new_store`, each step held to the

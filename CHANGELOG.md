@@ -402,8 +402,13 @@ as AGENTS.md's "Releasing" describes it.
   room opened (a block of someone else lifted, a friend removed, a
   request lapsing, an account deleted) until one of them presented it
   again. The minute's owed-work tick now makes each such pair friends
-  once both lists have room, telling both; where several wait on one
-  place, the pair held both ways longest generally takes it.
+  once both lists have room, neither party blocks the other and neither
+  presentation's device or identity is revoked or frozen, telling both;
+  where several wait on one place, the pair held both ways longest
+  generally takes it. A presentation from a revoked or frozen device or
+  identity no longer makes a friendship when the other party presents
+  either, even while a revoked device's presentations wait for their
+  removal to be retried.
 - An instant message or private message sent as its recipient's
   identity rotated, or as their account was deleted, could be stored
   under the key or login that had just been left, where nobody would
