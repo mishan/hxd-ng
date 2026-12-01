@@ -940,16 +940,240 @@ fn a_removal_without_a_withdrawal_holds_past_an_earlier_signed_one() {
     assert_eq!(refused[0].outcome, Presented::Withdrawn(None));
 }
 
+/// A withdrawal by Alice of the kind named: of her pair with Bob, or for
+/// `other pair` of her pair with Carol.
+fn withdrawal_of_kind(kind: &str, alice: &Person, bob: &Person, carol: &Person) -> Vec<u8> {
+    let (key, cert) = &alice.devices[0];
+    let party = |p: &Person| {
+        Withdrawal {
+            from: alice.id.public(),
+            pair: pair_of(alice, bob),
+            party: Some(Fingerprint(fp(p))),
+            before: now(),
+            time: now(),
+            cert: cert.clone(),
+        }
+        .sign(key)
+        .unwrap()
+    };
+    match kind {
+        "good" => withdraw(alice, 0, bob, now()),
+        "of bob's side" => party(bob),
+        "forged party" => party(carol),
+        "other pair" => withdraw(alice, 0, carol, now()),
+        "stale" => withdraw_at(alice, 0, bob, now() - 3600, now() - 3600),
+        _ => unreachable!(),
+    }
+}
+
+/// What Alice and Bob hold of each other before Alice's act, among the
+/// states she must not tell apart by its answer.
+fn relation_before(s: &Server, state: &str, alice: &Person, bob: &Person) -> Uid {
+    let (a, _) = device(&s.core, "alice", alice, 0);
+    let f = || accept(&offer(alice, 0, bob, now() - 60), bob, 0, now() - 60);
+    match state {
+        "nothing" | "no account" => {}
+        "alice presented" => {
+            s.core.friendships_present(a, vec![], vec![f()]).unwrap();
+        }
+        "bob presented" => {
+            let (b, _) = device(&s.core, "bob", bob, 0);
+            s.core.friendships_present(b, vec![], vec![f()]).unwrap();
+        }
+        "bob blocks alice" => {
+            let (b, _) = device(&s.core, "bob", bob, 0);
+            s.core.inbox_block(b, "alice", true).unwrap();
+        }
+        "bob blocks alice, both presented" => {
+            let (b, _) = device(&s.core, "bob", bob, 0);
+            s.core.friendships_present(a, vec![], vec![f()]).unwrap();
+            s.core.friendships_present(b, vec![], vec![f()]).unwrap();
+            s.core.inbox_block(b, "alice", true).unwrap();
+        }
+        _ => unreachable!(),
+    }
+    a
+}
+
 #[test]
-fn a_blocks_withdrawal_tells_nothing_of_a_blocker() {
-    let (alice, bob) = (person(1), person(2));
-    let s = linked(&[("alice", &fp(&alice)), ("bob", &fp(&bob))]);
-    let (a, _) = device(&s.core, "alice", &alice, 0);
-    let (b, _) = device(&s.core, "bob", &bob, 0);
-    s.core.inbox_block(b, "alice", true).unwrap();
-    let w = withdraw(&alice, 0, &bob, now());
-    assert_eq!(s.core.block_withdrawing(a, "bob", w.clone()).0, Ok(()));
-    assert_eq!(s.core.block_withdrawing(a, "nobody", w).0, Ok(()));
+fn a_blocks_withdrawal_is_answered_alike_whether_or_not_it_is_blocked() {
+    let (alice, bob, carol) = (person(1), person(2), person(3));
+    for (kind, want) in [
+        ("good", Ok(())),
+        ("of bob's side", Ok(())),
+        ("forged party", Err(MessagingError::BadSignature)),
+        ("other pair", Ok(())),
+        ("stale", Err(MessagingError::Stale)),
+    ] {
+        for state in [
+            "nothing",
+            "alice presented",
+            "bob presented",
+            "bob blocks alice",
+            "bob blocks alice, both presented",
+        ] {
+            let s = linked(&[("alice", &fp(&alice)), ("bob", &fp(&bob))]);
+            let a = relation_before(&s, state, &alice, &bob);
+            let w = withdrawal_of_kind(kind, &alice, &bob, &carol);
+            let (taken, blocked) = s.core.block_withdrawing(a, "bob", w);
+            assert_eq!(blocked, Ok(()), "{kind}, {state}");
+            let (me, them) = (
+                Mailbox::identified("alice", fp(&alice)),
+                Mailbox::identified("bob", fp(&bob)),
+            );
+            assert!(s.rel.is_blocked(&me, &them).unwrap(), "{kind}, {state}");
+            assert_eq!(taken, want, "{kind}, {state}");
+        }
+    }
+}
+
+#[test]
+fn a_withdrawal_of_a_pair_before_a_rotation_is_answered_alike_whether_or_not_the_friend_presented_it(
+) {
+    let (alice, bob, carol, successor) = (person(1), person(2), person(3), person(4));
+    let t = now();
+    let f = accept(&offer(&alice, 0, &bob, t - 300), &bob, 0, t - 300);
+    for act in ["remove by key", "block"] {
+        for (kind, want) in [
+            ("good", Ok(())),
+            ("forged party", Err(MessagingError::BadSignature)),
+        ] {
+            for bob_presented in [false, true] {
+                let case = format!("{act}, {kind}, Bob presented: {bob_presented}");
+                let s = linked(&[("alice", &fp(&successor)), ("bob", &fp(&bob))]);
+                s.core.keep_rotation_record(&rotation(&alice, &successor));
+                if bob_presented {
+                    let at = super::unix_time(t);
+                    s.rel
+                        .present(&Presentation {
+                            presenter: fp(&bob),
+                            other: fp(&successor),
+                            names: [fp(&bob), fp(&alice)],
+                            pair: pair_of(&alice, &bob),
+                            hash: hash(&f),
+                            friendship: Some(f.clone()),
+                            reset: None,
+                            device: Fingerprint::of(&bob.devices[0].0.public()).0,
+                            edge: None,
+                            at,
+                            taken: at,
+                        })
+                        .unwrap();
+                }
+                let (a, _) = device(&s.core, "alice", &successor, 0);
+                let (key, cert) = &successor.devices[0];
+                let party = match kind {
+                    "good" => &bob,
+                    _ => &carol,
+                };
+                let w = Withdrawal {
+                    from: successor.id.public(),
+                    pair: pair_of(&alice, &bob),
+                    party: Some(Fingerprint(fp(party))),
+                    before: t,
+                    time: t,
+                    cert: cert.clone(),
+                }
+                .sign(key)
+                .unwrap();
+                let answer = match act {
+                    "block" => s.core.block_withdrawing(a, "bob", w.clone()).0,
+                    _ => s.core.friend_remove_by_key(a, &fp(&bob), Some(w.clone())),
+                };
+                let held = (s
+                    .rel
+                    .withdrawals(&pair_of(&alice, &bob))
+                    .unwrap()
+                    .into_iter())
+                .any(|h| h.withdrawal.as_ref() == Some(&w));
+                assert_eq!((answer, held), (want, want.is_ok()), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_withdrawal_of_the_pair_its_own_presentation_names_is_taken_with_no_rotation_record_kept() {
+    let (alice, bob, successor) = (person(1), person(2), person(4));
+    let t = now();
+    let f = accept(&offer(&alice, 0, &bob, t - 300), &bob, 0, t - 300);
+    for act in ["remove by key", "block"] {
+        let s = linked(&[("alice", &fp(&successor)), ("bob", &fp(&bob))]);
+        // Moved by Alice's rotation, whose record this server never kept.
+        let at = super::unix_time(t);
+        s.rel
+            .present(&Presentation {
+                presenter: fp(&bob),
+                other: fp(&successor),
+                names: [fp(&bob), fp(&alice)],
+                pair: pair_of(&alice, &bob),
+                hash: hash(&f),
+                friendship: Some(f.clone()),
+                reset: None,
+                device: Fingerprint::of(&bob.devices[0].0.public()).0,
+                edge: None,
+                at,
+                taken: at,
+            })
+            .unwrap();
+        let (b, _) = device(&s.core, "bob", &bob, 0);
+        let w = withdraw(&bob, 0, &alice, t);
+        let answer = match act {
+            "block" => s.core.block_withdrawing(b, "alice", w.clone()).0,
+            _ => s
+                .core
+                .friend_remove_by_key(b, &fp(&successor), Some(w.clone())),
+        };
+        let held = (s
+            .rel
+            .withdrawals(&pair_of(&alice, &bob))
+            .unwrap()
+            .into_iter())
+        .any(|h| h.withdrawal.as_ref() == Some(&w));
+        assert_eq!((answer, held), (Ok(()), true), "{act}");
+    }
+}
+
+#[test]
+fn a_removal_by_fingerprint_is_answered_alike_whatever_is_held_of_its_party() {
+    let (alice, bob, carol) = (person(1), person(2), person(3));
+    for (kind, want) in [
+        ("good", Ok(())),
+        ("of bob's side", Ok(())),
+        ("forged party", Err(MessagingError::BadSignature)),
+        ("other pair", Err(MessagingError::BadSignature)),
+        ("stale", Err(MessagingError::Stale)),
+    ] {
+        for state in [
+            "friends",
+            "nothing",
+            "no account",
+            "alice presented",
+            "bob presented",
+            "bob blocks alice",
+            "bob blocks alice, both presented",
+        ] {
+            let s = match state {
+                "no account" => linked(&[("alice", &fp(&alice))]),
+                _ => linked(&[("alice", &fp(&alice)), ("bob", &fp(&bob))]),
+            };
+            let a = match state {
+                "friends" => made(&s, &alice, &bob).0,
+                _ => relation_before(&s, state, &alice, &bob),
+            };
+            let w = withdrawal_of_kind(kind, &alice, &bob, &carol);
+            let removed = s.core.friend_remove_by_key(a, &fp(&bob), Some(w));
+            assert_eq!(friendship_of(&s, &alice, &bob), None, "{kind}, {state}");
+            assert!(
+                s.rel
+                    .presentation(&fp(&alice), &fp(&bob))
+                    .unwrap()
+                    .is_none(),
+                "{kind}, {state}: Alice's presentation dropped"
+            );
+            assert_eq!(removed, want, "{kind}, {state}");
+        }
+    }
 }
 
 #[test]

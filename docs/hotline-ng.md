@@ -1518,8 +1518,10 @@ What the family's existing requests take beside what they took:
   blocks, as `friend_remove` with one does; the friend's other servers
   are told of a removal, never of a block. The block stands whatever
   becomes of the withdrawal, whose refusal is the answer. A withdrawal
-  naming another pair than the two's is answered `ok`, where
-  `friend_remove` refuses it: a block names whom it blocks, and its
+  naming another pair than the two's, now or before a rotation whose
+  record this server keeps, is answered `ok`, where `friend_remove` refuses it,
+  and one naming theirs is answered alike whether or not the other
+  blocks the caller: a block names whom it blocks, and its
   answer says nothing of anyone else. A `withdraw` beside `uid`, or on
   `unblock`, is `bad_request`.
 
