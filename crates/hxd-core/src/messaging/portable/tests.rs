@@ -2141,6 +2141,39 @@ fn a_presentation_no_record_shows_held_activates_no_edge() {
 }
 
 #[test]
+fn a_record_that_shows_a_presentation_held_activates_its_edge() {
+    let (mut alice, bob) = (person(1), person(2));
+    let accounts = [("alice", &fp(&alice)), ("bob", &fp(&bob))];
+    let s1 = linked(&accounts);
+    let (_, _, _, _, f) = made(&s1, &alice, &bob);
+    let s = linked(&accounts);
+    let (a, mut ra) = device(&s.core, "alice", &alice, 1);
+    let (_, first) = s.core.friendships_present(a, vec![], vec![f]).unwrap();
+    assert!(ok_all(&first));
+    install(&s, &alice, 1);
+    let renewed = enroll(&mut alice, 1);
+    let o = offer(&alice, renewed, &bob, now() - 30);
+    let f2 = accept(&o, &bob, 1, now() - 30);
+    let (b, mut rb) = device(&s.core, "bob", &bob, 1);
+    let (_, by_bob) = s.core.friendships_present(b, vec![], vec![f2]).unwrap();
+    assert!(ok_all(&by_bob));
+    assert_eq!(friendship_of(&s, &alice, &bob), None);
+    drain(&mut ra);
+    drain(&mut rb);
+
+    // Alice's reset recorded as after her presentation was taken here:
+    // it stands, and the edge with it, with nobody presenting again.
+    s.core.clock().advance(std::time::Duration::from_secs(60));
+    keep(&s, &alice, 1, s.core.clock().unix() - 1);
+    s.core.reconcile_due([]);
+    assert!(presented_both_ways(&s, &alice, &bob));
+    assert!(friendship_of(&s, &alice, &bob).is_some());
+    for rx in [&mut ra, &mut rb] {
+        assert!(told(rx).iter().any(|e| e.1 == RosterState::Accepted));
+    }
+}
+
+#[test]
 fn a_presentation_replaced_takes_the_other_partys_only_it_held() {
     let (mut alice, bob) = (person(1), person(2));
     let accounts = [("alice", &fp(&alice)), ("bob", &fp(&bob))];

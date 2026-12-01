@@ -672,6 +672,13 @@ as AGENTS.md's "Releasing" describes it.
   was told but dropped from the next Get Roster once the sender's
   account stopped taking part; both now show it while the request
   stands.
+- Two people who had each presented a portable friendship for the pair
+  stayed un-friended where one of those friendships was signed by a
+  device below a floor whose reset record had not yet been kept here:
+  once the record arrived and showed it held, nothing made the edge
+  active until one of them presented again, usually at their next
+  login. The pass that judges friendships again when a record is kept
+  now makes the edge active too, telling both, as presenting would.
 
 ## [0.3.0] - 2026-11-05
 

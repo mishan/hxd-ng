@@ -17,6 +17,9 @@
 //!   one of its key cutting as far, that its signer's kept floor has not
 //!   passed, until that floor rises: one that no longer stands never
 //!   costs one that does;
+//! - with nothing failing, a pair whose presentations both ways are held,
+//!   between parties that take part, is friends once the ticks are quiet,
+//!   whoever presented last;
 //! - with nothing failing, a pass over both parties leaves no evidence
 //!   that a reset shows is not held, and a second, with nothing of the
 //!   first remembered, changes and tells nothing;
@@ -2669,6 +2672,15 @@ impl Run {
         if let Some(illegal) = self.illegal() {
             panic!("converged: {illegal}");
         }
+        // Nothing waits on a party presenting again.
+        let shown = self.presentations();
+        let held = shown.len() == 2 && shown.iter().all(|p| self.held(p, &shown));
+        if held && (0..2).all(|q| self.linked(q) && self.takes_part(q)) {
+            assert!(
+                self.pairing().friendship.is_some(),
+                "converged on a pair held both ways and not friends"
+            );
+        }
     }
 
     /// When each party's key, where its rows are, was orphaned.
@@ -3171,6 +3183,9 @@ pub const FOUND: &[&[u32]] = &[
     &[371705310, 1274711264, 640088186, 342570948, 0, 0],
     &[3475205844, 2849859574],
     &[458627018, 380653011, 2949718422],
+    &[
+        1073742003, 1073742002, 1073742130, 1073742055, 1073741967, 1073741875,
+    ],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
