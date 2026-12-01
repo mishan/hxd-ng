@@ -397,6 +397,17 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Fixed
 
+- An identity's device epoch floor raised at a login while the records
+  sweep was reading the lists could be put back to the lower floor the
+  sweep had read, until its next pass, and that of an identity away
+  whose lists could not be read could be dropped; a certificate below
+  the raised floor could resume or redeem a token meanwhile. An
+  installed floor now never goes down. And where the store could not
+  keep a registrar's resets and held two of its lists in turn, the
+  earliest reset time of an epoch carried by only the first could be
+  lost, keeping friendships taken after that reset: the first list's
+  resets are now kept before it is replaced, and if they cannot be,
+  the newer list is not stored until they can.
 - A portable friendship presented by both parties while either one's
   friend list was full (`[messaging] max_roster`) stayed inactive after
   room opened (a block of someone else lifted, a friend removed, a

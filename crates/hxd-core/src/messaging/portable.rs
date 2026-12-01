@@ -121,7 +121,7 @@ impl Epochs {
     }
 
     /// The floor the records kept here alone show, which never falls, as
-    /// one installed from a list can.
+    /// one installed, which a restart forgets, can.
     fn kept(&self) -> u64 {
         self.times.iter().map(|(e, _)| *e).max().unwrap_or(0)
     }
@@ -508,7 +508,7 @@ impl<'a> Floors<'a> {
 
     /// The floor the records kept here show for an identity, which a
     /// withdrawal held here is dropped below, since it will never stand
-    /// again (§6). Never a floor installed alone, which can fall: a
+    /// again (§6). Never a floor installed alone, which a restart forgets: a
     /// withdrawal dropped cannot come back.
     fn kept(&self, fp: &[u8; 32]) -> u64 {
         self.of(fp).kept()
