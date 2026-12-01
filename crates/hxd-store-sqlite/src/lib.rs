@@ -4890,6 +4890,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn keeps_the_crowded_friendship_sequences_found_before() {
+        for (crowd, steps) in hxd_core::messaging::sequence::FOUND_CROWDED {
+            hxd_core::messaging::sequence::run_crowded(
+                &|| std::sync::Arc::new(SqliteStore::in_memory().unwrap()),
+                steps,
+                *crowd,
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+        #[test]
+        fn keeps_every_step_of_a_friendship_whole_on_full_rosters(
+            steps in proptest::collection::vec(proptest::prelude::any::<u32>(), 1..40),
+            crowd in 1u32..32,
+        ) {
+            hxd_core::messaging::sequence::run_crowded(
+                &|| std::sync::Arc::new(SqliteStore::in_memory().unwrap()),
+                &steps,
+                crowd,
+            );
+        }
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
         #[test]

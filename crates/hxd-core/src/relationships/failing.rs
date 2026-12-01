@@ -35,6 +35,7 @@ pub(crate) const READS: &[&str] = &[
     "made_at",
     "presentation",
     "presentations",
+    "waiting_pairs",
     "presented_by",
     "withdrawals",
     "withdrawals_by",
@@ -366,6 +367,7 @@ through! {
     fn lapse_resets(before: SystemTime, now: SystemTime) -> Result<usize, StoreError>;
     fn presentation(presenter: &[u8; 32], other: &[u8; 32]) -> Result<Option<Presentation>, StoreError>;
     fn presentations(of: &[u8; 32]) -> Result<Vec<Presentation>, StoreError>;
+    fn waiting_pairs(after: Option<&super::Waiting>, limit: usize) -> Result<Vec<super::Waiting>, StoreError>;
     fn unpresent(presenter: &[u8; 32], other: &[u8; 32]) -> Result<Option<Presentation>, StoreError>;
     fn drop_presentations(a: &[u8; 32], b: &[u8; 32], presenters: &[[u8; 32]]) -> Result<Ended, StoreError>;
     fn end_friendship(a: &Mailbox, b: &Mailbox, end: &Ending) -> Result<Ended, StoreError>;

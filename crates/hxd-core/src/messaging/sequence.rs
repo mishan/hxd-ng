@@ -18,8 +18,9 @@
 //!   passed, until that floor rises: one that no longer stands never
 //!   costs one that does;
 //! - with nothing failing, a pair whose presentations both ways are held,
-//!   between parties that take part, is friends once the ticks are quiet,
-//!   whoever presented last;
+//!   between parties that take part and with room on both rosters, is
+//!   friends once the ticks are quiet, whoever presented last and whatever
+//!   made the room;
 //! - with nothing failing, a pass over both parties leaves no evidence
 //!   that a reset shows is not held, and a second, with nothing of the
 //!   first remembered, changes and tells nothing;
@@ -82,6 +83,8 @@ use crate::{
 const LOGINS: [&str; 2] = ["alice", "bob"];
 const DAY: u64 = 24 * 3600;
 const RETENTION: u64 = 2 * DAY;
+/// The roster cap of a run whose rosters may start full.
+const CROWDED: usize = 8;
 
 struct Person {
     id: IdentityKey,
@@ -376,6 +379,12 @@ enum Step {
     Clock {
         secs: u64,
     },
+    /// The party's roster filled to its cap with requests to accounts the
+    /// run never names otherwise, which a clock move lapses, or with
+    /// blocks of them; only where rosters hold [`CROWDED`] entries.
+    Crowd {
+        block: bool,
+    },
 }
 
 /// What fails while a step runs.
@@ -460,6 +469,10 @@ impl Step {
             },
             27 => Step::Freeze,
             28 => Step::RevokeIdentity,
+            // A field no sequence found before draws.
+            30 if (arg >> 2) & 7 == 6 => Step::Crowd {
+                block: arg & 1 == 1,
+            },
             30 => Step::Alias { set: arg & 1 == 1 },
             _ => Step::Rotate {
                 into: arg & 1 == 1,
@@ -591,6 +604,40 @@ struct Run {
     recreated: [bool; 2],
     /// The mailbox of each party whose delete is not yet finished.
     finishing: [Option<Mailbox>; 2],
+    /// Whether rosters hold [`CROWDED`] entries, and how many accounts
+    /// [`Step::Crowd`] has named.
+    fills: bool,
+    filled_with: usize,
+}
+
+/// `me`'s roster given `n` entries toward accounts the run never names
+/// otherwise, numbered from `from`: requests sent `at`, which lapse with
+/// `lapse`, or blocks.
+fn crowd_out(
+    store: &dyn RelationshipStore,
+    me: &Mailbox,
+    from: usize,
+    n: usize,
+    block: bool,
+    at: std::time::SystemTime,
+    lapse: Duration,
+) {
+    for k in from..from + n {
+        let other = Mailbox::login(format!("crowd{k}"));
+        if block {
+            store.set_blocked(me, &other, true, at).unwrap();
+        } else {
+            let asked = PendingOut {
+                sent_at: at,
+                lapses_at: at + lapse,
+                delivered: true,
+                note: None,
+                offer: None,
+                upgrade: false,
+            };
+            store.set_pending_out(me, &other, Some(&asked)).unwrap();
+        }
+    }
 }
 
 /// An ask's answer, and what its actor's sessions were told.
@@ -690,7 +737,15 @@ fn core_on(
 }
 
 impl Run {
-    fn new(store: Arc<dyn RelationshipStore>, start: u32, base: u64) -> Self {
+    /// With `crowd` other than 0, rosters hold [`CROWDED`] entries, and
+    /// each party's may start with as many, or one fewer, beside its row
+    /// for the other party: requests to accounts the run never names
+    /// otherwise, which a clock move lapses, or blocks of them. Past the
+    /// cap from the start, as no act leaves one, so that an edge ending
+    /// leaves the roster full. The cap is no lower, since it bounds what a party keeps of the
+    /// pair's withdrawals too, and dropping one would lose what the run
+    /// holds kept.
+    fn new(store: Arc<dyn RelationshipStore>, start: u32, base: u64, crowd: u32) -> Self {
         let fail = Arc::new(Failing::new(store.clone()));
         let people = [Person::new(1, base), Person::new(2, base)];
         let records = Arc::new(MemoryRecordCache::default());
@@ -714,6 +769,10 @@ impl Run {
             requests_per_day: if start % 6 == 0 { 0 } else { 20 },
             // Inside the clock's days, so that a run can pass it.
             unlinked_retention: Some(Duration::from_secs(RETENTION)),
+            max_roster: match crowd {
+                0 => MessagingPolicy::default().max_roster,
+                _ => CROWDED,
+            },
             ..MessagingPolicy::default()
         };
         let at = UNIX_EPOCH + Duration::from_secs(base);
@@ -749,6 +808,15 @@ impl Run {
         for uid in presenting {
             let f = friendships[0].clone();
             assert!(core.friendships_present(*uid, vec![], vec![f]).is_ok());
+        }
+        let crowding = CROWDED - (crowd & 1) as usize;
+        for (q, person) in people.iter().enumerate() {
+            let mode = (crowd >> (1 + 2 * q)) & 3;
+            if mode == 1 || mode == 2 {
+                let me = mailbox(LOGINS[q], person);
+                let lapse = policy.request_retention;
+                crowd_out(&*store, &me, 0, crowding, mode == 2, at, lapse);
+            }
         }
         Run {
             core,
@@ -793,6 +861,8 @@ impl Run {
             deleted: [false; 2],
             recreated: [false; 2],
             finishing: [None, None],
+            fills: crowd != 0,
+            filled_with: CROWDED,
         }
     }
 
@@ -1130,6 +1200,18 @@ impl Run {
             }
             Step::Decline => core.friend_answer(uid, other, false, None).is_ok(),
             Step::Alias { set } => core.friend_alias(uid, other, set.then_some("pal")).is_ok(),
+            Step::Crowd { block } => {
+                let (me, wall) = (self.mailbox(p), core.clock.wall());
+                let held = self.store.roster_size(&me, wall).unwrap();
+                let n = self.policy.max_roster.saturating_sub(held);
+                if !self.fills || n == 0 {
+                    return false;
+                }
+                let lapse = self.policy.request_retention;
+                crowd_out(&*self.store, &me, self.filled_with, n, block, wall, lapse);
+                self.filled_with += n;
+                true
+            }
             // Inside the certificates' days, so that a device can still
             // sign.
             Step::Clock { secs } => {
@@ -2160,6 +2242,21 @@ impl Run {
             }
         }
 
+        // An edge is never made active by presentations the lists refuse,
+        // whether or not their drop has run; one made with evidence one way
+        // alone is a request's and stands on none. An answer still makes
+        // one over a frozen identity's: no drop takes it.
+        let accepting = matches!(step, Step::Answer { friendship: true });
+        let made = before.friendship.is_none() && after.friendship.is_some();
+        if made && after.evidence == [true, true] {
+            for x in self.presentations() {
+                assert!(
+                    !x.evidence() || !self.refused(&x, !accepting),
+                    "{what}: made friends on a presentation the lists refuse"
+                );
+            }
+        }
+
         // An edge made active by presentations keeps its evidence both
         // ways while it is active; one a request made active again under
         // its id, beside one party's alone, is local.
@@ -2401,6 +2498,15 @@ impl Run {
             && self.chain_linked(&p.presenter)
             && !self.unlinking.iter().any(|k| chain.contains(k))
             && self.judged(p, all) != Some(false)
+    }
+
+    /// Whether the lists installed refuse `p`'s device or its presenter,
+    /// counting a frozen presenter only with `frozen`.
+    fn refused(&self, p: &Presentation, frozen: bool) -> bool {
+        let l = &self.listed;
+        self.device_revoked(l, p)
+            || l.identities.contains(&p.presenter)
+            || frozen && l.unrevoked.contains(&p.presenter)
     }
 
     /// Whether the operator revoked `p`'s presenting device, or `listed`
@@ -2687,10 +2793,21 @@ impl Run {
         if let Some(illegal) = self.illegal() {
             panic!("converged: {illegal}");
         }
-        // Nothing waits on a party presenting again.
+        // Nothing waits on a party presenting again, nor on a roster
+        // that has room, where the lists refuse neither presentation.
         let shown = self.presentations();
-        let held = shown.len() == 2 && shown.iter().all(|p| self.held(p, &shown));
-        if held && (0..2).all(|q| self.linked(q) && self.takes_part(q)) {
+        let held = shown.len() == 2
+            && (shown.iter()).all(|p| self.held(p, &shown) && !self.refused(p, true));
+        let wall = self.core.clock.wall();
+        let room = |q: usize| {
+            let (me, other) = (self.mailbox(q), self.mailbox(1 - q));
+            self.store
+                .relationship(&me, &other, wall)
+                .unwrap()
+                .is_some()
+                || self.store.roster_size(&me, wall).unwrap() < self.policy.max_roster
+        };
+        if held && (0..2).all(|q| self.linked(q) && self.takes_part(q) && room(q)) {
             assert!(
                 self.pairing().friendship.is_some(),
                 "converged on a pair held both ways and not friends"
@@ -3219,6 +3336,9 @@ pub const FOUND: &[&[u32]] = &[
     &[1073741970, 1912605714, 2415919506],
     &[1595661810, 2412247858, 3331209008, 1912602624, 1149357522],
     &[1073741872, 1073741970, 1912605714, 2415919119],
+    &[755081541, 1454575227, 625189259, 2432646855],
+    &[166362467, 3403699816, 2543088743, 2493859771, 3998193951],
+    &[1748537685, 4009944602, 3009119840, 1480764924, 1116430020],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
@@ -3243,14 +3363,35 @@ pub const FOUND_TELLING: &[&[u32]] = &[
     &[3427213168, 691584338],
 ];
 
+/// Sequences [`run_crowded`] found, each with its `crowd`.
+pub const FOUND_CROWDED: &[(u32, &[u32])] = &[
+    // Alice unlinks and links again, fills her roster, and presents what
+    // Bob still holds; a request lapsing makes the room.
+    (
+        1,
+        &[1073741970, 1073742098, 1073744926, 1073741831, 1073741839],
+    ),
+    // A presentation by a device revoked while its drop was owed.
+    (21, &[1093690429, 1851447835, 2830665326, 1468163519]),
+    (5, &[816715995, 110443947, 1747582415, 1503044863]),
+    // Bob presents beside a frozen Alice's copy after a reset record was
+    // kept: dropping her copy would leave his not held.
+    (1, &[3461937691, 145952915, 1114862911]),
+];
+
 /// Run `steps` against a store from `new_store`, each step held to the
 /// invariants above.
 pub fn run(new_store: &dyn Fn() -> Arc<dyn RelationshipStore>, steps: &[u32]) {
+    run_crowded(new_store, steps, 0);
+}
+
+/// [`run`] with rosters that `crowd` fills ([`Run::new`]).
+pub fn run_crowded(new_store: &dyn Fn() -> Arc<dyn RelationshipStore>, steps: &[u32], crowd: u32) {
     let first = steps.first().copied().unwrap_or(0);
     let base = now();
     let (mut run, mut twin) = (
-        Run::new(new_store(), first, base),
-        Run::new(new_store(), first, base),
+        Run::new(new_store(), first, base, crowd),
+        Run::new(new_store(), first, base, crowd),
     );
     twin.core
         .upgrades_off
@@ -3299,7 +3440,7 @@ pub fn run_failing_each_call(
         for (inside, from) in [(false, 1), (true, 0)] {
             for k in from.. {
                 let (store, dump) = new_store();
-                let mut run = Run::new(store, first, now());
+                let mut run = Run::new(store, first, now(), 0);
                 run.start();
                 for &m in &steps[..i] {
                     let p = run.actor(m);
@@ -3393,12 +3534,35 @@ mod tests {
         }
     }
 
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+        #[test]
+        fn the_memory_store_keeps_every_step_whole_on_full_rosters(
+            steps in proptest::collection::vec(any::<u32>(), 1..40),
+            crowd in 1u32..32,
+        ) {
+            super::run_crowded(&|| std::sync::Arc::new(MemoryRelationships::new()), &steps, crowd);
+        }
+    }
+
+    #[test]
+    fn the_memory_store_keeps_the_crowded_sequences_found_before() {
+        for (crowd, steps) in super::FOUND_CROWDED {
+            super::run_crowded(
+                &|| std::sync::Arc::new(MemoryRelationships::new()),
+                steps,
+                *crowd,
+            );
+        }
+    }
+
     #[test]
     fn a_runs_roster_judges_by_the_time_its_core_keeps() {
         let run = super::Run::new(
             std::sync::Arc::new(MemoryRelationships::new()),
             1,
             super::now(),
+            0,
         );
         let (uid, _rx) = super::attach(&run.core, super::LOGINS[0], &run.people[0], 0, true);
         let mut r = run.core.roster.lock().unwrap();

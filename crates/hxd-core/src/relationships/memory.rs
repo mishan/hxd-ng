@@ -10,7 +10,7 @@ use super::{
     AccountUpdate, Cause, Charge, Did, Ended, EndedEdge, Ending, FpPair, HeldWithdrawal, Ignore,
     LedgerEntry, Left, MessagingAccount, Owed, OwedId, PairDrop, Part, PendingOut, Presentation,
     Recorded, Rekeyed, RelationId, Relationship, RelationshipStore, Report, RequestKind, Requester,
-    RotationRecord, StoredOffer, Work, MAX_LANGUAGES,
+    RotationRecord, StoredOffer, Waiting, Work, MAX_LANGUAGES,
 };
 use crate::inbox::{Mailbox, MessageGuid, Sent, StoreError};
 
@@ -1550,6 +1550,40 @@ impl RelationshipStore for MemoryRelationships {
             .iter()
             .find(|p| p.presenter == *presenter && p.other == *other)
             .cloned())
+    }
+
+    fn waiting_pairs(
+        &self,
+        after: Option<&Waiting>,
+        limit: usize,
+    ) -> Result<Vec<Waiting>, StoreError> {
+        let inner = self.inner.lock().unwrap();
+        let whole = |a: &[u8; 32], b: &[u8; 32]| {
+            inner
+                .presentations
+                .iter()
+                .find(|p| p.presenter == *a && p.other == *b)
+                .filter(|p| p.evidence())
+        };
+        let friends = |a: &[u8; 32], b: &[u8; 32]| {
+            inner.rows.iter().any(|r| {
+                let names = (r.rel.owner.fingerprint, r.rel.other.fingerprint);
+                r.rel.friendship.is_some()
+                    && (names == (Some(*a), Some(*b)) || names == (Some(*b), Some(*a)))
+            })
+        };
+        let mut found: Vec<Waiting> = inner
+            .presentations
+            .iter()
+            .filter(|p| p.presenter < p.other && p.evidence())
+            .filter_map(|p| Some((p.taken.max(whole(&p.other, &p.presenter)?.taken), p)))
+            .filter(|(_, p)| !friends(&p.presenter, &p.other))
+            .map(|(at, p)| (at, (p.presenter, p.other)))
+            .filter(|w| after.is_none_or(|a| w > a))
+            .collect();
+        found.sort_unstable();
+        found.truncate(limit);
+        Ok(found)
     }
 
     fn presentations(&self, of: &[u8; 32]) -> Result<Vec<Presentation>, StoreError> {

@@ -2197,6 +2197,10 @@ pub struct Core {
     /// were last judged whole (`Core::make_room`). Taken last, and held
     /// for no other lock.
     pub(crate) withdrawals_judged: Mutex<HashMap<[u8; 32], crate::messaging::KeptFloors>>,
+    /// Where [`Core::owed_tick`]'s walk of the pairs held both ways and
+    /// not friends goes on from, or `None` to start again from the
+    /// oldest. Taken last, and held for no other lock.
+    pub(crate) waiting_from: Mutex<Option<crate::relationships::Waiting>>,
     /// Where push notifications go, or `None` — which is the no-op, and
     /// the default. See [`crate::notify`].
     pub(crate) gateway: Option<Arc<dyn crate::notify::NotificationGateway>>,

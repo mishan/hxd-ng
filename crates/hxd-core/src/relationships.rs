@@ -708,6 +708,10 @@ pub struct StoredOffer {
 /// A pair of fingerprints, owner first.
 pub type FpPair = ([u8; 32], [u8; 32]);
 
+/// A pair held both ways and not friends, by the later of its two
+/// presentations' `taken`s ([`RelationshipStore::waiting_pairs`]).
+pub type Waiting = (SystemTime, FpPair);
+
 /// The other key of a rotation, and its record as it was published.
 pub type RotationRecord = ([u8; 32], Vec<u8>);
 
@@ -1057,6 +1061,18 @@ pub trait RelationshipStore: Send + Sync + 'static {
     /// Every presentation `of` made, and every one naming it, oldest
     /// first.
     fn presentations(&self, of: &[u8; 32]) -> Result<Vec<Presentation>, StoreError>;
+
+    /// The pairs, lower fingerprint first, where each party has presented
+    /// a friendship's bytes naming the other and no row of either holds a
+    /// friendship toward the other: edges presentations would make active
+    /// but for something an act or the clock can change, a full roster
+    /// among them. Each with the later of its two `taken`s, ordered by it
+    /// and then by the pair, those after `after` alone, at most `limit`.
+    fn waiting_pairs(
+        &self,
+        after: Option<&Waiting>,
+        limit: usize,
+    ) -> Result<Vec<Waiting>, StoreError>;
 
     /// Drop the presentation `presenter` made naming `other`, returning
     /// it.
