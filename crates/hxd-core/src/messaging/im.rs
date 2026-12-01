@@ -312,6 +312,13 @@ impl Core {
             if approval {
                 return Err(MessagingError::RateLimited);
             }
+            // Asked again under the hold an unfriending or a block is
+            // written under, and kept through the send, so the text never
+            // reaches someone the sender is no longer friends with.
+            let _writing = self.friend_act(uid)?;
+            if self.friendship(&me.mailbox, them)? != Some(on) {
+                return Err(MessagingError::AccountNotFound);
+            }
             // Behind any hand-over under way, so it overtakes nothing older.
             let _flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
             let mut r = self.roster.lock().unwrap();
@@ -655,14 +662,18 @@ impl Core {
         else {
             return Ok(());
         };
-        let (id, approval) = match self.friendship(&me.mailbox, &sender)? {
-            Some(id) => (id, false),
-            None => match self.approval(&me.mailbox, &sender)? {
-                Some(id) => (id, true),
-                None => return Ok(()),
-            },
+        let Some((id, approval)) = self.relation_id(&me.mailbox, &sender)? else {
+            return Ok(());
         };
         if m.friendship != Some(SentOn::Relation(id)) {
+            return Ok(());
+        }
+        // Asked again under the hold a block, an unfriending, an approval's
+        // end, a rotation and a delete are written under, and kept through
+        // the tell and the receipt kept, so no receipt is told or kept
+        // across a relation that no longer stands.
+        let writing = self.friend_act(uid)?;
+        if self.relation_id(&me.mailbox, &sender)? != Some((id, approval)) {
             return Ok(());
         }
         let what = if read {
@@ -713,6 +724,11 @@ impl Core {
         // A delivery receipt may be dropped; a read one is a person's
         // act, and waits for the sender's next roster read.
         if read && !told {
+            // Kept only under a key and login the sender still has.
+            match self.still_account(&writing, &sender) {
+                Err(MessagingError::AccountNotFound) => return Ok(()),
+                checked => checked?,
+            }
             let nick = {
                 let r = self.roster.lock().unwrap();
                 r.users
@@ -798,10 +814,19 @@ impl Core {
     /// May `a` and `b` message, as IM Acknowledge asks: as friends,
     /// `Some(false)`, or under an approval, `Some(true)`.
     fn im_relation(&self, a: &Mailbox, b: &Mailbox) -> Result<Option<bool>, MessagingError> {
-        if self.friendship(a, b)?.is_some() {
-            return Ok(Some(false));
+        Ok(self.relation_id(a, b)?.map(|(_, approval)| approval))
+    }
+
+    /// The relation `a` and `b` message on, and whether it is an approval.
+    fn relation_id(
+        &self,
+        a: &Mailbox,
+        b: &Mailbox,
+    ) -> Result<Option<(RelationId, bool)>, MessagingError> {
+        if let Some(id) = self.friendship(a, b)? {
+            return Ok(Some((id, false)));
         }
-        Ok(self.approval(a, b)?.map(|_| true))
+        Ok(self.approval(a, b)?.map(|id| (id, true)))
     }
 
     /// IM Typing (813): to the friend's messenger sessions alone, never
@@ -811,6 +836,12 @@ impl Core {
         let Ok(them) = self.other(&me, to) else {
             return Ok(());
         };
+        if self.friendship(&me.mailbox, &them)?.is_none() {
+            return Ok(());
+        }
+        // Asked again under the hold a block or an unfriending is written
+        // under, and kept through the tell.
+        let _writing = self.friend_act(uid)?;
         if self.friendship(&me.mailbox, &them)?.is_none() {
             return Ok(());
         }

@@ -429,6 +429,20 @@ as AGENTS.md's "Releasing" describes it.
   user." on the classic one), so the sender can send it again to the
   successor; where the accounts directory cannot be read, the
   send is refused with a server error rather than stored on a guess.
+- A read or delivery receipt (IM Acknowledge, ng `receipt`), a typing
+  notice (IM Typing, ng `typing`) or an instant message sent live past
+  its sender's daily quota, sent as its two parties stopped being
+  friends (a block, a removal, an approval ending), could still reach
+  the other party, so an account could hear from someone it had just
+  blocked or removed; and a read kept for a sender who was away, made
+  as that sender's identity rotated or account was deleted, could be
+  kept under the key or login just left. The relationship, and for a
+  kept read the sender's account, are now checked again in step with
+  those changes: a receipt or notice that loses the race is dropped
+  silently, as one between strangers is, and an instant message is
+  refused as one to an account that is not there. A kept read whose
+  sender the accounts directory cannot read is refused with a server
+  error rather than kept on a guess.
 - Deleting an account (the classic user editor, ng `account_delete`)
   now moves its file aside to `<login>.toml.deleting`, then removes its
   friendships, requests, blocks and holds, ends its sessions and takes

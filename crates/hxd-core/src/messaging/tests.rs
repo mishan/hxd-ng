@@ -5781,3 +5781,123 @@ fn what_a_session_makes_keeps_the_identity_it_proved_and_no_other() {
         assert_eq!(made, want, "{case}");
     }
 }
+
+#[test]
+fn a_receipt_or_typing_that_found_a_friendship_before_it_ended_reaches_nobody() {
+    for end in ["none", "block", "unfriend"] {
+        for what in ["read", "delivered", "typing"] {
+            let s = server(&["alice", "bob"]);
+            let (a, mut ra) = messenger(&s.core, "alice");
+            let (b, mut rb) = messenger(&s.core, "bob");
+            friends(&s, a, &mut ra, b, &mut rb);
+            let sent = s.core.im_send(a, "bob", "hi".into(), None, None).unwrap();
+            drain(&mut ra);
+            // Waiting once it has found the two friends.
+            let parked = s.fail.park.arm("relationship");
+            std::thread::scope(|t| {
+                let telling = t.spawn(|| match what {
+                    "typing" => s.core.im_typing(b, "alice", true),
+                    _ => s.core.im_ack(b, "alice", &sent.guid, what == "read"),
+                });
+                parked.arrived();
+                match end {
+                    "none" => {}
+                    "block" => s.core.inbox_block(b, "alice", true).unwrap(),
+                    _ => s.core.friend_remove(a, "bob").unwrap(),
+                }
+                parked.release();
+                telling.join().unwrap().unwrap();
+            });
+            let heard = drain(&mut ra)
+                .into_iter()
+                .filter(|e| matches!(e, Event::Receipt { .. } | Event::Typing { .. }))
+                .count();
+            let told = usize::from(end == "none");
+            assert_eq!(heard, told, "{end}, {what}: heard by friends alone");
+        }
+    }
+}
+
+#[test]
+fn a_read_that_found_its_sender_before_a_rotation_or_a_delete_keeps_nothing() {
+    let (old, new) = ([4u8; 32], [5u8; 32]);
+    for act in ["none", "rotate", "delete"] {
+        let (s, accounts, [a, b, root], _rb) = sending_to_bob(old, "im");
+        let sent = s.core.im_send(b, "alice", "hi".into(), None, None).unwrap();
+        // Away, so the read is kept for him.
+        s.core.end_session(b);
+        let parked = s.fail.park.arm("relationship");
+        std::thread::scope(|t| {
+            let acking = t.spawn(|| s.core.im_ack(a, "bob", &sent.guid, true));
+            parked.arrived();
+            let link = |to: &[u8; 32]| {
+                accounts.0.lock().unwrap()[2].0.fingerprint = Some(*to);
+                Ok(())
+            };
+            match act {
+                "none" => {}
+                "rotate" => (s.core)
+                    .rotate_identity_linking(&old, &new, false, |to| *to, link)
+                    .unwrap(),
+                _ => s.core.account_delete(root, "bob").unwrap(),
+            }
+            parked.release();
+            acking.join().unwrap().unwrap();
+        });
+        let kept: Vec<_> = (s.inbox.all().into_iter())
+            .filter(|m| m.kind == MessageKind::ReadReceipt)
+            .map(|m| m.recipient)
+            .collect();
+        let kept_for = match act {
+            "none" => vec![Mailbox::identified("bob", old)],
+            _ => vec![],
+        };
+        assert_eq!(kept, kept_for, "{act}: kept for bob as long as he is there");
+    }
+}
+
+#[test]
+fn an_instant_message_past_the_quota_that_found_a_friendship_before_it_ended_reaches_nobody() {
+    for end in ["none", "unfriend"] {
+        let quota = InboxPolicy {
+            max_sent_per_day: 1,
+            ..InboxPolicy::default()
+        };
+        let dir = Directory(
+            ["alice", "bob"]
+                .iter()
+                .map(|l| (Mailbox::login(*l), messaging_bits()))
+                .collect(),
+        );
+        let s = server_of(dir, policy(), quota, None);
+        let (a, mut ra) = messenger(&s.core, "alice");
+        let (b, mut rb) = messenger(&s.core, "bob");
+        friends(&s, a, &mut ra, b, &mut rb);
+        s.core
+            .im_send(a, "bob", "stored".into(), None, None)
+            .unwrap();
+        drain(&mut rb);
+        let parked = s.fail.park.arm("relationship");
+        let im = std::thread::scope(|t| {
+            let im = t.spawn(|| s.core.im_send(a, "bob", "live".into(), None, None));
+            parked.arrived();
+            if end == "unfriend" {
+                s.core.friend_remove(b, "alice").unwrap();
+            }
+            parked.release();
+            im.join().unwrap()
+        });
+        let heard = drain(&mut rb)
+            .into_iter()
+            .filter(|e| matches!(e, Event::Msg { .. } | Event::Im(_)))
+            .count();
+        match end {
+            "none" => assert_eq!((im.is_ok(), heard), (true, 1), "sent live"),
+            _ => assert_eq!(
+                (im, heard),
+                (Err(MessagingError::AccountNotFound), 0),
+                "refused, and bob hears nothing"
+            ),
+        }
+    }
+}
