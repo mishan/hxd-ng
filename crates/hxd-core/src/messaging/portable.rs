@@ -898,9 +898,11 @@ impl Core {
     /// judged at the epochs before an install is read as committed; every
     /// object is checked outside it, so a pass costs messaging the reads
     /// alone; and each pair that may end is judged again at the epochs as
-    /// they are and ended under a hold of its own. The pass is recorded
-    /// only where it judged at the epochs read now and nothing has changed
-    /// what it read but its own ends.
+    /// they are and ended under a hold of its own, as each pair whose
+    /// presentations both ways stand is made active. The pass is recorded
+    /// only where it judged at the epochs read now, nothing has changed
+    /// what it read but its own ends, and no pair that stands was left
+    /// inactive.
     fn reconcile(
         &self,
         store: &Arc<dyn RelationshipStore>,
@@ -992,6 +994,16 @@ impl Core {
                 ending.push((p.presenter, p.other));
             }
         }
+        // Each pair whose presentations both ways stand at the epochs read
+        // now, which a record kept since they were judged can show held.
+        let stands = |p: &Presentation| judge(&floors, p, &held) == Some(Judged::Stands);
+        let activating: Vec<FpPair> = (held.iter())
+            .filter(|p| p.presenter < p.other && stands(p))
+            .filter(|p| {
+                (held.iter()).any(|q| (q.presenter, q.other) == (p.other, p.presenter) && stands(q))
+            })
+            .map(|p| (p.presenter, p.other))
+            .collect();
         let dropping: Vec<_> = offers
             .into_iter()
             .filter_map(|(owner, other, stored)| {
@@ -1080,6 +1092,10 @@ impl Core {
             for (own, (b, a)) in own.iter_mut().zip(before.iter().zip(&r.of(&keys))) {
                 *own += a.1 - b.1;
             }
+        }
+        for (a, b) in activating {
+            let _writing = self.friend_writes();
+            whole &= self.activate_held(store, a, b, &known)?;
         }
         #[cfg(test)]
         self.reconciling.at("ended");
@@ -3014,7 +3030,9 @@ impl Core {
             None => false,
         };
         let other = other.filter(|_| !reset_theirs);
-        let plan = self.activation(store, me, &them, floors, &Some(p.clone()), &other, wall)?;
+        let plan = self
+            .activation(store, me, &them, floors, &Some(p.clone()), &other, wall)
+            .map_err(store_failed)?;
         let mut parts = Vec::new();
         if !gone.is_empty() {
             parts.push(Part::DropPresentations(mine, theirs, gone, false));
@@ -3085,11 +3103,11 @@ impl Core {
         mine: &Option<Presentation>,
         theirs: &Option<Presentation>,
         now: SystemTime,
-    ) -> Result<Activation, MessagingError> {
+    ) -> Result<Activation, StoreError> {
         if me.fingerprint.zip(them.fingerprint).is_none() || !(whole(mine) && whole(theirs)) {
             return Ok(Activation::None);
         }
-        let row = store.relationship(me, them, now).map_err(store_failed)?;
+        let row = store.relationship(me, them, now)?;
         if row.as_ref().is_some_and(|r| r.friendship.is_some()) {
             return Ok(Activation::Already);
         }
@@ -3099,14 +3117,14 @@ impl Core {
                 .as_deref()
                 .is_some_and(|b| floors.held(&p.hash, b, &rows, STORED) == Judged::Stands)
         });
-        floors.failed().map_err(store_failed)?;
+        floors.failed()?;
         if !stands {
             return Ok(Activation::None);
         }
         let max = self.messaging_policy.max_roster;
-        let back = store.relationship(them, me, now).map_err(store_failed)?;
-        let room = |row: &Option<Relationship>, x: &Mailbox| -> Result<bool, MessagingError> {
-            Ok(row.is_some() || store.roster_size(x, now).map_err(store_failed)? < max)
+        let back = store.relationship(them, me, now)?;
+        let room = |row: &Option<Relationship>, x: &Mailbox| -> Result<bool, StoreError> {
+            Ok(row.is_some() || store.roster_size(x, now)? < max)
         };
         if !room(&row, me)? {
             return Ok(Activation::RosterFull);
@@ -3123,6 +3141,41 @@ impl Core {
             .and_then(|p| p.edge)
             .or(theirs.as_ref().and_then(|p| p.edge));
         Ok(Activation::Befriend(edge, approvals))
+    }
+
+    /// The edge between `a` and `b` made active where what each has
+    /// stored of the other is held at the epochs as they are, as either
+    /// presenting it again would make it: for when a record kept shows
+    /// held what no record did when it was presented. Under the hold.
+    /// False where it is left inactive, since what refused it, a party
+    /// that takes no part or a full roster, can change without moving an
+    /// epoch: the pass is then not recorded, and judged again.
+    fn activate_held(
+        &self,
+        store: &Arc<dyn RelationshipStore>,
+        a: [u8; 32],
+        b: [u8; 32],
+        known: &HashMap<[u8; 32], Read>,
+    ) -> Result<bool, StoreError> {
+        let now = self.clock.wall();
+        let (Some(x), Some(y)) = (self.mailbox_of(&a)?, self.mailbox_of(&b)?) else {
+            return Ok(false);
+        };
+        let mine = store.presentation(&a, &b)?;
+        let theirs = store.presentation(&b, &a)?;
+        let floors = Floors::after(self, known);
+        let (edge, approvals) =
+            match self.activation(store, &x, &y, &floors, &mine, &theirs, now)? {
+                Activation::Befriend(edge, approvals) => (edge, approvals),
+                Activation::Already => return Ok(true),
+                Activation::None | Activation::RosterFull => return Ok(false),
+            };
+        let parts = befriend_parts(&x, &y, now, edge, &[]);
+        let (did, left) = self.write_left(store, &parts, &[(&x, &y)], now)?;
+        if let (Some(Did::Friends(id)), Some(left)) = (did.first(), left.first()) {
+            self.befriended(left, *id, &approvals);
+        }
+        Ok(true)
     }
 
     /// Get Friendships (§4.2), open to the sessions Present Friendships
