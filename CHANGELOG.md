@@ -479,6 +479,16 @@ as AGENTS.md's "Releasing" describes it.
   registrars did either: one without kept the owed rows until a restart
   forgot the work, and every `Reset` record's bytes for good.
 
+- An offer waiting here whose device, or whose identity, the operator
+  or a registrar has revoked is no longer made a friendship while the
+  drop of it is owed: a Friend Response (805) accepting it, as a request
+  or as an upgrade, is refused as one whose friendship does not check, and a
+  presentation answered `Reset` no longer tells it as an upgrade. Until
+  now a revocation whose drop of the offer failed left it acceptable,
+  and the acceptance stored a presentation by the revoked device that
+  nothing owed would drop. Where the lists' keys cannot be followed in
+  the store, the acceptance is answered a server error.
+
 - The relationship store's rows that have lapsed (unanswered requests
   and their offers, upgrade offers, holds, ignores) are reclaimed once
   a minute, and request ledger entries once older than the longest

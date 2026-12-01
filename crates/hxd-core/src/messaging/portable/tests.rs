@@ -5984,3 +5984,142 @@ fn an_unlink_after_a_relink_that_kept_the_clock_counts_its_window_from_itself() 
     s.core.owed_tick();
     assert!(!friends_with_alice(&s, &fp(&alice), &bob), "past it");
 }
+
+/// Refuse Alice's device `dev`, or her identity, `how`, the store failing
+/// the drop of her offers so that it is owed.
+fn revoked_owing(s: &Server, alice: &Person, dev: usize, how: &str) {
+    let device = Fingerprint::of(&alice.devices[dev].0.public()).0;
+    s.fail.fail_next("write");
+    match how {
+        "published device" => drop(s.core.set_published_revocations(Published {
+            devices: [(fp(alice), device)].into(),
+            covered: [fp(alice)].into(),
+            ..Default::default()
+        })),
+        "published identity" => drop(s.core.set_published_revocations(Published {
+            identities: [fp(alice)].into(),
+            covered: [fp(alice)].into(),
+            ..Default::default()
+        })),
+        "operator device" => drop(s.core.set_revocations(Revocations {
+            devices: [device].into(),
+            ..Default::default()
+        })),
+        "operator identity" => drop(s.core.set_revocations(Revocations {
+            identities: [fp(alice)].into(),
+            ..Default::default()
+        })),
+        _ => unreachable!("{how}"),
+    }
+    assert_eq!(s.fail.failed(), Some("write"), "{how}");
+}
+
+/// Every presentation held of either party.
+fn presentations_of(s: &Server, alice: &Person, bob: &Person) -> Vec<Presentation> {
+    [fp(alice), fp(bob)]
+        .iter()
+        .flat_map(|k| s.rel.presentations(k).unwrap())
+        .collect()
+}
+
+#[test]
+fn an_offer_whose_revocations_drop_is_owed_is_accepted_into_nothing() {
+    let hows = [
+        "published device",
+        "published identity",
+        "operator device",
+        "operator identity",
+    ];
+    for how in hows {
+        for upgrade in [false, true] {
+            let (alice, bob) = (person(1), person(2));
+            let (s, _) = switched(policy(), &[("alice", &fp(&alice)), ("bob", &fp(&bob))]);
+            let b = match upgrade {
+                true => made(&s, &alice, &bob).2,
+                false => device(&s.core, "bob", &bob, 0).0,
+            };
+            let (a, _) = device(&s.core, "alice", &alice, 1);
+            let o = offer(&alice, 1, &bob, now());
+            s.core.friend_ask(a, "bob", None, Some(o.clone())).unwrap();
+            let waiting = || match upgrade {
+                true => (s.rel.offer(&fp(&alice), &fp(&bob), s.core.clock().wall()))
+                    .unwrap()
+                    .is_some(),
+                false => offering(&s, &alice, &bob),
+            };
+            revoked_owing(&s, &alice, 1, how);
+            assert!(waiting(), "{how}, upgrade {upgrade}: its drop owed");
+            let before = presentations_of(&s, &alice, &bob);
+            let answer = || {
+                s.core
+                    .friend_answer(b, "alice", true, Some(accept(&o, &bob, 0, now())))
+            };
+            // A list's keys that cannot be followed are no evidence either
+            // way; the others name the offerer's key or device outright.
+            if how == "published device" {
+                s.fail.fail_next("moved");
+                assert_eq!(
+                    answer(),
+                    Err(MessagingError::ServerError),
+                    "{how}, upgrade {upgrade}"
+                );
+                assert_eq!(s.fail.failed(), Some("moved"));
+                assert_eq!(presentations_of(&s, &alice, &bob), before);
+            }
+            assert_eq!(
+                answer(),
+                Err(MessagingError::BadSignature),
+                "{how}, upgrade {upgrade}"
+            );
+            assert_eq!(
+                presentations_of(&s, &alice, &bob),
+                before,
+                "{how}, upgrade {upgrade}: nothing presented"
+            );
+            s.core.clock().advance(std::time::Duration::from_secs(61));
+            s.core.owed_tick();
+            assert!(!waiting(), "{how}, upgrade {upgrade}: the drop owed done");
+        }
+    }
+}
+
+#[test]
+fn an_offer_whose_revocations_drop_is_owed_is_no_upgrade_a_reset_remakes() {
+    // Revoked before the reset is answered, the offer is not told as an
+    // upgrade; after, the upgrade it became is accepted into nothing.
+    for after in [false, true] {
+        let (mut alice, bob) = (person(1), person(2));
+        let (s, f, renewed, [(a, _), (b, mut rb), _]) = reset_elsewhere(&mut alice, &bob, policy());
+        let o = offer(&alice, renewed, &bob, now());
+        s.core.friend_ask(a, "bob", None, Some(o.clone())).unwrap();
+        drain(&mut rb);
+        if !after {
+            revoked_owing(&s, &alice, renewed, "operator device");
+            assert!(offering(&s, &alice, &bob), "its drop owed");
+        }
+        let (_, answered) = s.core.friendships_present(b, vec![], vec![f]).unwrap();
+        assert_eq!(answered[0].outcome, Presented::Reset, "after {after}");
+        assert_eq!(
+            requests_offered(&mut rb),
+            match after {
+                true => vec![Some(o.clone())],
+                false => vec![],
+            },
+            "after {after}"
+        );
+        if after {
+            revoked_owing(&s, &alice, renewed, "operator device");
+            let wall = s.core.clock().wall();
+            assert!(s.rel.offer(&fp(&alice), &fp(&bob), wall).unwrap().is_some());
+        }
+        let before = presentations_of(&s, &alice, &bob);
+        assert_eq!(
+            s.core
+                .friend_answer(b, "alice", true, Some(accept(&o, &bob, 0, now()))),
+            Err(MessagingError::BadSignature),
+            "after {after}"
+        );
+        assert_eq!(presentations_of(&s, &alice, &bob), before, "after {after}");
+        assert!(friendship_of(&s, &alice, &bob).is_none(), "after {after}");
+    }
+}
