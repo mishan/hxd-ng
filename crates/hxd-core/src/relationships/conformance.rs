@@ -39,6 +39,7 @@ pub fn run(new_store: &dyn Fn() -> Box<dyn RelationshipStore>) {
     the_cleanup_changes_no_answer(&*new_store());
     times_are_kept_to_the_second(&*new_store());
     a_presentation_is_one_per_party_and_is_dropped_by_its_device(&*new_store());
+    the_pairs_waiting_are_held_both_ways_and_not_friends(&*new_store());
     a_withdrawal_keeps_the_latest_cutoff_and_its_owners_newest(&*new_store());
     an_offer_lapses_and_a_refriend_keeps_the_id(&*new_store());
     rotation_moves_the_portable_part_and_purging_keeps_withdrawals(&*new_store());
@@ -103,6 +104,34 @@ fn presentation(presenter: u8, other: u8, hash: u8, device: u8) -> Presentation 
         at: at(100 + u64::from(hash)),
         taken: at(50 + u64::from(hash)),
     }
+}
+
+fn the_pairs_waiting_are_held_both_ways_and_not_friends(s: &dyn RelationshipStore) {
+    presented_both(s, 1, 2, [5, 9], true);
+    presented_both(s, 3, 4, [2, 3], true);
+    presented_both(s, 12, 11, [4, 1], true);
+    presented_both(s, 14, 13, [3, 2], true);
+    presented_both(s, 5, 6, [1, 1], false);
+    s.present(&presentation(7, 8, 1, 7)).unwrap();
+    presented_both(s, 9, 10, [1, 1], true);
+    let mb = |n: u8| Mailbox::identified("x", fp(n));
+    s.befriend(&mb(10), &mb(9), at(1)).unwrap();
+    let all = s.waiting_pairs(None, 10).unwrap();
+    assert_eq!(
+        all,
+        [
+            (at(53), (fp(3), fp(4))),
+            (at(53), (fp(13), fp(14))),
+            (at(54), (fp(11), fp(12))),
+            (at(59), (fp(1), fp(2))),
+        ],
+        "held both ways, by the later taking, then the pair"
+    );
+    let first = s.waiting_pairs(None, 1).unwrap();
+    assert_eq!(first, all[..1]);
+    assert_eq!(s.waiting_pairs(Some(&first[0]), 2).unwrap(), all[1..3]);
+    assert_eq!(s.waiting_pairs(Some(&all[2]), 2).unwrap(), all[3..]);
+    assert_eq!(s.waiting_pairs(Some(&all[3]), 2).unwrap(), []);
 }
 
 fn withdrawal(owner: u8, pair: u8, before: u64, signed: bool, secs: u64) -> HeldWithdrawal {

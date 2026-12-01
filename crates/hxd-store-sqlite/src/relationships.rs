@@ -13,7 +13,7 @@ use hxd_core::relationships::{
     AccountUpdate, Birthdate, Cause, Charge, Did, Ended, EndedEdge, Ending, FpPair, HeldWithdrawal,
     Ignore, IgnoreMode, LedgerEntry, Left, MessagingAccount, Owed, OwedId, Part, PendingOut,
     Presentation, Profile, Recorded, Rekeyed, RelationId, Relationship, RelationshipStore, Report,
-    RequestKind, Requester, RotationRecord, StoredOffer, Work, MAX_LANGUAGES,
+    RequestKind, Requester, RotationRecord, StoredOffer, Waiting, Work, MAX_LANGUAGES,
 };
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, TransactionBehavior};
@@ -2363,6 +2363,47 @@ impl RelationshipStore for SqliteStore {
     fn presentations(&self, of: &[u8; 32]) -> Result<Vec<Presentation>, StoreError> {
         let conn = self.conn.lock().unwrap();
         presentations_where(&conn, "presenter = ?1 OR other = ?1", &[&fp_hex(of)])
+    }
+
+    fn waiting_pairs(
+        &self,
+        after: Option<&Waiting>,
+        limit: usize,
+    ) -> Result<Vec<Waiting>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let (at, a, b) = match after {
+            Some((at, (a, b))) => (unix(*at), fp_hex(a), fp_hex(b)),
+            None => (-1, String::new(), String::new()),
+        };
+        // Hex keeps the bytes' order.
+        let mut stmt = sql(conn.prepare_cached(
+            "SELECT held, presenter, other FROM (
+               SELECT MAX(p.taken, q.taken) AS held, p.presenter, p.other
+                 FROM friend_presentation p
+                 JOIN friend_presentation q ON q.presenter = p.other AND q.other = p.presenter
+                WHERE p.presenter < p.other
+                  AND p.friendship IS NOT NULL AND q.friendship IS NOT NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM relationship r
+                     WHERE r.friendship IS NOT NULL
+                       AND ((r.owner_fp = p.presenter AND r.other_fp = p.other)
+                         OR (r.owner_fp = p.other AND r.other_fp = p.presenter))))
+              WHERE (held, presenter, other) > (?1, ?2, ?3)
+              ORDER BY held, presenter, other LIMIT ?4",
+        ))?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = sql(stmt.query_map(params![at, a, b, limit], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }))?;
+        rows.map(|r| {
+            let (at, a, b) = sql(r)?;
+            Ok((from_unix(at), (fp_from_hex(&a)?, fp_from_hex(&b)?)))
+        })
+        .collect()
     }
 
     fn unpresent(

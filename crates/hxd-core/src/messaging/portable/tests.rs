@@ -2173,6 +2173,165 @@ fn a_record_that_shows_a_presentation_held_activates_its_edge() {
     }
 }
 
+/// Alice, Bob, Carol, Dave and Erin linked on a server whose rosters hold
+/// `max` entries, with Alice's as `crowd` leaves it, and Alice's session
+/// and Carol's.
+fn crowded(
+    people: [&Person; 5],
+    max: usize,
+    crowd: impl Fn(&Server, Uid, Uid),
+) -> (Server, Uid, Events, Uid) {
+    let tight = MessagingPolicy {
+        max_roster: max,
+        ..policy()
+    };
+    let logins = ["alice", "bob", "carol", "dave", "erin"];
+    let fps = people.map(fp);
+    let accounts: Vec<(&str, &[u8; 32])> = logins.iter().copied().zip(fps.iter()).collect();
+    let s = linked_with(tight, &accounts);
+    let (a, ra) = device(&s.core, "alice", people[0], 0);
+    let (c, _) = device(&s.core, "carol", people[2], 0);
+    crowd(&s, a, c);
+    (s, a, ra, c)
+}
+
+/// `with` and Alice present the friendship they made elsewhere.
+fn presented_by_both(s: &Server, alice: &Person, with: &Person, login: &str) -> Events {
+    let elsewhere = linked(&[("alice", &fp(alice)), ("bob", &fp(with))]);
+    let (_, _, _, _, f) = made(&elsewhere, alice, with);
+    let (a, _) = device(&s.core, "alice", alice, 1);
+    let (w, rw) = device(&s.core, login, with, 0);
+    for uid in [a, w] {
+        let (_, done) = s
+            .core
+            .friendships_present(uid, vec![], vec![f.clone()])
+            .unwrap();
+        assert!(ok_all(&done));
+    }
+    rw
+}
+
+#[test]
+fn a_pair_a_full_roster_left_inactive_is_made_friends_once_it_has_room() {
+    let (alice, bob, carol, dave, erin) = (person(1), person(2), person(3), person(4), person(5));
+    type Act = fn(&Server, Uid, Uid);
+    let cases: [(&str, Act, Act); 3] = [
+        (
+            "a block of carol lifted",
+            |s, a, _| s.core.inbox_block(a, "carol", true).unwrap(),
+            |s, a, _| s.core.inbox_block(a, "carol", false).unwrap(),
+        ),
+        (
+            "a friendship with carol removed",
+            |s, a, c| {
+                s.core.friend_ask(a, "carol", None, None).unwrap();
+                s.core.friend_respond(c, "alice", true).unwrap();
+            },
+            |s, a, _| s.core.friend_remove(a, "carol").unwrap(),
+        ),
+        (
+            "a request to carol lapsed",
+            |s, a, _| {
+                s.core.friend_ask(a, "carol", None, None).unwrap();
+            },
+            |s, _, _| {
+                let lapse = s.core.messaging_policy().request_retention;
+                s.core
+                    .clock()
+                    .advance(lapse + std::time::Duration::from_secs(1));
+            },
+        ),
+    ];
+    for (case, crowd, room) in cases {
+        let (s, a, mut ra, c) = crowded([&alice, &bob, &carol, &dave, &erin], 1, crowd);
+        let mut rb = presented_by_both(&s, &alice, &bob, "bob");
+        s.core.owed_tick();
+        assert!(presented_both_ways(&s, &alice, &bob), "{case}");
+        assert_eq!(
+            friendship_of(&s, &alice, &bob),
+            None,
+            "{case}: a full roster"
+        );
+        drain(&mut ra);
+        drain(&mut rb);
+
+        room(&s, a, c);
+        s.core.owed_tick();
+        assert!(friendship_of(&s, &alice, &bob).is_some(), "{case}");
+        for (rx, other) in [(&mut ra, "bob"), (&mut rb, "alice")] {
+            assert!(
+                told(rx)
+                    .iter()
+                    .any(|e| (e.0.as_str(), e.1) == (other, RosterState::Accepted)),
+                "{case}: both told"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pair_waiting_is_never_made_friends_across_a_block() {
+    let (alice, bob, carol, dave, erin) = (person(1), person(2), person(3), person(4), person(5));
+    let block = |s: &Server, a: Uid, _: Uid| s.core.inbox_block(a, "carol", true).unwrap();
+    let (s, a, _, _) = crowded([&alice, &bob, &carol, &dave, &erin], 1, block);
+    presented_by_both(&s, &alice, &bob, "bob");
+    // A block no act wrote, as a rotation's merge yet to run leaves one.
+    let (x, y) = (
+        Mailbox::identified("alice", fp(&alice)),
+        Mailbox::identified("bob", fp(&bob)),
+    );
+    let at = std::time::SystemTime::now();
+    s.rel.set_blocked(&y, &x, true, at).unwrap();
+    s.core.inbox_block(a, "carol", false).unwrap();
+    s.core.owed_tick();
+    assert_eq!(friendship_of(&s, &alice, &bob), None, "blocked");
+    s.rel.set_blocked(&y, &x, false, at).unwrap();
+    s.core.owed_tick();
+    assert!(
+        friendship_of(&s, &alice, &bob).is_some(),
+        "the block lifted"
+    );
+}
+
+#[test]
+fn of_pairs_waiting_on_one_place_the_first_held_takes_it() {
+    let (alice, bob, carol, dave, erin) = (person(1), person(2), person(3), person(4), person(5));
+    let ordered = |p: &Person| {
+        let [x, y] = [fp(&alice), fp(p)];
+        (x.min(y), x.max(y))
+    };
+    // The first held is the one the fingerprints put last.
+    let (first, second, logins) = if ordered(&bob) > ordered(&dave) {
+        (&bob, &dave, ["bob", "dave"])
+    } else {
+        (&dave, &bob, ["dave", "bob"])
+    };
+    let block = |s: &Server, a: Uid, _: Uid| {
+        for login in ["carol", "erin"] {
+            s.core.inbox_block(a, login, true).unwrap();
+        }
+    };
+    let (s, a, _, _) = crowded([&alice, &bob, &carol, &dave, &erin], 2, block);
+    presented_by_both(&s, &alice, first, logins[0]);
+    s.core.clock().advance(std::time::Duration::from_secs(60));
+    presented_by_both(&s, &alice, second, logins[1]);
+    s.core.owed_tick();
+    s.core.inbox_block(a, "carol", false).unwrap();
+    s.core.owed_tick();
+    let friends = |p: &Person| {
+        s.rel
+            .relationship(
+                &Mailbox::identified("alice", fp(&alice)),
+                &Mailbox::identified("x", fp(p)),
+                s.core.clock().wall(),
+            )
+            .unwrap()
+            .is_some_and(|r| r.friendship.is_some())
+    };
+    assert!(friends(first), "the first held");
+    assert!(!friends(second), "no room left");
+}
+
 #[test]
 fn a_presentation_replaced_takes_the_other_partys_only_it_held() {
     let (mut alice, bob) = (person(1), person(2));

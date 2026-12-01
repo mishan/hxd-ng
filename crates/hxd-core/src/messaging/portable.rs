@@ -164,6 +164,11 @@ const GENERATIONS: usize = 1 << 16;
 /// there are.
 const UNRECORDED_PER_TICK: usize = 256;
 
+/// So many pairs held both ways and not friends [`Core::owed_tick`]
+/// judges a tick: each costs a judging of its presentations, and a pair
+/// that stays inactive, between full rosters, is judged every walk.
+const WAITING_PER_TICK: usize = 256;
+
 /// How long a revoked device's offers wait to be swept again after a
 /// sweep of them fails, doubling with each failure up to
 /// [`SWEEP_BACKOFF_MAX`], so a store that keeps failing costs a try and a
@@ -841,6 +846,40 @@ impl Core {
             let (lapsed, ledger) = (now - CLEANUP_MARGIN, self.ledger_read_from(now));
             let reclaimed = store.cleanup(lapsed, ledger, CLEANUP_BATCH);
             logged("reclaiming lapsed relationship rows", reclaimed.map(drop));
+        }
+        self.activate_waiting();
+    }
+
+    /// Each pair whose presentations both ways are whole and that is not
+    /// friends made so where its presentations stand and both rosters
+    /// have room, as presenting again would (§4.3): what refused it, a
+    /// full roster or a party taking no part, ends by an act or by the
+    /// clock, none of which judges the pair. So many a tick, oldest held
+    /// first, each walk on from where the last stopped, so of several
+    /// waiting on one place the first held takes it unless the place
+    /// opened behind a walk under way. A pair that cannot be read or
+    /// written waits for the walk to come round again.
+    fn activate_waiting(&self) {
+        let Ok(store) = self.friends_store() else {
+            return;
+        };
+        let from = self.waiting_from.lock().unwrap().take();
+        let batch = match store.waiting_pairs(from.as_ref(), WAITING_PER_TICK) {
+            Ok(batch) => batch,
+            Err(e) => {
+                *self.waiting_from.lock().unwrap() = from;
+                return warn!("relationships: reading the pairs held both ways: {e}");
+            }
+        };
+        let known = HashMap::new();
+        for (_, (a, b)) in &batch {
+            let _writing = self.friend_writes();
+            if let Err(e) = self.activate_held(store, *a, *b, &known) {
+                warn!("relationships: making a pair held both ways friends: {e}");
+            }
+        }
+        if batch.len() == WAITING_PER_TICK {
+            *self.waiting_from.lock().unwrap() = batch.last().cloned();
         }
     }
 
@@ -3146,10 +3185,11 @@ impl Core {
     /// The edge between `a` and `b` made active where what each has
     /// stored of the other is held at the epochs as they are, as either
     /// presenting it again would make it: for when a record kept shows
-    /// held what no record did when it was presented. Under the hold.
-    /// False where it is left inactive, since what refused it, a party
-    /// that takes no part or a full roster, can change without moving an
-    /// epoch: the pass is then not recorded, and judged again.
+    /// held what no record did when it was presented, or a roster has
+    /// room again. Under the hold. False where it is left inactive, since
+    /// what refused it, a party that takes no part, a block or a full
+    /// roster, can change without moving an epoch: the pass is then not
+    /// recorded, and judged again.
     fn activate_held(
         &self,
         store: &Arc<dyn RelationshipStore>,
@@ -3161,6 +3201,11 @@ impl Core {
         let (Some(x), Some(y)) = (self.mailbox_of(&a)?, self.mailbox_of(&b)?) else {
             return Ok(false);
         };
+        // A block drops the pair's presentations in its own step, but a
+        // block a rotation has yet to merge onto a key does not.
+        if store.is_blocked(&x, &y)? || store.is_blocked(&y, &x)? {
+            return Ok(false);
+        }
         let mine = store.presentation(&a, &b)?;
         let theirs = store.presentation(&b, &a)?;
         let floors = Floors::after(self, known);
