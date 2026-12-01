@@ -3074,11 +3074,6 @@ impl Core {
                 _ => {}
             }
         }
-        // Left inactive by a roster that may make room without moving an
-        // epoch: a pass recorded over the pair is due again, to retry it.
-        if matches!(plan, Activation::None | Activation::RosterFull) && whole(&other) {
-            self.unjudge(store, [mine, theirs]);
-        }
         // An edge active already is told to both again; so is a record
         // this replaced, and the upgrade it took with it.
         if (owed || matches!(plan, Activation::Already)) && !said {
