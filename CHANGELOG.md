@@ -397,6 +397,19 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Fixed
 
+- A Block User (806), or ng `block`, carrying a withdrawal of the
+  caller's pair with the account it blocks whose party is neither of the
+  two was answered `OK` where that account had blocked the caller and
+  `BadSignature` where it had not, telling the caller of the other's
+  block. It is now checked whole before that block is read, and refused
+  `BadSignature` either way.
+- A Remove Friend (803), or ng `friend_remove`, or a Block User,
+  carrying a withdrawal of a pair from before a rotation was checked
+  only where a presentation naming that pair was held, the other
+  party's inactive one included, so its answer told whether the other
+  had presented it. Such a withdrawal is now checked against the two's
+  pairs by the rotation records kept here and the caller's own
+  presentation, whatever the other has presented.
 - An identity's device epoch floor raised at a login while the records
   sweep was reading the lists could be put back to the lower floor the
   sweep had read, until its next pass, and that of an identity away

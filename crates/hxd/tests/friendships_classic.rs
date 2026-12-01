@@ -1294,6 +1294,51 @@ async fn a_block_withdrawing_says_nothing_of_whom_it_names() {
 }
 
 #[tokio::test]
+async fn a_block_withdrawing_is_answered_alike_whether_or_not_the_other_blocks() {
+    let (alice, bob, carol) = (alice(), bob(), carol());
+    for bob_blocks in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let s = start(d.path()).await;
+        if bob_blocks {
+            let mut b = classic_device(&s, "bob", &bob, 0).await;
+            ok(&mut b, ClientHdr::BlockUser, im::block(b"alice")).await;
+        }
+        let mut a = classic_device(&s, "alice", &alice, 0).await;
+        // Of Alice's pair with Bob, for a party neither of them is.
+        let (key, cert) = &alice.devices[0];
+        let forged = Withdrawal {
+            from: alice.id.public(),
+            pair: Pair::new(fp(&alice), fp(&bob)).hash(),
+            party: Some(fp(&carol)),
+            before: now(),
+            time: now(),
+            cert: cert.clone(),
+        }
+        .sign(key)
+        .unwrap();
+        let f = ask(
+            &mut a,
+            ClientHdr::BlockUser,
+            im::block_withdrawing(b"bob", &forged),
+        )
+        .await;
+        let listed = ok(&mut a, ClientHdr::GetRoster, Vec::new()).await;
+        let roster = parse_roster(listed.wire(), listed.wire().len()).unwrap();
+        let row = roster.entries().find(|e| e.login == b"bob").unwrap();
+        assert_eq!(
+            row.roster_state(),
+            Some(RosterState::Blocked),
+            "Bob blocks: {bob_blocks}"
+        );
+        assert_eq!(
+            reason(&f),
+            Some(ReasonCode::BadSignature),
+            "Bob blocks: {bob_blocks}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_upgrade_offer_reaches_bit_15_sessions_alone_and_is_canceled_alone() {
     let (alice, bob, carol) = (alice(), bob(), carol());
     let d = tempfile::tempdir().unwrap();

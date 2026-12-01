@@ -1796,23 +1796,44 @@ impl Core {
         Ok(())
     }
 
-    /// The pairs two accounts' friendships name: their own fingerprints,
-    /// and those of the friendships they presented, which a rotation may
-    /// have left behind the accounts' keys.
+    /// The pairs `a`'s friendships with `b` may name: their own
+    /// fingerprints, those the rotations kept here lead from, and the
+    /// pair `a`'s own presentation names, which a rotation whose record
+    /// was not kept may have left behind. Never what `b` presented, so
+    /// that the pairs `a`'s withdrawal is checked against, and its
+    /// answer, say nothing of an inactive presentation `b` made.
     fn pairs_between(
         &self,
         store: &Arc<dyn RelationshipStore>,
         a: &[u8; 32],
         b: &[u8; 32],
     ) -> Result<Vec<Pair>, MessagingError> {
-        let mut out = vec![Pair::new(Fingerprint(*a), Fingerprint(*b))];
-        for (p, q) in [(a, b), (b, a)] {
-            if let Some(pres) = store.presentation(p, q).map_err(store_failed)? {
-                out.push(Pair::new(
-                    Fingerprint(pres.names[0]),
-                    Fingerprint(pres.names[1]),
-                ));
+        let back = |fp: &[u8; 32]| -> Result<Vec<[u8; 32]>, StoreError> {
+            let (mut keys, mut key) = (vec![*fp], *fp);
+            for _ in 0..MAX_CHAIN {
+                match store.rotation_to(&key)? {
+                    Some((from, _)) if !keys.contains(&from) => {
+                        keys.push(from);
+                        key = from;
+                    }
+                    _ => break,
+                }
             }
+            Ok(keys)
+        };
+        let (xs, ys) = (
+            back(a).map_err(store_failed)?,
+            back(b).map_err(store_failed)?,
+        );
+        let mut out: Vec<Pair> = xs
+            .iter()
+            .flat_map(|x| {
+                ys.iter()
+                    .map(|y| Pair::new(Fingerprint(*x), Fingerprint(*y)))
+            })
+            .collect();
+        if let Some(p) = store.presentation(a, b).map_err(store_failed)? {
+            out.push(Pair::new(Fingerprint(p.names[0]), Fingerprint(p.names[1])));
         }
         Ok(out)
     }
@@ -2626,18 +2647,24 @@ impl Core {
         let Some(them) = them.filter(|t| Key::of(t) != Key::of(&me.mailbox)) else {
             return Ok(false);
         };
-        if store.is_blocked(&them, &me.mailbox).map_err(store_failed)? {
-            return Ok(false);
-        }
         let (Some(mine), Some(theirs)) = (me.mailbox.fingerprint, them.fingerprint) else {
             return Ok(false);
         };
         let named = w.pair;
-        if !self
+        let Some(pair) = self
             .pairs_between(store, &mine, &theirs)?
-            .iter()
-            .any(|p| p.hash() == named)
-        {
+            .into_iter()
+            .find(|p| p.hash() == named)
+        else {
+            return Ok(false);
+        };
+        // Checked whole before the other's block is read, so that its
+        // answer is the same whether or not they block the caller.
+        let rotations = self.rotations_for(store, &pair)?;
+        kept.clone()
+            .check_pair(&pair, &rotations)
+            .map_err(|_| MessagingError::BadSignature)?;
+        if store.is_blocked(&them, &me.mailbox).map_err(store_failed)? {
             return Ok(false);
         }
         self.take_withdrawal(store, &me.mailbox, &device, &them, withdraw, None)?;
@@ -2743,7 +2770,9 @@ impl Core {
         // The pair is one this server holds where a presentation by either
         // account names it, or where the two have rows, a friendship, a
         // request or an offer, between them; until then the withdrawal is
-        // kept unchecked.
+        // kept unchecked. So a malformed one is refused only where the
+        // pair is held, the other's inactive presentation included: §4.3
+        // has it so, since nothing else names the pair's other party.
         let held = store.presentations(&mine).map_err(store_failed)?;
         let found = match held.iter().find(|p| p.pair == w.pair) {
             Some(p) => Some((p.names, p.presenter, p.other)),
