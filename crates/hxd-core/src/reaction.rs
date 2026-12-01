@@ -1816,11 +1816,12 @@ impl Core {
     /// Hand `uid`, at its roster read, the instant-message reactions kept
     /// for its account: one event a conversation, still fresh, and by
     /// how the two may message now, which `relation` says of each
-    /// reactor as `im_relation` does, asked with no lock held. A
-    /// conversation they may no longer have is given up; one under an
-    /// approval waits for a session that understands requests; and one
-    /// whose relationship could not be read waits for the next roster
-    /// read. What happened at the desk meanwhile stands: a change told
+    /// reactor as `im_relation` does, asked under `friend_writes` and
+    /// kept through the hand-over, so no block or unfriending is told
+    /// between the two. A conversation they may no longer have is given
+    /// up; one under an approval waits for a session that understands
+    /// requests; and one whose relationship could not be read waits for
+    /// the next roster read. What happened at the desk meanwhile stands: a change told
     /// live since, the account's deletion or its new key.
     pub(crate) fn im_reactions_drain(
         &self,
@@ -1858,6 +1859,7 @@ impl Core {
                 None => conversations.push((w.from.clone(), vec![w])),
             }
         }
+        let _writing = self.friend_writes();
         let judged: Vec<_> = (conversations.into_iter())
             .map(|(from, kept)| (relation(&from), kept))
             .collect();

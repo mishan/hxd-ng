@@ -939,7 +939,7 @@ mod tests {
         s.react(s.alice, r, "👍");
         s.react(s.dave, r, "🎉");
         assert_eq!(s.who(), ["alice", "alice's other"]);
-        s.core.flush_mailbox(&dave());
+        s.core.flush_mailbox(&s.core.friend_writes(), &dave());
         let shown = Reactions {
             keys: vec![(thumbs(), 1), (key("🎉"), 1)],
             mine: vec![1],
@@ -981,7 +981,7 @@ mod tests {
             let early = finished.recv_timeout(Duration::from_millis(200)).is_ok();
             *slot.lock().unwrap() = Some((thread, early));
         }));
-        s.core.flush_mailbox(&dave());
+        s.core.flush_mailbox(&s.core.friend_writes(), &dave());
         let (thread, early) = parked.lock().unwrap().take().expect("stamped");
         assert_eq!(thread.join().unwrap(), Ok(()));
         let heard: Vec<_> = (s.heard("dave").into_iter())
@@ -1006,10 +1006,10 @@ mod tests {
         let r = s.queued();
         s.react(s.alice, r, "👍");
         *racy.fail_reactions.lock().unwrap() = true;
-        s.core.flush_mailbox(&dave());
+        s.core.flush_mailbox(&s.core.friend_writes(), &dave());
         assert_eq!(s.inbox.pending_count(&dave()).unwrap(), 1);
         s.heard("dave");
-        s.core.flush_mailbox(&dave());
+        s.core.flush_mailbox(&s.core.friend_writes(), &dave());
         let msgs: Vec<_> = (s.heard("dave").into_iter())
             .filter_map(|e| match e {
                 Event::Msg { reactions, .. } => Some(reactions.map(|r| r.keys)),

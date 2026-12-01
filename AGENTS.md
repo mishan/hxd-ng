@@ -345,16 +345,17 @@ was sent before a kick is heard before it.
 chat commits a room at a time: every write to the log's reactions and
 every change to what is announced from is an op queued there and
 applied in order by whichever caller finds none being applied. Locks
-go a room's serial, then the desk, then the roster, then a store:
-nothing waits on the desk holding the roster (what a caller under it
-must tell the desk is buffered or posted, never waited on), an op
-never takes a serial nor waits on the desk itself, and ops are short,
-because a caller waiting on one may hold a room's serial, so a long
-piece of work, a purge's tombstones, is many ops. A new write to
-reaction state is an op there too, except a stored private message's,
-which the inbox store keeps and which changes under `Core`'s
-`pm_reacting` instead: `flushing`, then it, then the roster or a store,
-one at a time, and never the desk. A flush holds it from its read of
+go a room's serial or `friend_writes`, then the desk, then the roster,
+then a store: nothing waits on the desk holding the roster (what a
+caller under it must tell the desk is buffered or posted, never waited
+on), an op never takes a serial or `friend_writes` nor waits on the
+desk itself, and ops are short, because a caller waiting on one may
+hold a room's serial or `friend_writes`, so a long piece of work, a
+purge's tombstones, is many ops. A new write to reaction state is an
+op there too, except a stored private message's, which the inbox store
+keeps and which changes under `Core`'s `pm_reacting` instead:
+`flushing`, then it, then the roster or a store, one at a time, and
+never the desk. A flush holds it from its read of
 the reactions its `msg`s carry through their delivered stamp, so a
 reaction rides the `msg` or is told after it.
 

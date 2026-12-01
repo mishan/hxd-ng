@@ -873,8 +873,8 @@ impl Core {
         };
         let known = HashMap::new();
         for (_, (a, b)) in &batch {
-            let _writing = self.friend_writes();
-            if let Err(e) = self.activate_held(store, *a, *b, &known) {
+            let writing = self.friend_writes();
+            if let Err(e) = self.activate_held(&writing, store, *a, *b, &known) {
                 warn!("relationships: making a pair held both ways friends: {e}");
             }
         }
@@ -1133,8 +1133,8 @@ impl Core {
             }
         }
         for (a, b) in activating {
-            let _writing = self.friend_writes();
-            whole &= self.activate_held(store, a, b, &known)?;
+            let writing = self.friend_writes();
+            whole &= self.activate_held(&writing, store, a, b, &known)?;
         }
         #[cfg(test)]
         self.reconciling.at("ended");
@@ -1674,8 +1674,10 @@ impl Core {
     /// offer stored, the acceptance the caller's own act, then recorded as
     /// presented by both, each by the device that signed its half, and the
     /// edge made portable, keeping its id where there was one.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn made_here(
         &self,
+        writing: &FriendWrites<'_>,
         store: &Arc<dyn RelationshipStore>,
         me: &Mailbox,
         device: &Device,
@@ -1790,7 +1792,7 @@ impl Core {
             self.replaced(store, old, Some(&bytes));
         }
         match id {
-            Some(id) => self.befriended(&left[0], id, &approvals),
+            Some(id) => self.befriended(writing, &left[0], id, &approvals),
             None => self.tell_left(&left[0], [true, true]),
         }
         Ok(())
@@ -2700,7 +2702,7 @@ impl Core {
         // The gate is asked under the lock a revocation's or an unlink's
         // cleanup takes, so what it admits is recorded before that cleanup
         // runs, and dropped by it, or refused after.
-        let _writing = self.friend_writes();
+        let writing = self.friend_writes();
         let (me, device) = self.device_act(uid)?;
         let mine = me
             .mailbox
@@ -2716,6 +2718,7 @@ impl Core {
             .map(|b| {
                 let mut tidy = Vec::new();
                 let presented = self.present_friendship(
+                    &writing,
                     store,
                     &me.mailbox,
                     mine,
@@ -2836,6 +2839,7 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     fn present_friendship(
         &self,
+        writing: &FriendWrites<'_>,
         store: &Arc<dyn RelationshipStore>,
         me: &Mailbox,
         mine: [u8; 32],
@@ -3135,7 +3139,7 @@ impl Core {
                 Did::Friends(id) => {
                     if let Activation::Befriend(_, approvals) = &plan {
                         self.unjudge(store, [mine, theirs]);
-                        self.befriended(left, *id, approvals);
+                        self.befriended(writing, left, *id, approvals);
                         return answer(Presented::Ok);
                     }
                 }
@@ -3228,6 +3232,7 @@ impl Core {
     /// recorded, and judged again.
     fn activate_held(
         &self,
+        writing: &FriendWrites<'_>,
         store: &Arc<dyn RelationshipStore>,
         a: [u8; 32],
         b: [u8; 32],
@@ -3254,7 +3259,7 @@ impl Core {
         let parts = befriend_parts(&x, &y, now, edge, &[]);
         let (did, left) = self.write_left(store, &parts, &[(&x, &y)], now)?;
         if let (Some(Did::Friends(id)), Some(left)) = (did.first(), left.first()) {
-            self.befriended(left, *id, &approvals);
+            self.befriended(writing, left, *id, &approvals);
         }
         Ok(true)
     }

@@ -20,7 +20,7 @@ use std::time::SystemTime;
 
 use tracing::warn;
 
-use super::{is_messenger, store_failed, Key, Me, MessagingError, Presence};
+use super::{is_messenger, store_failed, FriendWrites, Key, Me, MessagingError, Presence};
 use crate::access::bit;
 use crate::chat::{sessions_of, SignedMsg};
 use crate::inbox::{
@@ -382,7 +382,9 @@ impl Core {
         // to moving its mail, and a delete from removing an account to
         // ending its sessions: whether the sender is on its way out, and
         // whether the recipient found before it is still that account, so
-        // no row lands under a key nobody reads.
+        // no row lands under a key nobody reads. Kept through the
+        // hand-over, so what the gate lets through is handed over before
+        // a block or an unfriending is told, never after.
         let writing = self.friend_act(uid)?;
         self.still_account(&writing, them)?;
         // Held from the write to this send's own hand-over, so no roster
@@ -409,7 +411,6 @@ impl Core {
                 self.inbox_policy.max_queued,
             )
             .map_err(store_failed)?;
-        drop(writing);
         let (id, reference, cursor, fresh) = match pushed {
             Pushed::Stored {
                 id,
@@ -447,10 +448,18 @@ impl Core {
             Pushed::Full => return Err(MessagingError::QueueFull),
         };
         let delivered = self
-            .im_deliver_held(&flushing, them, fresh.then_some(id), uid, approval)
+            .im_deliver_held(
+                &writing,
+                &flushing,
+                them,
+                fresh.then_some(id),
+                uid,
+                approval,
+            )
             .contains(&id)
             && !approval;
         drop(flushing);
+        drop(writing);
         if fresh {
             self.im_notify(them, &me.mailbox, &nick, &text, cursor);
         }
@@ -468,18 +477,20 @@ impl Core {
     /// rows may be among them. Returns the ids handed over.
     pub(crate) fn im_deliver(
         &self,
+        writing: &FriendWrites<'_>,
         to: &Mailbox,
         fresh: Option<MessageId>,
         sender: Uid,
         under_approval: bool,
     ) -> Vec<MessageId> {
         let flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
-        self.im_deliver_held(&flushing, to, fresh, sender, under_approval)
+        self.im_deliver_held(writing, &flushing, to, fresh, sender, under_approval)
     }
 
     /// [`Self::im_deliver`], for a caller already holding `flushing`.
     fn im_deliver_held(
         &self,
+        _writing: &FriendWrites<'_>,
         flushing: &crate::instrument::TimedGuard<'_, crate::roster::InboxFlush>,
         to: &Mailbox,
         fresh: Option<MessageId>,
@@ -570,6 +581,9 @@ impl Core {
         let Some(store) = self.inbox.as_ref() else {
             return;
         };
+        // From the gate's read to the hand-over, so no block, unfriending,
+        // rotation or delete is told between them.
+        let writing = self.friend_writes();
         let flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
         let understands_of = |r: &RosterInner| {
             r.users
@@ -624,6 +638,7 @@ impl Core {
                 );
             }
         }
+        drop(writing);
         let now = self.clock.wall();
         let ids = |v: &[StoredMessage]| v.iter().map(|m| m.id).collect::<Vec<_>>();
         if let Err(e) = store.mark_handed(&ids(&ims), now) {
@@ -802,6 +817,10 @@ impl Core {
         let them = self
             .other(&me, with)
             .map_err(|_| ReactError::NoSuchTarget)?;
+        // Read under the hold a block or an unfriending is written under,
+        // and kept through the relay, so a reaction is never told or kept
+        // across a relation that has ended.
+        let _writing = self.friend_act(uid).map_err(|_| ReactError::NotAllowed)?;
         let approval = self
             .im_relation(&me.mailbox, &them)
             .map_err(|_| ReactError::ServerError)?

@@ -2948,7 +2948,10 @@ impl Core {
         }
         // Held from the write to this send's own flush, so no other flush
         // (the recipient's login flush above all) hands the row over in
-        // between as one that waited.
+        // between as one that waited. The hold above is kept through the
+        // flush too, which hands over instant messages waiting beside
+        // this one, so what the gate lets through is told before a block
+        // or an unfriending, never after.
         let flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
         let pushed = store
             .push(
@@ -2971,7 +2974,6 @@ impl Core {
                 self.inbox_policy.max_queued,
             )
             .map_err(store_failed)?;
-        drop(writing);
         let (id, reference, cursor) = match pushed {
             // Stored: the row is durable and carries the image's
             // metadata, so whoever eventually reads it must be able to
@@ -3068,6 +3070,7 @@ impl Core {
             )
             .contains(&id);
         drop(flushing);
+        drop(writing);
 
         // The notify decision (docs/push-notifications.md §6), computed
         // here so that both wires reach it — the legacy path skipping it
@@ -3135,12 +3138,20 @@ impl Core {
                 None => return 0,
             }
         };
+        // What the gate lets through of instant messages is told before a
+        // block or an unfriending, never after; with no messaging there
+        // is no such row.
+        let _writing = self.messaging_enabled().then(|| self.friend_writes());
         self.flush_to(Target::Only(uid), &mailbox, None).len()
     }
 
     /// Hand every attached session of `mailbox` its waiting mail, as a
     /// message by login is handed over.
-    pub(crate) fn flush_mailbox(&self, mailbox: &Mailbox) {
+    pub(crate) fn flush_mailbox(
+        &self,
+        _writing: &crate::messaging::FriendWrites<'_>,
+        mailbox: &Mailbox,
+    ) {
         self.flush_to(
             Target::Named {
                 uid: None,

@@ -137,6 +137,15 @@ impl<T> TimedMutex<T> {
             Err(poisoned) => Err(PoisonError::new(wrap(poisoned.into_inner()))),
         }
     }
+
+    /// Whether another holds it now, for a test to know a racer waits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_held(&self) -> bool {
+        matches!(
+            self.inner.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for TimedMutex<T> {
