@@ -1991,12 +1991,11 @@ impl Core {
             return Ok(Applied::Ended);
         }
         // An edge that stays active is told to both again (§4.3), as is
-        // what it cut of what waits; a block's own client knows what its
-        // block ended.
+        // what it cut of what waits; a block, to the blocker, and to the
+        // blocked where it had a row to see go.
         if let Some(left) = left {
             match block {
-                Some(_) if shown => self.tell_left(left, [false, true]),
-                Some(_) => {}
+                Some(_) => self.tell_left(left, [true, shown]),
                 None if changes => self.tell_left(left, [true, true]),
                 None => {}
             }
@@ -2363,13 +2362,15 @@ impl Core {
             }
         }
         // An upgrade offer beside a friendship, or the offer a request
-        // shown as pending in carries: each from where it is kept.
+        // shown as pending in carries: each from where it is kept, as a
+        // step's tell reads it, whatever the directory now names.
         e.offer = match e.state {
             RosterState::Accepted => store.offer(&theirs, &mine, now).ok().flatten(),
-            RosterState::PendingIn => self.mailbox_of(&theirs).ok().flatten().and_then(|them| {
-                let row = store.relationship(&them, of, now).ok().flatten()?;
-                row.pending_out.filter(|p| !p.upgrade)?.offer
-            }),
+            RosterState::PendingIn => {
+                let them = Mailbox::identified("", theirs);
+                let row = store.relationship(&them, of, now).ok().flatten();
+                row.and_then(|r| r.pending_out.filter(|p| !p.upgrade)?.offer)
+            }
             _ => None,
         }
         .map(|o| o.offer);
@@ -2418,40 +2419,42 @@ impl Core {
         }
         if let Some(mine) = me.mailbox.fingerprint {
             let _writing = self.friend_act(uid)?;
+            let withdraw = withdraw.map(|w| (w, self.device_act(uid).map(|(_, d)| d)));
             // A friend the directory no longer names is removed as one
             // it does, so its other devices do not present it back.
             let them = Mailbox::identified("", *fingerprint);
-            let wall = self.clock.wall();
             let friends = store
-                .relationship(&me.mailbox, &them, wall)
+                .relationship(&me.mailbox, &them, self.clock.wall())
                 .map_err(store_failed)?
                 .is_some_and(|r| r.friendship.is_some());
             if friends {
-                let mut end = self
-                    .end_here(store, &me.mailbox, &them, &[])
-                    .map_err(store_failed)?;
-                end.friendship = true;
-                end.hold = Some(wall + self.messaging_policy.request_retention);
-                let (ended, left) = self
-                    .end_friendship(store, &me.mailbox, &them, &end)
-                    .map_err(store_failed)?;
-                // By the rows' mailboxes: `them` names the friend by its
-                // key alone.
-                if let Some(e) = ended.ended {
-                    self.edge_ended_left(
-                        &Left {
-                            pair: e.parties,
-                            ..left
-                        },
-                        None,
-                    );
-                }
-                return Ok(());
+                return self.unfriend_here(store, &me.mailbox, &them, withdraw);
+            }
+            // A withdrawal carried is taken as by login, with the drop in
+            // its step; one refused leaves the drop to make alone.
+            let drop = Ending {
+                presentations: vec![mine],
+                ..Ending::default()
+            };
+            let taken = match withdraw {
+                Some((bytes, Ok(device))) => self
+                    .take_withdrawal(store, &me.mailbox, &device, &them, bytes, Some(drop))
+                    .map(|_| true),
+                Some((_, Err(e))) => Err(e),
+                None => Ok(false),
+            };
+            match taken {
+                Ok(true) => return Ok(()),
+                Err(MessagingError::ServerError) => return Err(MessagingError::ServerError),
+                _ => {}
             }
             self.drop_presented(store, &mine, fingerprint, &[mine], true)
                 .map_err(store_failed)?;
+            return taken.map(|_| ());
         }
-        Ok(())
+        // A withdrawal from a session that cannot make one is refused, as
+        // by login.
+        withdraw.map_or(Ok(()), |_| self.device_act(uid).map(|_| ()))
     }
 
     /// Remove Friend (803) carrying the caller's own upgrade offer to
@@ -2504,17 +2507,37 @@ impl Core {
         Ok(())
     }
 
-    /// The withdrawal a Block User (806) carries, taken with the block
-    /// in one step, and handed on as a removal (§4.3), so the friend's
-    /// other servers hear of a removal and never of a block. Where it
-    /// names no friendship here, the block is the caller's to make next,
-    /// as it makes one again after this.
+    /// Block User (806) carrying a withdrawal: the withdrawal's answer,
+    /// and the block's. The block stands whatever becomes of the
+    /// withdrawal but a store's failure, whose refusal is the answer, for
+    /// the client to sign afresh for its other servers (§4.3).
     pub fn block_withdrawing(
         &self,
         uid: Uid,
         login: &str,
         withdraw: Vec<u8>,
-    ) -> Result<(), MessagingError> {
+    ) -> (Result<(), MessagingError>, Result<(), crate::ChatError>) {
+        match self.block_withdrawal(uid, login, withdraw) {
+            Ok(true) => (Ok(()), Ok(())),
+            Err(MessagingError::ServerError) => (
+                Err(MessagingError::ServerError),
+                Err(crate::ChatError::ServerError),
+            ),
+            taken => (taken.map(|_| ()), self.inbox_block(uid, login, true)),
+        }
+    }
+
+    /// The withdrawal a Block User (806) carries, taken with the block
+    /// in one step, and handed on as a removal (§4.3), so the friend's
+    /// other servers hear of a removal and never of a block, then what a
+    /// block deletes besides. Whether it blocked: where it names no
+    /// friendship here, the block is the caller's to make.
+    fn block_withdrawal(
+        &self,
+        uid: Uid,
+        login: &str,
+        withdraw: Vec<u8>,
+    ) -> Result<bool, MessagingError> {
         // The gate is asked under the lock a revocation's or an unlink's
         // cleanup takes, so what it admits is recorded before that cleanup
         // runs, and dropped by it, or refused after.
@@ -2537,12 +2560,22 @@ impl Core {
         // whose pair it does not name have no friendship here to withdraw,
         // and the block that follows answers for them as a plain one does,
         // so that the withdrawal tells nothing of a blocker or of a Login.
-        let Ok(them) = self.other(&me, login) else {
-            return Ok(());
-        };
+        // The account the block is of, whether or not it takes part: a
+        // friend that left messaging is withdrawn from as one in it.
+        // A blocker with no inbox has its block refused, as a plain one.
+        if self.inbox_of(uid).is_err() {
+            return Ok(false);
+        }
         let store = self.friends_store()?;
+        let them = self.directory.as_ref().and_then(|d| d.inbox_account(login));
+        let Some(them) = them.filter(|t| Key::of(t) != Key::of(&me.mailbox)) else {
+            return Ok(false);
+        };
+        if store.is_blocked(&them, &me.mailbox).map_err(store_failed)? {
+            return Ok(false);
+        }
         let (Some(mine), Some(theirs)) = (me.mailbox.fingerprint, them.fingerprint) else {
-            return Ok(());
+            return Ok(false);
         };
         let named = w.pair;
         if !self
@@ -2550,10 +2583,11 @@ impl Core {
             .iter()
             .any(|p| p.hash() == named)
         {
-            return Ok(());
+            return Ok(false);
         }
-        self.take_withdrawal(store, &me.mailbox, &device, &them, withdraw, None)
-            .map(|_| ())
+        self.take_withdrawal(store, &me.mailbox, &device, &them, withdraw, None)?;
+        self.block_deletes_requests(&me.mailbox, &them);
+        Ok(true)
     }
 
     /// Present Friendships (§4.3): its withdrawals taken, then its

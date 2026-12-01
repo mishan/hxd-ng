@@ -767,19 +767,15 @@ pub(crate) async fn handle(ctx: &NgCtx, state: &SessState, req: &ReqEnvelope) ->
     }
 }
 
-/// `block` with a `withdraw` (§7.5): the withdrawal taken, then the block
-/// made, as Block User (806) carrying one does. The block stands whatever
-/// becomes of the withdrawal, whose refusal is the answer, for the client
-/// to sign afresh for its other servers.
+/// `block` with a `withdraw` (§7.5), as Block User (806) carrying one is.
 pub(crate) async fn block(ctx: &NgCtx, uid: Uid, id: u64, login: String, withdraw: &str) -> String {
     let w = match object(withdraw) {
         Ok(w) => w,
         Err(text) => return reply_err(id, "bad_request", text),
     };
     let done = off_reactor(&ctx.core, move |c| {
-        let taken = c.block_withdrawing(uid, &login, w);
-        c.inbox_block(uid, &login, true)?;
-        Ok(taken)
+        let (taken, blocked) = c.block_withdrawing(uid, &login, w);
+        blocked.map(|()| taken)
     })
     .await;
     match done {
