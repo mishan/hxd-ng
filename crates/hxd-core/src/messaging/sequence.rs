@@ -1892,14 +1892,17 @@ impl Run {
     }
 
     /// What a party whose account was made again holds that no tick may
-    /// take: its blocks either way and its own record.
+    /// take: its own record, and its blocks either way unless the other
+    /// party's delete is unfinished, since that takes them with the rows
+    /// naming it.
     fn reused(&self) -> Vec<String> {
         (0..2)
             .filter(|q| self.recreated[*q])
             .map(|q| {
                 let (me, them) = (self.mailbox(q), self.mailbox(1 - q));
-                let blocks =
-                    [(&me, &them), (&them, &me)].map(|(x, y)| self.store.is_blocked(x, y).unwrap());
+                let blocks = (self.finishing[1 - q].is_none()).then(|| {
+                    [(&me, &them), (&them, &me)].map(|(x, y)| self.store.is_blocked(x, y).unwrap())
+                });
                 format!("{blocks:?} {:?}", self.store.account(&me).unwrap())
             })
             .collect()
@@ -3105,10 +3108,11 @@ fn try_attach(
 /// told, then linked again, plain and beside its block; an offer
 /// accepted while the drop a registrar's revocation of its device owed is
 /// still owed; a signed block of a friend that left messaging, and one
-/// whose withdrawal a floor refuses; and a restart finishing a delete
-/// whose purge could not be written, of a friend by request, of one whose
+/// whose withdrawal a floor refuses; a restart finishing a delete whose
+/// purge could not be written, of a friend by request, of one whose
 /// presentation stood one way, and of an account that had unlinked its
-/// identity.
+/// identity; and an account made again whose block of the other party goes
+/// with that party's delete, finished by a tick.
 pub const FOUND: &[&[u32]] = &[
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
@@ -3204,6 +3208,7 @@ pub const FOUND: &[&[u32]] = &[
     &[2214653258, 1912607678, 2161286258, 3949815794],
     &[1913269522, 1879048192, 2257506194],
     &[1073741970, 1912605714, 2415919506],
+    &[1595661810, 2412247858, 3331209008, 1912602624, 1149357522],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
