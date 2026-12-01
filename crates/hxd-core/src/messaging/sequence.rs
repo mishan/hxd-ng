@@ -1893,14 +1893,14 @@ impl Run {
 
     /// What a party whose account was made again holds that no tick may
     /// take: its own record, and its blocks either way unless the other
-    /// party's delete is unfinished, since that takes them with the rows
-    /// naming it.
+    /// party's delete of a linked account is unfinished, since that takes
+    /// them with the rows naming it.
     fn reused(&self) -> Vec<String> {
         (0..2)
             .filter(|q| self.recreated[*q])
             .map(|q| {
                 let (me, them) = (self.mailbox(q), self.mailbox(1 - q));
-                let blocks = (self.finishing[1 - q].is_none()).then(|| {
+                let blocks = (!self.purging(1 - q)).then(|| {
                     [(&me, &them), (&them, &me)].map(|(x, y)| self.store.is_blocked(x, y).unwrap())
                 });
                 format!("{blocks:?} {:?}", self.store.account(&me).unwrap())
@@ -2719,18 +2719,25 @@ impl Run {
 
     /// Each party's blocks, and a linked party's own record, but a party
     /// whose delete a tick may finish, and the blocks of the other, which
-    /// that delete takes with the rows naming it.
+    /// that delete takes with the rows naming it if it linked its identity.
     fn kept(&self) -> Vec<String> {
         (0..2)
             .filter(|q| self.finishing[*q].is_none())
             .map(|q| {
                 let m = self.mailbox(q);
                 let record = self.linked(q).then(|| self.store.account(&m).unwrap());
-                let blocks =
-                    (self.finishing[1 - q].is_none()).then(|| self.store.blocked(&m).unwrap());
+                let blocks = (!self.purging(1 - q)).then(|| self.store.blocked(&m).unwrap());
                 format!("{blocks:?} {record:?}")
             })
             .collect()
+    }
+
+    /// Whether `q` has a delete under way that takes its identity's rows:
+    /// one that linked nothing leaves them.
+    fn purging(&self, q: usize) -> bool {
+        self.finishing[q]
+            .as_ref()
+            .is_some_and(|m| m.fingerprint.is_some())
     }
 
     /// Every presentation between any key of either party and any of the
@@ -3111,8 +3118,10 @@ fn try_attach(
 /// whose withdrawal a floor refuses; a restart finishing a delete whose
 /// purge could not be written, of a friend by request, of one whose
 /// presentation stood one way, and of an account that had unlinked its
-/// identity; and an account made again whose block of the other party goes
-/// with that party's delete, finished by a tick.
+/// identity; an account made again whose block of the other party goes
+/// with that party's delete, finished by a tick; and the other party's
+/// block of an account that then unlinked its identity, kept by the tick
+/// finishing its delete.
 pub const FOUND: &[&[u32]] = &[
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
@@ -3209,6 +3218,7 @@ pub const FOUND: &[&[u32]] = &[
     &[1913269522, 1879048192, 2257506194],
     &[1073741970, 1912605714, 2415919506],
     &[1595661810, 2412247858, 3331209008, 1912602624, 1149357522],
+    &[1073741872, 1073741970, 1912605714, 2415919119],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
