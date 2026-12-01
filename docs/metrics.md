@@ -78,6 +78,9 @@ purge), `InboxFlush` for the one inbox hand-over at a time (every
 flush, and every private or instant message from its write to its
 delivery), `PmReactions` for stored private messages' reactions (each
 one's write, and a claim or rotation from its move through its rekey),
+`FriendWriting` for `friend_writes`, under which every friendship,
+block and request is written and told (and an instant message, its
+receipt or a reaction to it from the relation read through its tell),
 `sqlite`
 and `sqlite_registrar` for the two databases' connections. `site` is
 the file and line that took it (`hxd-core/src/chat.rs:256`), so the

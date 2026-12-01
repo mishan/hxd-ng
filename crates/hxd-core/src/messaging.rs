@@ -61,7 +61,7 @@ pub use requests::{Cleared, RequestAction, RequestGroup, RequestsListing};
 
 /// [`Core::friend_writes`] held: what a step that must share its caller's
 /// hold takes.
-pub(crate) type FriendWrites<'a> = std::sync::MutexGuard<'a, ()>;
+pub(crate) type FriendWrites<'a> = crate::instrument::TimedGuard<'a, crate::roster::FriendWriting>;
 
 /// What `[messaging]` says, as far as the domain is concerned.
 #[derive(Debug, Clone, Copy)]
@@ -796,6 +796,7 @@ impl Core {
         Ok(them)
     }
 
+    #[track_caller]
     pub(crate) fn friend_writes(&self) -> FriendWrites<'_> {
         self.friend_writes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -804,6 +805,7 @@ impl Core {
     /// session is on its way out. Asked under the hold, so a rotation,
     /// which ends its sessions under the hold, finds no act of one still
     /// to write.
+    #[track_caller]
     pub(crate) fn friend_act(&self, uid: Uid) -> Result<FriendWrites<'_>, MessagingError> {
         let writing = self.friend_writes();
         self.staying(uid)?;
@@ -2117,7 +2119,7 @@ impl Core {
 /// A mailbox's entry being loaded at its session's announce, holding
 /// `Core::friend_writes` until it is in.
 pub(crate) struct PresenceLoad<'a> {
-    _guard: std::sync::MutexGuard<'a, ()>,
+    _guard: FriendWrites<'a>,
     mailbox: Mailbox,
     /// The friends, the text they were last shown and the account's own,
     /// read for an entry made by the join.

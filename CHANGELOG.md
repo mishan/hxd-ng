@@ -395,6 +395,12 @@ as AGENTS.md's "Releasing" describes it.
   every name as before. `bot_suffix` is now printable ASCII, beginning
   with a space or a mark.
 
+### Added
+
+- `hxd_lock_wait_seconds` and `hxd_lock_hold_seconds` now report the
+  lock friendships, blocks and requests are written under, as
+  `lock="FriendWriting"` (docs/metrics.md).
+
 ### Fixed
 
 - An identity's device epoch floor raised at a login while the records

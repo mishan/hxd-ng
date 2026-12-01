@@ -1922,7 +1922,7 @@ impl Run {
             });
             let arrived = parked.arrived_while(|| !acting.is_finished());
             // One that waits holding what the delete takes goes first.
-            let parked = match arrived && core.friend_writes.try_lock().is_err() {
+            let parked = match arrived && core.friend_writes.is_held() {
                 true => {
                     parked.release();
                     None

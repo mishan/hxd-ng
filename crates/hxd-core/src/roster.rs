@@ -2184,7 +2184,7 @@ pub struct Core {
     /// Held across a relationship store write and the roster's copy of
     /// what it changed, and across loading a mailbox's friends, so the
     /// two agree. Taken before `roster`, never while it is held.
-    pub(crate) friend_writes: Mutex<()>,
+    pub(crate) friend_writes: TimedMutex<FriendWriting>,
     /// Held across a whole rotation, from its read of where it goes to
     /// its last move, so a rotation of that key onward waits for it.
     /// Taken before `friend_writes`; nothing else takes it.
@@ -2477,6 +2477,10 @@ pub(crate) struct InboxFlush;
 /// What `Core::pm_reacting` guards: nothing but mutual exclusion.
 #[derive(Default)]
 pub(crate) struct PmReactions;
+
+/// What `Core::friend_writes` guards: nothing but mutual exclusion.
+#[derive(Default)]
+pub(crate) struct FriendWriting;
 
 impl Core {
     pub fn with_bot_suffix(mut self, suffix: String) -> Self {

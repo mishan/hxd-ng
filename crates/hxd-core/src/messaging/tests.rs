@@ -5968,7 +5968,7 @@ fn what_found_a_friendship_is_told_before_it_ends_or_not_at_all() {
                 // The relation is read and bob not yet told: the ending
                 // lands now unless what it is written under is held, and
                 // then it waits for the tell.
-                let free = s.core.friend_writes.try_lock().is_ok();
+                let free = !s.core.friend_writes.is_held();
                 let waiting = match free {
                     true => {
                         ending();
@@ -6054,7 +6054,7 @@ fn an_instant_message_flushed_as_mail_is_told_before_its_friendship_ends_or_not_
                 };
                 // As in the instant-message hand-overs: the ending lands
                 // now unless the flush holds what it is written under.
-                let free = s.core.friend_writes.try_lock().is_ok();
+                let free = !s.core.friend_writes.is_held();
                 let waiting = match free {
                     true => {
                         ending();
