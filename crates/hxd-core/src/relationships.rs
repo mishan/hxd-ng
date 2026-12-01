@@ -33,7 +33,8 @@ use crate::inbox::{Mailbox, MessageGuid, Sent, StoreError};
 
 pub mod conformance;
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) mod failing;
+#[doc(hidden)]
+pub mod failing;
 pub mod memory;
 
 pub use memory::MemoryRelationships;

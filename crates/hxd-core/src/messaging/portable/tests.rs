@@ -571,7 +571,7 @@ fn a_rotated_identity_presents_its_old_friendships_and_its_record_is_fetched() {
     }
     .sign(&alice.id, &successor.id)
     .unwrap();
-    s.core.keep_rotation_record(&record);
+    s.core.keep_rotation_record(&record).unwrap();
 
     let o = offer(&alice, 0, &bob, now() - 60);
     let f = accept(&o, &bob, 0, now() - 60);
@@ -1041,7 +1041,9 @@ fn a_withdrawal_of_a_pair_before_a_rotation_is_answered_alike_whether_or_not_the
             for bob_presented in [false, true] {
                 let case = format!("{act}, {kind}, Bob presented: {bob_presented}");
                 let s = linked(&[("alice", &fp(&successor)), ("bob", &fp(&bob))]);
-                s.core.keep_rotation_record(&rotation(&alice, &successor));
+                s.core
+                    .keep_rotation_record(&rotation(&alice, &successor))
+                    .unwrap();
                 if bob_presented {
                     let at = super::unix_time(t);
                     s.rel
@@ -1745,7 +1747,7 @@ fn a_successors_offer_remakes_a_friendship_its_predecessor_signed() {
     }
     .sign(&alice.id, &successor.id)
     .unwrap();
-    s.core.keep_rotation_record(&record);
+    s.core.keep_rotation_record(&record).unwrap();
     reset(&s, &alice, 1, s.core.clock().unix() - 1);
     let (a, _) = device(&s.core, "alice", &successor, 0);
     let (b, _) = device(&s.core, "bob", &bob, 0);
@@ -2281,7 +2283,7 @@ fn a_reset_whose_rotations_cannot_be_read_is_judged_again() {
     }
     .sign(&alice.id, &successor.id)
     .unwrap();
-    s.core.keep_rotation_record(&record);
+    s.core.keep_rotation_record(&record).unwrap();
     let f = accept(&offer(&alice, 0, &bob, now() - 60), &bob, 0, now() - 60);
     let (a, _) = device(&s.core, "alice", &successor, 0);
     let (b, mut rb) = device(&s.core, "bob", &bob, 0);
@@ -2518,7 +2520,9 @@ fn a_presentation_the_lists_refuse_makes_no_friends() {
             // rotated from; or Alice's identity revoked or frozen, which
             // drops nothing she presented.
             let (them, presenter) = if how == "published, then rotated away" {
-                s.core.keep_rotation_record(&rotation(&bob, &successor));
+                s.core
+                    .keep_rotation_record(&rotation(&bob, &successor))
+                    .unwrap();
                 dir.0.lock().unwrap()[1].0 = Mailbox::identified("bob", fp(&successor));
                 s.core.rotate_identity(&fp(&bob), &fp(&successor)).unwrap();
                 (&successor, (&alice, 1))
@@ -4056,7 +4060,7 @@ fn a_rotation_keeps_the_successors_withdrawal_over_one_that_no_longer_stands() {
         }
         .sign(&alice.id, &successor.id)
         .unwrap();
-        s.core.keep_rotation_record(&record);
+        s.core.keep_rotation_record(&record).unwrap();
         accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
         let (key, cert) = &successor.devices[0];
         let theirs = Withdrawal {
@@ -4210,7 +4214,9 @@ fn a_party_a_rotation_leaves_nothing_with_is_told_so_whatever_is_read_after() {
             Ok(RosterState::PendingOut)
         );
         drain(&mut ra);
-        s.core.keep_rotation_record(&rotation(&bob, &successor));
+        s.core
+            .keep_rotation_record(&rotation(&bob, &successor))
+            .unwrap();
 
         if unread {
             s.fail.fail_reads_after("rotate");
@@ -4378,7 +4384,7 @@ fn an_offer_moved_to_a_successor_goes_with_its_predecessors_floor() {
     }
     .sign(&alice.id, &successor.id)
     .unwrap();
-    s.core.keep_rotation_record(&record);
+    s.core.keep_rotation_record(&record).unwrap();
     s.core
         .rotate_identity(&fp(&alice), &fp(&successor))
         .unwrap();
@@ -4416,7 +4422,8 @@ fn a_friendship_moved_by_a_rotation_whose_record_was_not_kept_goes_with_its_pred
     made(&s, &alice, &bob);
     accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
     s.fail.fail_next("keep_rotation");
-    s.core.keep_rotation_record(&rotation(&alice, &successor));
+    let record = rotation(&alice, &successor);
+    assert!(s.core.keep_rotation_record(&record).is_err());
     assert_eq!(s.fail.failed(), Some("keep_rotation"));
     s.core
         .rotate_identity(&fp(&alice), &fp(&successor))
@@ -4488,7 +4495,7 @@ fn a_pass_records_its_own_ends_and_not_a_change_beside_them() {
             }
             .sign(&alice.id, &successor.id)
             .unwrap();
-            s.core.keep_rotation_record(&record);
+            s.core.keep_rotation_record(&record).unwrap();
         }
         parked.release();
         pass.join().unwrap();
@@ -4521,8 +4528,12 @@ fn a_pass_records_nothing_after_a_change_under_a_key_it_rotated_to() {
         let s = linked(&[("alice", &fp(&alice)), ("bob", &fp(&bob))]);
         // Two predecessors of one successor: the store answers one of them
         // first.
-        s.core.keep_rotation_record(&rotation(&alice, &successor));
-        s.core.keep_rotation_record(&rotation(&bob, &successor));
+        s.core
+            .keep_rotation_record(&rotation(&alice, &successor))
+            .unwrap();
+        s.core
+            .keep_rotation_record(&rotation(&bob, &successor))
+            .unwrap();
         keep(&s, &bob, 1, now());
         let parked = s.core.reconciling.arm("ended");
         let core = s.core.clone();
@@ -4530,7 +4541,9 @@ fn a_pass_records_nothing_after_a_change_under_a_key_it_rotated_to() {
         let pass = std::thread::spawn(move || core.raise_floor(bob_fp, 1));
         parked.arrived();
         if beside {
-            s.core.keep_rotation_record(&rotation(&successor, &next));
+            s.core
+                .keep_rotation_record(&rotation(&successor, &next))
+                .unwrap();
         }
         parked.release();
         pass.join().unwrap();
@@ -4569,7 +4582,9 @@ fn a_pass_dates_a_friendship_by_its_taking_under_every_key_of_the_chain() {
     row(&alice, &bob, &f, t - 200);
     row(&successor, &bob, &f, t);
     row(&bob, &successor, &g, t);
-    s.core.keep_rotation_record(&rotation(&alice, &successor));
+    s.core
+        .keep_rotation_record(&rotation(&alice, &successor))
+        .unwrap();
     reset(&s, &alice, 1, t - 100);
     assert!(s
         .rel
@@ -4614,7 +4629,9 @@ fn an_orphan_is_dated_by_its_taking_under_every_key_of_the_chain() {
     row(&alice, &bob, [&alice, &bob], t - 200);
     row(&successor, &bob, [&alice, &bob], t);
     row(&bob, &successor, [&bob, &alice], t);
-    s.core.keep_rotation_record(&rotation(&alice, &successor));
+    s.core
+        .keep_rotation_record(&rotation(&alice, &successor))
+        .unwrap();
     reset(&s, &alice, 1, t - 100);
     let bobs = || s.rel.presentation(&fp(&bob), &fp(&successor)).unwrap();
     assert!(bobs().is_some(), "held by the taking under Alice's key");
@@ -4799,7 +4816,9 @@ fn an_offer_moved_while_a_pass_judged_it_is_judged_again() {
     let alice_fp = fp(&alice);
     let pass = std::thread::spawn(move || core.raise_floor(alice_fp, 2));
     parked.arrived();
-    s.core.keep_rotation_record(&rotation(&bob, &successor));
+    s.core
+        .keep_rotation_record(&rotation(&bob, &successor))
+        .unwrap();
     s.core.rotate_identity(&fp(&bob), &fp(&successor)).unwrap();
     parked.release();
     pass.join().unwrap();
@@ -4825,7 +4844,7 @@ fn a_copy_dropped_under_a_predecessor_judges_its_successors_again() {
         [&old, &bob],
         &[(&old, &bob, t - 200), (&new, &bob, t)],
     );
-    s.core.keep_rotation_record(&rotation(&old, &new));
+    s.core.keep_rotation_record(&rotation(&old, &new)).unwrap();
     keep(&s, &old, 1, t - 100);
     keep(&s, &new, 1, t - 1000);
     s.core.judge_floors([fp(&new)]);
@@ -4863,7 +4882,9 @@ fn a_pair_moved_while_a_pass_judged_it_is_judged_again() {
     let alice_fp = fp(&alice);
     let pass = std::thread::spawn(move || core.raise_floor(alice_fp, 1));
     parked.arrived();
-    s.core.keep_rotation_record(&rotation(&bob, &successor));
+    s.core
+        .keep_rotation_record(&rotation(&bob, &successor))
+        .unwrap();
     s.core.rotate_identity(&fp(&bob), &fp(&successor)).unwrap();
     parked.release();
     pass.join().unwrap();
@@ -5170,7 +5191,7 @@ fn a_rotation_drops_an_offer_to_the_key_it_retires() {
     }
     .sign(&bob.id, &successor.id)
     .unwrap();
-    s.core.keep_rotation_record(&record);
+    s.core.keep_rotation_record(&record).unwrap();
     s.core.rotate_identity(&fp(&bob), &fp(&successor)).unwrap();
     let (b, _) = device(&s.core, "bob", &successor, 0);
     let roster = s.core.friends_roster(b).unwrap();
@@ -5564,7 +5585,9 @@ fn a_registrar_device_sweep_follows_the_offers_its_identity_rotated() {
             .friend_ask(a, "bob", None, Some(offer(&alice, 0, &bob, now())))
             .unwrap();
         if kept {
-            s.core.keep_rotation_record(&rotation(&alice, &successor));
+            s.core
+                .keep_rotation_record(&rotation(&alice, &successor))
+                .unwrap();
         }
         accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
         s.core
@@ -5591,7 +5614,9 @@ fn a_registrar_device_revocation_follows_the_presentations_its_identity_rotated(
     let (alice, bob, successor) = (person(1), person(2), person(4));
     let s = linked(&[("alice", &fp(&alice)), ("bob", &fp(&bob))]);
     made(&s, &alice, &bob);
-    s.core.keep_rotation_record(&rotation(&alice, &successor));
+    s.core
+        .keep_rotation_record(&rotation(&alice, &successor))
+        .unwrap();
     s.core
         .rotate_identity(&fp(&alice), &fp(&successor))
         .unwrap();
@@ -5859,7 +5884,9 @@ fn presentations_an_unlink_could_not_drop_are_dropped_by_the_server_started_afte
 fn presentations_an_unlink_could_not_drop_are_dropped_where_a_rotation_moved_them() {
     let (alice, bob, s, _) = unlinked_owing();
     let successor = person(4);
-    s.core.keep_rotation_record(&rotation(&alice, &successor));
+    s.core
+        .keep_rotation_record(&rotation(&alice, &successor))
+        .unwrap();
     s.core
         .rotate_identity(&fp(&alice), &fp(&successor))
         .unwrap();
@@ -5928,7 +5955,9 @@ fn an_orphan_whose_judging_was_owed_is_judged_where_a_rotation_moved_it() {
     // Bob's, held by Alice's taking alone, moves with her rotation, which
     // a start judges nothing of.
     accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
-    s.core.keep_rotation_record(&rotation(&alice, &successor));
+    s.core
+        .keep_rotation_record(&rotation(&alice, &successor))
+        .unwrap();
     s.core
         .rotate_identity_linking(&fp(&alice), &fp(&successor), true, |to| *to, |_| Ok(()))
         .unwrap();
@@ -6274,7 +6303,9 @@ fn a_rotation_moves_no_link_while_an_unlinks_drop_cannot_be_judged() {
         Ok::<_, StoreError>(())
     });
     assert!(relinked.is_ok());
-    s.core.keep_rotation_record(&rotation(&alice, &successor));
+    s.core
+        .keep_rotation_record(&rotation(&alice, &successor))
+        .unwrap();
     let moved = std::cell::Cell::new(false);
     let link = |_: &[u8; 32]| {
         moved.set(true);
@@ -6381,7 +6412,9 @@ fn a_rotation_whose_successor_cannot_be_read_leaves_its_settling_owed() {
     ])));
     let dir = Unreadable(accounts.clone(), Arc::new(AtomicBool::new(false)));
     let s = server_of(dir.clone(), policy(), InboxPolicy::default(), None);
-    s.core.keep_rotation_record(&rotation(&alice, &successor));
+    s.core
+        .keep_rotation_record(&rotation(&alice, &successor))
+        .unwrap();
     let link = |_: &[u8; 32]| {
         accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
         dir.1.store(true, Ordering::SeqCst);

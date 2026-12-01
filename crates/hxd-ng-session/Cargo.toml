@@ -35,5 +35,6 @@ tokio-util = { version = "0.7", features = ["io"] }
 base64 = "0.22"
 
 [dev-dependencies]
+hxd-core = { workspace = true, features = ["test-support"] }
 hxd-auth-file = { workspace = true }
 tempfile = "3"
