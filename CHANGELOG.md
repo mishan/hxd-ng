@@ -658,9 +658,9 @@ as AGENTS.md's "Releasing" describes it.
   ended here, but the withdrawal was neither checked nor kept, so a bad
   one was answered OK and a good one was never handed on to the
   friend's other devices. Both now take it as a removal by login does,
-  answering its refusal over the removal or the block; an 803 by
-  fingerprint with no friendship here takes it as Present Friendships
-  does.
+  answering its refusal over the removal or the block, one naming
+  another pair included; an 803 by fingerprint with no friendship here
+  drops the caller's presentation in the withdrawal's own step.
 - Block User (806) carrying a withdrawal made the block twice, telling
   the blocker twice, and a failure in the second answered an error over
   the block the first had already made. The block is now made once, with

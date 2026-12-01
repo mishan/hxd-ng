@@ -2430,28 +2430,16 @@ impl Core {
             if friends {
                 return self.unfriend_here(store, &me.mailbox, &them, withdraw);
             }
-            // A withdrawal carried is taken as Present Friendships takes
-            // one, so its answer says nothing of what was held, with the
-            // drop in its step; one refused leaves the drop to make alone.
+            // A withdrawal carried is taken as by login, with the drop in
+            // its step; one refused leaves the drop to make alone.
             let drop = Ending {
                 presentations: vec![mine],
                 ..Ending::default()
             };
             let taken = match withdraw {
                 Some((bytes, Ok(device))) => self
-                    .present_withdrawal(
-                        store,
-                        &me.mailbox,
-                        &device,
-                        &Floors::new(self),
-                        bytes,
-                        Some(drop),
-                    )
-                    .and_then(|r| match r.outcome {
-                        Presented::Ok => Ok(true),
-                        Presented::Stale => Err(MessagingError::Stale),
-                        _ => Err(MessagingError::BadSignature),
-                    }),
+                    .take_withdrawal(store, &me.mailbox, &device, &them, bytes, Some(drop))
+                    .map(|_| true),
                 Some((_, Err(e))) => Err(e),
                 None => Ok(false),
             };
@@ -2639,7 +2627,7 @@ impl Core {
         let floors = Floors::new(self);
         let taken = withdrawals
             .into_iter()
-            .map(|b| self.present_withdrawal(store, &me.mailbox, &device, &floors, b, None))
+            .map(|b| self.present_withdrawal(store, &me.mailbox, &device, &floors, b))
             .collect::<Result<_, _>>()?;
         let presented = friendships
             .into_iter()
@@ -2663,9 +2651,6 @@ impl Core {
         Ok((taken, presented))
     }
 
-    /// A withdrawal presented, checked and kept, and applied where the
-    /// pair is held, with what `removal` ends here besides in its step
-    /// where the withdrawal does not end a friendship.
     fn present_withdrawal(
         &self,
         store: &Arc<dyn RelationshipStore>,
@@ -2673,7 +2658,6 @@ impl Core {
         device: &Device,
         floors: &Floors,
         bytes: Vec<u8>,
-        removal: Option<Ending>,
     ) -> Result<PresentResult, MessagingError> {
         let now = self.clock.unix();
         let refused = |hash, outcome| Ok(PresentResult { hash, outcome });
@@ -2744,7 +2728,7 @@ impl Core {
         } else {
             (other, presenter)
         };
-        self.apply_cutoff(store, floors, keep, party, other, None, removal)?;
+        self.apply_cutoff(store, floors, keep, party, other, None, None)?;
         refused(w.pair, Presented::Ok)
     }
 

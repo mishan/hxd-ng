@@ -2612,6 +2612,37 @@ fn a_withdrawal_a_removal_or_a_block_carries_is_taken_whoever_the_directory_name
 }
 
 #[test]
+fn a_removal_by_fingerprint_refuses_a_withdrawal_of_another_pair_and_drops_all_the_same() {
+    let (alice, bob, carol) = (person(1), person(2), person(3));
+    let s = linked(&[
+        ("alice", &fp(&alice)),
+        ("bob", &fp(&bob)),
+        ("carol", &fp(&carol)),
+    ]);
+    let (a, _) = device(&s.core, "alice", &alice, 0);
+    let f = accept(&offer(&alice, 0, &bob, now() - 60), &bob, 0, now() - 60);
+    s.core.friendships_present(a, vec![], vec![f]).unwrap();
+    let w = withdraw(&alice, 0, &carol, now());
+    assert_eq!(
+        s.core.friend_remove_by_key(a, &fp(&bob), Some(w.clone())),
+        Err(MessagingError::BadSignature),
+        "as by login"
+    );
+    assert!(
+        s.rel
+            .presentation(&fp(&alice), &fp(&bob))
+            .unwrap()
+            .is_none(),
+        "the removal stands"
+    );
+    let carols = Pair::new(Fingerprint(fp(&alice)), Fingerprint(fp(&carol))).hash();
+    assert!(
+        s.rel.withdrawals(&carols).unwrap().is_empty(),
+        "nothing kept"
+    );
+}
+
+#[test]
 fn a_removal_by_fingerprint_that_fails_with_its_withdrawal_changes_nothing() {
     for k in 1.. {
         let (alice, bob) = (person(1), person(2));
