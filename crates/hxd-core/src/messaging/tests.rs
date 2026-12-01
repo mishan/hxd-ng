@@ -4926,8 +4926,16 @@ fn a_live_change_stands_in_place_of_what_waited() {
                 .unwrap()
         };
         if in_flight {
+            // The relay alone: an act's own checks wait on the hold the
+            // drain judges under.
+            let alice = Mailbox::login("alice");
+            let change = (
+                crate::reply::Reply::Im(im_on("bob", 1)),
+                thumbs.clone(),
+                false,
+            );
             s.core.im_reactions_drain(b, &bob, |_| {
-                remove();
+                s.core.im_reaction(&alice, &bob, false, change.clone());
                 Ok(Some(false))
             });
         } else {
@@ -5898,6 +5906,180 @@ fn an_instant_message_past_the_quota_that_found_a_friendship_before_it_ended_rea
                 (Err(MessagingError::AccountNotFound), 0),
                 "refused, and bob hears nothing"
             ),
+        }
+    }
+}
+
+#[test]
+fn what_found_a_friendship_is_told_before_it_ends_or_not_at_all() {
+    let thumbs = crate::ReactionKey::emoji("\u{1F44D}").unwrap();
+    for site in ["send", "roster read", "react", "reactions at a roster read"] {
+        for end in ["none", "block", "unfriend"] {
+            let s = reacting(&["alice", "bob"], crate::ReactionPolicy::default());
+            let (a, mut ra) = reactor(&s.core, "alice", true);
+            let (b, mut rb) = reactor(&s.core, "bob", true);
+            friends(&s, a, &mut ra, b, &mut rb);
+            let hears = |on: bool| {
+                let mut r = s.core.roster.lock().unwrap();
+                r.users.get_mut(&b).unwrap().info.transport.reactions = on;
+            };
+            match site {
+                // Handed over and not acknowledged, so handed over again.
+                "roster read" => drop(s.core.im_send(a, "bob", "hi".into(), None, None).unwrap()),
+                "reactions at a roster read" => {
+                    hears(false);
+                    let react = s.core.react_im(a, &im_on("bob", 1), "bob", &thumbs, true);
+                    react.unwrap();
+                    hears(true);
+                }
+                _ => {}
+            }
+            drain(&mut rb);
+            // The last relation read before the tell, the `nth` call of
+            // `point`: a send's after its own check of the friendship, and
+            // a reaction's after the block check of its caller's.
+            let (point, nth) = match site {
+                "send" => ("relationship", 2),
+                "roster read" => ("relationship", 1),
+                "react" => ("is_blocked", 2),
+                _ => ("is_blocked", 1),
+            };
+            let mut parked = s.fail.park.arm(point);
+            std::thread::scope(|t| {
+                let telling = t.spawn(|| match site {
+                    "send" => drop(s.core.im_send(a, "bob", "hi".into(), None, None).unwrap()),
+                    "react" => (s.core)
+                        .react_im(a, &im_on("bob", 1), "bob", &thumbs, true)
+                        .unwrap(),
+                    _ => drop(s.core.friends_roster(b).unwrap()),
+                });
+                parked.arrived();
+                for _ in 1..nth {
+                    let next = s.fail.park.arm(point);
+                    parked.release();
+                    parked = next;
+                    parked.arrived();
+                }
+                let ending = || match end {
+                    "block" => s.core.inbox_block(b, "alice", true).unwrap(),
+                    "unfriend" => s.core.friend_remove(a, "bob").unwrap(),
+                    _ => {}
+                };
+                // The relation is read and bob not yet told: the ending
+                // lands now unless what it is written under is held, and
+                // then it waits for the tell.
+                let free = s.core.friend_writes.try_lock().is_ok();
+                let waiting = match free {
+                    true => {
+                        ending();
+                        None
+                    }
+                    false => Some(t.spawn(ending)),
+                };
+                parked.release();
+                telling.join().unwrap();
+                if let Some(w) = waiting {
+                    w.join().unwrap();
+                }
+            });
+            let heard = drain(&mut rb);
+            let told = |evs: &[Event]| {
+                let told = |e: &&Event| match site {
+                    "send" | "roster read" => matches!(e, Event::Im(_)),
+                    _ => matches!(e, Event::ReactionsChanged(_)),
+                };
+                evs.iter().filter(told).count()
+            };
+            let ended = (heard.iter())
+                .position(|e| matches!(e, Event::FriendEntry(_)))
+                .unwrap_or(heard.len());
+            assert_eq!(ended < heard.len(), end != "none", "{site}, {end}: ended");
+            let (before, after) = heard.split_at(ended);
+            assert_eq!(
+                (told(before), told(after)),
+                (1, 0),
+                "{site}, {end}: told while the two are friends alone"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_instant_message_flushed_as_mail_is_told_before_its_friendship_ends_or_not_at_all() {
+    for site in ["login flush", "private message"] {
+        for end in ["none", "block", "unfriend"] {
+            let park = Arc::new(Park::default());
+            let dir = Directory(
+                ["alice", "bob", "carol"]
+                    .iter()
+                    .map(|l| (Mailbox::login(*l), messaging_bits()))
+                    .collect(),
+            );
+            let s = server_of(
+                Holding(dir, park.clone()),
+                policy(),
+                InboxPolicy::default(),
+                None,
+            );
+            let (alice, bob) = (Mailbox::login("alice"), Mailbox::login("bob"));
+            s.rel.befriend(&alice, &bob, s.core.clock.wall()).unwrap();
+            let (a, _ra) = messenger(&s.core, "alice");
+            let (c, _rc) = attach_as(&s.core, "carol", messaging_bits(), "10.0.0.3");
+            s.core.im_send(a, "bob", "hi".into(), None, None).unwrap();
+            // A session that does not speak the friend family, handed
+            // what waited as mail.
+            let (b, mut rb) = attach_as(&s.core, "bob", messaging_bits(), "10.0.0.2");
+            drain(&mut rb);
+            // The sender's reply address, read after the gate's read and
+            // before the tell: a private message's second, after its check
+            // that its recipient is still the account it found.
+            let nth = if site == "login flush" { 1 } else { 2 };
+            let mut parked = park.arm("inbox_account");
+            let ended_first = std::thread::scope(|t| {
+                let telling = t.spawn(|| match site {
+                    "login flush" => drop(s.core.flush_inbox(b)),
+                    _ => drop(s.core.msg(c, b, "also".into(), None, None).unwrap()),
+                });
+                parked.arrived();
+                for _ in 1..nth {
+                    let next = park.arm("inbox_account");
+                    parked.release();
+                    parked = next;
+                    parked.arrived();
+                }
+                let ending = || match end {
+                    "block" => s.core.inbox_block(b, "alice", true).unwrap(),
+                    "unfriend" => s.core.friend_remove(a, "bob").unwrap(),
+                    _ => {}
+                };
+                // As in the instant-message hand-overs: the ending lands
+                // now unless the flush holds what it is written under.
+                let free = s.core.friend_writes.try_lock().is_ok();
+                let waiting = match free {
+                    true => {
+                        ending();
+                        None
+                    }
+                    false => Some(t.spawn(ending)),
+                };
+                parked.release();
+                telling.join().unwrap();
+                if let Some(w) = waiting {
+                    w.join().unwrap();
+                }
+                free && end != "none"
+            });
+            let heard = drain(&mut rb)
+                .into_iter()
+                .filter(|e| {
+                    matches!(e, Event::Msg { from_login: Some(l), .. } if l.as_str() == "alice")
+                })
+                .count();
+            assert_eq!(
+                heard,
+                usize::from(!ended_first),
+                "{site}, {end}: told while the two are friends alone"
+            );
         }
     }
 }

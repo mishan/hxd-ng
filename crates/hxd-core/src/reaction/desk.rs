@@ -12,11 +12,12 @@
 //! tried again alone, so one bad act fails itself and not its neighbors.
 //! Every other op is its own step, in queue order.
 //!
-//! The order locks are taken in: a room's serial, then the desk (waiting
-//! on an op, or leading), then the roster, then a store. Nothing waits on
-//! the desk while it holds the roster; an op never takes a serial nor
-//! waits on the desk itself; and ops are short, because a waiter may hold
-//! a room's serial, so a long piece of work is many ops. What a caller
+//! The order locks are taken in: a room's serial, or `friend_writes`,
+//! then the desk (waiting on an op, or leading), then the roster, then a
+//! store. Nothing waits on the desk while it holds the roster; an op
+//! never takes a serial or `friend_writes` nor waits on the desk itself;
+//! and ops are short, because a waiter may hold a room's serial or
+//! `friend_writes`, so a long piece of work is many ops. What a caller
 //! holding the roster must tell the desk is never waited on: a relayed
 //! line goes to a buffer of each room's newest, at most its live window,
 //! which the next run takes first, and a room archived is posted as an op

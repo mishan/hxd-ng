@@ -443,6 +443,18 @@ as AGENTS.md's "Releasing" describes it.
   refused as one to an account that is not there. A kept read whose
   sender the accounts directory cannot read is refused with a server
   error rather than kept on a guess.
+- An instant message handed over as its two parties stopped being
+  friends (a block, a removal), at its send, again at a roster read
+  (Get Roster, ng `friends`), or as mail to a session that does not
+  speak the friend family at its login flush or beside a private
+  message sent it, and a reaction to an instant message
+  (ng `react`, classic Send Reaction), whether told live or handed
+  over at a roster read, could still reach the other party after it
+  was told the friendship had ended, so an account could hear from
+  someone it had just blocked or removed. Whether the two are friends
+  is now read in step with those changes and held until the message or
+  reaction is told, so it arrives before the friendship ends or not at
+  all.
 - Deleting an account (the classic user editor, ng `account_delete`)
   now moves its file aside to `<login>.toml.deleting`, then removes its
   friendships, requests, blocks and holds, ends its sessions and takes
