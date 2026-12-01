@@ -469,7 +469,8 @@ impl Registrars {
             // whose resets could not be kept, may hold; or, if it cannot
             // be, the list is held as superseded until it is, so that the
             // fetched list, which may revoke what the held one did not, is
-            // stored all the same.
+            // stored all the same, unless holding it would lose a reset
+            // held already.
             let dropped: Vec<_> = replaced
                 .and_then(verified)
                 .map(|pages| epochs_in(&pages, fp))
@@ -915,35 +916,30 @@ fn superseded_epochs(list: &CachedList, fp: Fingerprint) -> Vec<(DeviceEpoch, Ve
 
 /// Hold `list` as superseded for `fp`, one list a registrar: in place of
 /// the one held unless that one carries every epoch `list` does, each
-/// reset as early, or a higher one, so that a registrar alternating
-/// lists piles nothing up, the higher floor stands, and failing that the
-/// earlier reset.
+/// reset as early, so that a registrar alternating lists piles nothing
+/// up. A held list carrying an epoch, or an earlier reset of one, that
+/// `list` does not has its resets kept first, or `list` is not held: the
+/// floor is the highest epoch, and each epoch's earliest `time` dates the
+/// friendships its reset ends. Called with the store's writes held.
 fn hold_superseded(
     cache: &dyn RecordCache,
     fp: Fingerprint,
     list: &CachedList,
 ) -> Result<(), hxd_core::StoreError> {
-    let epochs = |l: &CachedList| -> Vec<(u64, u64)> {
-        superseded_epochs(l, fp)
-            .into_iter()
-            .map(|(e, _)| (e.epoch, e.time))
-            .collect()
+    let covers = |held: &[(DeviceEpoch, Vec<u8>)], new: &[(DeviceEpoch, Vec<u8>)]| {
+        new.iter()
+            .all(|(e, _)| (held.iter()).any(|(h, _)| h.epoch == e.epoch && h.time <= e.time))
     };
-    let new = epochs(list);
-    let keeps = |held: &CachedList| {
-        let held = epochs(held);
-        let max = |l: &[(u64, u64)]| l.iter().map(|(e, _)| *e).max();
-        max(&held) > max(&new)
-            || new
-                .iter()
-                .all(|(e, t)| held.iter().any(|(h, at)| h == e && at <= t))
-    };
+    let new = superseded_epochs(list, fp);
     let held = cache.superseded(&fp.0)?;
-    if held
-        .iter()
-        .any(|h| h.registrar == list.registrar && keeps(h))
-    {
-        return Ok(());
+    if let Some(held) = held.iter().find(|h| h.registrar == list.registrar) {
+        let held = superseded_epochs(held, fp);
+        if covers(&held, &new) {
+            return Ok(());
+        }
+        if !covers(&new, &held) {
+            keep_epochs(cache, fp, &held)?;
+        }
     }
     cache.hold_superseded(&fp.0, list)
 }
@@ -1576,9 +1572,8 @@ mod tests {
     }
 
     /// One superseded list a registrar: a list carrying no epoch the held
-    /// one lacks, nor an earlier reset of one, or only lower ones, is not
-    /// held over it; one carrying more, or an earlier reset without
-    /// lowering the floor, replaces it.
+    /// one lacks, nor an earlier reset of one, is not held over it; one
+    /// carrying more, or an earlier reset, replaces it.
     #[test]
     fn a_superseded_list_is_held_once_a_registrar() {
         use hl_identity::IdentityKey;
@@ -1603,13 +1598,117 @@ mod tests {
 
         let earlier = resets(&alice, &[(1, 5), (2, 10)], 6);
         hold_superseded(&cache, fp, &earlier).unwrap();
-        assert_eq!(
-            held(),
-            std::slice::from_ref(&earlier),
-            "an earlier reset replaces it"
-        );
-        hold_superseded(&cache, fp, &resets(&alice, &[(1, 1)], 7)).unwrap();
-        assert_eq!(held(), [earlier], "but not by lowering the floor");
+        assert_eq!(held(), [earlier], "an earlier reset replaces it");
+    }
+
+    /// A store whose device epoch rows cannot be written, as when a list's
+    /// resets are held as superseded.
+    struct NoEpochWrites(hxd_core::identity_records::MemoryRecordCache);
+
+    impl RecordCache for NoEpochWrites {
+        fn put(&self, i: &[u8; 32], l: &CachedList) -> Result<(), hxd_core::StoreError> {
+            self.0.put(i, l)
+        }
+        fn lists(&self, i: &[u8; 32]) -> Result<Vec<CachedList>, hxd_core::StoreError> {
+            self.0.lists(i)
+        }
+        fn hold_superseded(
+            &self,
+            i: &[u8; 32],
+            l: &CachedList,
+        ) -> Result<(), hxd_core::StoreError> {
+            self.0.hold_superseded(i, l)
+        }
+        fn superseded(&self, i: &[u8; 32]) -> Result<Vec<CachedList>, hxd_core::StoreError> {
+            self.0.superseded(i)
+        }
+        fn release_superseded(&self, i: &[u8; 32]) -> Result<(), hxd_core::StoreError> {
+            self.0.release_superseded(i)
+        }
+        fn first_seen(&self, i: &[u8; 32], now: u64) -> Result<u64, hxd_core::StoreError> {
+            self.0.first_seen(i, now)
+        }
+        fn keep_epoch(&self, _: &[u8; 32], _: &KeptEpoch) -> Result<(), hxd_core::StoreError> {
+            Err(hxd_core::StoreError("read-only".into()))
+        }
+        fn replace_epoch(&self, _: &[u8; 32], _: &KeptEpoch) -> Result<(), hxd_core::StoreError> {
+            Err(hxd_core::StoreError("read-only".into()))
+        }
+        fn epochs(&self, i: &[u8; 32]) -> Result<Vec<KeptEpoch>, hxd_core::StoreError> {
+            self.0.epochs(i)
+        }
+        fn identities_with_epochs(&self) -> Result<Vec<[u8; 32]>, hxd_core::StoreError> {
+            self.0.identities_with_epochs()
+        }
+    }
+
+    /// Holding a superseded list over another never loses the earliest
+    /// `time` seen of an epoch, which dates the friendships a reset ends:
+    /// for every pair of lists, held one after the other, each epoch's
+    /// earliest time is in what is kept or held after, or the second is
+    /// refused and the first stays held.
+    #[test]
+    fn holding_a_superseded_list_keeps_each_epochs_earliest_reset() {
+        use hl_identity::IdentityKey;
+        use hxd_core::identity_records::MemoryRecordCache;
+        use std::collections::BTreeMap;
+        let alice = IdentityKey::from_seed(&[1; 32]);
+        let fp = Fingerprint::of(&alice.public());
+        let lists: Vec<CachedList> = [
+            &[][..],
+            &[(1, 10)],
+            &[(1, 1)],
+            &[(1, 5), (2, 10)],
+            &[(2, 5)],
+            &[(3, 20)],
+            &[(2, 10), (3, 20)],
+        ]
+        .iter()
+        .zip(1..)
+        .map(|(at, issued)| resets(&alice, at, issued))
+        .collect();
+        let earliest = |held: &[&CachedList], kept: Vec<KeptEpoch>| {
+            let mut at = BTreeMap::new();
+            let held = held.iter().flat_map(|l| superseded_epochs(l, fp));
+            for e in held.map(|(e, _)| e).chain(kept_verified(fp, kept)) {
+                let t = at.entry(e.epoch).or_insert(e.time);
+                *t = (*t).min(e.time);
+            }
+            at
+        };
+        for writable in [true, false] {
+            let mut refused = 0;
+            for (i, j) in (0..lists.len()).flat_map(|i| (0..lists.len()).map(move |j| (i, j))) {
+                let (first, second) = (&lists[i], &lists[j]);
+                let (mem, unwritable) = (
+                    MemoryRecordCache::default(),
+                    NoEpochWrites(MemoryRecordCache::default()),
+                );
+                let cache: &dyn RecordCache = match writable {
+                    true => &mem,
+                    false => &unwritable,
+                };
+                hold_superseded(cache, fp, first).unwrap();
+                let held = hold_superseded(cache, fp, second);
+                let now = cache.superseded(&fp.0).unwrap();
+                let case = format!("list {i} then {j}, epochs writable: {writable}");
+                match held {
+                    Ok(()) => assert_eq!(
+                        earliest(
+                            &now.iter().collect::<Vec<_>>(),
+                            cache.epochs(&fp.0).unwrap()
+                        ),
+                        earliest(&[first, second], Vec::new()),
+                        "{case}"
+                    ),
+                    Err(_) => {
+                        refused += 1;
+                        assert_eq!(now, std::slice::from_ref(first), "{case}");
+                    }
+                }
+            }
+            assert_eq!(refused > 0, !writable, "refused only where nothing is kept");
+        }
     }
 
     /// Resets read whole refuse though they cannot be kept, and the list

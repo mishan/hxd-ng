@@ -1533,12 +1533,6 @@ impl IdentityState {
             for (uid, nick) in ended {
                 info!(uid, nick = %nick, "session ended: below a floor fetched at auth");
             }
-            // Dropped here too: an identity with no session the sweep
-            // keeps lists for is installed without its floor next time.
-            let mut t = self.tables.lock().unwrap_or_else(|e| e.into_inner());
-            t.tokens.retain(|_, (ident, _)| {
-                ident.fingerprint != fingerprint || ident.device_epoch >= listed
-            });
         }
         // Read after the raise, so a floor another admission raised
         // meanwhile counts too. A freeze, or a rotation with no anchors to
@@ -2264,28 +2258,9 @@ impl IdentityState {
                     refused.merge(part);
                 }
             }
-            // One whose lists could not be read keeps the floor installed,
-            // which an admission since the last sweep may have raised.
-            let kept: Vec<Fingerprint> = live_ids
-                .iter()
-                .filter(|fp| unread.contains(fp))
-                .copied()
-                .collect();
-            let keys: Vec<[u8; 32]> = kept.iter().map(|fp| fp.0).collect();
             // Here too: installing it drops what newly revoked devices
             // presented, from the store.
-            let ended = this.core.set_published_revocations_keeping(refused, &keys);
-            // And its part keeps it, for the ticks it is read no better.
-            let mut held = this.offline.lock().unwrap_or_else(|e| e.into_inner());
-            for fp in &kept {
-                if let (Some(floor), Some(part)) =
-                    (this.core.published_floor(&fp.0), held.live.get_mut(fp))
-                {
-                    let kept = part.floors.entry(fp.0).or_default();
-                    *kept = (*kept).max(floor);
-                }
-            }
-            ended
+            this.core.set_published_revocations(refused)
         })
         .await
         .unwrap_or_default()

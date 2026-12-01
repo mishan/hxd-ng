@@ -3219,8 +3219,8 @@ async fn a_token_below_a_floor_fetched_at_auth_does_not_outlive_the_next_sweep()
         refusal(&auth_at(v, &alice, &tablet, &card).await),
         (403, json!("revoked"), json!(1))
     );
-    // With no session of hers to keep it, the sweep installs lists that
-    // say nothing of her.
+    // With no session of hers, the sweep installs lists that say nothing
+    // of her.
     identity.sweep_records().await;
     assert!(
         tokio_tungstenite::connect_async(format!("ws://{v}/ng?token={token}"))
@@ -3547,7 +3547,7 @@ async fn a_reset_only_a_held_list_carries_is_kept_when_the_list_is_replaced() {
 }
 
 #[tokio::test]
-async fn the_sweep_installs_a_floor_held_in_a_list_no_longer_trusted() {
+async fn a_floor_held_in_a_list_no_longer_trusted_is_installed_and_swept_in_force() {
     let dir = tempfile::tempdir().unwrap();
     let r = open_registrar(dir.path()).await;
     let url = format!("http://{}", r.ng);
@@ -3587,11 +3587,11 @@ async fn the_sweep_installs_a_floor_held_in_a_list_no_longer_trusted() {
         device: hl_identity::Fingerprint::of(&phone.public()).0,
         epoch: 0,
     };
+    assert!(!core.refuses(&below), "a restart installs nothing");
     let _laptop_here = session_in(v, &laptop, &cert_in(&alice, &laptop, 1), &card, json!({})).await;
-    core.set_published_revocations(hxd_core::Published::default());
-    assert!(!core.refuses(&below));
+    assert!(core.refuses(&below), "the login installed the floor");
     identity.sweep_records().await;
-    assert!(core.refuses(&below), "the sweep installed the floor");
+    assert!(core.refuses(&below), "and the sweep keeps it");
 }
 
 #[tokio::test]

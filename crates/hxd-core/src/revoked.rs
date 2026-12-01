@@ -413,31 +413,21 @@ impl Core {
 
     /// Install what the registrars this server trusts publish against
     /// keys, replacing the last, and end every session it now refuses, as
-    /// [`Self::set_revocations`] does for the operator's own list.
+    /// [`Self::set_revocations`] does for the operator's own list. A floor
+    /// installed stays where the list's is lower or missing, as a list
+    /// read before an admission raised it, or not read at all, has it:
+    /// the floor kept in the store never falls either. It is read under
+    /// the write, so no raise lands between that read and the install.
     /// Called off the reactor, as [`Self::set_revocations`] is.
-    pub fn set_published_revocations(&self, list: Published) -> Vec<(Uid, String)> {
-        self.set_published_revocations_keeping(list, &[])
-    }
-
-    /// [`Self::set_published_revocations`], keeping the floor installed
-    /// for each of `kept` where it is higher than the list's: the
-    /// identities whose lists could not be read, whose floor an
-    /// admission may have raised since. Read under the write, so no raise
-    /// lands between the read and the install.
-    pub fn set_published_revocations_keeping(
-        &self,
-        mut list: Published,
-        kept: &[[u8; 32]],
-    ) -> Vec<(Uid, String)> {
+    pub fn set_published_revocations(&self, mut list: Published) -> Vec<(Uid, String)> {
+        let listed: Vec<[u8; 32]> = list.floors.keys().copied().collect();
         // Under the hold, as `set_revocations` installs its list.
         let writing = self.friend_writes();
         let (identities, devices, floors, newly): (Vec<_>, Vec<_>, Vec<_>, Vec<_>) = {
             let mut refused = self.revoked.write().unwrap();
-            for id in kept {
-                if let Some(&installed) = refused.published.floors.get(id) {
-                    let floor = list.floors.entry(*id).or_default();
-                    *floor = (*floor).max(installed);
-                }
+            for (id, &installed) in &refused.published.floors {
+                let floor = list.floors.entry(*id).or_default();
+                *floor = (*floor).max(installed);
             }
             let risen = list
                 .floors
@@ -514,7 +504,7 @@ impl Core {
         }
         drop(writing);
         self.take_revoked(taken);
-        self.reconcile_due(list.floors.keys().copied());
+        self.reconcile_due(listed);
         ended
     }
 
@@ -528,8 +518,7 @@ impl Core {
     /// at an admission publishes it before the sweep installs it, and end
     /// the sessions below it, and take their push registrations, as the
     /// sweep would. `None` if the floor held
-    /// is that high already. The sweep's next install replaces it with
-    /// what the lists it reads say. Called off the reactor.
+    /// is that high already. Called off the reactor.
     pub fn raise_floor(&self, identity: [u8; 32], floor: u64) -> Option<Vec<(Uid, String)>> {
         let ended = self.install_floor(identity, floor);
         // Even a floor held already: the records fetched may have moved a
@@ -865,24 +854,35 @@ mod tests {
         );
     }
 
+    /// A floor never goes down: an install built from a read taken before
+    /// a raise, or naming the identity not at all, as one whose lists
+    /// could not be read, leaves the higher floor installed, for every
+    /// floor installed before, raised since and read.
     #[test]
-    fn an_install_keeps_a_floor_raised_since_its_list_was_read_where_asked() {
-        let core = Core::new();
-        // Both lists read at floor 1; an admission raised both since.
-        let read = Published {
-            floors: [([1; 32], 1), ([2; 32], 1)].into(),
-            ..Published::default()
-        };
-        core.set_published_revocations(read.clone());
-        for id in [[1; 32], [2; 32]] {
-            core.raise_floor(id, 3);
+    fn an_install_never_lowers_a_floor() {
+        let id = [1; 32];
+        for before in [None, Some(2)] {
+            for raised in [None, Some(3)] {
+                for read in [None, Some(1), Some(2), Some(4)] {
+                    let core = Core::new();
+                    let published = |floor: Option<u64>| Published {
+                        floors: floor.map(|f| (id, f)).into_iter().collect(),
+                        ..Published::default()
+                    };
+                    core.set_published_revocations(published(before));
+                    if let Some(floor) = raised {
+                        core.raise_floor(id, floor);
+                    }
+                    core.set_published_revocations(published(read));
+                    let highest = [before, raised, read].into_iter().flatten().max();
+                    assert_eq!(
+                        core.published_floor(&id),
+                        highest,
+                        "installed {before:?}, raised {raised:?}, read {read:?}"
+                    );
+                }
+            }
         }
-        core.set_published_revocations_keeping(read, &[[1; 32]]);
-        assert_eq!(
-            [[1; 32], [2; 32]].map(|id| core.published_floor(&id)),
-            [Some(3), Some(1)],
-            "the one kept keeps the raise; the other takes the list's"
-        );
     }
 
     #[test]
