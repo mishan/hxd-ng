@@ -739,7 +739,7 @@ pub enum Work {
         under: Option<[u8; 32]>,
         device: [u8; 32],
     },
-    /// Every presentation a key made.
+    /// Every presentation a key made, and every request it has waiting.
     DropPresentationsOf([u8; 32]),
     /// What two keys hold of each other, judged again.
     Judge([u8; 32], [u8; 32]),

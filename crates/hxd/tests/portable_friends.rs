@@ -866,6 +866,27 @@ async fn an_unlinked_identity_makes_no_more_friendship_acts() {
 }
 
 #[tokio::test]
+async fn a_request_an_unlink_leaves_unanswerable_is_told_gone_to_both_parties() {
+    let (alice, bob) = (person(1), person(2));
+    let d = tempfile::tempdir().unwrap();
+    let s = start(d.path(), &alice, &bob, false, true).await;
+    let mut alice0 = device(&s, &alice, 0, "alice").await;
+    let mut bob0 = device(&s, &bob, 0, "bob").await;
+    let asked = ok(&mut alice0, "friend_add", json!({ "login": "bob" })).await;
+    assert_eq!(asked["state"], "pending_out");
+    event(&mut bob0, "friend_request", |d| d["login"] == "alice").await;
+    let t = token(&s, &alice, 1, &card(&alice, "alice"), json!({}))
+        .await
+        .unwrap();
+    let unlinked = http_as(s.ng, "/identity/unlink", b"", Some(&t)).await;
+    assert_eq!(unlinked["unlinked"], "alice", "{unlinked}");
+    event(&mut bob0, "friend", |d| is_entry(d, "alice", "removed")).await;
+    event(&mut alice0, "friend", |d| is_entry(d, "bob", "removed")).await;
+    let listed = ok(&mut bob0, "friends", json!({})).await;
+    assert_eq!(listed["friends"], json!([]), "{listed}");
+}
+
+#[tokio::test]
 async fn a_block_stands_whatever_becomes_of_its_withdrawal() {
     let (alice, bob) = (person(1), person(2));
     let d = tempfile::tempdir().unwrap();
@@ -1017,7 +1038,9 @@ async fn an_offer_an_unlink_could_not_drop_is_dropped_once_its_backoff_is_over()
     assert_eq!(offers(), 1);
     db.execute_batch(
         "CREATE TRIGGER held BEFORE UPDATE OF pending_offer ON relationship
-          WHEN NEW.pending_offer IS NULL BEGIN SELECT RAISE(ABORT, 'held'); END",
+          WHEN NEW.pending_offer IS NULL BEGIN SELECT RAISE(ABORT, 'held'); END;
+         CREATE TRIGGER held_row BEFORE DELETE ON relationship
+          WHEN OLD.pending_offer IS NOT NULL BEGIN SELECT RAISE(ABORT, 'held'); END",
     )
     .unwrap();
     let t = token(&s, &alice, 1, &card(&alice, "alice"), json!({}))
@@ -1059,7 +1082,9 @@ async fn an_offer_an_unlink_could_not_drop_is_dropped_by_the_server_started_afte
     };
     db.execute_batch(
         "CREATE TRIGGER held BEFORE UPDATE OF pending_offer ON relationship
-          WHEN NEW.pending_offer IS NULL BEGIN SELECT RAISE(ABORT, 'held'); END",
+          WHEN NEW.pending_offer IS NULL BEGIN SELECT RAISE(ABORT, 'held'); END;
+         CREATE TRIGGER held_row BEFORE DELETE ON relationship
+          WHEN OLD.pending_offer IS NOT NULL BEGIN SELECT RAISE(ABORT, 'held'); END",
     )
     .unwrap();
     let t = token(&s, &alice, 1, &card(&alice, "alice"), json!({}))

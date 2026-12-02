@@ -414,6 +414,13 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Fixed
 
+- A friend request sent under an identity its account then unlinked
+  stayed on the recipient's roster, on both wires, where it could be
+  neither accepted nor declined until it lapsed, and on the sender's
+  sessions that had proved the identity. The unlink now drops it with
+  what the identity presented, telling the sender's sessions and, where
+  the request was shown, the recipient's that it is gone, as a cancel
+  does; one the unlink could not drop is dropped by the owed-work tick.
 - A rotation record the store could not keep when the rotation was
   accepted was lost: the rotation went on, but friends asking for it
   (834, ng `friendships_fetch`) got nothing and could not follow the

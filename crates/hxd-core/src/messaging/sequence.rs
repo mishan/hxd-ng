@@ -555,6 +555,9 @@ struct Run {
     asked: Option<Result<RosterState, super::MessagingError>>,
     /// The last step as its actor saw it, for the twin to compare.
     seen: Option<Seen>,
+    /// The store calls the last step's act made, each with whether it
+    /// failed.
+    calls: Vec<(&'static str, bool)>,
     /// The sessions a floor ended.
     ended: HashSet<Uid>,
     /// The floors installed, and each party's reset records kept, as
@@ -837,6 +840,7 @@ impl Run {
             fresh: HashSet::new(),
             asked: None,
             seen: None,
+            calls: Vec::new(),
             ended: HashSet::new(),
             floors: HashMap::new(),
             resets: [Vec::new(), Vec::new()],
@@ -888,6 +892,17 @@ impl Run {
         }
         self.resync(0);
         self.resync(1);
+    }
+
+    /// Each party's request to the other, delivered or not, alice's first.
+    fn waiting(&self) -> [Option<PendingOut>; 2] {
+        let wall = self.core.clock.wall();
+        [0, 1].map(|p| {
+            let row = self
+                .store
+                .relationship(&self.mailbox(p), &self.mailbox(1 - p), wall);
+            row.unwrap().and_then(|r| r.pending_out)
+        })
     }
 
     fn pairing(&self) -> Pairing {
@@ -2142,6 +2157,7 @@ impl Run {
         // fails the checks that follow it, is not this step's.
         self.fail.fail_nth(0);
         self.fail.failed();
+        self.fail.take_log();
         match failure {
             Failure::None => {}
             Failure::Call(k) => self.fail.fail_nth(k),
@@ -2186,6 +2202,7 @@ impl Run {
         let orphaned = self.orphaned();
         let finishing = self.finishing.clone();
         let ok = self.act(step, p, d);
+        self.calls = self.fail.take_log();
         self.retired(orphaned);
         let retiring =
             (orphaned.iter().flatten()).any(|t| secs(*t) + RETENTION <= self.core.clock.unix());
@@ -2573,6 +2590,7 @@ impl Run {
             })
             .collect();
         let all = self.all_presentations();
+        let wall = self.core.clock.wall();
         let under =
             |i: &Option<[u8; 32]>, k: &[u8; 32]| i.is_none_or(|i| self.chain(&i).contains(k));
         match work {
@@ -2590,7 +2608,12 @@ impl Run {
                 .any(|p| p.device == *device && under(i, &p.presenter)),
             Work::DropPresentationsOf(k) => {
                 let chain = self.chain(k);
-                !all.iter().any(|p| chain.contains(&p.presenter))
+                let asking = chain.iter().any(|k| {
+                    let rows = self.store.relationships(&Mailbox::identified("", *k), wall);
+                    (rows.unwrap().iter())
+                        .any(|r| r.pending_out.as_ref().is_some_and(|p| !p.upgrade))
+                });
+                !asking && !all.iter().any(|p| chain.contains(&p.presenter))
             }
             // What it judged stands, or is gone.
             Work::Judge(a, b) => {
@@ -3296,7 +3319,7 @@ fn try_attach(
 /// block of an account that then unlinked its identity, kept by the tick
 /// finishing its delete; and an identity revocation whose drop was owed
 /// over a restart, beside an offer made after it before any list was read
-/// again.
+/// again; and a request its sender's unlink drops, its offer with it.
 pub const FOUND: &[&[u32]] = &[
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
@@ -3400,6 +3423,7 @@ pub const FOUND: &[&[u32]] = &[
     &[
         1264283763, 1916917301, 2844350876, 1614912634, 1807140754, 3822349536,
     ],
+    &[222720221, 206374765, 3990115183, 2843651776, 3470215250],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
@@ -3440,6 +3464,15 @@ pub const FOUND_CROWDED: &[(u32, &[u32])] = &[
     // Bob presents beside a frozen Alice's copy after a reset record was
     // kept: dropping her copy would leave his not held.
     (1, &[3461937691, 145952915, 1114862911]),
+    // A store failing from a call on strikes Bob's offer in the run, which
+    // reads for an upgrade, and not in its twin, so the two hold different
+    // requests when he asks again.
+    (
+        21,
+        &[
+            286316734, 1981560941, 1303501024, 316890368, 3465367592, 2995535840,
+        ],
+    ),
 ];
 
 /// Run `steps` against a store from `new_store`, each step held to the
@@ -3461,9 +3494,16 @@ pub fn run_crowded(new_store: &dyn Fn() -> Arc<dyn RelationshipStore>, steps: &[
         .store(true, std::sync::atomic::Ordering::Relaxed);
     run.start();
     twin.start();
+    // A failure strikes a step's k-th store call, and the twin, taking no
+    // upgrades, makes fewer calls than its run: once one struck the two
+    // at different calls, what each holds may differ by where it struck,
+    // not by what the other party holds, and their asks are compared no
+    // more until the two hold the pair alike again.
+    let mut apart = false;
     for &n in steps {
         // Both runs act as the same party, whatever the twin holds.
         let p = run.actor(n);
+        apart &= (run.pairing(), run.waiting()) != (twin.pairing(), twin.waiting());
         run.step(n, p);
         twin.step(n, p);
         // The state a crowded rotation wrote by hand ends the run: what
@@ -3474,7 +3514,8 @@ pub fn run_crowded(new_store: &dyn Fn() -> Arc<dyn RelationshipStore>, steps: &[
         // What the other party holds never shows to an asker: where it saw
         // the same before, it is answered and told the same.
         if let (Some(a), Some(b)) = (&run.seen, &twin.seen) {
-            if a.ask && a.visible == b.visible && a.outcome.is_some() && b.outcome.is_some() {
+            let struck = a.outcome.is_none() || b.outcome.is_none();
+            if !apart && a.ask && a.visible == b.visible && !struck {
                 assert_eq!(
                     a,
                     b,
@@ -3482,6 +3523,7 @@ pub fn run_crowded(new_store: &dyn Fn() -> Arc<dyn RelationshipStore>, steps: &[
                     Step::of(n)
                 );
             }
+            apart |= struck && run.calls != twin.calls;
         }
     }
     run.converged();
@@ -3617,6 +3659,30 @@ mod tests {
                 *crowd,
             );
         }
+    }
+
+    #[test]
+    fn a_restart_struck_where_it_reconciles_shows_in_the_calls_its_step_made() {
+        // A restart by Alice, with nothing failing and with its first store
+        // call failing, its sign-ins after it re-arming the failures.
+        let restart = 3 << 7 | 18;
+        let (quiet, first_call) = (8 << 27 | restart, 4 << 27 | 16 << 22 | restart);
+        assert!(matches!(
+            super::Step::of(first_call),
+            (super::Step::Restart, 0, 0, super::Failure::Call(1))
+        ));
+        let stepped = |n: u32| {
+            let store = std::sync::Arc::new(MemoryRelationships::new());
+            let mut run = super::Run::new(store, quiet, super::now(), 0);
+            run.start();
+            run.step(n, 0);
+            run
+        };
+        let (quiet, struck) = (stepped(quiet), stepped(first_call));
+        assert!(struck.seen.as_ref().unwrap().outcome.is_none(), "struck");
+        let first = quiet.calls.first().map(|(m, _)| (*m, true));
+        assert_eq!(struck.calls.first().copied(), first, "its failure kept");
+        assert_eq!(struck.calls.last(), quiet.calls.last(), "past the re-arm");
     }
 
     #[test]
