@@ -233,7 +233,7 @@ impl Failing {
     }
 
     /// The method whose call failed since this was last asked.
-    pub(crate) fn failed(&self) -> Option<&'static str> {
+    pub fn failed(&self) -> Option<&'static str> {
         self.failed.lock().unwrap().take()
     }
 

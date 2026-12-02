@@ -2517,10 +2517,13 @@ impl IdentityState {
         if let Some(stands) = anchors.rotated(&from) {
             if let Some(r) = record.filter(|_| stands == to && !anchors.held(&from)) {
                 // Kept on file until the store takes it, whatever became of
-                // the rotation meanwhile.
-                if let Err(e) = self.core.keep_rotation_record(r) {
-                    tracing::warn!(predecessor = %from.short(), "rotation: its record not kept: {e}");
-                    anchors.note_record(&from, &to, r);
+                // the rotation meanwhile; one held from before is let go.
+                match self.core.keep_rotation_record(r) {
+                    Ok(()) => anchors.kept(&from),
+                    Err(e) => {
+                        tracing::warn!(predecessor = %from.short(), "rotation: its record not kept: {e}");
+                        anchors.note_record(&from, &to, r);
+                    }
                 }
             }
             return;
@@ -4421,6 +4424,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_held_record_kept_by_a_later_showing_is_kept_no_more() {
+        let (k0, k1) = (
+            IdentityKey::from_seed(&[1; 32]),
+            IdentityKey::from_seed(&[2; 32]),
+        );
+        let (f0, f1) = (k0.fingerprint(), k1.fingerprint());
+        let record = hl_identity::Rotation {
+            identity: k0.public(),
+            successor: k1.public(),
+            time: now_unix(),
+            next: None,
+        }
+        .sign(&k0, &k1)
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("successors");
+        let auth = MemAuth::new();
+        (auth.accounts.lock().unwrap().get_mut("alice").unwrap())
+            .identity
+            .fingerprint = Some(f0.0);
+        let friends = Arc::new(MemoryRelationships::new());
+        let failing = Arc::new(hxd_core::relationships::failing::Failing::new(
+            friends.clone(),
+        ));
+        let start = || {
+            let mut cfg = IdentityConfig {
+                anchors: Some(path.clone()),
+                ..Default::default()
+            };
+            cfg.hosts.push(TEST_HOST.into());
+            let core = hxd_core::Core::new().with_relationships(failing.clone());
+            IdentityState::new(
+                ServerKey::from_seed(&[5; 32]),
+                cfg,
+                auth.clone(),
+                Arc::new(core),
+            )
+        };
+        let st = start();
+        failing.fail_next("keep_rotation");
+        st.accept_rotation(f0, f1, None, "test", Some(&record), false);
+        assert_eq!(failing.failed(), Some("keep_rotation"));
+        assert!(st.anchors.as_ref().unwrap().record(&f0).is_some(), "held");
+        assert_eq!(linked(&auth), Some(f0.0), "not moved");
+
+        st.accept_rotation(f0, f1, None, "test", Some(&record), false);
+        assert_eq!(friends.rotation_from(&f0.0).unwrap(), Some((f1.0, record)));
+        assert_eq!(st.anchors.as_ref().unwrap().record(&f0), None);
+        assert_eq!(
+            Anchors::load(path.clone()).record(&f0),
+            None,
+            "kept on file"
+        );
+
+        // A start that would fail a keep has none to make, and moves it.
+        failing.fail_next("keep_rotation");
+        start();
+        assert_eq!(failing.failed(), None);
+        assert_eq!(linked(&auth), Some(f1.0));
     }
 
     #[test]
