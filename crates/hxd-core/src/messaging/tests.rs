@@ -6084,3 +6084,46 @@ fn an_instant_message_flushed_as_mail_is_told_before_its_friendship_ends_or_not_
         }
     }
 }
+
+#[test]
+fn a_stored_instant_message_that_found_a_friendship_before_it_ended_is_refused() {
+    for end in ["none", "unfriend", "block"] {
+        let gw = Arc::new(Recorder::default());
+        let accounts = [("alice", messaging_bits()), ("bob", messaging_bits())];
+        let s = server_notifying(policy(), &accounts, Some(gw.clone()));
+        let (a, mut ra) = messenger(&s.core, "alice");
+        let (b, mut rb) = messenger(&s.core, "bob");
+        friends(&s, a, &mut ra, b, &mut rb);
+        // Away, so the message is stored and pushed.
+        s.core.connection_lost(b, 4);
+        // Waiting once it has found the two friends: past the block read
+        // that finds bob, then the friendship's own.
+        let found_bob = s.fail.park.arm("is_blocked");
+        let sent = std::thread::scope(|t| {
+            let im = t.spawn(|| s.core.im_send(a, "bob", "hi".into(), None, None));
+            found_bob.arrived();
+            let parked = s.fail.park.arm("is_blocked");
+            found_bob.release();
+            parked.arrived();
+            match end {
+                "none" => {}
+                "unfriend" => s.core.friend_remove(b, "alice").unwrap(),
+                _ => s.core.inbox_block(b, "alice", true).unwrap(),
+            }
+            parked.release();
+            im.join().unwrap()
+        });
+        let stored = (s.inbox.all().into_iter())
+            .filter(|m| m.body == "hi")
+            .count();
+        let pushed = gw.0.lock().unwrap().len();
+        match end {
+            "none" => assert_eq!((sent.is_ok(), stored, pushed), (true, 1, 1), "stored"),
+            _ => assert_eq!(
+                (sent.map(|_| ()), stored, pushed),
+                (Err(MessagingError::AccountNotFound), 0, 0),
+                "{end}: refused, kept nowhere and pushed to nobody"
+            ),
+        }
+    }
+}

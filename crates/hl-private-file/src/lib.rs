@@ -1,4 +1,4 @@
-//! Files only their owner can read, written whole.
+//! Files only their owner can read, written whole or appended to.
 //!
 //! Each is written into a temporary file of its own beside the target,
 //! created `0600` rather than chmodded after (between the two, anyone
@@ -14,6 +14,9 @@
 //! the target does not, since every caller names the target already.
 //! Off Unix, the file gets the platform's default mode and the
 //! directory is not synced.
+//!
+//! A file of lines is appended to in place instead ([`append`]), where
+//! a crash can leave a last line cut short.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -80,6 +83,35 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(e);
     }
     sync_dir(dir).map_err(unsynced)
+}
+
+/// Append `text` to `path` and sync it, creating the file `0600` if it
+/// is not there, and writing `header` first into an empty one. A line an append cut
+/// short is ended before `text`, rather than taking its first line into
+/// it.
+pub fn append(path: &Path, header: &[u8], text: &[u8]) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut opts = OpenOptions::new();
+    opts.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    let len = f.metadata()?.len();
+    if len == 0 {
+        f.write_all(header)?;
+    } else {
+        let mut last = [0u8];
+        f.seek(SeekFrom::Start(len - 1))?;
+        f.read_exact(&mut last)?;
+        if last != *b"\n" {
+            f.write_all(b"\n")?;
+        }
+    }
+    f.write_all(text)?;
+    f.sync_all()
 }
 
 /// Whether `e`, from [`create`] or [`replace`], came after the file was

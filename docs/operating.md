@@ -813,7 +813,7 @@ row says otherwise; each is whatever its key names.
 | `identity-successors` | `[identity] successors` | The successor commitments the server holds, so a stolen identity key can rotate to a thief's key here, and the rotations it accepted, so a key rotated away from logs in again. |
 | `registrar.key` | `[registrar] key` | Every attestation the registrar signed stops verifying, and every server that lists the key must be given a new one. |
 | `registrar.db` | `[registrar] store` | Every handle, attestation and published record, and the invites. |
-| `registrar-invites` | `[registrar] invites` | Codes written by hand and not yet imported; the store keeps the rest. |
+| `registrar-invites` | `[registrar] invites` | Codes written by hand and not yet imported; the store keeps the rest. A code is 16 characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, grouped and cased as you like; a shorter or other line is skipped with a warning. |
 | `registrar-envelope.secret` | `[registrar] envelope_secret` | A new one is made, and every salt lookup's decoy changes with it, which shows a watcher which handles keep an envelope. The envelopes themselves are in `registrar.db`. |
 | `link-server.key`, and `link-state.toml` beside it | `[link] key` | The server's ID on the linked network: every peer must be given the new key, and bans asked of linked servers cannot be lifted. `link-state.toml` holds the suspensions: a suspended peer links again. |
 | The TLS key and certificate | `[tls] key`, `cert` | A CA's pair is issued again. A self-signed one is not: every client that pinned it warns. |

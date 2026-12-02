@@ -387,6 +387,16 @@ impl Core {
         // a block or an unfriending is told, never after.
         let writing = self.friend_act(uid)?;
         self.still_account(&writing, them)?;
+        // And whether the relation it was sent on still stands, so no row
+        // lands, or is pushed, after a block, an unfriending or an
+        // approval's end.
+        let standing = match approval {
+            true => self.approval(&me.mailbox, them)?,
+            false => self.friendship(&me.mailbox, them)?,
+        };
+        if standing != Some(on) {
+            return Err(MessagingError::AccountNotFound);
+        }
         // Held from the write to this send's own hand-over, so no roster
         // read hands the row over in between as one that waited.
         let flushing = self.flushing.lock().unwrap_or_else(|e| e.into_inner());

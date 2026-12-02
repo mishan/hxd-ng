@@ -2834,7 +2834,9 @@ impl Anchors {
         let mut map: HashMap<Fingerprint, [u8; 32]> = HashMap::new();
         let mut nexts: HashMap<Fingerprint, [u8; 32]> = HashMap::new();
         let mut rotated: HashMap<Fingerprint, (Fingerprint, Moves)> = HashMap::new();
-        let mut records: HashMap<Fingerprint, (Fingerprint, Vec<u8>)> = HashMap::new();
+        // Keyed by both ends: a record whose rotation line never landed
+        // must not stand in for the record of the rotation that did.
+        let mut records: HashMap<(Fingerprint, Fingerprint), Vec<u8>> = HashMap::new();
         let mut kept: HashSet<(Fingerprint, Fingerprint)> = HashSet::new();
         let mut writable = true;
         let mut compact = false;
@@ -2885,7 +2887,7 @@ impl Anchors {
                                 (Some(from), Some(to), Some(record))
                                     if rotation(&record) == Some((from, to)) =>
                                 {
-                                    records.entry(from).or_insert((to, record));
+                                    records.entry((from, to)).or_insert(record);
                                 }
                                 _ => {
                                     compact = true;
@@ -3029,13 +3031,13 @@ impl Anchors {
         // held rotation takes none.
         let records: HashMap<Fingerprint, Vec<u8>> = records
             .into_iter()
-            .filter(|(from, (to, _))| {
+            .filter(|((from, to), _)| {
                 !kept.contains(&(*from, *to))
                     && rotated
                         .get(from)
                         .is_some_and(|(t, m)| t == to && *m != Moves::Held)
             })
-            .map(|(from, (_, record))| (from, record))
+            .map(|((from, _), record)| (from, record))
             .collect();
         info!(anchors = map.len(), path = %path.display(), "successor commitments loaded");
         if lossy {
@@ -3402,34 +3404,8 @@ impl Anchors {
     }
 }
 
-/// Append one line to a 0600 file, fsynced, creating it with its header
-/// if it isn't there yet.
 fn append_private(path: &std::path::Path, line: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).append(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path)?;
-    let len = f.metadata()?.len();
-    if len == 0 {
-        f.write_all(ANCHORS_HEADER.as_bytes())?;
-    } else {
-        // An append cut short before this one ends its line here, rather
-        // than taking this one's first line into it.
-        use std::io::{Read, Seek, SeekFrom};
-        let mut last = [0u8];
-        f.seek(SeekFrom::Start(len - 1))?;
-        f.read_exact(&mut last)?;
-        if last != *b"\n" {
-            f.write_all(b"\n")?;
-        }
-    }
-    f.write_all(line.as_bytes())?;
-    f.sync_all()
+    hl_private_file::append(path, ANCHORS_HEADER.as_bytes(), line.as_bytes())
 }
 
 /// Map a verification error to the spec's refusal codes.
@@ -4573,6 +4549,63 @@ mod tests {
                 "{case}: kept"
             );
         }
+    }
+
+    #[test]
+    fn a_record_whose_rotation_never_landed_leaves_the_next_rotation_its_own() {
+        let (ka, kb, kc) = (
+            IdentityKey::from_seed(&[1; 32]),
+            IdentityKey::from_seed(&[2; 32]),
+            IdentityKey::from_seed(&[3; 32]),
+        );
+        let (fa, fb, fc) = (ka.fingerprint(), kb.fingerprint(), kc.fingerprint());
+        let rotation = |to: &IdentityKey| {
+            hl_identity::Rotation {
+                identity: ka.public(),
+                successor: to.public(),
+                time: now_unix(),
+                next: None,
+            }
+            .sign(&ka, to)
+            .unwrap()
+        };
+        let (to_b, to_c) = (rotation(&kb), rotation(&kc));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("successors");
+        // A->B's record line, whose rotation line a cut write never wrote.
+        std::fs::write(&path, format!("{fa} => record {fb} {}\n", b64(&to_b))).unwrap();
+        let auth = MemAuth::new();
+        (auth.accounts.lock().unwrap().get_mut("alice").unwrap())
+            .identity
+            .fingerprint = Some(fa.0);
+        let friends = Arc::new(MemoryRelationships::new());
+        let failing = Arc::new(hxd_core::relationships::failing::Failing::new(
+            friends.clone(),
+        ));
+        let start = |store: Arc<dyn hxd_core::relationships::RelationshipStore>| {
+            let mut cfg = IdentityConfig {
+                anchors: Some(path.clone()),
+                ..Default::default()
+            };
+            cfg.hosts.push(TEST_HOST.into());
+            let core = hxd_core::Core::new().with_relationships(store);
+            IdentityState::new(
+                ServerKey::from_seed(&[5; 32]),
+                cfg,
+                auth.clone(),
+                Arc::new(core),
+            )
+        };
+        let st = start(failing.clone());
+        failing.fail_next("keep_rotation");
+        st.accept_rotation(fa, fc, None, "test", Some(&to_c), false);
+        assert_eq!(failing.failed(), Some("keep_rotation"));
+        assert_eq!(st.rotated_to(&fa), Some(fc));
+        assert_eq!(linked(&auth), Some(fa.0), "not moved without its record");
+
+        start(friends.clone());
+        assert_eq!(friends.rotation_from(&fa.0).unwrap(), Some((fc.0, to_c)));
+        assert_eq!(linked(&auth), Some(fc.0));
     }
 
     #[test]

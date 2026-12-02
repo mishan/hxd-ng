@@ -9,6 +9,15 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Upgrading
 
+- A code written by hand into the invites file (`[registrar] invites`)
+  must now be 16 characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, as
+  `hxd registrar invites --add` writes them, in any case and grouped by
+  any dashes or spaces. Any other line is skipped, with a warning naming
+  its line number, whenever the file is read: at start, at SIGHUP and by
+  each `hxd registrar` command. Codes imported before the upgrade stay
+  in the store as they were, including any fragment an earlier crash
+  left there.
+
 - The main SQLite store migrates from schema 41 to 45 on first start,
   adding an empty `friend_owed` table, where friendship work a failed
   store call leaves undone is kept across restarts (work whose recording
@@ -412,6 +421,16 @@ as AGENTS.md's "Releasing" describes it.
   again by the owed-work tick, at each start and at each login of the
   successor until it does. A record shown after its rotation was
   accepted, which the store could not keep, is held the same way.
+- Where a crash cut the successors file short after a rotation's record
+  but before the rotation itself, a later rotation of the same identity
+  to another key had its own record passed over at the next start, and
+  moved without it if the store had not kept it yet. Each record is now
+  matched to its rotation by both keys. And `hxd registrar invites
+  --add` after a crash that cut the invites file mid-line ran its first
+  new code into the cut line, where it was never read; it now starts on
+  a line of its own, and the file is synced. The cut-short code itself
+  was imported as a code, shorter and so easier to guess: a line of the
+  invites file is now read as a code only when it is a whole one.
 - A Block User (806), or ng `block`, carrying a withdrawal of the
   caller's pair with the account it blocks whose party is neither of the
   two was answered `OK` where that account had blocked the caller and
@@ -457,6 +476,13 @@ as AGENTS.md's "Releasing" describes it.
   user." on the classic one), so the sender can send it again to the
   successor; where the accounts directory cannot be read, the
   send is refused with a server error rather than stored on a guess.
+- An instant message sent as its recipient blocked the sender, removed
+  them as a friend or ended an approval was stored and answered as
+  queued, and pushed to the recipient's devices if no session of theirs
+  was attentive. The relation is now checked again in step with those
+  changes, and a send that loses the race is refused as one to an
+  account that is not there (`no_such_user` on the ng wire, "No such
+  user." on the classic one).
 - A read or delivery receipt (IM Acknowledge, ng `receipt`), a typing
   notice (IM Typing, ng `typing`) or an instant message sent live past
   its sender's daily quota, sent as its two parties stopped being

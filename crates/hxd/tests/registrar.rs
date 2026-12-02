@@ -1114,7 +1114,7 @@ async fn invites_come_from_the_file_and_from_the_command() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("invites"),
-        "# handed out at the meetup\nAAAA-BBBB\n",
+        "# handed out at the meetup\nAAAA-BBBB-CCCC-DDDD\n",
     )
     .unwrap();
     let s = start(dir.path(), "").await;
@@ -1135,13 +1135,13 @@ async fn invites_come_from_the_file_and_from_the_command() {
         r
     };
     assert_eq!(
-        register(&s, with(&alice, "alice", "aaaabbbb"), &alice)
+        register(&s, with(&alice, "alice", "aaaabbbb ccccdddd"), &alice)
             .await
             .status,
         200
     );
     let bob = IdentityKey::from_seed(&[2; 32]);
-    let r = register(&s, with(&bob, "bobby", "AAAA-BBBB"), &bob).await;
+    let r = register(&s, with(&bob, "bobby", "AAAA-BBBB-CCCC-DDDD"), &bob).await;
     assert_eq!(r.json()["error"], "proof_invalid");
 
     // A code minted by the operator's command works on the running
