@@ -264,6 +264,75 @@ fn invites_are_required_and_spent_once() {
 }
 
 #[test]
+fn a_code_not_of_the_minted_shape_is_refused_as_a_wrong_one() {
+    let r = registrar_with(|c| {
+        c.signup = Signup::Invite;
+        c.level = 2;
+    });
+    // In the store, as a cut-short line or a hand-written code was before
+    // the invites file held them to the minted shape.
+    let weak = ["ABCD-EFGH-JKMN".to_string(), "letmein".to_string()];
+    assert_eq!(r.add_invites(&weak).unwrap(), 2);
+    for code in &weak {
+        let mut req = request(&id(1), "alice", T);
+        req.proof = Some(code.clone());
+        assert_eq!(
+            r.register(&req.sign(&id(1)).unwrap(), addr(1), T),
+            Err(Refusal::ProofInvalid),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_code_costs_its_address_a_registration() {
+    let r = registrar_with(|c| {
+        c.signup = Signup::Invite;
+        c.level = 2;
+        c.rates.registrations_per_address = 3;
+    });
+    let codes: Vec<String> = (0..3).map(|_| new_invite_code()).collect();
+    r.add_invites(&codes).unwrap();
+    let try_code = |n: u8, code: &str, from: u8, at: u64| {
+        let mut req = request(&id(n), &format!("user{n}"), at);
+        req.proof = Some(code.into());
+        r.register(&req.sign(&id(n)).unwrap(), addr(from), at)
+    };
+    let wrong = new_invite_code();
+    assert_eq!(try_code(1, &wrong, 1, T), Err(Refusal::ProofInvalid));
+    assert_eq!(try_code(2, "short", 1, T + 1), Err(Refusal::ProofInvalid));
+    assert_eq!(try_code(3, &wrong, 1, T + 2), Err(Refusal::ProofInvalid));
+    // Past the address's count a right code and a wrong one are answered
+    // alike, so the answer tells a guesser nothing.
+    let limited = Err(Refusal::RateLimited { retry_after: 3590 });
+    assert_eq!(try_code(4, &codes[0], 1, T + 10), limited);
+    assert_eq!(try_code(5, &wrong, 1, T + 10), limited);
+    // Another address is not held to it, and the hour turns.
+    assert!(try_code(6, &codes[0], 9, T + 10).is_ok());
+    assert!(try_code(7, &codes[1], 1, T + 3600).is_ok());
+
+    // Past the registrar-wide count, alike too.
+    let r = registrar_with(|c| {
+        c.signup = Signup::Invite;
+        c.level = 2;
+        c.rates.registrations_total = 1;
+    });
+    let codes: Vec<String> = (0..2).map(|_| new_invite_code()).collect();
+    r.add_invites(&codes).unwrap();
+    let with = |n: u8, code: &str, from: u8| {
+        let mut req = request(&id(n), &format!("user{n}"), T);
+        req.proof = Some(code.into());
+        r.register(&req.sign(&id(n)).unwrap(), addr(from), T)
+    };
+    // A guess spends none of it, or guessers could shut everyone out.
+    assert_eq!(with(4, &wrong, 4), Err(Refusal::ProofInvalid));
+    assert!(with(1, &codes[0], 1).is_ok());
+    let limited = Err(Refusal::RateLimited { retry_after: 3600 });
+    assert_eq!(with(2, &codes[1], 2), limited);
+    assert_eq!(with(3, &wrong, 3), limited);
+}
+
+#[test]
 fn a_closed_registrar_still_renews() {
     let r = registrar();
     let alice = id(1);
