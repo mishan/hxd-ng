@@ -8,7 +8,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use hlrelay::Config;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
@@ -35,6 +35,19 @@ async fn echo(greeting: &'static [u8]) -> SocketAddr {
         }
     });
     addr
+}
+
+/// A port nothing answers on, for as long as the socket lives. Bound and
+/// never listened on, so a connection to it is refused; a port bound and
+/// let go would be free for another test's listener to take, which would
+/// then answer. Without `SO_REUSEADDR`, which would let a listener bind
+/// beside it.
+fn closed_port() -> (TcpSocket, SocketAddr) {
+    let sock = TcpSocket::new_v4().unwrap();
+    sock.set_reuseaddr(false).unwrap();
+    sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = sock.local_addr().unwrap();
+    (sock, addr)
 }
 
 async fn relay(cfg: Config) -> SocketAddr {
@@ -229,12 +242,7 @@ async fn a_token_is_refused_rather_than_ignored() {
 
 #[tokio::test]
 async fn a_server_that_is_down_is_a_502() {
-    // Bind and drop, so the port is very likely closed.
-    let gone = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let (_held, gone) = closed_port();
     let relay = relay_to(gone, gone).await;
     let err = tokio_tungstenite::connect_async(format!("ws://{relay}/trtp"))
         .await
@@ -660,11 +668,7 @@ async fn a_refused_upgrade_keeps_its_connection_counted() {
 
 #[tokio::test]
 async fn a_server_that_is_down_leaves_the_connection_its_place() {
-    let gone = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let (_held, gone) = closed_port();
     let mut cfg = Config::new(gone.to_string());
     cfg.max_per_address = 1;
     let relay = relay(cfg).await;

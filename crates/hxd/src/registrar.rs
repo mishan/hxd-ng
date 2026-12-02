@@ -14,7 +14,6 @@
 //! identity-enabled server and there is one clock.
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -379,19 +378,42 @@ pub fn reserved(config: &Config, section: &RegistrarSection) -> HashSet<String> 
 }
 
 /// The codes in the invites file: one per line, blank lines and `#`
-/// comments skipped. A missing file is no codes.
+/// comments skipped. A missing file is no codes. A line that is not a
+/// whole code ([`hxd_registrar::is_invite_code`]) is skipped and named
+/// by its number alone, since it may be most of a secret.
 #[cfg_attr(not(feature = "inbox"), allow(dead_code))]
 fn read_invites(path: &Path) -> Result<Vec<String>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(str::to_owned)
-            .collect()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut codes = Vec::new();
+    let mut skipped = 0;
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if hxd_registrar::is_invite_code(line) {
+            codes.push(line.to_owned());
+        } else {
+            skipped += 1;
+            tracing::warn!(
+                "{}:{}: not a whole invite code, skipped",
+                path.display(),
+                n + 1
+            );
+        }
     }
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            "{}: lines that are not invite codes skipped",
+            path.display()
+        );
+    }
+    Ok(codes)
 }
 
 pub use imp::{build, freeze, invites_add, open, publish, recover, reload, revoke, unlock};
@@ -615,18 +637,8 @@ mod imp {
 /// secrets until they are spent.
 #[cfg_attr(not(feature = "inbox"), allow(dead_code))]
 fn append_private(path: &Path, lines: &[String]) -> std::io::Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.append(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path)?;
-    for line in lines {
-        writeln!(f, "{line}")?;
-    }
-    Ok(())
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    hl_private_file::append(path, b"", text.as_bytes())
 }
 
 // --- `hxd registrar inspect` (§6.6) ---------------------------------------
@@ -801,4 +813,53 @@ pub fn inspect(target: &str) -> Result<String, String> {
         return Err(format!("{out}{} log entries did not verify", bad.len()));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_cut_short_is_never_read_and_the_whole_one_after_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cut, next) = (
+            hxd_registrar::new_invite_code(),
+            hxd_registrar::new_invite_code(),
+        );
+        let line = format!("{cut}\n");
+        for at in 0..=line.len() {
+            let path = dir.path().join(format!("invites-{at}"));
+            std::fs::write(&path, &line[..at]).unwrap();
+            append_private(&path, std::slice::from_ref(&next)).unwrap();
+            let mut want = vec![next.clone()];
+            if at >= cut.len() {
+                want.insert(0, cut.clone());
+            }
+            assert_eq!(read_invites(&path).unwrap(), want, "cut at {at}");
+        }
+    }
+
+    #[test]
+    fn a_code_written_by_hand_is_read_however_it_is_grouped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invites");
+        let lines = [
+            ("# a comment", false),
+            ("", false),
+            ("abcd-efgh-jkmn-pqrs", true),
+            ("ABCDEFGH JKMNPQRS", true),
+            ("  0123-4567 89ab-cdef  ", true),
+            ("AAAA-BBBB", false),
+            ("ABCD-EFGH-JKMN-PQRST", false),
+            ("ABCD-EFGH-JKMN-PQRI", false),
+            ("ABCD-EFGH-JKMN-PQ\u{fc}", false),
+        ];
+        let text: String = lines.iter().map(|(l, _)| format!("{l}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+        let want: Vec<String> = (lines.iter())
+            .filter(|(_, read)| *read)
+            .map(|(l, _)| l.trim().to_string())
+            .collect();
+        assert_eq!(read_invites(&path).unwrap(), want);
+    }
 }

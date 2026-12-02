@@ -1755,7 +1755,7 @@ startup error, as `[identity]` without `[ng]` is.
 | `signup` | `proof` | `open`, `proof`, `closed`. The default is the one that does not make a fresh install a sybil factory |
 | `proof` | `invite`, or `none` with `signup = open` | `invite`, `email`, `oidc`, `vouch`, or `none` with `signup = open`. hxd-ng checks `invite` and refuses the other three at startup |
 | `proof_url` | none | Where to get an invite; returned as `url` with `proof_required` |
-| `invites` | `registrar-invites` | For `proof = invite`: a file of codes, one per line, `#` comments allowed. Imported into the store at start and on SIGHUP, and spent there; `hxd registrar invites --add` appends to it |
+| `invites` | `registrar-invites` | For `proof = invite`: a file of codes, one per line, `#` comments allowed. A code is 16 characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, in any case and grouped by any dashes or spaces, as `invites --add` writes them; any other line is skipped with a warning naming its line number. Imported into the store at start and on SIGHUP, and spent there; `hxd registrar invites --add` appends to it |
 | `level` | `2` when `proof = invite`, else per §5.3 | Written into attestations; a startup error if it exceeds what `proof` supports |
 | `attestation_days` | `365` | |
 | `hold_days` | `365` | §5.2 |

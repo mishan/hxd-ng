@@ -524,21 +524,36 @@ fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// O or U to misread.
 const INVITE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/// The stored form of an invite: `SHA-256` of the code with its grouping
-/// and case taken out, so `abcd-efgh…` typed from a screen matches.
-pub fn invite_hash(code: &str) -> [u8; 32] {
-    let norm: String = code
-        .chars()
+/// How many characters of that alphabet an invite code has.
+const INVITE_LEN: usize = 16;
+
+/// A code with its grouping and case taken out, so `abcd-efgh...` typed
+/// from a screen is the code it was read from.
+fn invite_norm(code: &str) -> String {
+    code.chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
         .map(|c| c.to_ascii_uppercase())
-        .collect();
-    digest(norm.as_bytes())
+        .collect()
+}
+
+/// The stored form of an invite: `SHA-256` of the code, normalized.
+pub fn invite_hash(code: &str) -> [u8; 32] {
+    digest(invite_norm(code).as_bytes())
+}
+
+/// Whether `code` has the shape of one [`new_invite_code`] makes: that
+/// many characters of the alphabet, however grouped or cased. A fragment
+/// a cut-short write left in a file of codes is shorter, and easier to
+/// guess.
+pub fn is_invite_code(code: &str) -> bool {
+    let norm = invite_norm(code);
+    norm.len() == INVITE_LEN && norm.bytes().all(|b| INVITE_ALPHABET.contains(&b))
 }
 
 /// A fresh invite code: 80 bits from the OS CSPRNG, as four groups of
 /// four.
 pub fn new_invite_code() -> String {
-    let mut raw = [0u8; 16];
+    let mut raw = [0u8; INVITE_LEN];
     getrandom::getrandom(&mut raw).expect("OS CSPRNG unavailable");
     let chars: Vec<char> = raw
         .iter()
