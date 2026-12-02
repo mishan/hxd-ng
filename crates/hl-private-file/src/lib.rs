@@ -111,10 +111,15 @@ pub fn append(path: &Path, header: &[u8], text: &[u8]) -> io::Result<()> {
         }
     }
     f.write_all(text)?;
-    f.sync_all()
+    f.sync_all()?;
+    // A file this append made is not durable until its directory entry is.
+    if len == 0 {
+        sync_dir(dir_of(path)).map_err(unsynced)?;
+    }
+    Ok(())
 }
 
-/// Whether `e`, from [`create`] or [`replace`], came after the file was
+/// Whether `e`, from [`create`], [`replace`] or [`append`], came after the file was
 /// in place: readers see it, but a crash may yet take it back.
 pub fn placed(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<Unsynced>())
