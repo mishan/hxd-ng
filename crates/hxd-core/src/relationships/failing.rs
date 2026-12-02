@@ -61,7 +61,6 @@ enum Plan {
     /// until the plan is set again.
     From(usize),
     /// The call of this method this many calls of it from now fails.
-    #[cfg(test)]
     Next(&'static str, usize),
     /// This many writes from now, the last fails.
     NthWrite(usize),
@@ -78,7 +77,7 @@ enum Plan {
     AllAfter(&'static str, bool),
 }
 
-pub(crate) struct Failing {
+pub struct Failing {
     inner: Arc<dyn RelationshipStore>,
     plan: Mutex<Plan>,
     failed: Mutex<Option<&'static str>>,
@@ -162,7 +161,7 @@ impl Parked {
 }
 
 impl Failing {
-    pub(crate) fn new(inner: Arc<dyn RelationshipStore>) -> Self {
+    pub fn new(inner: Arc<dyn RelationshipStore>) -> Self {
         Failing {
             inner,
             plan: Mutex::new(Plan::Off),
@@ -174,26 +173,24 @@ impl Failing {
 
     /// The `n`-th call from now fails, whichever method it is; 1 is the
     /// next.
-    pub(crate) fn fail_nth(&self, n: usize) {
+    pub fn fail_nth(&self, n: usize) {
         self.calls.lock().unwrap().clear();
         *self.plan.lock().unwrap() = if n == 0 { Plan::Off } else { Plan::Nth(n) };
     }
 
     /// The `n`-th call from now and every one after it fail, until the
     /// plan is set again; 1 is the next.
-    pub(crate) fn fail_from(&self, n: usize) {
+    pub fn fail_from(&self, n: usize) {
         self.calls.lock().unwrap().clear();
         *self.plan.lock().unwrap() = Plan::From(n.max(1));
     }
 
     /// The next call of `method` fails.
-    #[cfg(test)]
-    pub(crate) fn fail_next(&self, method: &'static str) {
+    pub fn fail_next(&self, method: &'static str) {
         self.fail_nth_of(method, 1);
     }
 
     /// The `n`-th call of `method` from now fails; 1 is the next.
-    #[cfg(test)]
     pub(crate) fn fail_nth_of(&self, method: &'static str, n: usize) {
         *self.plan.lock().unwrap() = Plan::Next(method, n);
     }
@@ -236,7 +233,7 @@ impl Failing {
     }
 
     /// The method whose call failed since this was last asked.
-    pub(crate) fn failed(&self) -> Option<&'static str> {
+    pub fn failed(&self) -> Option<&'static str> {
         self.failed.lock().unwrap().take()
     }
 
@@ -257,12 +254,10 @@ impl Failing {
                 *self.failed.lock().unwrap() = Some(method);
                 return Err(StoreError(format!("{method} failed")));
             }
-            #[cfg(test)]
             Plan::Next(m, n) if *m == method => {
                 *n -= 1;
                 *n == 0
             }
-            #[cfg(test)]
             Plan::Next(..) => false,
             Plan::NthWrite(n) if !READS.contains(&method) => {
                 *n -= 1;

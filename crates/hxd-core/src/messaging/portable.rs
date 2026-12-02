@@ -3356,16 +3356,16 @@ impl Core {
     /// Keep the record of a rotation this server applied, so that its
     /// successor takes its predecessor's place in every check here, and a
     /// friend's client can fetch it (§4.4, §10). One that does not verify
-    /// is not kept.
-    pub fn keep_rotation_record(&self, record: &[u8]) {
+    /// is not kept, and is no error: it never will be.
+    pub fn keep_rotation_record(&self, record: &[u8]) -> Result<(), StoreError> {
         let Some(store) = self.relationships.as_ref() else {
-            return;
+            return Ok(());
         };
         let r = match Rotation::parse(record) {
             Ok(r) => r,
             Err(e) => {
                 warn!("relationships: a rotation record that does not verify: {e}");
-                return;
+                return Ok(());
             }
         };
         let (from, to) = (
@@ -3375,10 +3375,9 @@ impl Core {
         // A new link in a chain changes which rows an act judges as the
         // identity's, so it lands between acts.
         let _writing = self.friend_writes();
-        match store.keep_rotation(&from, &to, record) {
-            Ok(()) => self.unjudge(store, [from, to]),
-            Err(e) => warn!("relationships: keeping a rotation record: {e}"),
-        }
+        store.keep_rotation(&from, &to, record)?;
+        self.unjudge(store, [from, to]);
+        Ok(())
     }
 
     /// Whether the lists refuse `p`, whatever its certificate's epoch: its

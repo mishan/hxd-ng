@@ -403,6 +403,15 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Fixed
 
+- A rotation record the store could not keep when the rotation was
+  accepted was lost: the rotation went on, but friends asking for it
+  (834, ng `friendships_fetch`) got nothing and could not follow the
+  identity to its successor. The record is now written to the
+  successors file beside the rotation and kept by the rotation's
+  finish, before anything moves; a finish that cannot keep it is tried
+  again by the owed-work tick, at each start and at each login of the
+  successor until it does. A record shown after its rotation was
+  accepted, which the store could not keep, is held the same way.
 - A Block User (806), or ng `block`, carrying a withdrawal of the
   caller's pair with the account it blocks whose party is neither of the
   two was answered `OK` where that account had blocked the caller and

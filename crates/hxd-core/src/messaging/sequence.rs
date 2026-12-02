@@ -1470,15 +1470,16 @@ impl Run {
             self.at_successor
                 .extend(self.store.presentation(&x, &y).unwrap());
         }
-        self.core.keep_rotation_record(&record);
-        // One that fails, its record kept, is made again with nothing
-        // failing, as the successor's next login would, so that what
-        // follows has one key to judge by; what follows is that login.
-        let made = self.core.rotate_identity(&from, &to);
+        // Its record kept first, as a rotation is finished. One that fails
+        // is made again with nothing failing, as the successor's next login
+        // would, so that what follows has one key to judge by; what follows
+        // is that login.
+        let made = (self.core.keep_rotation_record(&record))
+            .and_then(|()| self.core.rotate_identity(&from, &to));
         self.fail.fail_nth(0);
         if made.is_err() {
-            self.core
-                .rotate_identity(&from, &to)
+            (self.core.keep_rotation_record(&record))
+                .and_then(|()| self.core.rotate_identity(&from, &to))
                 .expect("a rotation made again");
         }
         // A merge whose settling failed is owed it, done before what the
@@ -2889,10 +2890,20 @@ impl Run {
             .any(|(m, _)| m.fingerprint.is_some_and(|k| chain.contains(&k)))
     }
 
-    /// Each direction's pending state one the model allows, but while a
-    /// [`Work::Settle`] owed names a key of either party: what is left to
-    /// settle is what it owes.
+    /// Every rotation made has its record kept, which a friend follows it
+    /// by; and each direction's pending state one the model allows, but
+    /// while a [`Work::Settle`] owed names a key of either party: what is
+    /// left to settle is what it owes.
     fn legal(&self, what: &str) {
+        for (q, who) in LOGINS.iter().enumerate() {
+            for w in self.keys(q).windows(2) {
+                let kept = self.store.rotation_from(&w[0]).unwrap();
+                assert!(
+                    kept.is_some_and(|(to, _)| to == w[1]),
+                    "{what}: {who}'s rotation made with no record kept"
+                );
+            }
+        }
         let settling = |k: &[u8; 32]| (0..2).any(|q| self.keys(q).contains(k));
         let owed = self.store.owed().unwrap();
         if owed
@@ -3347,8 +3358,9 @@ pub const FOUND: &[&[u32]] = &[
 /// identity's. For [`run_failing_each_call`], so that a read failing after
 /// each act's write is drawn whatever proptest draws; then a step after a
 /// crowded rotation, and a removal whose withdrawal is refused, a read
-/// after its write failing, a delete beside a block that lands, and one
-/// of an account its friend had blocked.
+/// after its write failing, a delete beside a block that lands, one of an
+/// account its friend had blocked, and a rotation whose record's keep
+/// fails.
 pub const FOUND_TELLING: &[&[u32]] = &[
     &[4190456556, 4269538169],
     &[4275179230],
@@ -3361,6 +3373,7 @@ pub const FOUND_TELLING: &[&[u32]] = &[
     &[5078164, 4015546323, 300212360],
     &[169852370],
     &[3427213168, 691584338],
+    &[904259485],
 ];
 
 /// Sequences [`run_crowded`] found, each with its `crowd`.
