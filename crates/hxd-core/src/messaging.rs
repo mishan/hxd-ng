@@ -821,6 +821,12 @@ impl Core {
     /// ending session is where the account is gone, and as an unproved one
     /// where its key is. A session with no key whose account linked one
     /// since writes under its login, which that link's next login claims.
+    ///
+    /// A settled session is answered from its marks, which every writer of
+    /// the link sets (`UserSession::key_given_up`), and a deleted
+    /// account's sessions are ended or marked gone ([`Self::staying`]).
+    /// One not settled reads the account: one whose settling read failed,
+    /// or that proved a key its login did not read.
     fn holds_its_key(&self, _writing: &FriendWrites<'_>, uid: Uid) -> Result<(), MessagingError> {
         let Some(admin) = self.admin.as_deref() else {
             return Ok(());
@@ -830,8 +836,13 @@ impl Core {
             match r.users.get(&uid) {
                 // A guest's key stands for no account, and the server's
                 // own session is none.
-                Some(s) if s.login != "guest" && !s.info.system => (s.login.clone(), s.identity),
-                _ => return Ok(()),
+                Some(s) if s.login == "guest" || s.info.system => return Ok(()),
+                Some(s) if s.settled && s.key_given_up => {
+                    return Err(MessagingError::NotDeviceProved)
+                }
+                Some(s) if s.settled => return Ok(()),
+                Some(s) => (s.login.clone(), s.identity),
+                None => return Ok(()),
             }
         };
         match admin.read_account(&login) {

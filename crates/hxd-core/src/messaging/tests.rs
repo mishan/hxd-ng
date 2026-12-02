@@ -5470,6 +5470,83 @@ fn an_unlinked_identitys_session_writes_nothing_more_under_it() {
     assert_eq!(sent.map(|_| ()), given_up, "to a private message too");
 }
 
+/// An account backend counting its reads.
+struct Counted(
+    Arc<dyn crate::account::AccountAdmin>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
+
+impl crate::account::AccountAdmin for Counted {
+    fn read_account(&self, login: &str) -> Result<crate::Account, crate::AdminError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.read_account(login)
+    }
+    fn list_accounts(&self) -> Result<Vec<crate::Account>, crate::AdminError> {
+        self.0.list_accounts()
+    }
+    fn write_account(
+        &self,
+        edit: &crate::AccountEdit,
+        check: crate::account::WriteCheck<'_>,
+    ) -> Result<crate::Account, crate::AdminError> {
+        self.0.write_account(edit, check)
+    }
+    fn delete_account(
+        &self,
+        login: &str,
+        check: &dyn Fn(&crate::Account) -> Result<(), crate::AdminError>,
+    ) -> Result<(), crate::AdminError> {
+        self.0.delete_account(login, check)
+    }
+    fn unfinished_deletes(&self) -> Vec<crate::Account> {
+        self.0.unfinished_deletes()
+    }
+    fn finish_delete(&self, login: &str) -> Result<(), crate::AdminError> {
+        self.0.finish_delete(login)
+    }
+}
+
+#[test]
+fn a_settled_sessions_acts_read_no_account_through_an_unlink_and_a_link() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let bob = Mailbox::identified("bob", [7; 32]);
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = reads.clone();
+    let (s, accounts, _, _) = deleting_with(bob.clone(), move |core| {
+        let backend = core.admin.clone().expect("an account backend");
+        core.with_admin(Arc::new(Counted(backend, counting)))
+    });
+    let (_a, _ra) = messenger(&s.core, "alice");
+    let (b, _rb) = session_of(&s.core, &bob);
+    assert!(s.core.account_settled(b, s.core.account_epoch()));
+    let link = |to: Mailbox| accounts.0.lock().unwrap()[2].0 = to;
+    let act = || {
+        let away = PresenceUpdate {
+            status_text: Some(Some("away".into())),
+            ..PresenceUpdate::default()
+        };
+        s.core.set_presence(b, away)
+    };
+    reads.store(0, SeqCst);
+    assert_eq!(act(), Ok(()), "its own key");
+    s.core
+        .friendships_unlinking(&[7; 32], |owe| {
+            owe()?;
+            link(Mailbox::login("bob"));
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    assert_eq!(act(), Err(MessagingError::NotDeviceProved), "given up");
+    s.core
+        .friendships_linking(&[7; 32], || {
+            link(bob.clone());
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    assert_eq!(act(), Ok(()), "linked again");
+    assert_eq!(reads.load(SeqCst), 0, "no account read for an act");
+}
+
 /// Bob's `[7; 32]` rotated to `[8; 32]`, the directory's link moved by
 /// the rotation as the identity layer moves it.
 fn rotate_bob(s: &Server, accounts: &Deletable) {

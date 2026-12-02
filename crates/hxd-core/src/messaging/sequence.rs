@@ -3344,6 +3344,9 @@ fn try_attach(
         identity: linked.then(|| who.fp()),
         system: false,
     })?;
+    // As a login has its last word before it acts, so the run's acts are
+    // judged by the marks the account's writers leave.
+    assert!(core.account_settled(uid, core.account_epoch()), "settled");
     core.announce(uid);
     while rx.try_recv().is_ok() {}
     Some((uid, rx))
