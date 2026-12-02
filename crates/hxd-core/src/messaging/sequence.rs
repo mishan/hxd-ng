@@ -34,9 +34,9 @@
 //!   never told an offer;
 //! - an act tells from what its writes left, never from a read after
 //!   them;
-//! - a pass drops an offer only where what is installed forbids it, and
-//!   ticks with nothing failing leave none such, nor a revoked device's
-//!   presentation;
+//! - a pass drops an offer only where what is installed forbids it or a
+//!   drop it ran that was owed names it, and ticks with nothing failing
+//!   leave none such, nor a revoked device's presentation;
 //! - only work an install names, which a start's installs name again, is
 //!   ever owed in memory alone;
 //! - an answer to a request or an upgrade waiting is never refused as if
@@ -1023,6 +1023,7 @@ impl Run {
         }
         let before = self.pairing();
         let offered = self.stored_offers();
+        let mut owing = self.owing();
         let (orphaned, kept) = (self.orphaned(), self.kept());
         self.core.owed_tick();
         self.retired(orphaned);
@@ -1031,13 +1032,15 @@ impl Run {
         self.core.reconcile_due(listed.iter().copied());
         assert_eq!(self.reused(), reused, "{what}: a tick took a new account's");
         let after = self.pairing();
-        // A pass drops an offer only for what forbids it, or with the
-        // friendship it stood beside.
+        // A pass drops an offer only for what forbids it, or by a drop it
+        // ran that was owed, or with the friendship it stood beside.
+        let still = self.owed_work();
+        owing.retain(|w| !still.contains(w));
         if after.friendship == before.friendship {
             let left = self.stored_offers();
             for o in offered.iter().filter(|o| !left.contains(o)) {
                 assert!(
-                    self.forbidden(o),
+                    self.forbidden(o) || self.owed_drop(o, &owing),
                     "{what}: a pass dropped an offer nothing forbids"
                 );
             }
@@ -2635,6 +2638,48 @@ impl Run {
         }
     }
 
+    /// The work owed, in the store or in memory, that nothing read since
+    /// has lifted: a revocation read once stands in it after a restart
+    /// until a list covering its identity is read.
+    fn owing(&self) -> Vec<Work> {
+        (self.owed_causes().into_iter())
+            .filter(|(work, cause)| !self.lifted(work, cause))
+            .map(|(work, _)| work)
+            .collect()
+    }
+
+    /// Every piece of work owed, lifted or not.
+    fn owed_work(&self) -> Vec<Work> {
+        self.owed_causes().into_iter().map(|(w, _)| w).collect()
+    }
+
+    fn owed_causes(&self) -> Vec<(Work, Cause)> {
+        let stored = self.store.owed().unwrap().into_iter();
+        let stored = stored.map(|o| (o.work, o.cause));
+        stored.chain(self.core.owed_unwritten()).collect()
+    }
+
+    /// Whether a drop among `owing` names `offer`: by its signing device
+    /// under a key of its offerer's chain, or by a key of either party's.
+    fn owed_drop(&self, offer: &[u8], owing: &[Work]) -> bool {
+        let o = Offer::check(offer, u64::MAX, &[], |_| 0).expect("an offer kept");
+        let cert = DeviceCert::parse(&o.cert).expect("a certificate");
+        let (from, device) = (
+            Fingerprint::of(&cert.identity).0,
+            Fingerprint::of(&cert.device).0,
+        );
+        owing.iter().any(|w| match w {
+            Work::DropOffersBy { under, device: d } => {
+                *d == device && under.is_none_or(|u| self.chain(&u).contains(&from))
+            }
+            Work::DropOffersNaming(k) => {
+                let chain = self.chain(k);
+                chain.contains(&from) || chain.contains(&o.to.0)
+            }
+            _ => false,
+        })
+    }
+
     /// Every offer the store holds between the pair, on a request or as
     /// an upgrade, under any key either party has had.
     fn stored_offers(&self) -> Vec<Vec<u8>> {
@@ -3249,7 +3294,9 @@ fn try_attach(
 /// identity; an account made again whose block of the other party goes
 /// with that party's delete, finished by a tick; and the other party's
 /// block of an account that then unlinked its identity, kept by the tick
-/// finishing its delete.
+/// finishing its delete; and an identity revocation whose drop was owed
+/// over a restart, beside an offer made after it before any list was read
+/// again.
 pub const FOUND: &[&[u32]] = &[
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
@@ -3350,6 +3397,9 @@ pub const FOUND: &[&[u32]] = &[
     &[755081541, 1454575227, 625189259, 2432646855],
     &[166362467, 3403699816, 2543088743, 2493859771, 3998193951],
     &[1748537685, 4009944602, 3009119840, 1480764924, 1116430020],
+    &[
+        1264283763, 1916917301, 2844350876, 1614912634, 1807140754, 3822349536,
+    ],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
