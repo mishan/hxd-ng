@@ -590,7 +590,10 @@ relationship store, through the same calls:
   starts from where it was.
 - **Unlinking** owes nothing, as for mail: friendships keyed by the
   identity leave with it, and the friends are told `Removed`. A hold
-  survives it, being recorded under both keys (§4.4).
+  survives it, being recorded under both keys (§4.4). A friend request
+  the identity has waiting goes, since no account could cancel it nor
+  its recipient answer it, both told as a cancel tells them; one
+  waiting on the identity stays, for it to answer once it links again.
 - **Rotation** (`Core::rotate_identity`) re-stamps the same set to the
   successor.
 - **Renaming.** hxd-ng has no rename in the server; an operator renames

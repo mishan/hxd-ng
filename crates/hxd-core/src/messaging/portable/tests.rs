@@ -6253,12 +6253,12 @@ fn an_unlinks_drop_is_left_owed_while_the_link_cannot_be_read() {
     s.core
         .friend_ask(a, "bob", None, Some(offer(&alice, 0, &bob, now())))
         .unwrap();
-    // Unlinked with its drop failing, linked again with the settling after
-    // the link failing: owed, and moot. The unlink's own write is the
-    // first.
-    s.fail.fail_nth_of("write", 2);
+    // Unlinked with its drops failing, linked again with the settling
+    // after the link failing: owed, and moot. The unlink's own write is
+    // the first.
+    s.fail.fail_all_after("write");
     unlinked(&s, &accounts, &fp(&alice));
-    assert_eq!(s.fail.failed(), Some("write"));
+    assert!(s.fail.failed().is_some());
     s.fail.fail_next("owed");
     let relinked = s.core.friendships_linking(&fp(&alice), || {
         accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
@@ -6294,8 +6294,8 @@ fn a_rotation_moves_no_link_while_an_unlinks_drop_cannot_be_judged() {
     s.core
         .friend_ask(a, "bob", None, Some(offer(&alice, 0, &bob, now())))
         .unwrap();
-    // An unlink's drop owed, and moot once she links again.
-    s.fail.fail_nth_of("write", 2);
+    // An unlink's drops owed, and moot once she links again.
+    s.fail.fail_all_after("write");
     unlinked(&s, &accounts, &fp(&alice));
     s.fail.fail_next("owed");
     let relinked = s.core.friendships_linking(&fp(&alice), || {
@@ -6908,5 +6908,46 @@ fn an_offer_whose_revocations_drop_is_owed_is_no_upgrade_a_reset_remakes() {
         );
         assert_eq!(presentations_of(&s, &alice, &bob), before, "after {after}");
         assert!(friendship_of(&s, &alice, &bob).is_none(), "after {after}");
+    }
+}
+
+#[test]
+fn a_request_an_unlink_leaves_unanswerable_goes_and_is_told_where_it_was_shown() {
+    for how in ["plain", "offer", "dropped"] {
+        let (alice, bob, carol) = (person(1), person(2), person(3));
+        let policy = MessagingPolicy {
+            max_friend_requests: 1,
+            ..policy()
+        };
+        let accounts = [
+            ("alice", &fp(&alice)),
+            ("bob", &fp(&bob)),
+            ("carol", &fp(&carol)),
+        ];
+        let (s, dir) = switched(policy, &accounts);
+        let (a, mut ra) = device(&s.core, "alice", &alice, 0);
+        let (b, mut rb) = device(&s.core, "bob", &bob, 0);
+        if how == "dropped" {
+            let (c, _) = device(&s.core, "carol", &carol, 0);
+            s.core.friend_add(c, "bob", None).unwrap();
+        }
+        let o = (how == "offer").then(|| offer(&alice, 0, &bob, now()));
+        s.core.friend_ask(a, "bob", None, o).unwrap();
+        drain(&mut ra);
+        drain(&mut rb);
+        unlinked(&s, &dir, &fp(&alice));
+        let (ma, mb) = mailboxes(&alice, &bob);
+        let asking = s.rel.relationship(&ma, &mb, s.core.clock().wall()).unwrap();
+        assert!(asking.and_then(|r| r.pending_out).is_none(), "{how}: gone");
+        let removed = |rx: &mut Events, of: &str| {
+            (told(rx).iter())
+                .filter(|t| t.0 == of && t.1 == RosterState::Removed)
+                .count()
+        };
+        assert_eq!(removed(&mut ra, "bob"), 1, "{how}: its sender told");
+        let shown = how != "dropped";
+        assert_eq!(removed(&mut rb, "alice"), shown as usize, "{how}: bob");
+        let listed = s.core.friends_roster(b).unwrap();
+        assert!(!listed.iter().any(|e| e.login == "alice"), "{how}: listed");
     }
 }

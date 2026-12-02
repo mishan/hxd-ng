@@ -4046,7 +4046,10 @@ impl Core {
         }
     }
 
-    /// What `fingerprint` presented, dropped, each pair as one step.
+    /// What `fingerprint` presented, dropped, each pair as one step; then
+    /// the requests it has waiting, which no account can cancel and no
+    /// recipient answer while no account links it, gone as a cancel takes
+    /// them and told where they were shown.
     fn drop_unlinked_presentations(
         &self,
         store: &Arc<dyn RelationshipStore>,
@@ -4055,6 +4058,23 @@ impl Core {
         let made = store.presentations(fingerprint)?;
         for p in made.iter().filter(|p| p.presenter == *fingerprint) {
             self.drop_presented(store, &p.presenter, &p.other, &[p.presenter], true)?;
+        }
+        let wall = self.clock.wall();
+        let rows = store.relationships(&Mailbox::identified("", *fingerprint), wall)?;
+        let asked: Vec<(&Mailbox, &Mailbox, bool)> = (rows.iter())
+            .filter_map(|r| Some((r, r.pending_out.as_ref().filter(|p| !p.upgrade)?)))
+            .map(|(r, p)| (&r.owner, &r.other, p.delivered))
+            .collect();
+        if asked.is_empty() {
+            return Ok(());
+        }
+        let parts: Vec<Part> = (asked.iter())
+            .map(|(a, b, _)| Part::SetPendingOut((*a).clone(), (*b).clone(), None))
+            .collect();
+        let pairs: Vec<(&Mailbox, &Mailbox)> = asked.iter().map(|(a, b, _)| (*a, *b)).collect();
+        let (_, left) = self.write_left(store, &parts, &pairs, wall)?;
+        for (left, (_, _, shown)) in left.iter().zip(&asked) {
+            self.tell_left(left, [true, *shown]);
         }
         Ok(())
     }

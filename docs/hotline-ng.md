@@ -1614,9 +1614,11 @@ brings hundreds of friends to a new server is paced, never kicked. It
 shows every account's link to anyone, so it has no hidden links
 (portable-friends §3), and its own bound on presentations not yet
 presented by the other party is `[messaging] max_roster`. Unlinking an
-identity drops what the account presented under it, and its sessions
-that proved it make friendship acts no more, but its friends are told
-nothing until instant-messaging.md's IM2b tells them of an unlink.
+identity drops what the account presented under it and the friend
+requests it has waiting, each request told gone to both parties as a
+cancel is, and its sessions that proved it make friendship acts no
+more, but its friends are told nothing until instant-messaging.md's
+IM2b tells them of an unlink.
 
 ### 7.6 Persons
 

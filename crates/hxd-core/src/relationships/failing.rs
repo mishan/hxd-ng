@@ -222,6 +222,11 @@ impl Failing {
         *self.plan.lock().unwrap() = Plan::Part(k);
     }
 
+    /// The methods called since the plan was last set, in order.
+    pub(crate) fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().clone()
+    }
+
     /// The writes called since the plan was last set, in order.
     pub(crate) fn writes(&self) -> Vec<&'static str> {
         let calls = self.calls.lock().unwrap();
