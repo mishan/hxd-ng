@@ -7,7 +7,7 @@
 //! feature has no registrar, and these have nothing to run against.
 #![cfg(feature = "inbox")]
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -25,7 +25,7 @@ use hxproto::messages::{tag, ClientHdr};
 use hxproto::messaging::CAP_DEVICE_PROOF;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 
 const HOST: &str = "127.0.0.1";
@@ -109,7 +109,35 @@ async fn http_as(
     extra: &[(&str, &str)],
     body: &[u8],
 ) -> Reply {
-    let mut s = TcpStream::connect(addr).await.unwrap();
+    let s = TcpStream::connect(addr).await.unwrap();
+    http_on(s, host, method, path, extra, body).await
+}
+
+/// A request from `from`: any of 127/8 reaches a server on 127.0.0.1,
+/// and each is an address of its own to the limits.
+async fn post_from(s: &Server, from: IpAddr, path: &str, body: Value) -> Reply {
+    let sock = TcpSocket::new_v4().unwrap();
+    sock.bind(SocketAddr::new(from, 0)).unwrap();
+    let stream = sock.connect(s.ng).await.unwrap();
+    http_on(
+        stream,
+        &host_of(s),
+        "POST",
+        path,
+        &[("Content-Type", "application/json")],
+        body.to_string().as_bytes(),
+    )
+    .await
+}
+
+async fn http_on(
+    mut s: TcpStream,
+    host: &str,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> Reply {
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Length: {}\r\n",
         body.len()
@@ -1168,6 +1196,51 @@ async fn invites_come_from_the_file_and_from_the_command() {
     hxd::registrar::reload(&s.registrar, &s.config_path).unwrap();
     let r = register(&s, with(&carol, "carol", &more[0]), &carol).await;
     assert_eq!(r.json()["error"], "handle_reserved");
+}
+
+#[tokio::test]
+async fn invite_guesses_are_refused_alike_and_cost_their_address() {
+    let dir = tempfile::tempdir().unwrap();
+    // A short code in the file is skipped, so it is put in the store as
+    // one imported before the file was held to the minted shape was.
+    let s = start(
+        dir.path(),
+        "[registrar.rate]\nregistrations_per_address = 2",
+    )
+    .await;
+    s.registrar.add_invites(&["ABCD-EFGH".into()]).unwrap();
+    let codes = hxd::registrar::invites_add(&s.config, 2).unwrap();
+    let attempt = |n: u8, code: &str, time: u64| {
+        let id = IdentityKey::from_seed(&[n; 32]);
+        let mut r = request(&id, &format!("user{n}"));
+        r.time = time;
+        r.proof = Some(code.into());
+        json!({ "request": b64(&r.sign(&id).unwrap()) })
+    };
+    let refusal = |r: Reply| (r.status, r.json()["error"].clone());
+    let here: IpAddr = "127.0.0.1".parse().unwrap();
+    let t = s.clock.unix();
+
+    let weak = post_from(&s, here, "/registrar/register", attempt(1, "abcd efgh", t)).await;
+    assert_eq!(refusal(weak), (403, json!("proof_invalid")));
+    let wrong = hxd_registrar::new_invite_code();
+    let r = post_from(&s, here, "/registrar/register", attempt(2, &wrong, t)).await;
+    assert_eq!(refusal(r), (403, json!("proof_invalid")));
+    // Two guesses spent the address's hour: a right code is refused as a
+    // wrong one is.
+    for code in [&codes[0], &wrong] {
+        let r = post_from(&s, here, "/registrar/register", attempt(3, code, t)).await;
+        assert!(r.header("Retry-After").is_some());
+        assert_eq!(refusal(r), (429, json!("rate_limited")));
+    }
+    let there: IpAddr = "127.0.0.2".parse().unwrap();
+    let r = post_from(&s, there, "/registrar/register", attempt(4, &codes[0], t)).await;
+    assert_eq!(r.status, 200);
+
+    s.clock.advance(Duration::from_secs(3600));
+    let t = s.clock.unix();
+    let r = post_from(&s, here, "/registrar/register", attempt(5, &codes[1], t)).await;
+    assert_eq!(r.status, 200);
 }
 
 #[tokio::test]

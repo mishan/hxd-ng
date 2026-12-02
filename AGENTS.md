@@ -602,7 +602,9 @@ Three layers, all `cargo test --workspace`:
   card's commitment and a
   lookup naming it after a restart, a held rotation refusing another
   until `hxd registrar publish`, invites from
-  the file and the command, the operator's commands on the running
+  the file and the command, a weak or wrong code refused alike and
+  charged to its address until a right one is refused as it is, the
+  operator's commands on the running
   store, `hlid register`, `revoke` and `rotate` driven as a user
   would, `hlid devices reset` across two registrars, the one behind
   brought to the epoch, one past its daily limit reported and a rerun

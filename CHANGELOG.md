@@ -14,9 +14,11 @@ as AGENTS.md's "Releasing" describes it.
   `hxd registrar invites --add` writes them, in any case and grouped by
   any dashes or spaces. Any other line is skipped, with a warning naming
   its line number, whenever the file is read: at start, at SIGHUP and by
-  each `hxd registrar` command. Codes imported before the upgrade stay
-  in the store as they were, including any fragment an earlier crash
-  left there.
+  each `hxd registrar` command. A code of any other shape already
+  imported, such as a fragment an earlier crash left there or a short
+  code written by hand, now stops working: a registration carrying it
+  is refused `proof_invalid`. Mint new codes with `hxd registrar
+  invites --add` for anyone holding one.
 
 - The main SQLite store migrates from schema 41 to 45 on first start,
   adding an empty `friend_owed` table, where friendship work a failed
@@ -431,6 +433,16 @@ as AGENTS.md's "Releasing" describes it.
   a line of its own, and the file is synced. The cut-short code itself
   was imported as a code, shorter and so easier to guess: a line of the
   invites file is now read as a code only when it is a whole one.
+- A wrong invite code cost the registrar's caller nothing, so codes
+  could be guessed as fast as requests could be sent, and an address
+  past its registrations for the hour was answered `proof_invalid` for
+  a wrong code and `rate_limited` for a right one, telling the two
+  apart. A refused code now counts as one of the address's
+  registrations (`[registrar.rate] registrations_per_address`), and
+  both registration limits are decided before the code is read, so past
+  either every code is answered `rate_limited`. People sharing an
+  address (a NAT, an untrusted proxy) now share its hour with anyone
+  guessing from it.
 - A Block User (806), or ng `block`, carrying a withdrawal of the
   caller's pair with the account it blocks whose party is neither of the
   two was answered `OK` where that account had blocked the caller and

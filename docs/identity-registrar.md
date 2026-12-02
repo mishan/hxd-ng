@@ -730,9 +730,13 @@ decides:
 
 - the identity already holds this handle (*held* or *lapsed* within the
   hold): **reissue** — a new attestation with `registered` preserved;
-- the handle is *free* or *released*: **registration** — `signup` and
-  `proof` are consulted (§5.3), rate limits apply (§10), and on success
-  `registered = now`;
+- the handle is *free* or *released*: **registration** — rate limits
+  apply (§10), then `signup` and `proof` are consulted (§5.3), and on
+  success `registered = now`. The limits are decided first so that
+  past one every proof is answered `rate_limited`, a valid one as an
+  invalid one; a refused invite costs the address a registration, and
+  a code not of the shape the registrar mints is refused
+  `proof_invalid` without being looked up;
 - otherwise `handle_taken`, or `handle_held` when it is another
   identity's lapsed name, or `handle_reserved`.
 
@@ -1709,7 +1713,7 @@ ceiling is a setting with a default.
 
 | What | Default | Past it |
 |---|---|---|
-| Registrations per hour, per address | 5 | `rate_limited` |
+| Registrations per hour, per address | 5 | `rate_limited`; reissues exempt. A refused invite code counts as one, so people sharing an address share it with whoever guesses from there: past it no code can be tried, or a right one would be told from a wrong one |
 | Registrations per hour, registrar-wide | 120 | `rate_limited`; reissues exempt |
 | Record posts per hour, per identity | 20 | `rate_limited` |
 | Device epochs published per day, per identity | 4 | `rate_limited` with `retry_after`; each also counts as a record post. An answer to an `epoch` at most the current one, or to bytes already held, counts toward neither |
@@ -1755,7 +1759,7 @@ startup error, as `[identity]` without `[ng]` is.
 | `signup` | `proof` | `open`, `proof`, `closed`. The default is the one that does not make a fresh install a sybil factory |
 | `proof` | `invite`, or `none` with `signup = open` | `invite`, `email`, `oidc`, `vouch`, or `none` with `signup = open`. hxd-ng checks `invite` and refuses the other three at startup |
 | `proof_url` | none | Where to get an invite; returned as `url` with `proof_required` |
-| `invites` | `registrar-invites` | For `proof = invite`: a file of codes, one per line, `#` comments allowed. A code is 16 characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, in any case and grouped by any dashes or spaces, as `invites --add` writes them; any other line is skipped with a warning naming its line number. Imported into the store at start and on SIGHUP, and spent there; `hxd registrar invites --add` appends to it |
+| `invites` | `registrar-invites` | For `proof = invite`: a file of codes, one per line, `#` comments allowed. A code is 16 characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, in any case and grouped by any dashes or spaces, as `invites --add` writes them; any other line is skipped with a warning naming its line number, and a registration carrying a code of any other shape is refused `proof_invalid`, whatever the store holds. Imported into the store at start and on SIGHUP, and spent there; `hxd registrar invites --add` appends to it |
 | `level` | `2` when `proof = invite`, else per §5.3 | Written into attestations; a startup error if it exceeds what `proof` supports |
 | `attestation_days` | `365` | |
 | `hold_days` | `365` | §5.2 |

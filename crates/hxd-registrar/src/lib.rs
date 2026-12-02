@@ -850,6 +850,14 @@ impl Registrar {
                 if self.reserved.read().unwrap().contains(&req.handle) {
                     return Err(Refusal::HandleReserved);
                 }
+                // Reissues are exempt from both: a registrar that ran out of
+                // registrations must still renew the names it gave out.
+                // Decided before any code is read, so that a request past
+                // either is refused alike whatever code it carries, and a
+                // right code is never told apart from a wrong one by it.
+                let from = Limit::RegisterFrom(address_key(addr));
+                self.limit(from, self.cfg.rates.registrations_per_address, now)?;
+                self.limit(Limit::RegisterAll, self.cfg.rates.registrations_total, now)?;
                 match self.cfg.signup {
                     Signup::Closed => return Err(Refusal::SignupClosed),
                     Signup::Open => {}
@@ -860,20 +868,20 @@ impl Registrar {
                             });
                         };
                         let hash = invite_hash(code);
-                        if !self.store.invite_open(&hash)? {
+                        // A code of another shape was never minted here, and
+                        // one in the store is a fragment or a hand-written
+                        // code, short enough to guess. A refused code costs
+                        // the address a registration, so guessing goes no
+                        // faster than registering; the registrar-wide count
+                        // is left alone, so guessers cannot shut everyone
+                        // else out.
+                        if !is_invite_code(code) || !self.store.invite_open(&hash)? {
+                            self.limits.lock().unwrap().charge(from, now);
                             return Err(Refusal::ProofInvalid);
                         }
                         invite = Some(hash);
                     }
                 }
-                // Reissues are exempt from both: a registrar that ran out of
-                // registrations must still renew the names it gave out.
-                self.limit(
-                    Limit::RegisterFrom(address_key(addr)),
-                    self.cfg.rates.registrations_per_address,
-                    now,
-                )?;
-                self.limit(Limit::RegisterAll, self.cfg.rates.registrations_total, now)?;
             }
 
             // An attestation revocation voids everything issued at or before
