@@ -5547,6 +5547,35 @@ fn a_settled_sessions_acts_read_no_account_through_an_unlink_and_a_link() {
     assert_eq!(reads.load(SeqCst), 0, "no account read for an act");
 }
 
+#[test]
+fn a_session_that_gave_up_its_key_sends_nothing_live_either() {
+    let bob = Mailbox::identified("bob", [7; 32]);
+    let (s, accounts, _, _) = deleting_with(bob.clone(), |mut core| {
+        core.inbox_policy.max_sent_per_day = 1;
+        core
+    });
+    let (a, _ra) = messenger(&s.core, "alice");
+    let (g, _rg) = guest_at(&s.core, "10.0.1.1");
+    let (b, _rb) = session_of(&s.core, &bob);
+    let stored = s.core.msg(b, a, "stored".into(), None, None);
+    assert!(stored.is_ok(), "{stored:?}");
+    s.core
+        .friendships_unlinking(&[7; 32], |owe| {
+            owe()?;
+            accounts.0.lock().unwrap()[2].0 = Mailbox::login("bob");
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    for (to, path) in [(a, "past its quota"), (g, "to a guest")] {
+        let sent = s.core.msg(b, to, "hi".into(), None, None);
+        assert_eq!(
+            sent.map(|_| ()),
+            Err(crate::ChatError::IdentityGivenUp),
+            "{path}"
+        );
+    }
+}
+
 /// Bob's `[7; 32]` rotated to `[8; 32]`, the directory's link moved by
 /// the rotation as the identity layer moves it.
 fn rotate_bob(s: &Server, accounts: &Deletable) {

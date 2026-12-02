@@ -20,7 +20,9 @@ use std::time::SystemTime;
 
 use tracing::warn;
 
-use super::{is_messenger, store_failed, FriendWrites, Key, Me, MessagingError, Presence};
+use super::{
+    is_messenger, react_refused, store_failed, FriendWrites, Key, Me, MessagingError, Presence,
+};
 use crate::access::bit;
 use crate::chat::{sessions_of, SignedMsg};
 use crate::inbox::{
@@ -830,7 +832,7 @@ impl Core {
         // Read under the hold a block or an unfriending is written under,
         // and kept through the relay, so a reaction is never told or kept
         // across a relation that has ended.
-        let _writing = self.friend_act(uid).map_err(|_| ReactError::NotAllowed)?;
+        let _writing = self.friend_act(uid).map_err(react_refused)?;
         let approval = self
             .im_relation(&me.mailbox, &them)
             .map_err(|_| ReactError::ServerError)?

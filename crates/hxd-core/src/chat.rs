@@ -2755,6 +2755,10 @@ impl Core {
             if let Some(re) = &re {
                 Self::reply_in_scope(re, sender_login, &to.mailbox.login)?;
             }
+            // Under the hold an instant message takes, as every send is:
+            // whether the sender is on its way out or acts under a key its
+            // account gave up. A guest's key stands for no account.
+            let _writing = self.friend_act(sender.uid).map_err(act_refused)?;
             // A recipient with no session cannot be reached this way.
             let mut r = self.roster.lock().unwrap();
             if r.leaving(sender.uid) {
@@ -2902,6 +2906,7 @@ impl Core {
         };
         let quota = crate::relationships::Requester::Account(from_mailbox.clone());
         if self.send_quota_spent(&**store, &quota, text.len(), now)? && !retry(&guid)? {
+            let _writing = self.friend_act(sender.uid).map_err(act_refused)?;
             let mut r = self.roster.lock().unwrap();
             if r.leaving(sender.uid) {
                 return Err(ChatError::Flooding);

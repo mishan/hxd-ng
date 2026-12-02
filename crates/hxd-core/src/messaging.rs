@@ -309,6 +309,16 @@ pub enum MessagingError {
     ServerError,
 }
 
+/// A reaction [`Core::friend_act`] refused, as the reactor is told it: a
+/// session that may act no more may not react, and an account that could
+/// not be read is the server's failure.
+pub(crate) fn react_refused(e: MessagingError) -> crate::reaction::ReactError {
+    match e {
+        MessagingError::ServerError => crate::reaction::ReactError::ServerError,
+        _ => crate::reaction::ReactError::NotAllowed,
+    }
+}
+
 fn store_failed(e: StoreError) -> MessagingError {
     warn!("relationships: {e}");
     MessagingError::ServerError

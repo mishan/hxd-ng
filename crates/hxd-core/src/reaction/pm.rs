@@ -74,7 +74,7 @@ impl Core {
         }
         // Under the hold an unlink, a rotation or a delete moves the
         // account under, so no reaction lands under a key it gave up.
-        let _writing = self.friend_act(uid).map_err(|_| ReactError::NotAllowed)?;
+        let _writing = (self.friend_act(uid)).map_err(crate::messaging::react_refused)?;
         let _reacting = self.pm_reacting.lock().unwrap_or_else(|e| e.into_inner());
         let reacted = store
             .react_message(&MessageReactAct {
