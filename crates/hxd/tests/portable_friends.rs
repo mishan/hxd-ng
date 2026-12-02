@@ -117,6 +117,7 @@ async fn start(dir: &Path, alice: &Person, bob: &Person, anchors: bool, messagin
             )
             .with_relationships(store.clone())
             .with_record_cache(store)
+            .with_admin(auth.clone())
             .with_messaging(MessagingPolicy {
                 enabled: messaging,
                 presence_debounce: Duration::from_millis(50),
@@ -863,6 +864,24 @@ async fn an_unlinked_identity_makes_no_more_friendship_acts() {
     )
     .await;
     assert_eq!(refused, Err("access_denied".to_string()));
+}
+
+#[tokio::test]
+async fn an_unlinked_identitys_session_asks_nobody_under_it() {
+    let (alice, bob) = (person(1), person(2));
+    let d = tempfile::tempdir().unwrap();
+    let s = start(d.path(), &alice, &bob, false, true).await;
+    let mut alice0 = device(&s, &alice, 0, "alice").await;
+    let mut bob0 = device(&s, &bob, 0, "bob").await;
+    let t = token(&s, &alice, 1, &card(&alice, "alice"), json!({}))
+        .await
+        .unwrap();
+    let unlinked = http_as(s.ng, "/identity/unlink", b"", Some(&t)).await;
+    assert_eq!(unlinked["unlinked"], "alice", "{unlinked}");
+    let refused = ask(&mut alice0, "friend_add", json!({ "login": "bob" })).await;
+    assert_eq!(refused, Err("access_denied".to_string()));
+    let listed = ok(&mut bob0, "friends", json!({})).await;
+    assert_eq!(listed["friends"], json!([]), "{listed}");
 }
 
 #[tokio::test]

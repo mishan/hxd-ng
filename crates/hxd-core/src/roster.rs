@@ -2155,12 +2155,14 @@ pub struct Core {
     pub(crate) admin: Option<Arc<dyn crate::account::AccountAdmin>>,
     /// Held by an account write, delete or reload from its file I/O
     /// through telling the account's sessions, so no two land out of
-    /// order. Taken before `friend_writes`, and never with the roster lock
+    /// order, and by a rotation from start to end. Taken before
+    /// `rotations` and `friend_writes`, and never with the roster lock
     /// held.
     pub(crate) account_writes: Mutex<()>,
-    /// Bumped by each of those as it begins, so a login that read it
-    /// before authenticating can tell an edit landed before its session
-    /// was on the roster to be told (`Core::account_settled`).
+    /// Bumped by each of those as it begins and as it ends, so a login
+    /// that read it before authenticating can tell an edit landed, or was
+    /// under way, before its session was on the roster to be told
+    /// (`Core::account_settled`).
     pub(crate) account_epoch: std::sync::atomic::AtomicU64,
     /// When `roles_changed` was last sent, and whether one waits to be.
     pub(crate) roles_note: Mutex<(Option<Instant>, bool)>,

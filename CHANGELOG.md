@@ -414,6 +414,27 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Fixed
 
+- A session that had proved an identity, or had logged into the
+  account linking it, went on making friend requests, removals, blocks,
+  aliases and status changes, and sending messages, under that identity
+  after its account unlinked it, on both wires; a request so sent could
+  be neither accepted nor declined. Every friendship act, instant and
+  private message and reaction to a stored private message is now
+  refused to a session whose account no longer links the identity it
+  acts under (`access_denied` on ng), until it logs in again.
+- A login that read its account while an administrator was deleting
+  it, and joined once the delete had ended the account's sessions, got
+  in and stayed, acting for the deleted account. It is now refused as a
+  login that read the account before the delete is.
+- A login that read its account before the account's identity rotated
+  to a successor key, and joined while or after the rotation ended the
+  old key's sessions, kept a session under the old key, writing where
+  nothing moved it. It is now refused at login, and its acts meanwhile
+  are refused. A rotation now holds account edits until it ends.
+- `hxd friends retire` and `[messaging] unlinked_retention_days` told
+  a request the retire took to its recipient alone; a session still on
+  that had proved the retired identity kept it on its roster. It is now
+  told too.
 - A friend request sent under an identity its account then unlinked
   stayed on the recipient's roster, on both wires, where it could be
   neither accepted nor declined until it lapsed, and on the sender's

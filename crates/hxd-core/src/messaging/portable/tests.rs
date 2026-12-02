@@ -6576,6 +6576,45 @@ fn an_orphan_past_its_window_is_retired_and_its_friends_told_but_its_blocks_kept
 }
 
 #[test]
+fn a_retire_tells_the_orphaned_keys_own_sessions_what_it_takes() {
+    let ([alice, ..], s, accounts, _, _) = befriended(true);
+    let (_, mut ra) = device(&s.core, "alice", &alice, 1);
+    unlinked(&s, &accounts, &fp(&alice));
+    // A request of its own the unlink's drop has not yet taken, one
+    // shown to its target and one held.
+    let a = Mailbox::identified("alice", fp(&alice));
+    let wall = s.core.clock().wall();
+    let ask = |to: u8, delivered| {
+        let pending = crate::relationships::PendingOut {
+            sent_at: wall,
+            lapses_at: wall + 2 * WINDOW,
+            delivered,
+            note: None,
+            offer: None,
+            upgrade: false,
+        };
+        let to = Mailbox::identified(format!("x{to}"), [to; 32]);
+        let part = crate::relationships::Part::SetPendingOut(a.clone(), to, Some(pending));
+        s.rel
+            .write(&[part], &crate::relationships::Report::none())
+            .unwrap();
+    };
+    ask(8, true);
+    ask(9, false);
+    drain(&mut ra);
+    s.core
+        .clock()
+        .advance(WINDOW + std::time::Duration::from_secs(60));
+    s.core.owed_tick();
+    let mut removed: Vec<String> = (told(&mut ra).into_iter())
+        .filter(|t| t.1 == RosterState::Removed)
+        .map(|t| t.0)
+        .collect();
+    removed.sort();
+    assert_eq!(removed, ["bob", "carol", "x8", "x9"], "every entry it took");
+}
+
+#[test]
 fn an_orphan_relinked_one_never_unlinked_or_a_server_keeping_them_is_never_retired() {
     let past = WINDOW + std::time::Duration::from_secs(60);
     // Linked again inside its window.

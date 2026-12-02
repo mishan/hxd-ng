@@ -848,10 +848,23 @@ pub enum ChatError {
     /// A reply naming a line of another room, or a message outside the
     /// conversation it is sent in (`docs/hotline-ng.md` §7.3).
     ReplyScope,
+    /// The sender acts under an identity its account no longer links,
+    /// and may write nothing more under it until it logs in again.
+    IdentityGivenUp,
     /// The server couldn't complete the operation — a chat id the OS
     /// CSPRNG refused to produce, or an inbox that would not write. Not
     /// the client's fault and not something it can retry usefully.
     ServerError,
+}
+
+/// A mail act [`Core::friend_act`] refused, as the sender is told it: a
+/// session on its way out was kicked.
+fn act_refused(e: crate::messaging::MessagingError) -> ChatError {
+    match e {
+        crate::messaging::MessagingError::NotDeviceProved => ChatError::IdentityGivenUp,
+        crate::messaging::MessagingError::ServerError => ChatError::ServerError,
+        _ => ChatError::Flooding,
+    }
 }
 
 /// A signed public line's signature and, for a lobby line that can
@@ -2939,9 +2952,7 @@ impl Core {
         // on its way out, and whether the recipient found before it is
         // still that account. A session's own key names an account that
         // links none.
-        let writing = self
-            .friend_act(sender.uid)
-            .map_err(|_| ChatError::Flooding)?;
+        let writing = self.friend_act(sender.uid).map_err(act_refused)?;
         match self.still_blockable(&writing, &to.mailbox) {
             Err(ChatError::NoSuchUser) if to.uid.is_some() && self.links_none(&to.mailbox)? => {}
             checked => checked?,
@@ -3650,7 +3661,7 @@ impl Core {
             // question waiting to happen.
             return Err(ChatError::NoSuchUser);
         }
-        let writing = self.friend_act(uid).map_err(|_| ChatError::Flooding)?;
+        let writing = self.friend_act(uid).map_err(act_refused)?;
         self.still_blockable(&writing, &other)?;
         self.block_changed(&writing, store, &mailbox, &other, blocked)
             .map_err(store_failed)?;
@@ -3703,7 +3714,7 @@ impl Core {
         if other == mailbox {
             return Err(ChatError::NoSuchUser);
         }
-        let writing = self.friend_act(uid).map_err(|_| ChatError::Flooding)?;
+        let writing = self.friend_act(uid).map_err(act_refused)?;
         self.still_blockable(&writing, &other)?;
         self.block_changed(&writing, store, &mailbox, &other, blocked)
             .map_err(store_failed)?;
@@ -3738,7 +3749,7 @@ impl Core {
             .into_iter()
             .find(|m| m.fingerprint.as_ref() == Some(fingerprint))
             .ok_or(ChatError::NoSuchUser)?;
-        let writing = self.friend_act(uid).map_err(|_| ChatError::Flooding)?;
+        let writing = self.friend_act(uid).map_err(act_refused)?;
         self.block_changed(&writing, store, &mailbox, &other, false)
             .map_err(store_failed)?;
         Ok(())

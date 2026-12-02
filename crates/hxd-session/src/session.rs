@@ -1224,6 +1224,9 @@ fn err_text(e: ChatError) -> &'static str {
         // This wire names no stored message by its cursor, and
         // `replies::parse` drops a reference the core would refuse.
         ChatError::UnknownCursor | ChatError::ReplyScope => "No such message.",
+        ChatError::IdentityGivenUp => {
+            "Your account no longer links the identity this session logged in with. Log in again."
+        }
         ChatError::ServerError => "Server error.",
     }
 }
@@ -2697,7 +2700,7 @@ async fn login_phase(
     }
     // Likewise an account edited or deleted since it was read.
     if off_reactor(&ctx.core, move |c| c.account_settled(uid, epoch)).await == Some(false) {
-        info!(login = %account.login, "login refused: account deleted while attaching");
+        info!(login = %account.login, "login refused: account deleted, or its key rotated away, while attaching");
         ctx.core.end_session(uid);
         reply_error(tx, f.trans, "Login failed.");
         return None;
