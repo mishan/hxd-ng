@@ -555,8 +555,9 @@ struct Run {
     asked: Option<Result<RosterState, super::MessagingError>>,
     /// The last step as its actor saw it, for the twin to compare.
     seen: Option<Seen>,
-    /// The store calls the last step's act made.
-    calls: Vec<&'static str>,
+    /// The store calls the last step's act made, each with whether it
+    /// failed.
+    calls: Vec<(&'static str, bool)>,
     /// The sessions a floor ended.
     ended: HashSet<Uid>,
     /// The floors installed, and each party's reset records kept, as
@@ -2156,6 +2157,7 @@ impl Run {
         // fails the checks that follow it, is not this step's.
         self.fail.fail_nth(0);
         self.fail.failed();
+        self.fail.take_log();
         match failure {
             Failure::None => {}
             Failure::Call(k) => self.fail.fail_nth(k),
@@ -2200,7 +2202,7 @@ impl Run {
         let orphaned = self.orphaned();
         let finishing = self.finishing.clone();
         let ok = self.act(step, p, d);
-        self.calls = self.fail.calls();
+        self.calls = self.fail.take_log();
         self.retired(orphaned);
         let retiring =
             (orphaned.iter().flatten()).any(|t| secs(*t) + RETENTION <= self.core.clock.unix());
@@ -3657,6 +3659,30 @@ mod tests {
                 *crowd,
             );
         }
+    }
+
+    #[test]
+    fn a_restart_struck_where_it_reconciles_shows_in_the_calls_its_step_made() {
+        // A restart by Alice, with nothing failing and with its first store
+        // call failing, its sign-ins after it re-arming the failures.
+        let restart = 3 << 7 | 18;
+        let (quiet, first_call) = (8 << 27 | restart, 4 << 27 | 16 << 22 | restart);
+        assert!(matches!(
+            super::Step::of(first_call),
+            (super::Step::Restart, 0, 0, super::Failure::Call(1))
+        ));
+        let stepped = |n: u32| {
+            let store = std::sync::Arc::new(MemoryRelationships::new());
+            let mut run = super::Run::new(store, quiet, super::now(), 0);
+            run.start();
+            run.step(n, 0);
+            run
+        };
+        let (quiet, struck) = (stepped(quiet), stepped(first_call));
+        assert!(struck.seen.as_ref().unwrap().outcome.is_none(), "struck");
+        let first = quiet.calls.first().map(|(m, _)| (*m, true));
+        assert_eq!(struck.calls.first().copied(), first, "its failure kept");
+        assert_eq!(struck.calls.last(), quiet.calls.last(), "past the re-arm");
     }
 
     #[test]

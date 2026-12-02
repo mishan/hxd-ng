@@ -83,6 +83,9 @@ pub struct Failing {
     failed: Mutex<Option<&'static str>>,
     /// The methods called since the plan was last set, in order.
     calls: Mutex<Vec<&'static str>>,
+    /// Each method called since the log was last taken, and whether it
+    /// failed: kept whatever re-arms the plan meanwhile.
+    log: Mutex<Vec<(&'static str, bool)>>,
     /// Held once its call is made, at the method's name.
     pub(crate) park: Park,
 }
@@ -167,6 +170,7 @@ impl Failing {
             plan: Mutex::new(Plan::Off),
             failed: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
+            log: Mutex::new(Vec::new()),
             park: Park::default(),
         }
     }
@@ -222,9 +226,10 @@ impl Failing {
         *self.plan.lock().unwrap() = Plan::Part(k);
     }
 
-    /// The methods called since the plan was last set, in order.
-    pub(crate) fn calls(&self) -> Vec<&'static str> {
-        self.calls.lock().unwrap().clone()
+    /// Each method called since this was last asked, and whether it
+    /// failed, however often the plan was set meanwhile.
+    pub(crate) fn take_log(&self) -> Vec<(&'static str, bool)> {
+        std::mem::take(&mut *self.log.lock().unwrap())
     }
 
     /// The writes called since the plan was last set, in order.
@@ -243,6 +248,12 @@ impl Failing {
     }
 
     fn call(&self, method: &'static str) -> Result<(), StoreError> {
+        let out = self.planned(method);
+        self.log.lock().unwrap().push((method, out.is_err()));
+        out
+    }
+
+    fn planned(&self, method: &'static str) -> Result<(), StoreError> {
         self.calls.lock().unwrap().push(method);
         let mut plan = self.plan.lock().unwrap();
         let fails = match &mut *plan {
@@ -303,19 +314,23 @@ macro_rules! through {
     ($(fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
         impl RelationshipStore for Failing {
             fn write(&self, parts: &[Part], report: &Report) -> Result<(Vec<Did>, Vec<Left>), StoreError> {
-                self.call("write")?;
+                if let Err(e) = self.planned("write") {
+                    self.log.lock().unwrap().push(("write", true));
+                    return Err(e);
+                }
                 let mut plan = self.plan.lock().unwrap();
-                let parts = match *plan {
+                let (parts, cut) = match *plan {
                     Plan::Part(k) if k <= parts.len() => {
                         *plan = Plan::Off;
                         *self.failed.lock().unwrap() = Some("write");
                         let mut failing = parts.to_vec();
                         failing.insert(k, Part::Fail);
-                        failing
+                        (failing, true)
                     }
-                    _ => parts.to_vec(),
+                    _ => (parts.to_vec(), false),
                 };
                 drop(plan);
+                self.log.lock().unwrap().push(("write", cut));
                 let out = self.inner.write(&parts, report);
                 self.park.at("write");
                 out
