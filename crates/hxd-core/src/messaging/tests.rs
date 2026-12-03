@@ -5264,6 +5264,15 @@ fn session_of(core: &Core, m: &Mailbox) -> (Uid, Events) {
     (uid, rx)
 }
 
+/// A session of `m`'s account by a login that read it before it changed:
+/// keyed by `m` whatever the account is now.
+fn attach_stale(core: &Core, m: &Mailbox) -> (Uid, Events) {
+    match m.fingerprint {
+        Some(fp) => attach_identified(core, &m.login, fp),
+        None => attach_as(core, &m.login, messaging_bits(), "10.0.0.2"),
+    }
+}
+
 /// Every row the store holds naming `of`, either way.
 fn rows_naming(s: &Server, of: &Mailbox) -> Vec<crate::relationships::Relationship> {
     let now = s.core.clock.wall();
@@ -5379,6 +5388,241 @@ fn the_deleting_session_writes_no_relationship_once_its_account_is_gone() {
         assert_eq!(rows_naming(&s, &bob), [], "{bob:?}: no row");
         assert_eq!(state_of(&s.core, a, "bob"), None, "{bob:?}");
     }
+}
+
+#[test]
+fn a_session_on_the_roster_after_its_accounts_delete_writes_nothing_under_it() {
+    for bob in [Mailbox::login("bob"), Mailbox::identified("bob", [7; 32])] {
+        let (s, _, _, root) = deleting(bob.clone());
+        let (_a, _ra) = messenger(&s.core, "alice");
+        s.core.account_delete(root, "bob").unwrap();
+        // A login that read the account before the delete, on the roster
+        // after it.
+        let (b, _rb) = attach_stale(&s.core, &bob);
+        let before = stored_under(&s, &bob);
+        assert_eq!(stale_acts(&s, b), [""; 0], "{bob:?}: every act refused");
+        assert_eq!(stored_under(&s, &bob), before, "{bob:?}: nothing written");
+    }
+}
+
+/// What each act a session writes under its key did: refused once its
+/// account no longer holds the key, or no longer stands.
+fn stale_acts(s: &Server, b: Uid) -> Vec<&'static str> {
+    let away = PresenceUpdate {
+        status_text: Some(Some("away".into())),
+        ..PresenceUpdate::default()
+    };
+    let acts = [
+        ("request", s.core.friend_add(b, "alice", None).is_ok()),
+        ("block", s.core.inbox_block(b, "alice", true).is_ok()),
+        (
+            "pm",
+            (s.core)
+                .msg_login(b, "alice", "hi".into(), None, None)
+                .is_ok(),
+        ),
+        ("presence", s.core.set_presence(b, away).is_ok()),
+    ];
+    (acts.into_iter())
+        .filter_map(|(act, done)| done.then_some(act))
+        .collect()
+}
+
+/// Everything stored under `of`'s key, and the mail waiting for alice.
+fn stored_under(s: &Server, of: &Mailbox) -> String {
+    let account = s.rel.account(of).unwrap();
+    let mail = s.core.inbox_counts_of(&Mailbox::login("alice"));
+    format!("{:?} {account:?} {mail:?}", rows_naming(s, of))
+}
+
+#[test]
+fn an_unlinked_identitys_session_writes_nothing_more_under_it() {
+    let bob = Mailbox::identified("bob", [7; 32]);
+    let (s, accounts, _, _) = deleting(bob.clone());
+    let (a, _ra) = messenger(&s.core, "alice");
+    let (b, _rb) = session_of(&s.core, &bob);
+    let before = stored_under(&s, &bob);
+    s.core
+        .friendships_unlinking(&[7; 32], |owe| {
+            owe()?;
+            accounts.0.lock().unwrap()[2].0 = Mailbox::login("bob");
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    assert_eq!(stale_acts(&s, b), [""; 0], "every act refused");
+    assert_eq!(
+        stored_under(&s, &bob),
+        before,
+        "nothing written under the key"
+    );
+    assert_eq!(
+        s.core.friend_add(b, "alice", None),
+        Err(MessagingError::NotDeviceProved),
+        "refused as an unproved session is"
+    );
+    let given_up = Err(crate::ChatError::IdentityGivenUp);
+    assert_eq!(
+        s.core.inbox_block(b, "alice", true),
+        given_up,
+        "and said so"
+    );
+    let sent = s.core.msg(b, a, "hi".into(), None, None);
+    assert_eq!(sent.map(|_| ()), given_up, "to a private message too");
+}
+
+/// An account backend counting its reads.
+struct Counted(
+    Arc<dyn crate::account::AccountAdmin>,
+    Arc<std::sync::atomic::AtomicUsize>,
+);
+
+impl crate::account::AccountAdmin for Counted {
+    fn read_account(&self, login: &str) -> Result<crate::Account, crate::AdminError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.read_account(login)
+    }
+    fn list_accounts(&self) -> Result<Vec<crate::Account>, crate::AdminError> {
+        self.0.list_accounts()
+    }
+    fn write_account(
+        &self,
+        edit: &crate::AccountEdit,
+        check: crate::account::WriteCheck<'_>,
+    ) -> Result<crate::Account, crate::AdminError> {
+        self.0.write_account(edit, check)
+    }
+    fn delete_account(
+        &self,
+        login: &str,
+        check: &dyn Fn(&crate::Account) -> Result<(), crate::AdminError>,
+    ) -> Result<(), crate::AdminError> {
+        self.0.delete_account(login, check)
+    }
+    fn unfinished_deletes(&self) -> Vec<crate::Account> {
+        self.0.unfinished_deletes()
+    }
+    fn finish_delete(&self, login: &str) -> Result<(), crate::AdminError> {
+        self.0.finish_delete(login)
+    }
+}
+
+#[test]
+fn a_settled_sessions_acts_read_no_account_through_an_unlink_and_a_link() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let bob = Mailbox::identified("bob", [7; 32]);
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = reads.clone();
+    let (s, accounts, _, _) = deleting_with(bob.clone(), move |core| {
+        let backend = core.admin.clone().expect("an account backend");
+        core.with_admin(Arc::new(Counted(backend, counting)))
+    });
+    let (_a, _ra) = messenger(&s.core, "alice");
+    let (b, _rb) = session_of(&s.core, &bob);
+    assert!(s.core.account_settled(b, s.core.account_epoch()));
+    let link = |to: Mailbox| accounts.0.lock().unwrap()[2].0 = to;
+    let act = || {
+        let away = PresenceUpdate {
+            status_text: Some(Some("away".into())),
+            ..PresenceUpdate::default()
+        };
+        s.core.set_presence(b, away)
+    };
+    reads.store(0, SeqCst);
+    assert_eq!(act(), Ok(()), "its own key");
+    s.core
+        .friendships_unlinking(&[7; 32], |owe| {
+            owe()?;
+            link(Mailbox::login("bob"));
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    assert_eq!(act(), Err(MessagingError::NotDeviceProved), "given up");
+    s.core
+        .friendships_linking(&[7; 32], || {
+            link(bob.clone());
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    assert_eq!(act(), Ok(()), "linked again");
+    assert_eq!(reads.load(SeqCst), 0, "no account read for an act");
+}
+
+#[test]
+fn a_session_that_gave_up_its_key_sends_nothing_live_either() {
+    let bob = Mailbox::identified("bob", [7; 32]);
+    let (s, accounts, _, _) = deleting_with(bob.clone(), |mut core| {
+        core.inbox_policy.max_sent_per_day = 1;
+        core
+    });
+    let (a, _ra) = messenger(&s.core, "alice");
+    let (g, _rg) = guest_at(&s.core, "10.0.1.1");
+    let (b, _rb) = session_of(&s.core, &bob);
+    let stored = s.core.msg(b, a, "stored".into(), None, None);
+    assert!(stored.is_ok(), "{stored:?}");
+    s.core
+        .friendships_unlinking(&[7; 32], |owe| {
+            owe()?;
+            accounts.0.lock().unwrap()[2].0 = Mailbox::login("bob");
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    for (to, path) in [(a, "past its quota"), (g, "to a guest")] {
+        let sent = s.core.msg(b, to, "hi".into(), None, None);
+        assert_eq!(
+            sent.map(|_| ()),
+            Err(crate::ChatError::IdentityGivenUp),
+            "{path}"
+        );
+    }
+}
+
+/// Bob's `[7; 32]` rotated to `[8; 32]`, the directory's link moved by
+/// the rotation as the identity layer moves it.
+fn rotate_bob(s: &Server, accounts: &Deletable) {
+    let link = |to: &[u8; 32]| {
+        for (m, _) in accounts.0.lock().unwrap().iter_mut() {
+            if m.login == "bob" {
+                *m = Mailbox::identified("bob", *to);
+            }
+        }
+        Ok(())
+    };
+    (s.core)
+        .rotate_identity_linking(&[7; 32], &[8; 32], false, |to| *to, link)
+        .unwrap();
+}
+
+#[test]
+fn a_session_admitted_under_a_key_being_rotated_away_writes_nothing_under_it() {
+    let old = Mailbox::identified("bob", [7; 32]);
+    let (s, accounts, _, _) = deleting(old.clone());
+    let (_a, _ra) = messenger(&s.core, "alice");
+    let parked = s.core.rotated.arm("moved");
+    std::thread::scope(|t| {
+        let rotating = t.spawn(|| rotate_bob(&s, &accounts));
+        parked.arrived();
+        // A login that read the account before its link moved, on the
+        // roster once everything else has.
+        let (b, _rb) = attach_stale(&s.core, &old);
+        let before = stored_under(&s, &old);
+        let done = stale_acts(&s, b);
+        let after = stored_under(&s, &old);
+        parked.release();
+        rotating.join().unwrap();
+        assert_eq!(done, [""; 0], "every act refused");
+        assert_eq!(after, before, "nothing written under the old key");
+    });
+}
+
+#[test]
+fn a_login_that_read_its_account_before_its_key_rotated_away_is_refused() {
+    let (s, accounts, _, _) = deleting(Mailbox::identified("bob", [7; 32]));
+    let epoch = s.core.account_epoch();
+    rotate_bob(&s, &accounts);
+    let (b, _rb) = attach_identified(&s.core, "bob", [7; 32]);
+    assert!(!s.core.account_settled(b, epoch), "under the old key");
+    let (b, _rb) = attach_identified(&s.core, "bob", [8; 32]);
+    assert!(s.core.account_settled(b, epoch), "under the new");
 }
 
 #[test]
@@ -5653,7 +5897,7 @@ fn a_send_whose_recipient_the_directory_cannot_read_stores_nothing() {
 fn mail_to_a_session_by_its_own_key_reaches_an_account_that_links_none() {
     let (s, _, _, _) = deleting(Mailbox::login("bob"));
     let (a, _) = messenger(&s.core, "alice");
-    let (b, _rb) = session_of(&s.core, &Mailbox::identified("bob", [4u8; 32]));
+    let (b, _rb) = attach_stale(&s.core, &Mailbox::identified("bob", [4u8; 32]));
     let sent = s.core.msg(a, b, "hi".into(), None, None);
     assert!(sent.is_ok(), "{sent:?}");
     let stored: Vec<_> = s.inbox.all().into_iter().map(|m| m.recipient).collect();

@@ -124,13 +124,16 @@ impl Core {
                 self.edge_ended_left(&left, None);
             }
         }
-        let asked: Vec<(&Mailbox, &Mailbox)> = (rows.iter())
-            .filter(|r| r.pending_out.as_ref().is_some_and(|p| p.delivered))
-            .map(|r| (&r.owner, &r.other))
+        // Each request it took told to the key's own sessions, a session
+        // that proved it still being on, and to its target where it was
+        // shown one.
+        let asked: Vec<(&Mailbox, &Mailbox, bool)> = (rows.iter())
+            .filter_map(|r| Some((&r.owner, &r.other, r.pending_out.as_ref()?.delivered)))
             .collect();
-        let (_, left) = self.write_left(store, &[Part::Retire(*key)], &asked, wall)?;
-        for left in &left {
-            self.tell_left(left, [false, true]);
+        let pairs: Vec<(&Mailbox, &Mailbox)> = asked.iter().map(|(a, b, _)| (*a, *b)).collect();
+        let (_, left) = self.write_left(store, &[Part::Retire(*key)], &pairs, wall)?;
+        for (left, (_, _, shown)) in left.iter().zip(&asked) {
+            self.tell_left(left, [true, *shown]);
         }
         Ok(true)
     }

@@ -411,15 +411,12 @@ impl Core {
         };
         // Listed under the hold a delete takes, so one under way is
         // finished by the delete itself.
-        let _writing = self
+        let held = self
             .account_writes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let unfinished = admin.unfinished_deletes();
-        if !unfinished.is_empty() {
-            self.account_epoch
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+        let _writing = (!unfinished.is_empty()).then(|| AccountWrite::begun(self, held));
         for account in unfinished {
             let mailbox = crate::inbox::Mailbox {
                 login: account.login.clone(),
@@ -465,35 +462,39 @@ impl Core {
     }
 
     /// Hold account writes, and say one has begun.
-    pub(crate) fn begin_account_write(&self) -> std::sync::MutexGuard<'_, ()> {
-        let guard = self
+    pub(crate) fn begin_account_write(&self) -> AccountWrite<'_> {
+        let held = self
             .account_writes
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.account_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        guard
+        AccountWrite::begun(self, held)
     }
 
-    /// How many account writes have begun: read by a login before it
-    /// authenticates, for [`Core::account_settled`].
+    /// Bumped as each account write begins and again as it ends, so odd
+    /// while one is under way: read by a login before it authenticates,
+    /// for [`Core::account_settled`].
     pub fn account_epoch(&self) -> u64 {
         self.account_epoch.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// A login's last word on its account, once its session `uid` is on
-    /// the roster: an account write that began since `epoch` may have
-    /// told the account's sessions before this one was among them, so the
-    /// account is read again and applied. `false` when it is gone, and
-    /// the caller ends the session. Store I/O, so off the reactor.
+    /// the roster: an account write that began since `epoch`, or was under
+    /// way then, may have told the account's sessions before this one was
+    /// among them, so the account is read again and applied. `false` when
+    /// it is gone, or links a key other than the one the session's login
+    /// read, and the caller ends the session. Store I/O, so off the
+    /// reactor.
     pub fn account_settled(&self, uid: Uid, epoch: u64) -> bool {
         let Some(admin) = self.admin.as_deref() else {
             return true;
         };
-        if self.account_epoch() == epoch {
+        if epoch % 2 == 0 && self.account_epoch() == epoch {
+            self.settle(uid);
             return true;
         }
-        let Ok(login) = self.login_of(uid) else {
+        let Some((login, identity)) =
+            (self.roster.lock().unwrap().users.get(&uid)).map(|s| (s.login.clone(), s.identity))
+        else {
             return true;
         };
         let _writing = self
@@ -501,15 +502,36 @@ impl Core {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         match admin.read_account(&login) {
+            // Rotated away since: what it wrote under the old key would be
+            // stranded there.
+            Ok(account)
+                if identity.is_some()
+                    && account
+                        .identity
+                        .fingerprint
+                        .is_some_and(|fp| Some(fp) != identity) =>
+            {
+                false
+            }
             Ok(account) => {
                 self.apply_account(&account);
+                self.settle(uid);
                 true
             }
             Err(AdminError::NoSuchAccount) => false,
+            // Left unsettled, so each act reads the account for itself.
             Err(e) => {
                 tracing::warn!(login, "account recheck skipped: {e}");
                 true
             }
+        }
+    }
+
+    /// `uid`'s login has had its last word: what changes its account from
+    /// now on marks it ([`give_account`], an unlink, a link).
+    fn settle(&self, uid: Uid) {
+        if let Some(s) = self.roster.lock().unwrap().users.get_mut(&uid) {
+            s.settled = true;
         }
     }
 
@@ -769,6 +791,10 @@ pub(crate) fn give_account(
     let row = r.row_uid(uid);
     let pronouns_off = r.pronouns_off;
     let s = r.users.get_mut(&uid)?;
+    // A guest's key is its own, never its account's.
+    if let Some(key) = s.identity.filter(|_| s.login != "guest") {
+        s.key_given_up = account.identity.fingerprint != Some(key);
+    }
     let effective = account.masked(&s.mask);
     // A change to its pronouns alone is the row's, told as one, and no
     // change to what the session may do.
@@ -859,6 +885,29 @@ pub(crate) fn give_account(
         r.export_changed(uid);
     }
     shown.map(|info| (info, only_roles))
+}
+
+/// An account write under way, from [`Core::begin_account_write`]:
+/// `account_writes` held, and the epoch odd from its start until it ends,
+/// so a login that read the epoch meanwhile reads its account again.
+pub(crate) struct AccountWrite<'a> {
+    epoch: &'a std::sync::atomic::AtomicU64,
+    _held: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> AccountWrite<'a> {
+    fn begun(core: &'a Core, held: std::sync::MutexGuard<'a, ()>) -> Self {
+        let epoch = &core.account_epoch;
+        epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        AccountWrite { epoch, _held: held }
+    }
+}
+
+impl Drop for AccountWrite<'_> {
+    // Before the hold goes, so the next write's start is never seen first.
+    fn drop(&mut self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -1028,6 +1077,57 @@ mod tests {
         core.account_delete(root, "bob").unwrap();
         let (bob, _) = test_attach(&core, "bob", AccessBits::empty().with(bit::SEND_CHAT));
         assert!(!core.account_settled(bob, epoch));
+    }
+
+    /// [`Accounts`], a delete waiting where its park holds it once it
+    /// has begun.
+    struct Parked(Arc<Accounts>, Arc<crate::relationships::failing::Park>);
+
+    impl AccountAdmin for Parked {
+        fn read_account(&self, login: &str) -> Result<Account, AdminError> {
+            self.0.read_account(login)
+        }
+        fn list_accounts(&self) -> Result<Vec<Account>, AdminError> {
+            self.0.list_accounts()
+        }
+        fn write_account(
+            &self,
+            edit: &AccountEdit,
+            check: WriteCheck<'_>,
+        ) -> Result<Account, AdminError> {
+            self.0.write_account(edit, check)
+        }
+        fn delete_account(
+            &self,
+            login: &str,
+            check: &dyn Fn(&Account) -> Result<(), AdminError>,
+        ) -> Result<(), AdminError> {
+            self.1.at("delete");
+            self.0.delete_account(login, check)
+        }
+    }
+
+    #[test]
+    fn a_login_that_read_its_account_while_its_delete_was_under_way_is_refused() {
+        let (_, accounts, _) = server();
+        let park = Arc::new(crate::relationships::failing::Park::default());
+        let core = Core::new().with_admin(Arc::new(Parked(accounts.clone(), park.clone())));
+        let root = accounts.read_account("root").unwrap().access;
+        let (root, _) = test_attach(&core, "root", root);
+        let parked = park.arm("delete");
+        std::thread::scope(|t| {
+            let deleting = t.spawn(|| core.account_delete(root, "bob"));
+            parked.arrived();
+            // Bob's login reads the epoch and his account while the delete
+            // is under way, and is on the roster only once it has ended
+            // every session of his it found.
+            let epoch = core.account_epoch();
+            assert!(accounts.read_account("bob").is_ok());
+            parked.release();
+            deleting.join().unwrap().unwrap();
+            let (bob, _) = test_attach(&core, "bob", AccessBits::empty().with(bit::SEND_CHAT));
+            assert!(!core.account_settled(bob, epoch));
+        });
     }
 
     #[test]

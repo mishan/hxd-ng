@@ -1784,8 +1784,93 @@ impl Run {
         });
         if unlinked.is_ok() {
             self.unlinking.push(*fp);
+            self.acts_no_more(p);
         }
         unlinked.is_ok()
+    }
+
+    /// Every act `p`'s sessions can make, from each still on, refused once
+    /// its account no longer holds the key they act under, and nothing
+    /// written.
+    fn acts_no_more(&mut self, p: usize) {
+        self.fail.fail_nth(0);
+        let core = self.core.clone();
+        let (me, them, other) = (&self.people[p], &self.people[1 - p], LOGINS[1 - p]);
+        let now = core.clock.unix();
+        let stored = || {
+            let wall = core.clock.wall();
+            let mine = self.mailbox(p);
+            let rows = (
+                self.store.relationships(&mine, wall).unwrap(),
+                self.store.naming(&mine, wall).unwrap(),
+            );
+            format!(
+                "{:?} {rows:?} {:?}",
+                self.reconcilable(),
+                self.store.owed().unwrap()
+            )
+        };
+        let before = stored();
+        let uids = (self.sessions[p].iter().map(|s| s.0).enumerate())
+            .chain([(0, self.plain[p].0)])
+            .filter(|(_, uid)| !self.ended.contains(uid));
+        for (d, uid) in uids.collect::<Vec<_>>() {
+            let offer = me.offer(d, them, now);
+            let withdrawal = me.withdraw(d, them, now, now);
+            let friendships = self.friendships.clone();
+            let acts = [
+                ("ask", core.friend_ask(uid, other, None, None).is_ok()),
+                (
+                    "offer",
+                    core.friend_ask(uid, other, None, Some(offer.clone()))
+                        .is_ok(),
+                ),
+                ("answer", core.friend_answer(uid, other, true, None).is_ok()),
+                (
+                    "decline",
+                    core.friend_answer(uid, other, false, None).is_ok(),
+                ),
+                ("alias", core.friend_alias(uid, other, Some("pal")).is_ok()),
+                ("remove", core.friend_unfriend(uid, other, None).is_ok()),
+                (
+                    "withdraw",
+                    core.friend_unfriend(uid, other, Some(withdrawal.clone()))
+                        .is_ok(),
+                ),
+                (
+                    "by key",
+                    core.friend_remove_by_key(uid, &them.fp(), None).is_ok(),
+                ),
+                ("block", core.inbox_block(uid, other, true).is_ok()),
+                ("unblock", core.inbox_block(uid, other, false).is_ok()),
+                ("block withdrawal", {
+                    let (taken, blocked) = core.block_withdrawing(uid, other, withdrawal.clone());
+                    taken.is_ok() || blocked.is_ok()
+                }),
+                (
+                    "present",
+                    core.friendships_present(uid, vec![], friendships).is_ok(),
+                ),
+                (
+                    "present withdrawal",
+                    core.friendships_present(uid, vec![withdrawal], vec![])
+                        .is_ok(),
+                ),
+                (
+                    "cancel",
+                    core.friend_cancel_offer(uid, other, &offer).is_ok(),
+                ),
+            ];
+            let done: Vec<_> = (acts.into_iter())
+                .filter_map(|(act, done)| done.then_some(act))
+                .collect();
+            assert_eq!(done, [""; 0], "a session of a key its account gave up acts");
+        }
+        assert_eq!(
+            stored(),
+            before,
+            "a session of a key its account gave up wrote"
+        );
     }
 
     /// `p`'s account links `fp` again, as the identity layer links, and
@@ -3259,6 +3344,9 @@ fn try_attach(
         identity: linked.then(|| who.fp()),
         system: false,
     })?;
+    // As a login has its last word before it acts, so the run's acts are
+    // judged by the marks the account's writers leave.
+    assert!(core.account_settled(uid, core.account_epoch()), "settled");
     core.announce(uid);
     while rx.try_recv().is_ok() {}
     Some((uid, rx))

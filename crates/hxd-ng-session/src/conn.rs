@@ -944,7 +944,7 @@ async fn handle_login(
     }
     // Likewise an account edited or deleted since it was read.
     if off_reactor(&ctx.core, move |c| c.account_settled(uid, epoch)).await == Some(false) {
-        info!(login = %account.login, "ng login refused: account deleted while attaching");
+        info!(login = %account.login, "ng login refused: account deleted, or its key rotated away, while attaching");
         ctx.core.end_session(uid);
         let _ = send_frame(
             ws_tx,
@@ -2468,6 +2468,11 @@ async fn dispatch(
                     Err(ChatError::Flooding) => {
                         reply_err(req.id, "flooding", "You were kicked for flooding.")
                     }
+                    Err(ChatError::IdentityGivenUp) => reply_err(
+                        req.id,
+                        "access_denied",
+                        "Your account no longer links the identity this session logged in with.",
+                    ),
                     Err(ChatError::Equivocation) => equivocation(req.id),
                     Err(ChatError::SignedElsewhere) => {
                         reply_err(req.id, "bad_signature", "Signed to someone else.")
@@ -2666,6 +2671,11 @@ async fn dispatch(
                     Some(Err(ChatError::NoInbox)) => {
                         reply_err(req.id, "no_inbox", "This account has no inbox.")
                     }
+                    Some(Err(ChatError::IdentityGivenUp)) => reply_err(
+                        req.id,
+                        "access_denied",
+                        "Your account no longer links the identity this session logged in with.",
+                    ),
                     // Otherwise the same one answer msg_login gives, so
                     // this cannot be used to find out which accounts
                     // exist either.

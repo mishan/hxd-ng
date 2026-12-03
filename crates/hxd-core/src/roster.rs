@@ -1363,6 +1363,14 @@ pub(crate) struct UserSession {
     /// Its account was deleted under it: it writes no relationship again
     /// ([`Core::staying`]).
     pub(crate) account_gone: bool,
+    /// Its login has had its last word on its account
+    /// ([`Core::account_settled`]): from then on, whatever takes the
+    /// account's key from it marks it, so an act need not read the account.
+    pub(crate) settled: bool,
+    /// Its account links a key other than the one it acts under, or none:
+    /// an unlink or an edit read back marked it, and a link of the key
+    /// again unmarks it.
+    pub(crate) key_given_up: bool,
     /// What a device entry calls it: random, so it says nothing of how
     /// many logins came before it, unique among live sessions, and kept
     /// by a resume or a takeover, which reattach this session.
@@ -2155,12 +2163,14 @@ pub struct Core {
     pub(crate) admin: Option<Arc<dyn crate::account::AccountAdmin>>,
     /// Held by an account write, delete or reload from its file I/O
     /// through telling the account's sessions, so no two land out of
-    /// order. Taken before `friend_writes`, and never with the roster lock
+    /// order, and by a rotation from start to end. Taken before
+    /// `rotations` and `friend_writes`, and never with the roster lock
     /// held.
     pub(crate) account_writes: Mutex<()>,
-    /// Bumped by each of those as it begins, so a login that read it
-    /// before authenticating can tell an edit landed before its session
-    /// was on the roster to be told (`Core::account_settled`).
+    /// Bumped by each of those as it begins and as it ends, so a login
+    /// that read it before authenticating can tell an edit landed, or was
+    /// under way, before its session was on the roster to be told
+    /// (`Core::account_settled`).
     pub(crate) account_epoch: std::sync::atomic::AtomicU64,
     /// When `roles_changed` was last sent, and whether one waits to be.
     pub(crate) roles_note: Mutex<(Option<Instant>, bool)>,
@@ -2933,6 +2943,8 @@ impl Core {
                 identity: info.identity,
                 proved_late: false,
                 account_gone: false,
+                settled: false,
+                key_given_up: false,
                 history_refill: Instant::now(),
                 history_tokens: 10.0,
                 search_refill: Instant::now(),
@@ -3122,7 +3134,13 @@ impl Core {
         let fingerprint = tag.fingerprint;
         sess.info.transport.identity = Some(tag);
         if sess.announced == Announced::Pending {
-            sess.identity.get_or_insert(fingerprint);
+            // A key its login did not read: until it logs in again, each
+            // act reads whether the account links it, an unlink racing the
+            // proof having found no session under it to mark.
+            if sess.identity.is_none() {
+                sess.identity = Some(fingerprint);
+                sess.settled = false;
+            }
             return true;
         }
         sess.proved_late = true;

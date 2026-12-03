@@ -591,6 +591,7 @@ describe('the device-act gate', () => {
     assert.equal((await res.json()).unlinked, 'olga');
     assert.equal(await code(olga0.conn.friendshipsPresent({ friendships: [b64(f)] })), 'access_denied');
     assert.equal(await code(olga0.conn.friendAdd('pete', undefined, b64(await offer(olga.devices[0], pete.devices[0])))), 'access_denied');
+    assert.equal(await code(olga0.conn.friendRemove('pete')), 'access_denied', 'nor a plain act under the key');
   });
 });
 

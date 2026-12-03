@@ -309,6 +309,16 @@ pub enum MessagingError {
     ServerError,
 }
 
+/// A reaction [`Core::friend_act`] refused, as the reactor is told it: a
+/// session that may act no more may not react, and an account that could
+/// not be read is the server's failure.
+pub(crate) fn react_refused(e: MessagingError) -> crate::reaction::ReactError {
+    match e {
+        MessagingError::ServerError => crate::reaction::ReactError::ServerError,
+        _ => crate::reaction::ReactError::NotAllowed,
+    }
+}
+
 fn store_failed(e: StoreError) -> MessagingError {
     warn!("relationships: {e}");
     MessagingError::ServerError
@@ -802,14 +812,60 @@ impl Core {
     }
 
     /// [`Self::friend_writes`] for an act of `uid`'s, refused once the
-    /// session is on its way out. Asked under the hold, so a rotation,
-    /// which ends its sessions under the hold, finds no act of one still
-    /// to write.
+    /// session is on its way out, or acts for an account or under an
+    /// identity its account no longer holds. Asked under the hold, so a
+    /// rotation, an unlink or a delete, each of which moves the account
+    /// under it, finds no act of one still to write.
     #[track_caller]
     pub(crate) fn friend_act(&self, uid: Uid) -> Result<FriendWrites<'_>, MessagingError> {
         let writing = self.friend_writes();
         self.staying(uid)?;
+        self.holds_its_key(&writing, uid)?;
         Ok(writing)
+    }
+
+    /// Whether `uid`'s account still stands, and still links the identity
+    /// its session writes under where the session has one: a request
+    /// written under a key its account gave up, or by an account deleted
+    /// since its login read it, is a row nobody can answer. Refused as an
+    /// ending session is where the account is gone, and as an unproved one
+    /// where its key is. A session with no key whose account linked one
+    /// since writes under its login, which that link's next login claims.
+    ///
+    /// A settled session is answered from its marks, which every writer of
+    /// the link sets (`UserSession::key_given_up`), and a deleted
+    /// account's sessions are ended or marked gone ([`Self::staying`]).
+    /// One not settled reads the account: one whose settling read failed,
+    /// or that proved a key its login did not read.
+    fn holds_its_key(&self, _writing: &FriendWrites<'_>, uid: Uid) -> Result<(), MessagingError> {
+        let Some(admin) = self.admin.as_deref() else {
+            return Ok(());
+        };
+        let (login, identity) = {
+            let r = self.roster.lock().unwrap();
+            match r.users.get(&uid) {
+                // A guest's key stands for no account, and the server's
+                // own session is none.
+                Some(s) if s.login == "guest" || s.info.system => return Ok(()),
+                Some(s) if s.settled && s.key_given_up => {
+                    return Err(MessagingError::NotDeviceProved)
+                }
+                Some(s) if s.settled => return Ok(()),
+                Some(s) => (s.login.clone(), s.identity),
+                None => return Ok(()),
+            }
+        };
+        match admin.read_account(&login) {
+            Err(crate::AdminError::NoSuchAccount) => Err(MessagingError::NotEnabled),
+            Err(e) => {
+                warn!("relationships: reading {login}'s account: {e}");
+                Err(MessagingError::ServerError)
+            }
+            Ok(a) if identity.is_some() && a.identity.fingerprint != identity => {
+                Err(MessagingError::NotDeviceProved)
+            }
+            Ok(_) => Ok(()),
+        }
     }
 
     /// Claim what `claimed`'s login keeps alone for its fingerprint, and
@@ -1160,7 +1216,7 @@ impl Core {
         // The gate is asked under the lock a revocation's or an unlink's
         // cleanup takes, so what it admits is recorded before that cleanup
         // runs, and dropped by it, or refused after.
-        let writing = self.friend_writes();
+        let writing = self.friend_act(uid)?;
         let mut tidy = Vec::new();
         let asked = self.friend_ask_tidying(&writing, uid, login, note, offer, &mut tidy);
         if asked.is_ok() {
@@ -1363,7 +1419,7 @@ impl Core {
         // The gate is asked under the lock a revocation's or an unlink's
         // cleanup takes, so what it admits is recorded before that cleanup
         // runs, and dropped by it, or refused after.
-        let writing = self.friend_writes();
+        let writing = self.friend_act(uid)?;
         let (me, device) = match friendship {
             Some(_) if accept => self.device_act(uid).map(|(me, d)| (me, Some(d)))?,
             _ => (self.messenger(uid)?, None),
@@ -1515,7 +1571,7 @@ impl Core {
         // The gate is asked under the lock a revocation's or an unlink's
         // cleanup takes, so what it admits is recorded before that cleanup
         // runs, and dropped by it, or refused after.
-        let _writing = self.friend_writes();
+        let _writing = self.friend_act(uid)?;
         let me = self.messenger(uid)?;
         let withdraw = withdraw.map(|w| (w, self.device_act(uid).map(|(_, d)| d)));
         let them = self.other(&me, login)?;

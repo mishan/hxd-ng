@@ -557,6 +557,7 @@ pub(crate) fn act(core: &Core, uid: Uid, enc: TextEncoding, friendships: bool, o
                     text: "This account has no inbox.",
                     reason: None,
                 },
+                Err(ChatError::IdentityGivenUp) => refusal(MessagingError::NotDeviceProved),
                 Err(_) => refusal(MessagingError::ServerError),
             }
         }
