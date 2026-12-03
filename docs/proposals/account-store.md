@@ -436,7 +436,7 @@ the change without its jobs). What each act owes:
 | Delete | forget the reactions of the mailbox and of the bare login | purge subscriptions | purge the account's avatar (`a:<login>`) | purge devices |
 | Link, operator link (claim) | rekey reactions login -> key | move subscriptions and staged attachments login -> key | - | move devices login -> key |
 | Import, for each account it imports linked (once, at the upgrade) | the same claim | the same | - | the same |
-| Rotation moved | rekey reactions from -> to | move subscriptions, staged attachments and authorship | move the identity's avatar where the successor has none | drop the predecessor's devices |
+| Rotation moved | rekey reactions from -> to | move subscriptions, staged attachments and authorship | move the identity's avatar where the successor has none, drop it where the successor has one | drop the predecessor's devices |
 
 The import's claims stand in for the claim at every login that the
 separate stores no longer make: an account linked under the old build
@@ -470,7 +470,8 @@ sleeping in place, since a leader may hold a room's serial or
 live ops gets a bound, past which a reaction is answered busy. So a
 re-created login's or a successor's reaction is never applied before the
 forget or rekey ahead of it, and a failing history store costs only the
-mailboxes its job names. (Giving the history store a writer thread the
+mailboxes its job names and those of the jobs queued behind it, which
+wait on it for the marker's order. (Giving the history store a writer thread the
 desk posts to is the alternative, if these changes prove awkward in the
 desk; the slice decides.)
 
@@ -533,7 +534,8 @@ ahead of it names its mailbox, waits until the writer has applied those
 items, then reads from the store's read connection; past a bound it is
 answered busy. With nothing queued under its mailbox, as almost always,
 it reads at once, so one prolific reactor's long forget, or one store's
-failing job, delays only the reads of the mailboxes it names. A read by
+failing job, delays only the reads of the mailboxes it and the jobs
+queued behind it name. A read by
 something other than a mailbox does not wait, but where it attributes
 rows to an account it drops rows whose mailbox a queued or current job
 names: the news thread fan-out (`subscribers`, then `mailbox_access`),
@@ -748,7 +750,7 @@ restores and threaded runs; its ablations broke when installs ran out of
 commit order, when a writer learned of jobs late (by polling the job
 table), when the marker was dropped, and when a chunked job let a live
 write under its own mailbox through; of these the spike pinned only the
-last as an asserted scenario, and slice 2 pins the others (§15).
+last as an asserted scenario, and slice 2b pins the others (§15).
 
 ---
 
@@ -2069,28 +2071,51 @@ waits for the last.
    every store's file that the operator commands share with the server,
    and the `inbox` Cargo feature removed, so SQLite is mandatory for the
    core file. No account change, nothing moved.
-2. **Transactions in the core, and the outbox.** `MemoryDb`, the
-   `_in(tx)` helpers, `StoreTx` and `commit` for the core's foreign parts;
-   `owed_job` and `store_meta`; a writer and a bounded queue for each
-   separate store, the reaction desk serving as the history store's;
-   the commit sequence, the install lock and enqueue at install; the
-   marker in the job's transaction, replay before serving, chunked jobs
-   with parking, `hxd store recreate`, the start-time checks with the
-   lineage check's run ids, and the
-   ranked-mutex wrapper. Its test harness is the spike's, ported: the
-   deterministic driver choosing every interleaving (commit, install,
-   live write, writer step, `JobDone`, injected faults in the core and in
-   a store, crash, snapshot and restore), the checks after it (view equals
-   store, converged, invariants 6, 11, 12 and 13), proptest over random
-   operation sequences on both core backends, the fixed scenarios, a
-   threaded run, and the ablations (no marker, late enqueue, out-of-order
-   installs, unparked chunks, and an invariant-13 ablation releasing
-   `account_writes` before the install) kept as negative tests asserted
-   to fail, each pinned as a scenario, since a random search that finds
-   nothing proves nothing.
-   Built and tested on its own; nothing writes jobs yet, since while
+2. **Transactions in the core, and the outbox**, in three parts, each
+   built and tested on its own; nothing writes jobs yet, since while
    accounts are files no core transaction holds a delete for its jobs to
    ride (rule 1). Acts switch to jobs in slice 6.
+   - **2a** (done): `MemoryDb`, the `_in(tx)` helpers, `StoreTx` and
+     `commit` for the core's foreign parts; `store_meta`; and the
+     ranked-mutex wrapper.
+   - **2b** (done): `owed_job` and the `Job`, `JobDone` and `Settle`
+     parts (`Settle` being a writer's batch of `JobDone`s); the commit
+     sequence, the install lock and enqueue at install
+     (`hxd_core::outbox`), the view's swap and the session work of an
+     install being the caller's step until there is a view; a writer
+     and a bounded queue for each separate store, with a failing or
+     cut job parking its own mailboxes alone, reads waiting behind the
+     items under their mailbox, and a store not configured marking its
+     jobs done; the marker in the job's transaction, and replay before
+     serving, which also records done the jobs a crash left applied
+     and unrecorded; the job-applying operations of news, avatars and
+     push, and the history store's job kinds and their store-side
+     operations, with a conformance case for each, on both backends.
+     Only a history forget is cut into ops. Its harness is the spike's
+     rebuilt, with test-only accounts and model stores: the
+     deterministic driver over commits, installs, live writes and
+     reads, writer steps, `JobDone`, faults in the core and in a store,
+     crashes, snapshots and restores; the checks of invariants 6, 11, 12
+     and 13; proptest over drawn sequences on both core backends; the
+     fixed scenarios; a threaded run; and the ablations (installs out of
+     commit order, jobs learned by polling, no marker, an unparked
+     chunk, items behind the current job holding nothing behind them,
+     reads that never wait, and the harness's planner reading a view an
+     earlier commit has not reached), each a switch, each pinned as a
+     scenario asserted to fail its check. The last checks the harness's
+     own planner, standing in for the acts: invariant 13's check
+     against real acts lands in slice 6, when they write jobs. While an
+     install is abandoned the outbox is stale and refuses live writes
+     and mailbox-keyed reads as busy until the view is rebuilt.
+   - **2c**: the start-time checks of §4.4 "A store that is not what it
+     was", the lineage check's run ids and `run_log`, the placement
+     marker of "A section added later", and `hxd store recreate`.
+
+   Moved out of slice 2: the reaction desk as the history store's
+   writer (§4.4 "The desk becomes a job's writer") goes to slice 6,
+   with the live writes and mailbox-keyed reads of every separate store
+   moving onto their writers; recording a failing job's `attempts` and
+   `last_error` goes to slice 8, with `hxd store jobs`.
 3. **The account schema and store.** Tables, `AccountStore`, both
    backends, conformance; resolution and editor arithmetic moved into
    hxd-core; the TOML codec carved out of `hxd-auth-file`; the import

@@ -72,6 +72,7 @@ mod avatar;
 mod blobs;
 mod emoji;
 mod identity_records;
+mod jobs;
 mod meta;
 mod moderation;
 mod news;
@@ -85,7 +86,7 @@ pub use registrar::SqliteRegistrarStore;
 
 /// The schema this build writes. Bumping it means adding an arm to
 /// [`migrate`].
-const SCHEMA_VERSION: i64 = 46;
+const SCHEMA_VERSION: i64 = 47;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE message (
@@ -1200,6 +1201,27 @@ const SCHEMA_V46: &str = "
 CREATE TABLE store_meta (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 ";
 
+/// The outbox (`docs/proposals/account-store.md` §4.2, §4.4): what an
+/// account act owes a separate store. Never deleted when done, only
+/// marked, so a store restored from a backup is brought forward by
+/// replaying it.
+const SCHEMA_V47: &str = "
+CREATE TABLE owed_job (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  store       TEXT    NOT NULL,
+  kind        INTEGER NOT NULL,
+  login       TEXT,
+  fp          BLOB,
+  to_fp       BLOB,
+  created_at  INTEGER NOT NULL,
+  done_at     INTEGER,
+  skipped     INTEGER NOT NULL DEFAULT 0,
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  last_error  TEXT
+);
+CREATE INDEX owed_job_pending ON owed_job (store, id) WHERE done_at IS NULL;
+";
+
 /// The bans this server asked linked servers for (`docs/server-link.md`
 /// §7.5), which its operator lists and lifts: a ban of another server's
 /// user is that server's row, and this is only the record of asking.
@@ -2033,12 +2055,52 @@ fn migrate(conn: &Connection, meta: &[(String, String)]) -> Result<(), StoreErro
     if version < 46 {
         steps.push_str(SCHEMA_V46);
     }
+    if version < 47 {
+        steps.push_str(SCHEMA_V47);
+    }
     steps.push_str(&first);
     steps.push_str(&format!(
         "\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;\n"
     ));
     conn.execute_batch(&steps).map_err(StoreError::new)?;
     Ok(())
+}
+
+/// `from`'s chat reactions become `to`'s, one `to` already holds
+/// dropped, answering the lines that lost one.
+fn rekey_reactions_in(
+    tx: &Connection,
+    from: &hxd_core::inbox::Mailbox,
+    to: &hxd_core::inbox::Mailbox,
+) -> Result<Vec<LineId>, StoreError> {
+    let (from, to) = (reactor_key(from), reactor_key(to));
+    let lost: Vec<i64> = tx
+        .prepare(
+            "SELECT DISTINCT line FROM chat_reaction WHERE reactor = ?1 AND EXISTS (
+               SELECT 1 FROM chat_reaction AS held
+                WHERE held.line = chat_reaction.line AND held.key = chat_reaction.key
+                  AND held.reactor = ?2)
+              ORDER BY line",
+        )
+        .and_then(|mut stmt| stmt.query_map(params![from, to], |r| r.get(0))?.collect())
+        .map_err(StoreError::new)?;
+    tx.execute(
+        "DELETE FROM chat_reaction WHERE reactor = ?1 AND EXISTS (
+           SELECT 1 FROM chat_reaction AS held
+            WHERE held.line = chat_reaction.line AND held.key = chat_reaction.key
+              AND held.reactor = ?2)",
+        params![from, to],
+    )
+    .map_err(StoreError::new)?;
+    tx.execute(
+        "UPDATE chat_reaction SET reactor = ?2 WHERE reactor = ?1",
+        params![from, to],
+    )
+    .map_err(StoreError::new)?;
+    Ok(lost
+        .into_iter()
+        .filter_map(|l| LineId::try_from(l).ok())
+        .collect())
 }
 
 /// `SystemTime` → unix seconds, floored at the epoch.
@@ -4305,40 +4367,7 @@ impl ChatLog for SqliteStore {
         from: &hxd_core::inbox::Mailbox,
         to: &hxd_core::inbox::Mailbox,
     ) -> Result<Vec<LineId>, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        // Immediate, as `prune` is: the first statement is a read.
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(StoreError::new)?;
-        let (from, to) = (reactor_key(from), reactor_key(to));
-        let lost: Vec<i64> = tx
-            .prepare(
-                "SELECT DISTINCT line FROM chat_reaction WHERE reactor = ?1 AND EXISTS (
-                   SELECT 1 FROM chat_reaction AS held
-                    WHERE held.line = chat_reaction.line AND held.key = chat_reaction.key
-                      AND held.reactor = ?2)
-                  ORDER BY line",
-            )
-            .and_then(|mut stmt| stmt.query_map(params![from, to], |r| r.get(0))?.collect())
-            .map_err(StoreError::new)?;
-        tx.execute(
-            "DELETE FROM chat_reaction WHERE reactor = ?1 AND EXISTS (
-               SELECT 1 FROM chat_reaction AS held
-                WHERE held.line = chat_reaction.line AND held.key = chat_reaction.key
-                  AND held.reactor = ?2)",
-            params![from, to],
-        )
-        .map_err(StoreError::new)?;
-        tx.execute(
-            "UPDATE chat_reaction SET reactor = ?2 WHERE reactor = ?1",
-            params![from, to],
-        )
-        .map_err(StoreError::new)?;
-        tx.commit().map_err(StoreError::new)?;
-        Ok(lost
-            .into_iter()
-            .filter_map(|l| LineId::try_from(l).ok())
-            .collect())
+        self.with_tx(|tx| rekey_reactions_in(tx, from, to))
     }
 
     fn find_guid(
@@ -5648,6 +5677,7 @@ mod tests {
                  ALTER TABLE message DROP COLUMN sender_proved_fp;
                  ALTER TABLE chat_line DROP COLUMN proved_fp;
                  DROP TABLE store_meta;
+                 DROP TABLE owed_job;
                  PRAGMA user_version = 42;",
             )
             .unwrap();
@@ -5682,6 +5712,7 @@ mod tests {
                  ALTER TABLE message DROP COLUMN sender_proved_fp;
                  ALTER TABLE chat_line DROP COLUMN proved_fp;
                  DROP TABLE store_meta;
+                 DROP TABLE owed_job;
                  PRAGMA user_version = 43;",
             )
             .unwrap();

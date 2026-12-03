@@ -42,6 +42,7 @@ const CORE_TABLES: &[&str] = &[
     "identity_records_superseded",
     "identity_device_floor",
     "identity_first_seen",
+    "owed_job",
 ];
 
 /// What an existing file says about itself, whatever schema version it

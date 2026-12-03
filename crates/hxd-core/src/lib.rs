@@ -30,6 +30,7 @@ pub mod messaging;
 pub mod moderation;
 pub mod news;
 pub mod notify;
+pub mod outbox;
 pub mod pronouns;
 pub mod push;
 pub mod reaction;

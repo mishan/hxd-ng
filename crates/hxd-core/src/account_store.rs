@@ -10,6 +10,7 @@ use std::time::SystemTime;
 
 use crate::ban::Ban;
 use crate::inbox::{Mailbox, MessageRef, StoreError};
+use crate::outbox::{Job, JobRow, JobSpec, StoreName};
 use crate::relationships::{self, Cause, Did, Left, Rekeyed, Report, Work};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -24,7 +25,16 @@ pub trait AccountStore: Send + Sync + 'static {
     /// order they are listed in, in one transaction (one lock hold in
     /// memory), each reading inside it what it reads; answer each in the
     /// order listed. Any failure changes nothing.
-    fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError>;
+    fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
+        self.commit_then(tx, &mut || {})
+    }
+    /// [`Self::commit`], calling `then` once the commit has succeeded and
+    /// before another can begin: what takes the commit sequence's next
+    /// value (`Outbox::commit`), so that sequence is the commit order.
+    fn commit_then(&self, tx: &StoreTx, then: &mut dyn FnMut()) -> Result<Committed, StoreError>;
+    /// The jobs owed to `store` above id `above`, done or pending, in id
+    /// order; a skipped one is never listed.
+    fn jobs(&self, store: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError>;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,6 +70,13 @@ pub enum TxPart {
         owe: Vec<(Work, Cause)>,
     },
     Meta(MetaKey, Vec<u8>),
+    /// An `owed_job` row: what the act owes a separate store (§4.4).
+    Job(JobSpec),
+    /// A job the store has applied, by its marker, recorded done. An id
+    /// already done is left as it was; one never written is refused.
+    JobDone(i64),
+    /// [`TxPart::JobDone`] for each, as a writer batches them.
+    Settle(Vec<i64>),
     /// Fails the commit once this many parts have been applied, for a
     /// test of all or nothing.
     #[cfg(any(test, feature = "test-support"))]
@@ -80,6 +97,7 @@ impl TxPart {
             TxPart::RotateRows { .. } => 2,
             TxPart::Relationships(..) => 3,
             TxPart::Meta(..) => 4,
+            TxPart::Job(_) | TxPart::JobDone(_) | TxPart::Settle(_) => 5,
             #[cfg(any(test, feature = "test-support"))]
             TxPart::Fail { .. } => u8::MAX,
         }
@@ -124,6 +142,8 @@ pub enum Answer {
         left: Vec<Left>,
         bans: Vec<Ban>,
     },
+    /// A job's: its id.
+    Job(i64),
     Nothing,
 }
 
@@ -137,6 +157,23 @@ pub struct Moved {
     pub rekeyed: Rekeyed,
     /// The messages re-stamped onto what `rekeyed.merged` kept.
     pub restamped: usize,
+}
+
+impl Committed {
+    /// The jobs `tx` wrote, with their ids, in id order.
+    pub fn jobs(&self, tx: &StoreTx) -> Vec<Job> {
+        let mut jobs: Vec<Job> = (tx.parts.iter().zip(&self.answers))
+            .filter_map(|(p, a)| match (p, a) {
+                (TxPart::Job(spec), Answer::Job(id)) => Some(Job {
+                    id: *id,
+                    spec: spec.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        jobs.sort_by_key(|j| j.id);
+        jobs
+    }
 }
 
 impl StoreTx {

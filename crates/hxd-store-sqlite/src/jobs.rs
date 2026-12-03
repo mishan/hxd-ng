@@ -1,0 +1,275 @@
+//! The outbox on SQLite (`docs/proposals/account-store.md` §4.4): the
+//! core's `owed_job` rows, and a separate store applying a job in one
+//! transaction with its `applied_through:<store>` marker.
+
+use hxd_core::inbox::{Mailbox, StoreError};
+use hxd_core::outbox::{Applied, Job, JobKind, JobRow, JobSpec, JobStore, StoreName};
+use hxd_core::reaction::reactor_key;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::{avatar, news, push, unix, SqliteStore};
+
+fn sql<T>(r: rusqlite::Result<T>) -> Result<T, StoreError> {
+    r.map_err(StoreError::new)
+}
+
+pub(crate) fn job_in(tx: &Connection, spec: &JobSpec) -> Result<i64, StoreError> {
+    sql(tx.execute(
+        "INSERT INTO owed_job (store, kind, login, fp, to_fp, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            spec.store().as_str(),
+            spec.kind().code(),
+            spec.login(),
+            spec.fp().map(|f| f.to_vec()),
+            spec.to_fp().map(|f| f.to_vec()),
+            unix(std::time::SystemTime::now()),
+        ],
+    ))?;
+    Ok(tx.last_insert_rowid())
+}
+
+pub(crate) fn job_done_in(tx: &Connection, id: i64) -> Result<(), StoreError> {
+    let found = sql(tx
+        .query_row("SELECT 1 FROM owed_job WHERE id = ?1", params![id], |_| {
+            Ok(())
+        })
+        .optional())?;
+    if found.is_none() {
+        return Err(StoreError(format!("no job {id}")));
+    }
+    sql(tx.execute(
+        "UPDATE owed_job SET done_at = ?2 WHERE id = ?1 AND done_at IS NULL",
+        params![id, unix(std::time::SystemTime::now())],
+    ))
+    .map(drop)
+}
+
+fn key(b: Option<Vec<u8>>) -> rusqlite::Result<Option<[u8; 32]>> {
+    b.map(|b| {
+        b.try_into().map_err(|_| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Blob,
+                "a job's key is 32 bytes".into(),
+            )
+        })
+    })
+    .transpose()
+}
+
+pub(crate) fn jobs_in(
+    conn: &Connection,
+    store: StoreName,
+    above: i64,
+) -> Result<Vec<JobRow>, StoreError> {
+    let mut stmt = sql(conn.prepare(
+        "SELECT id, kind, login, fp, to_fp, done_at IS NOT NULL FROM owed_job
+          WHERE store = ?1 AND id > ?2 AND NOT skipped ORDER BY id",
+    ))?;
+    let rows = sql(stmt.query_map(params![store.as_str(), above], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            key(r.get(3)?)?,
+            key(r.get(4)?)?,
+            r.get::<_, bool>(5)?,
+        ))
+    }))?;
+    rows.map(|row| {
+        let (id, kind, login, fp, to_fp, done) = sql(row)?;
+        let kind = JobKind::from_code(kind)
+            .ok_or_else(|| StoreError(format!("job {id} of kind {kind}")))?;
+        Ok(JobRow {
+            job: Job {
+                id,
+                spec: JobSpec::read(store, kind, login, fp, to_fp)?,
+            },
+            done,
+        })
+    })
+    .collect()
+}
+
+fn marker_in(conn: &Connection, store: StoreName) -> Result<i64, StoreError> {
+    let value: Option<String> = sql(conn
+        .query_row(
+            "SELECT CAST(value AS TEXT) FROM store_meta WHERE key = ?1",
+            params![store.marker()],
+            |r| r.get(0),
+        )
+        .optional())?;
+    value.map_or(Ok(0), |v| {
+        v.parse()
+            .map_err(|_| StoreError(format!("{} reads {v:?}", store.marker())))
+    })
+}
+
+/// One op of `job`: `Some(true)` where it finished. Only a history
+/// purge, a prolific reactor's, is cut; the rest are one op.
+fn op_in(tx: &Connection, job: &JobSpec, budget: usize) -> Result<bool, StoreError> {
+    let (from, to) = (
+        job.fp().unwrap_or_default(),
+        job.to_fp().unwrap_or_default(),
+    );
+    let login = job.login().unwrap_or_default();
+    match (job.store(), job.kind()) {
+        (StoreName::History, JobKind::Purge) => {
+            let reactors = [
+                reactor_key(&job.mailbox()),
+                reactor_key(&Mailbox::login(login)),
+            ];
+            let budget = i64::try_from(budget.max(1)).unwrap_or(i64::MAX);
+            let taken = sql(tx.execute(
+                "DELETE FROM chat_reaction WHERE id IN
+                   (SELECT id FROM chat_reaction WHERE reactor IN (?1, ?2) LIMIT ?3)",
+                params![reactors[0], reactors[1], budget],
+            ))?;
+            return Ok((taken as i64) < budget);
+        }
+        (StoreName::History, JobKind::Claim) => {
+            crate::rekey_reactions_in(tx, &Mailbox::login(login), &job.mailbox())?;
+        }
+        (StoreName::History, JobKind::Rotate) => {
+            let key = |fp| Mailbox::identified("", fp);
+            crate::rekey_reactions_in(tx, &key(from), &key(to))?;
+        }
+        (StoreName::News, JobKind::Purge) => {
+            news::subs_purge_in(tx, &job.mailbox())?;
+        }
+        (StoreName::News, JobKind::Claim) => {
+            news::subs_claim_in(tx, login, &from)?;
+            news::staged_claim_in(tx, login, &from)?;
+        }
+        (StoreName::News, JobKind::Rotate) => {
+            news::subs_rotate_in(tx, &from, &to)?;
+            news::authors_rotate_in(tx, &from, &to)?;
+        }
+        (StoreName::Avatars, JobKind::Purge) => avatar::purge_account_in(tx, login)?,
+        (StoreName::Avatars, JobKind::Claim) => {}
+        (StoreName::Avatars, JobKind::Rotate) => avatar::rotate_identity_in(tx, &from, &to)?,
+        (StoreName::Push, JobKind::Purge) => {
+            push::devices_purge_in(tx, &job.mailbox())?;
+        }
+        (StoreName::Push, JobKind::Claim) => {
+            push::devices_claim_in(tx, login, &from)?;
+        }
+        (StoreName::Push, JobKind::Rotate) => {
+            push::devices_rotate_in(tx, &from)?;
+        }
+    }
+    Ok(true)
+}
+
+impl JobStore for SqliteStore {
+    fn applied_through(&self, store: StoreName) -> Result<i64, StoreError> {
+        marker_in(&self.conn.lock().unwrap(), store)
+    }
+
+    fn apply_job(&self, job: &Job, budget: usize) -> Result<Applied, StoreError> {
+        let store = job.spec.store();
+        self.with_tx(|tx| {
+            if job.id <= marker_in(tx, store)? {
+                return Ok(Applied::Skipped);
+            }
+            if !op_in(tx, &job.spec, budget)? {
+                return Ok(Applied::More);
+            }
+            sql(tx.execute(
+                "INSERT INTO store_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![store.marker(), job.id.to_string()],
+            ))?;
+            Ok(Applied::Done)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use hxd_core::account_store::AccountStore;
+    use hxd_core::media::MediaType;
+    use hxd_core::news::{Attachment, NewsStore, StagedAttachment};
+    use hxd_core::outbox::{conformance, harness};
+
+    use super::*;
+
+    fn core() -> Arc<dyn AccountStore> {
+        Arc::new(SqliteStore::in_memory().unwrap())
+    }
+
+    #[test]
+    fn passes_the_job_conformance_suite() {
+        conformance::run(&|| {
+            let s = Arc::new(SqliteStore::in_memory().unwrap());
+            conformance::Stores {
+                history: (s.clone(), s.clone()),
+                news: (s.clone(), s.clone()),
+                avatars: (s.clone(), s.clone()),
+                push: (s.clone(), s),
+            }
+        });
+    }
+
+    #[test]
+    fn keeps_the_pinned_outbox_scenarios_and_catches_each_ablation() {
+        harness::check_scenarios(&core);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+        #[test]
+        fn keeps_every_outbox_invariant_over_drawn_sequences(
+            steps in proptest::collection::vec(proptest::prelude::any::<u32>(), 1..80)
+        ) {
+            harness::run_drawn(&core, &steps);
+        }
+    }
+
+    #[test]
+    fn keeps_every_outbox_invariant_with_installs_racing() {
+        harness::run_threaded(&core, 1).unwrap();
+    }
+
+    /// What a login staged and has not posted is its key's after a claim,
+    /// so the session that staged it, resolving to the key, still finds it.
+    #[test]
+    fn a_claim_moves_what_the_login_staged() {
+        let s = SqliteStore::in_memory().unwrap();
+        let (login, keyed) = (
+            Mailbox::login("carol"),
+            Mailbox::identified("carol", [3; 32]),
+        );
+        let staged = StagedAttachment {
+            attachment: Attachment {
+                id: [7; 16],
+                mime: MediaType::Png,
+                width: 3,
+                height: 2,
+                bytes: 81,
+                name: None,
+                legacy: None,
+            },
+            blob: [9; 32],
+            owner: login.clone(),
+            staged_at: UNIX_EPOCH + Duration::from_secs(20),
+        };
+        s.stage_attachment(&staged).unwrap();
+        let found = |m: &Mailbox| {
+            (s.attachment(&staged.attachment.id, Some(m), UNIX_EPOCH))
+                .unwrap()
+                .is_some()
+        };
+        assert!(found(&login) && !found(&keyed));
+        let job = Job {
+            id: 1,
+            spec: JobSpec::claim(StoreName::News, "carol", [3; 32]),
+        };
+        assert_eq!(s.apply_job(&job, 1).unwrap(), Applied::Done);
+        assert!(found(&keyed) && !found(&login));
+    }
+}

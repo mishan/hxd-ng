@@ -2243,68 +2243,19 @@ impl NewsStore for SqliteStore {
     }
 
     fn subs_claim(&self, login: &str, fingerprint: &[u8; 32]) -> Result<usize, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = sql(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let fp = fp_hex(fingerprint);
-        // A scope the identity already follows keeps the identity's row.
-        let dropped = sql(tx.execute(
-            "DELETE FROM news_sub
-              WHERE owner_fp IS NULL AND owner = ?1
-                AND EXISTS (SELECT 1 FROM news_sub s
-                             WHERE s.owner_fp = ?2 AND s.scope = news_sub.scope
-                               AND s.target = news_sub.target)",
-            params![login, fp],
-        ))?;
-        let moved = sql(tx.execute(
-            "UPDATE news_sub SET owner_fp = ?2 WHERE owner_fp IS NULL AND owner = ?1",
-            params![login, fp],
-        ))?;
-        sql(tx.commit())?;
-        Ok(dropped + moved)
+        self.with_tx(|tx| subs_claim_in(tx, login, fingerprint))
     }
 
     fn subs_rotate(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<usize, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = sql(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (from, to) = (fp_hex(from), fp_hex(to));
-        let dropped = sql(tx.execute(
-            "DELETE FROM news_sub
-              WHERE owner_fp = ?1
-                AND EXISTS (SELECT 1 FROM news_sub s
-                             WHERE s.owner_fp = ?2 AND s.scope = news_sub.scope
-                               AND s.target = news_sub.target)",
-            params![from, to],
-        ))?;
-        let moved = sql(tx.execute(
-            "UPDATE news_sub SET owner_fp = ?2 WHERE owner_fp = ?1",
-            params![from, to],
-        ))?;
-        sql(tx.commit())?;
-        Ok(dropped + moved)
+        self.with_tx(|tx| subs_rotate_in(tx, from, to))
     }
 
     fn authors_rotate(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<usize, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = sql(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let (from, to) = (fp_hex(from), fp_hex(to));
-        let articles = sql(tx.execute(
-            "UPDATE news_article SET login_fp = ?2 WHERE login_fp = ?1",
-            params![from, to],
-        ))?;
-        let attachments = sql(tx.execute(
-            "UPDATE news_attach SET uploader_fp = ?2 WHERE uploader_fp = ?1",
-            params![from, to],
-        ))?;
-        sql(tx.commit())?;
-        Ok(articles + attachments)
+        self.with_tx(|tx| authors_rotate_in(tx, from, to))
     }
 
     fn subs_purge(&self, of: &Mailbox) -> Result<usize, StoreError> {
-        let conn = self.conn.lock().unwrap();
-        sql(conn.execute(
-            &format!("DELETE FROM news_sub WHERE {}", mailbox_sql(of, "owner", 1)),
-            params![bind(of)],
-        ))
+        subs_purge_in(&self.conn.lock().unwrap(), of)
     }
 
     fn feed_open(&self, name: &str, url: &str) -> Result<FeedState, StoreError> {
@@ -2543,4 +2494,85 @@ impl NewsStore for SqliteStore {
         ))?;
         Ok(gone as u64)
     }
+}
+
+pub(crate) fn subs_claim_in(
+    tx: &Connection,
+    login: &str,
+    fingerprint: &[u8; 32],
+) -> Result<usize, StoreError> {
+    let fp = fp_hex(fingerprint);
+    // A scope the identity already follows keeps the identity's row.
+    let dropped = sql(tx.execute(
+        "DELETE FROM news_sub
+          WHERE owner_fp IS NULL AND owner = ?1
+            AND EXISTS (SELECT 1 FROM news_sub s
+                         WHERE s.owner_fp = ?2 AND s.scope = news_sub.scope
+                           AND s.target = news_sub.target)",
+        params![login, fp],
+    ))?;
+    let moved = sql(tx.execute(
+        "UPDATE news_sub SET owner_fp = ?2 WHERE owner_fp IS NULL AND owner = ?1",
+        params![login, fp],
+    ))?;
+    Ok(dropped + moved)
+}
+
+/// What the login staged and has not posted yet becomes its key's, so
+/// its session, now resolving to the key, still finds it.
+pub(crate) fn staged_claim_in(
+    tx: &Connection,
+    login: &str,
+    fingerprint: &[u8; 32],
+) -> Result<usize, StoreError> {
+    sql(tx.execute(
+        "UPDATE news_attach SET uploader_fp = ?2
+          WHERE uploader_fp IS NULL AND uploader = ?1 AND article IS NULL",
+        params![login, fp_hex(fingerprint)],
+    ))
+}
+
+pub(crate) fn subs_rotate_in(
+    tx: &Connection,
+    from: &[u8; 32],
+    to: &[u8; 32],
+) -> Result<usize, StoreError> {
+    let (from, to) = (fp_hex(from), fp_hex(to));
+    let dropped = sql(tx.execute(
+        "DELETE FROM news_sub
+          WHERE owner_fp = ?1
+            AND EXISTS (SELECT 1 FROM news_sub s
+                         WHERE s.owner_fp = ?2 AND s.scope = news_sub.scope
+                           AND s.target = news_sub.target)",
+        params![from, to],
+    ))?;
+    let moved = sql(tx.execute(
+        "UPDATE news_sub SET owner_fp = ?2 WHERE owner_fp = ?1",
+        params![from, to],
+    ))?;
+    Ok(dropped + moved)
+}
+
+pub(crate) fn authors_rotate_in(
+    tx: &Connection,
+    from: &[u8; 32],
+    to: &[u8; 32],
+) -> Result<usize, StoreError> {
+    let (from, to) = (fp_hex(from), fp_hex(to));
+    let articles = sql(tx.execute(
+        "UPDATE news_article SET login_fp = ?2 WHERE login_fp = ?1",
+        params![from, to],
+    ))?;
+    let attachments = sql(tx.execute(
+        "UPDATE news_attach SET uploader_fp = ?2 WHERE uploader_fp = ?1",
+        params![from, to],
+    ))?;
+    Ok(articles + attachments)
+}
+
+pub(crate) fn subs_purge_in(tx: &Connection, of: &Mailbox) -> Result<usize, StoreError> {
+    sql(tx.execute(
+        &format!("DELETE FROM news_sub WHERE {}", mailbox_sql(of, "owner", 1)),
+        params![bind(of)],
+    ))
 }
