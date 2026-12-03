@@ -686,9 +686,14 @@ refuses as the start would.
 
 What this does not tell apart is a core and its stores restored from one
 moment, which is a valid restore, and copies taken within one run with
-no start between them, which only the job ids and id sequences above
-catch; a backup of a running server is taken of the core after its
-stores, or with the server stopped (`operating.md`). The cost is two
+no start between them. The job ids and id sequences above catch some of
+those, not all: a row keyed by a mailbox, such as a news subscription,
+written after the core's copy moves neither, and a new account taking
+that login would read it. So a start cannot be relied on to refuse a
+core restored alone: the operator restores the separate stores copied
+with it, or recreates them. A backup of a running server is taken of
+the core after its stores, or with the server stopped (`operating.md`).
+The cost is two
 small core transactions and one small transaction per placed store at
 each start, nothing per write.
 
@@ -1762,7 +1767,7 @@ at the next start, or by the operator.
 | Crash between a store's job transaction and the core's `JobDone` | Replay finds the marker past it and only marks it done |
 | A job against a store that is down or failing | Retried with backoff; the store's queue fills behind it and then refuses live writes and mailbox-keyed reads as busy, nothing else waiting on it; logged with the store and the error; `hxd store jobs` lists it |
 | A separate store restored from an older backup | Replay of every job above its marker, before it serves, takes again what deleted, claimed or rotated mailboxes it brought back; every such job came after every row the copy holds |
-| The core file restored from a backup older than a separate store | A store's `applied_through:<store>` above the core's highest issued job id, its `run_id:<store>` neither the core's record nor its `run_pending` (§4.4, the lineage check), or a `core_id` not this core's, refuses the start: the core would issue those values again; the operator restores matching backups or runs `hxd store recreate` for that store |
+| The core file restored from a backup older than a separate store | A store's `applied_through:<store>` above the core's highest issued job id, its `run_id:<store>` neither the core's record nor its `run_pending` (§4.4, the lineage check), or a `core_id` not this core's, refuses the start: the core would issue those values again; the operator restores matching backups or runs `hxd store recreate` for that store. Copies from within one run pass these checks, so a core restored alone is restored with its stores or they are recreated |
 | A crash during a start's stamping of run ids | Stores stamped with the core's `run_pending` are accepted at the next start and stamped afresh (§4.4) |
 | An account made under a login whose delete's jobs are still queued | Made at once; its writes and mailbox-keyed reads queue behind the old purge, which takes only the old rows (§7.1) |
 | The sections' resolution changes to another file (an `[inbox]` added or removed) | Cannot move the core: `[store] path` is required once anything is imported, and a fresh core while `<accounts path>.imported` exists refuses (§4.1) |
