@@ -605,7 +605,7 @@ it gets `[image]` only if it does not negotiate inline media.
 
 ```toml
 [history]
-db = "hxd.sqlite"      # optional when [inbox] names a file; then it is that file
+db = "hxd.sqlite"      # optional; absent, where [store] placed it (operating.md)
 max_lines = 10000      # 0 = unlimited; advertised as DATA_HISTORY_MAX_MSGS
 max_days = 0           # 0 = unlimited; advertised as DATA_HISTORY_MAX_DAYS
 max_page = 200         # the clamp on a client's limit

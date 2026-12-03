@@ -1408,7 +1408,7 @@ up. See [chat-history.md](chat-history.md).
 
 ```toml
 [history]
-# db = "history.db"       # e.g.; absent, placed beside the core file
+# db = "history.db"       # e.g.; absent, where [store] placed it
 max_lines = 10000         # 0 = unlimited
 max_days = 0              # 0 = unlimited
 max_page = 200            # maximum rows in one request
@@ -1544,7 +1544,7 @@ contains one cannot be named there. See [news.md](news.md) §12.
 
 ```toml
 [news]                    # presence turns it on
-# db = "news.db"          # e.g.; absent, placed beside the core file
+# db = "news.db"          # e.g.; absent, where [store] placed it
 max_body = 65535          # the legacy NEWSDATA ceiling; ↓ freely, ↑ never
 max_subject = 255         # the 1.5 pstring
 markdown = "render"       # or "source", or "off"; see below
@@ -1623,8 +1623,8 @@ its badge and its `news_notify` either way, and `[push]` is what rings a
 device with no session open. A guest follows nothing; subscriptions are
 kept against the account, by the same rule as the inbox.
 
-`[news.attach]` needs the `media` image pipeline and the SQLite `inbox`
-feature. Uploads are canonicalized and staged before a post; the post binds
+`[news.attach]` needs the `media` image pipeline; SQLite is in every
+build. Uploads are canonicalized and staged before a post; the post binds
 their handles atomically. Staging permission defaults to the account's
 `send_media` bit and can be overridden with `[extra] attach_news`; a guest
 never stages, since a staged image belongs to the person who uploaded it.
@@ -1845,7 +1845,7 @@ tell the two gateways apart. See [webpush-gateway.md](webpush-gateway.md).
 contact = "mailto:admin@example.org"  # required; a push service may refuse a push without one
 content = "sender"                    # full | sender | generic
 vapid_key = "vapid.key"               # created on first start, mode 0600
-# db = "push.db"                      # e.g.; absent, placed beside the core file
+# db = "push.db"                      # e.g.; absent, where [store] placed it
 gateway = "webpush"                   # or "uniqush", with [push.uniqush]
 # timeout = 10                        # seconds to wait for a push service, name lookup
                                       # included. Absent, 10 with webpush and 40 with
@@ -2019,7 +2019,7 @@ max_dimension = 128       # what an avatar is fitted to
 legacy_max_bytes = 32768  # the GIF legacy clients are sent
 set_interval = 10         # seconds between one owner's changes
 identity_retain_days = 90 # an identity's avatar, once it stops logging in; 0 keeps it
-# db = "avatars.db"       # e.g.; absent, placed beside the core file
+# db = "avatars.db"       # e.g.; absent, where [store] placed it
 ```
 
 ### `[metrics]`

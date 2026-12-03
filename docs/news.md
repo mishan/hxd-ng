@@ -2414,7 +2414,7 @@ arrives with its references live. The import ends by running
 
 ```toml
 [news]                          # presence turns news on
-db = "hxd.sqlite"               # defaults to the inbox/history database
+db = "hxd.sqlite"               # absent, where [store] placed it (operating.md)
 blobs = "news-blobs"            # directory for attachment bytes
 max_body = 65535                # the legacy NEWSDATA ceiling; ↓ freely, ↑ never
 max_subject = 255
