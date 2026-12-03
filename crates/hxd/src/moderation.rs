@@ -226,18 +226,33 @@ fn operator_core(config: &Config, read_only: bool) -> Result<Core, String> {
         hxd_auth_file::FileAuth::new(&config.paths.accounts).with_roles(&config.roles.file)?,
     );
     let core = Core::new().with_accounts(accounts.clone());
-    // Only what shares the trail's file is reachable here: a `[news]`
-    // with a database of its own keeps its articles where this cannot
-    // see them, and a purge says what it took rather than guessing.
-    let key = crate::database_path(&path)?;
-    let here = |s: crate::store::Store| {
-        layout
-            .path(s)
-            .is_some_and(|p| crate::database_path(p).is_ok_and(|k| k == key))
+    // Each store where the server placed it, one store to a file, the
+    // core's where it shares the core's file; a file with no schema yet
+    // holds nothing.
+    let opened = std::cell::RefCell::new(vec![(crate::database_path(&path)?, store.clone())]);
+    let open = |s: crate::store::Store| -> Result<Option<Arc<SqliteStore>>, String> {
+        let Some(p) = layout.path(s).filter(|p| p.exists()) else {
+            return Ok(None);
+        };
+        let key = crate::database_path(p)?;
+        if let Some((_, store)) = opened.borrow().iter().find(|(k, _)| *k == key) {
+            return Ok(Some(store.clone()));
+        }
+        let schema = hxd_store_sqlite::peek(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if !schema.schema {
+            return Ok(None);
+        }
+        let store = if read_only {
+            Arc::new(SqliteStore::open_read_only(p).map_err(|e| format!("{}: {e}", p.display()))?)
+        } else {
+            crate::open_sqlite(p, hxd_store_sqlite::Synchronous::Normal)?
+        };
+        opened.borrow_mut().push((key, store.clone()));
+        Ok(Some(store))
     };
-    let core = match config.history.as_ref() {
-        Some(h) if here(crate::store::Store::History) => core.with_history(
-            store.clone(),
+    let core = match (config.history.as_ref(), open(crate::store::Store::History)?) {
+        (Some(h), Some(log)) => core.with_history(
+            log,
             hxd_core::history::HistoryPolicy {
                 max_lines: h.max_lines,
                 max_days: h.max_days,
@@ -247,8 +262,8 @@ fn operator_core(config: &Config, read_only: bool) -> Result<Core, String> {
         ),
         _ => core,
     };
-    let core = match config.news.as_ref() {
-        Some(n) if here(crate::store::Store::News) => core.with_news(store.clone(), n.to_policy()),
+    let core = match (config.news.as_ref(), open(crate::store::Store::News)?) {
+        (Some(n), Some(news)) => core.with_news(news, n.to_policy()),
         _ => core,
     };
     // The trail's file is `[inbox]`'s wherever there is one.
@@ -683,5 +698,121 @@ mod tests {
         let states = store.message_reaction_states(&[reference]).unwrap();
         let left: Vec<_> = states[0].held.iter().map(|(who, _)| who.as_str()).collect();
         assert_eq!(left, ["l:dave"]);
+    }
+
+    /// On a new install, history and news are in files of their own
+    /// beside the core, and the operator's acts reach them there.
+    #[test]
+    fn an_operator_reaches_stores_placed_beside_the_core() {
+        use hxd_core::history::{ChatLog, NewLine};
+        use hxd_core::news::{Author, BodyType, NewNode, NewPost, NewsStore, NodeKind};
+        use hxd_store_sqlite::{SqliteStore, Synchronous};
+        use std::time::SystemTime;
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display();
+        let cfg: Config = toml::from_str(&format!(
+            "[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n\
+             [history]\n[news]\n"
+        ))
+        .unwrap();
+        let layout = crate::store::Layout::resolve(&cfg).unwrap();
+        layout.open_core(true).unwrap();
+        let (history, news) = (
+            dir.path().join("hx-history.db"),
+            dir.path().join("hx-news.db"),
+        );
+        assert_eq!(layout.path(crate::store::Store::History), Some(&*history));
+        let now = SystemTime::now();
+        let log = SqliteStore::open(&history, Synchronous::Normal).unwrap();
+        let line = |text: &str| {
+            log.append(&NewLine {
+                from_proved: None,
+                home_key: None,
+                home: None,
+                re: None,
+                emoji: None,
+                channel: 0,
+                ghost: None,
+                from_nick: "alice".into(),
+                from_login: Some("alice".into()),
+                from_fingerprint: None,
+                icon: 0,
+                text: text.into(),
+                flags: Default::default(),
+                at: now,
+                guid: None,
+                signed: None,
+            })
+            .unwrap()
+        };
+        let first = line("one");
+        line("two");
+        let store = SqliteStore::open(&news, Synchronous::Normal).unwrap();
+        let category = store
+            .create_node(
+                &NewNode {
+                    parent: None,
+                    kind: NodeKind::Category,
+                    name: "General".into(),
+                    guid: [1; 16],
+                    at: now,
+                },
+                16,
+            )
+            .unwrap()
+            .id;
+        let post = NewPost {
+            category,
+            parent: None,
+            author: Author {
+                nick: "alice".into(),
+                login: Some("alice".into()),
+                fingerprint: None,
+            },
+            guest: None,
+            subject: "hi".into(),
+            body: "hi".into(),
+            mime: BodyType::Plain,
+            plain: None,
+            refs: Vec::new(),
+            at: now,
+            follow: None,
+            attachments: Vec::new(),
+            attachment_owner: None,
+            attachment_cutoff: now,
+            feed: None,
+            signed: None,
+        };
+        store.post(&post, 32, 32).unwrap();
+
+        redact(&cfg, first, "spam").unwrap();
+        let hour = Duration::from_secs(3600);
+        let took = purge(&cfg, "alice", None, hour, "spam", false).unwrap();
+        assert_eq!(
+            (took.lines, took.articles),
+            (1, 1),
+            "the line left, and the article"
+        );
+    }
+
+    /// A store's file whose making stopped before its schema holds
+    /// nothing, to a dry run as to the server.
+    #[test]
+    fn a_dry_run_reads_a_file_with_no_schema_as_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display();
+        let cfg: Config = toml::from_str(&format!(
+            "[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n[history]\n"
+        ))
+        .unwrap();
+        crate::store::Layout::resolve(&cfg)
+            .unwrap()
+            .open_core(true)
+            .unwrap();
+        std::fs::write(dir.path().join("hx-history.db"), b"").unwrap();
+        let hour = Duration::from_secs(3600);
+        let took = purge(&cfg, "alice", None, hour, "spam", true).unwrap();
+        assert_eq!((took.lines, took.articles), (0, 0));
     }
 }

@@ -109,7 +109,8 @@ pub fn peek(path: &Path) -> Result<Peek, StoreError> {
 impl SqliteStore {
     /// Record each key that is not yet recorded, in one transaction, and
     /// answer `store_meta` as it then reads: a key, once written, keeps
-    /// its first value.
+    /// its first value. Where one of `rows` already holds another value,
+    /// nothing is written, and the answer shows the value that stands.
     pub fn store_meta_init(
         &self,
         rows: &[(String, String)],
@@ -133,7 +134,9 @@ impl SqliteStore {
             rows.collect::<Result<BTreeMap<_, _>, _>>()
                 .map_err(StoreError::new)?
         };
-        tx.commit().map_err(StoreError::new)?;
+        if rows.iter().all(|(k, v)| meta.get(k) == Some(v)) {
+            tx.commit().map_err(StoreError::new)?;
+        }
         Ok(meta)
     }
 }

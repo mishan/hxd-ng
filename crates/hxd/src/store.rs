@@ -286,9 +286,21 @@ impl Layout {
         let store =
             crate::open_sqlite_with(&self.core, |p| SqliteStore::open_new(p, self.sync, &due))?;
         if !due.is_empty() {
-            store
+            let meta = store
                 .store_meta_init(&due)
                 .map_err(|e| format!("{}: {e}", self.core.display()))?;
+            // Another start recorded first, from what it read: this one's
+            // layout is not the one later starts will read.
+            for (k, v) in &due {
+                if meta.get(k) != Some(v) {
+                    return Err(format!(
+                        "{}: {k} was recorded as {:?} while this start chose {v:?}; \
+                         start again",
+                        self.core.display(),
+                        meta.get(k).map_or("", String::as_str)
+                    ));
+                }
+            }
         }
         Ok(store)
     }
@@ -543,6 +555,29 @@ mod tests {
         assert_eq!(
             name(layout.path(Store::News)).as_deref(),
             Some("hx-news.db")
+        );
+    }
+
+    /// A start whose choice another start recorded differently first
+    /// refuses rather than serve from a file no later start will read.
+    #[test]
+    fn a_placement_recorded_differently_meanwhile_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path(), "[inbox]\ndb = \"@/hx.db\"\n[news]\n");
+        let layout = Layout::resolve(&cfg).unwrap();
+        let other = SqliteStore::open(dir.path().join("hx.db"), Synchronous::Normal).unwrap();
+        other
+            .store_meta_init(&[("placed:news".into(), "elsewhere.db".into())])
+            .unwrap();
+        let refused = layout.open_core(true).unwrap_err();
+        assert!(refused.contains("placed:news"), "{refused}");
+        let meta = hxd_store_sqlite::peek(&dir.path().join("hx.db"))
+            .unwrap()
+            .meta;
+        assert_eq!(
+            meta.keys().collect::<Vec<_>>(),
+            ["placed:news"],
+            "nothing of its own written"
         );
     }
 
