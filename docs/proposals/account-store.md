@@ -360,7 +360,8 @@ CREATE INDEX owed_job_pending ON owed_job (store, id) WHERE done_at IS NULL;
 CREATE TABLE store_meta (
   key   TEXT PRIMARY KEY,   -- bootstrapped, imported, hope_key_id, next_generation,
                             -- core_id, core_origin, placed:<store>, compacted_through:<store>,
-                            -- stamped:<store>
+                            -- stamped:<store>; and for a store placed here,
+                            -- applied_through:<store>, run_id:<store>
   value BLOB NOT NULL
 );
 
@@ -656,8 +657,8 @@ names; neither catches a core and a store from two different histories
 when no job and no such id came between them, as when matching backups
 from before an account existed are restored and the restored server then
 lives a second history. So each start of the server draws a random
-128-bit run id and, after reading every placed store's id and checking
-it as below, and before serving:
+128-bit run id and, after reading the id of each placed store whose
+section is configured and checking it as below, and before serving:
 
 1. in one core transaction, adds a row `(store, run_id)` to `run_log`
    for each placed store whose section is configured;
@@ -691,8 +692,12 @@ with no id and no `stamped:<store>`, which is accepted too. A section
 absent at a start is not stamped and logs nothing, so re-enabling it
 finds its old id in the log. `hxd store recreate` gives the new file the
 newest id the core logged for it, or none where there is none, since it
-holds nothing of any history; `recreate --keep` and `hxd store split`
-keep the file's `run_id:<store>` (split copying it with the rows). An
+holds nothing of any history; `hxd store split` keeps the file's
+`run_id:<store>`, copying it with the rows. `recreate --keep` stamps the
+existing file with that newest id on the operator's word, as it raises
+the sequences: the way on for a valid copy the check cannot place, such
+as one taken before the store's first stamp and restored after it,
+which has no id once `stamped:<store>` is set. Those two aside, an
 operator command in direct mode draws no run id and writes none (D10):
 it makes the same comparison read-only, and refuses as the start would.
 The log keeps a short row per configured store per start and is never
@@ -711,7 +716,8 @@ write, so the restore procedure carries it: the operator restores a
 core with the separate stores copied with it, or recreates them, and
 restores a separate store alone only from a copy taken since the core
 was last restored. A backup of a running server is taken of
-the core after its stores, or with the server stopped (`operating.md`).
+the core after its stores, or with the server stopped, and
+`operating.md`'s Backups section says so with the restore rules above.
 The cost is two
 small core transactions and one small transaction per placed store at
 each start, nothing per write.
@@ -1216,7 +1222,10 @@ replay before the store serves, whatever its `done_at` (§4.4).
 
 **Store**: `bootstrapped` set once; `imported` set once with the import's
 sources and their digest; `hope_key_id` while secrets exist. Each
-separate store: `core_id` set once; `applied_through` rising.
+separate store: `core_id` set once; `applied_through` rising;
+`run_id` set at each start that stamps it. The core's `run_log` gains a
+row per configured store per start and loses none; `stamped:<store>` set
+once.
 
 ### 7.2 Transitions
 
@@ -1974,7 +1983,7 @@ test.
 | A history job that fails, then a reaction under its mailbox | the desk | S: the forget fails, a re-created login reacts, the store comes back; the reaction is parked behind the forget and kept, and other mailboxes' reactions are applied meanwhile |
 | The news thread fan-out during a queued purge | news notifications | S and E: delete, re-create the login, post in a thread the old account followed; the new account is not notified |
 | A restored store's id sequence | start | E: a history file restored from before a reported line refused, and `recreate --keep` raising it |
-| The lineage check | start, direct CLI | E: a core and a store restored from one moment accepted; a core restored from before a start that stamped the store refused; matching backups from before an account, restored and run, then the first history's store, stamped by a start after the copies, refused; a store restored from an older backup of this lineage accepted and replayed; a crash after the log and after the stores' stamps each accepted at the next start, and two interrupted starts in a row, one of them with the section disabled, then accepted; a store placed by a start that crashed before stamping it accepted; a section disabled and re-enabled with neither file restored accepted, and with the core restored from before the store's stamp refused; a direct CLI refusing a mismatch and writing no id |
+| The lineage check | start, direct CLI | E: a core and a store restored from one moment accepted; a core restored from before a start that stamped the store refused; matching backups from before an account, restored and run, then the first history's store, stamped by a start after the copies, refused; a store restored from an older backup of this lineage accepted and replayed; a crash after the log and after the stores' stamps each accepted at the next start, and two interrupted starts in a row, one of them with the section disabled, then accepted; a store placed by a start that crashed before stamping it accepted; a section disabled and re-enabled with neither file restored accepted, and with the core restored from before the store's stamp refused; a store with no id refused once `stamped:<store>` is set, and accepted after `recreate --keep`; a start after `recreate` and after `split` accepting; a direct CLI refusing a mismatch and writing no id |
 | `hxd store jobs` | CLI | E |
 | HOPE secrets kept with HOPE off and with `classic = false`; `hxd hope clear` | config, CLI | E `hope.rs` (off then on: HOPE works; a password set while off: refused over HOPE until set again; clear, and a crash after its commit finishing the rotation from `.next`, never adopting the old key) |
 | Chat-reaction forget and rekey | the desk, as the history store's writer | S (Delete then react, Rotate), E `reactions.rs` |

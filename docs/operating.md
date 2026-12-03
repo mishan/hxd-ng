@@ -825,6 +825,11 @@ and `[link]` keys are still used when restored readable by group or
 others, with a warning naming the file and its mode. Back up the
 directory they are in rather than the database alone.
 
+Copy the stores' files before the core file, or stop the server first.
+Restore the core file together with the stores' files copied with it:
+they hold rows keyed by an account's login that a core restored alone
+could hand to a new account of that name.
+
 ## What SIGHUP reloads
 
 `systemctl reload` or `kill -HUP`. Nothing else is read again: every
