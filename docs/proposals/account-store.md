@@ -366,10 +366,14 @@ CREATE TABLE store_meta (
 
 In every separate store's file, a `store_meta` gains `core_id` (the core
 file's random id, so a store is never brought forward from another
-server's core) and `applied_through:<store>` for each store the file
+server's core), `applied_through:<store>` for each store the file
 serves (job ids are global and several stores can share a file, so one
-marker per file would let one store's writer skip another's jobs). No
-row is stamped.
+marker per file would let one store's writer skip another's jobs), and
+`seen_generation:<store>`, the highest value of the core's generation
+counter (`next_generation`) that any live write of that store resolved
+its mailbox against (D15), raised in the write's own transaction when it
+rises, which is once per account change and not once per write. No row
+is stamped.
 
 The existing `identity_rotation` table (the records `keep_rotation_record`
 keeps) is unchanged; a record now goes there in the same transaction that
@@ -590,9 +594,19 @@ marked done at once, with nothing to apply it to; if the section comes
 back to its old file, replay applies it before serving, as above.
 
 **A section added later.** A store whose section first appears after the
-upgrade is placed at that start (`placed:<store>`), its file created,
-and its `applied_through:<store>` set to the highest job id there is,
-since an empty new store owes nothing to the past.
+upgrade is placed at that start (`placed:<store>`). Where that start
+creates its file, the store is empty and owes nothing to the past, so
+its `applied_through:<store>` is set to the highest job id there is.
+Where the placement is a file that already exists (the shared file of a
+core from before this build, §4.1), the file may hold the store's rows
+from before, so the marker stays where it was (none, on a file that never
+served the store: 0) and replay applies every job of the store above it
+before serving, those marked done while the section was absent included,
+so a delete's purge reaches rows written before the delete. For that, on
+a core from before this build, compaction is held back for every store
+not yet placed as it is for a placed store whose section is absent, at
+0, until the store is placed: such a store may yet come back to the
+shared file.
 
 **A store that is not what it was.** At start, before serving, each
 configured separate store is checked against the core:
@@ -628,7 +642,21 @@ configured separate store is checked against the core:
 - a job of this store that compaction deleted with an id above the
   store's `applied_through:<store>`: refused, since the store needs a job
   that is gone; the operator recreates it or restores a newer copy. Each
-  store's floor is its own (`compacted_through:<store>`).
+  store's floor is its own (`compacted_through:<store>`);
+- its `seen_generation:<store>` at or above the core's
+  `next_generation`, the next value the core will issue: refused, since a
+  value a store has seen was issued. Job ids catch a core restored from before a job; this catches
+  one restored from before an account change no job came of (a link, a
+  create, a password), where both markers can be equal, 0 included,
+  while the store holds writes resolved against account state the
+  restored core no longer has and whose counter values it would issue
+  again. A core restored from after every account change the store saw
+  is accepted: its accounts are the ones the store's writes resolved
+  against. A restore must therefore be of the core and its separate
+  stores from one moment (stores no newer than the core), or the core
+  alone with `hxd store recreate` for each store that is newer;
+  `--keep` keeps the file and with it the store's `seen_generation`, so
+  it does not lift this refusal.
 
 A replay that fails refuses the start, naming the job and the error;
 nothing after it is applied, and the store is as the last applied job
@@ -639,7 +667,11 @@ per delete, link and rotation. `hxd store jobs --compact <date>` deletes
 done jobs older than the date that every placed store's marker has
 passed, configured or not (a placed store whose section is absent holds
 compaction back at its marker, since its jobs were marked done with
-nothing applied, and bringing it back needs them),
+nothing applied, and bringing it back needs them; on a core from before
+this build, so does a store not yet placed, at 0, "A section added
+later" above, which `--compact` names as what holds it; configuring the
+section for one start places it, replays its jobs and lets compaction
+past),
 and records for each store the highest of its jobs it deleted as
 `compacted_through:<store>`, which the check above reads; the operator
 picks a date older than their oldest backup of any separate store.
@@ -981,7 +1013,8 @@ key in its own file, `[hope] secret_key` (default `hope-secret.key`),
 created on first use with `hl_private_file::create` (0600, never written
 over). Each seal has a random 96-bit nonce; the associated data is a
 fixed label and the login, so a sealed row moved to another login does
-not open. `key_id` is a hash of the key, kept in `store_meta` too.
+not open. `key_id` is a hash of the key, kept in `store_meta` too, as
+`hope_key_id`.
 
 The reader is `HopeSecrets::check(login, &dyn Fn(&str) -> bool)`, which
 opens the secret and hands it to `Proof::Keyed`'s check, so the password
@@ -997,15 +1030,38 @@ transaction (a secret must never outlive its password) and seals no new
 one, so no reversible secret is made while HOPE is off. Turned on again,
 HOPE works for every account whose password was not changed meanwhile.
 `hxd hope clear` is how an operator drops them: through the socket or
-direct, under `account_writes`, it (1) writes a new key under a
-temporary name with `hl_private_file::create`; (2) commits the delete of
-every row of `hope_secret` and the new `key_id`, in one transaction;
-(3) renames the new key over the old file's name, which removes the old
-key's directory entry; (4) asks for a WAL rewind (below). A crash after
-(2) leaves a key file whose id does not match `store_meta` with no
-secret naming either: a start that finds that adopts the key file,
-writing its id, since no secret can be lost by it. HOPE then works again
-for each account as its password is next set. The old key's bytes may
+direct, under `account_writes`, it (1) writes a new key to the fixed name
+`<secret_key>.next` with `hl_private_file::create`, deleting a stale one
+first; (2) commits the delete of every row of `hope_secret` and the new
+`hope_key_id`, in one transaction; (3) renames `<secret_key>.next` over
+the old file's name, which removes the old key's directory entry; (4)
+asks for a WAL rewind (below). A start never adopts a key file whose id
+is not `store_meta`'s `hope_key_id`; before anything is sealed or opened
+it compares the two and tells the cases apart by what is on disk:
+
+- no `hope_key_id` recorded: no secret was ever sealed (the first seal
+  records the id in its own transaction), so the key file, if any, is
+  adopted and its id recorded before the first seal, and a `.next` is
+  deleted;
+- the key file's id is `hope_key_id`: as normal, and a `.next` beside it
+  (a crash between (1) and (2)) is deleted;
+- it is not, and `.next` holds `hope_key_id`'s key (a crash between (2)
+  and (3)): the rotation is finished, `.next` renamed over the key file,
+  so the old key is gone as the clear meant, and the rewind of (4) is
+  asked for as the clear would have;
+- it is not, no `.next` holds `hope_key_id`'s key, and no `hope_secret`
+  row exists (the key file lost or replaced after a clear, the only way
+  to reach this with no secret): a fresh key is made and installed by
+  (1) to (3) as a clear does, before any secret is sealed, and the old
+  file is never read again;
+- it is not, and a secret exists: the table's "key file missing" row:
+  refused for every account until `hxd hope clear`.
+
+A secret whose `key_id` is not `hope_key_id` cannot be made, since every
+seal and the clear write the two together; one found (a restored table)
+does not open, the "does not open" row below.
+
+HOPE then works again for each account as its password is next set. The old key's bytes may
 survive on a copy-on-write filesystem or an SSD; the design claims only
 that no file the server keeps names or holds it.
 
@@ -1672,7 +1728,7 @@ at the next start, or by the operator.
 | Crash between a store's job transaction and the core's `JobDone` | Replay finds the marker past it and only marks it done |
 | A job against a store that is down or failing | Retried with backoff; the store's queue fills behind it and then refuses live writes and mailbox-keyed reads as busy, nothing else waiting on it; logged with the store and the error; `hxd store jobs` lists it |
 | A separate store restored from an older backup | Replay of every job above its marker, before it serves, takes again what deleted, claimed or rotated mailboxes it brought back; every such job came after every row the copy holds |
-| The core file restored from a backup older than a separate store | A store's `applied_through:<store>` above the core's highest issued job id, or a `core_id` not this core's, refuses the start: the core would issue those values again; the operator restores matching backups or runs `hxd store recreate` for that store |
+| The core file restored from a backup older than a separate store | A store's `applied_through:<store>` above the core's highest issued job id, its `seen_generation:<store>` at or above the core's `next_generation`, or a `core_id` not this core's, refuses the start: the core would issue those values again; the operator restores matching backups or runs `hxd store recreate` for that store |
 | An account made under a login whose delete's jobs are still queued | Made at once; its writes and mailbox-keyed reads queue behind the old purge, which takes only the old rows (§7.1) |
 | The sections' resolution changes to another file (an `[inbox]` added or removed) | Cannot move the core: `[store] path` is required once anything is imported, and a fresh core while `<accounts path>.imported` exists refuses (§4.1) |
 | A separate store's file missing (a volume not mounted, a store lost) | The start is refused, naming it; `hxd store recreate <section>` on the operator's word (§4.4, C4) |
@@ -1860,7 +1916,7 @@ test.
 | The news thread fan-out during a queued purge | news notifications | S and E: delete, re-create the login, post in a thread the old account followed; the new account is not notified |
 | A restored store's id sequence | start | E: a history file restored from before a reported line refused, and `recreate --keep` raising it |
 | `hxd store jobs` | CLI | E |
-| HOPE secrets kept with HOPE off and with `classic = false`; `hxd hope clear` | config, CLI | E `hope.rs` (off then on: HOPE works; a password set while off: refused over HOPE until set again; clear, and a crash after its commit adopting the key) |
+| HOPE secrets kept with HOPE off and with `classic = false`; `hxd hope clear` | config, CLI | E `hope.rs` (off then on: HOPE works; a password set while off: refused over HOPE until set again; clear, and a crash after its commit finishing the rotation from `.next`, never adopting the old key) |
 | Chat-reaction forget and rekey | the desk, as the history store's writer | S (Delete then react, Rotate), E `reactions.rs` |
 | Export, import, edit | CLI | E round trip; N for the harness's fixtures |
 | Admin socket | CLI | E (peer credentials, a session told at once, hang-up, server stopping) |
