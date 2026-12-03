@@ -4040,7 +4040,12 @@ impl Core {
         // again to act.
         if out.is_ok() {
             let linked = (self.directory.as_ref())
-                .and_then(|d| d.account_by_key(fingerprint).ok().flatten())
+                .and_then(|d| {
+                    (d.account_by_key(fingerprint))
+                        .inspect_err(|e| warn!("relationships: naming a key's new account: {e}"))
+                        .ok()
+                        .flatten()
+                })
                 .map(|(m, _)| m.login);
             if let Some(login) = linked {
                 self.key_marks(fingerprint, |l| !l.eq_ignore_ascii_case(&login));
