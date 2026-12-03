@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::harness;
+use super::writer::FLUSH_BATCH;
 use super::*;
 use crate::account_store::MemoryDb;
 
@@ -149,11 +150,31 @@ fn live_writes_past_the_bound_are_busy_and_jobs_always_enter() {
     while w.step(Instant::now()) != Stepped::Idle(None) {}
     assert_eq!(*store.applied.lock().unwrap(), ["0", "1", "job 1"]);
 
-    let absent = Writer::<Recorder>::start(StoreName::Avatars, None, &*core, 2, 1).unwrap();
-    let refused = absent.write(&outbox.live().unwrap(), vec![login("a")], wrote("x"));
+    // A store not configured: its writes refused, its jobs done once
+    // an install routes them to it.
+    let ws: Vec<_> = (StoreName::ALL.iter())
+        .map(|n| Writer::<Recorder>::start(*n, None, &*core, 2, 1).unwrap())
+        .collect();
+    let routed = Arc::new(Outbox::new(
+        ws.iter().map(|w| w.clone() as Arc<dyn JobQueue>).collect(),
+    ));
+    let avatars = &ws[2];
+    assert_eq!(avatars.store(), StoreName::Avatars);
+    let refused = avatars.write(&routed.live().unwrap(), vec![login("a")], wrote("x"));
     assert_eq!(refused.err(), Some(Refused::NotConfigured));
-    absent.push_job(purge(2, "a"));
-    assert_eq!(absent.step(Instant::now()), Stepped::Job(2, Applied::Done));
+    let gone = Mailbox::login("a");
+    let tx = StoreTx {
+        parts: vec![TxPart::Job(JobSpec::purge(StoreName::Avatars, &gone))],
+    };
+    let p = routed.commit(&*core, &tx).unwrap();
+    let id = p.jobs()[0].id;
+    p.install(|_| {});
+    assert_eq!(
+        avatars.step(Instant::now()),
+        Stepped::Job(id, Applied::Done)
+    );
+    assert_eq!(avatars.flush_done(&*core), Ok(1));
+    assert!(core.jobs(StoreName::Avatars, 0).unwrap()[0].done);
 }
 
 #[test]
@@ -369,4 +390,137 @@ fn a_flush_that_fails_keeps_what_it_would_have_recorded() {
     assert!(w.flush_done(&Refusing(core.clone())).is_err());
     assert_eq!(w.flush_done(&*core), Ok(1));
     assert!(core.jobs(StoreName::History, 0).unwrap()[0].done);
+}
+
+/// A thread dropping an install in its turn while it holds the install
+/// lock shared is not blocked by it: the jobs are queued once it lets go.
+#[test]
+fn an_install_dropped_in_its_turn_under_a_live_guard_does_not_block() {
+    let core = core();
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(&*core, store.clone());
+    let first = outbox.commit(&*core, &job_tx("a")).unwrap();
+    let (done, dropped) = std::sync::mpsc::channel();
+    let held = outbox.clone();
+    std::thread::spawn(move || {
+        let live = held.live().unwrap();
+        drop(first);
+        drop(live);
+        let _ = done.send(());
+    });
+    dropped
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the drop blocked on the lock its own thread held");
+    let second = outbox.commit(&*core, &job_tx("b")).unwrap();
+    second.install(|_| {});
+    while w.step(Instant::now()) != Stepped::Idle(None) {}
+    assert_eq!(*store.applied.lock().unwrap(), ["job 1", "job 2"]);
+}
+
+/// A store whose every op takes a while, counting how many run at once.
+#[derive(Default)]
+struct Slow {
+    inside: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+impl Slow {
+    fn enter(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.inside.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        std::thread::sleep(Duration::from_millis(10));
+        self.inside.fetch_sub(1, SeqCst);
+    }
+}
+
+impl JobStore for Slow {
+    fn applied_through(&self, _: StoreName) -> Result<i64, StoreError> {
+        Ok(0)
+    }
+    fn apply_job(&self, _: &Job, _: usize) -> Result<Applied, StoreError> {
+        self.enter();
+        Ok(Applied::Done)
+    }
+}
+
+#[test]
+fn two_threads_stepping_one_writer_never_apply_at_once() {
+    let core = core();
+    let store = Arc::new(Slow::default());
+    let w = Writer::start(StoreName::History, Some(store.clone()), &*core, 16, 1).unwrap();
+    let queues: Vec<Arc<dyn JobQueue>> =
+        std::iter::once(w.clone() as Arc<dyn JobQueue>)
+            .chain(StoreName::ALL[1..].iter().map(|n| {
+                Writer::<Slow>::start(*n, None, &*core, 2, 1).unwrap() as Arc<dyn JobQueue>
+            }))
+            .collect();
+    let outbox = Outbox::new(queues);
+    let live = outbox.live().unwrap();
+    for n in 0..6 {
+        let op: LiveOp<Slow> = Box::new(|s: &Slow| {
+            s.enter();
+            Ok(())
+        });
+        w.write(&live, vec![login(&n.to_string())], op).unwrap();
+        w.push_job(purge(n + 1, &format!("j{n}")));
+    }
+    drop(live);
+    let steppers: Vec<_> = (0..2)
+        .map(|_| {
+            let w = w.clone();
+            std::thread::spawn(move || while w.step(Instant::now()) != Stepped::Idle(None) {})
+        })
+        .collect();
+    for s in steppers {
+        s.join().expect("a stepper panicked");
+    }
+    assert_eq!(store.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A writer kept busy still records what it applied, a batch at a time,
+/// rather than only once it runs out of work.
+#[test]
+fn a_busy_writer_records_its_jobs_done_in_batches() {
+    let core = core();
+    let (_, w) = outbox(&*core, Arc::new(Recorder::default()));
+    let tx = StoreTx {
+        parts: (0..FLUSH_BATCH + 2)
+            .map(|n| {
+                TxPart::Job(JobSpec::purge(
+                    StoreName::History,
+                    &Mailbox::login(n.to_string()),
+                ))
+            })
+            .collect(),
+    };
+    core.commit(&tx).unwrap();
+    for row in core.jobs(StoreName::History, 0).unwrap() {
+        w.push_job(row.job);
+    }
+    for _ in 0..FLUSH_BATCH {
+        assert!(matches!(
+            w.step_and_settle(&*core, Instant::now()),
+            Stepped::Job(..)
+        ));
+    }
+    let done = core.jobs(StoreName::History, 0).unwrap();
+    assert_eq!(done.iter().filter(|r| r.done).count(), FLUSH_BATCH);
+}
+
+/// Where no thread can be made for an install dropped in its turn, its
+/// jobs are queued in place and the installs behind it go on.
+#[test]
+fn an_install_dropped_in_its_turn_without_a_thread_is_queued_in_place() {
+    let core = core();
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(&*core, store.clone());
+    outbox
+        .no_threads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(outbox.commit(&*core, &job_tx("a")).unwrap());
+    assert_eq!(outbox.next_install(), 2, "its turn taken at once");
+    outbox.commit(&*core, &job_tx("b")).unwrap().install(|_| {});
+    while w.step(Instant::now()) != Stepped::Idle(None) {}
+    assert_eq!(*store.applied.lock().unwrap(), ["job 1", "job 2"]);
 }

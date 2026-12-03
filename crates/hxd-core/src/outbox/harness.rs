@@ -572,7 +572,11 @@ impl World {
         }
         if let Some(i) = restore {
             if let Some((snap, at)) = self.snapshots[i].clone() {
-                *self.models[i].lock() = snap;
+                // The rows and the marker go back; what was seen broken stays.
+                let mut model = self.models[i].lock();
+                let broken = std::mem::take(&mut model.broken);
+                *model = ModelState { broken, ..snap };
+                drop(model);
                 let lost = |w: &Write| w.store == i && matches!(w.fate, Fate::Kept(t) if t > at);
                 for w in writes.iter_mut().filter(|w| lost(w)) {
                     w.fate = Fate::Lost;
@@ -631,7 +635,7 @@ impl World {
             Op::Step(k) => {
                 self.poll(any(k));
                 self.now += Duration::from_secs(1);
-                self.writers[any(k)].step(self.now);
+                self.writers[any(k)].step_and_settle(&*self.core, self.now);
                 self.settle_reads();
             }
             Op::Flush(k) => {
@@ -657,6 +661,7 @@ impl World {
         self.core.fail.store(0, Ordering::SeqCst);
         self.models.iter().for_each(|m| m.lock().fail = 0);
         let late = self.now + Duration::from_secs(86_400);
+        let mut steps = 0;
         for _ in 0..1000 {
             let mut busy = !self.pending.is_empty();
             while !self.pending.is_empty() {
@@ -664,9 +669,19 @@ impl World {
             }
             for i in 0..self.writers.len() {
                 self.poll(i);
-                while !matches!(self.writers[i].step(late), Stepped::Idle(_)) {
+                while !matches!(
+                    self.writers[i].step_and_settle(&*self.core, late),
+                    Stepped::Idle(_)
+                ) {
                     self.settle_reads();
                     busy = true;
+                    steps += 1;
+                    if steps > 100_000 {
+                        let store = StoreName::ALL[i];
+                        self.broken
+                            .push(format!("never quiet: {store:?} still stepping"));
+                        return;
+                    }
                 }
                 busy |= (self.writers[i].flush_done(&*self.core)).is_ok_and(|n| n > 0);
             }
@@ -679,6 +694,12 @@ impl World {
 
     fn finish(mut self) -> Result<(), String> {
         self.quiesce();
+        self.settle_reads();
+        for (i, key, _, session) in &self.reads {
+            let store = StoreName::ALL[*i];
+            let broke = format!("{session:?}'s read under {key:?} in {store:?} never ready");
+            self.broken.push(broke);
+        }
         let mut broken = std::mem::take(&mut self.broken);
         broken.extend(converged(
             &*self.core,
@@ -817,10 +838,16 @@ pub fn scenarios() -> Vec<Scenario> {
             Some((Ablation::NoMarker, "answered as kept")),
         ),
         scenario(
-            "a re-created login's write between a cut purge's ops",
+            "a re-created login's write between a cut purge's ops, then a restore",
             wrote(
                 2,
-                &[&[Delete(0), Install][..], &recreated, &[Step(0); 4]].concat(),
+                &[
+                    &[Snapshot(0), Delete(0), Install][..],
+                    &recreated,
+                    &[Step(0); 4],
+                    &[Restore(0)],
+                ]
+                .concat(),
             ),
             Some((Ablation::Unparked, "between a cut job's ops")),
         ),

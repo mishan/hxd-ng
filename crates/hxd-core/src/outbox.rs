@@ -380,15 +380,7 @@ impl Owes for dyn AvatarStore {
                 self.save(&AvatarOwner::Account(login), None)
             }
             JobKind::Claim => Ok(()),
-            JobKind::Rotate => {
-                let (from, to) = (AvatarOwner::Identity(from), AvatarOwner::Identity(to));
-                if let Some(a) = self.load(&from)? {
-                    if self.load(&to)?.is_none() {
-                        self.save(&to, Some(&a))?;
-                    }
-                }
-                self.save(&from, None)
-            }
+            JobKind::Rotate => self.rotate_identity(&from, &to),
         }
     }
 }

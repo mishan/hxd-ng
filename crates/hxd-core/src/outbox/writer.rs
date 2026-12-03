@@ -128,7 +128,13 @@ pub struct Writer<S: ?Sized> {
     budget: usize,
     state: Mutex<State<S>>,
     changed: Condvar,
+    /// Held by a step through the op it applies outside `state`, so two
+    /// callers stepping one writer never apply at once.
+    stepping: Mutex<()>,
 }
+
+/// How many applied jobs a busy writer records done at a time.
+pub(crate) const FLUSH_BATCH: usize = 64;
 
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const BACKOFF_MOST: Duration = Duration::from_secs(60);
@@ -164,6 +170,7 @@ impl<S: JobStore + ?Sized> Writer<S> {
                 ablated: Ablated::default(),
             }),
             changed: Condvar::new(),
+            stepping: Mutex::new(()),
         }))
     }
 }
@@ -290,6 +297,7 @@ impl<S: ?Sized> Writer<S> {
 impl<S: JobStore + ?Sized> Writer<S> {
     /// Apply one item, or one op of the current job, as of `now`.
     pub fn step(&self, now: Instant) -> Stepped {
+        let _claim = self.stepping.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = self.lock();
         let live_at = match &st.current {
             Some(cur) => {
@@ -396,6 +404,18 @@ impl<S: JobStore + ?Sized> Writer<S> {
         })
     }
 
+    /// [`Self::step`], recording what it applied done once a batch of it
+    /// waits, so a writer that never runs out of work never stops
+    /// recording.
+    pub(crate) fn step_and_settle(&self, core: &dyn AccountStore, now: Instant) -> Stepped {
+        let stepped = self.step(now);
+        if self.lock().done.len() >= FLUSH_BATCH {
+            // Kept for the next try on failure, as at idle.
+            let _ = self.flush_done(core);
+        }
+        stepped
+    }
+
     /// Record in the core every job applied since the last flush,
     /// answering how many. On failure they are kept for the next: the
     /// store's marker already says they are applied.
@@ -428,7 +448,7 @@ impl<S: JobStore + ?Sized> Writer<S> {
         let thread = std::thread::spawn(move || {
             while !stopping.load(Ordering::SeqCst) {
                 let pushed = writer.lock().pushed;
-                let Stepped::Idle(wake) = writer.step(Instant::now()) else {
+                let Stepped::Idle(wake) = writer.step_and_settle(&*core, Instant::now()) else {
                     continue;
                 };
                 let flushed = writer.flush_done(&*core).is_ok();

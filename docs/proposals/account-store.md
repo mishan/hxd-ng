@@ -2084,7 +2084,8 @@ waits for the last.
      (`hxd_core::outbox`), the view's swap and the session work of an
      install being the caller's step until there is a view; a writer
      and a bounded queue for each separate store, with a failing or
-     cut job parking its own mailboxes alone, reads waiting behind the
+     cut job parking its own mailboxes and those of the jobs queued
+     behind it, which wait on it for the marker, reads waiting behind the
      items under their mailbox, and a store not configured marking its
      jobs done; the marker in the job's transaction, and replay before
      serving, which also records done the jobs a crash left applied
@@ -2137,7 +2138,9 @@ waits for the last.
    at write time and the import's one claim per linked account; tombstones, `finish_deletes`, `assoc`, the
    settle-after-link go; the attach check replaces the epoch
    (and #511's parts of it); `holds_its_key` and `still_account` read the
-   view. The sequence harness lands here.
+   view. The account sequence harness of §16 lands here, and with it
+   invariant 13 checked against real acts; the outbox's harness is
+   2b's.
 7. **Successors.** Anchors and rotations in the store; the move as one
    core commit with its jobs; the file's record phase goes.
 8. **Cleanup.** `FileAuth` deleted; `export`, `edit` and the round trip;

@@ -122,6 +122,10 @@ impl AvatarStore for SqliteStore {
             params![unix(before)],
         ))
     }
+
+    fn rotate_identity(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<(), StoreError> {
+        self.with_tx(|tx| rotate_identity_in(tx, from, to))
+    }
 }
 
 /// An account's avatar goes with it.
@@ -137,6 +141,9 @@ pub(crate) fn rotate_identity_in(
     from: &[u8; 32],
     to: &[u8; 32],
 ) -> Result<(), StoreError> {
+    if from == to {
+        return Ok(());
+    }
     let (from, to) = (
         key(&AvatarOwner::Identity(*from)),
         key(&AvatarOwner::Identity(*to)),

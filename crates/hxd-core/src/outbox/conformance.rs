@@ -89,6 +89,20 @@ fn emptied(job: &JobSpec) -> Vec<Mailbox> {
     }
 }
 
+/// Where a move takes rows from and to, in the stores that keep what
+/// they move: a rotation drops the devices, and history's are checked by
+/// the whole state.
+fn moved(job: &JobSpec) -> Option<(Mailbox, Mailbox)> {
+    let login = job.login().unwrap_or_default();
+    let key = |fp: [u8; 32]| Mailbox::identified(login, fp);
+    match (job.kind(), job.store()) {
+        (_, StoreName::History | StoreName::Avatars) | (JobKind::Purge, _) => None,
+        (JobKind::Rotate, StoreName::Push) => None,
+        (JobKind::Claim, _) => Some((Mailbox::login(login), key(job.fp()?))),
+        (JobKind::Rotate, _) => Some((key(job.fp()?), key(job.to_fp()?))),
+    }
+}
+
 pub fn run(new: &dyn Fn() -> Stores) {
     each_job_does_what_its_methods_do_once(new);
 }
@@ -99,6 +113,7 @@ fn each_job_does_what_its_methods_do_once(new: &dyn Fn() -> Stores) {
         let (jobbed, methods) = (seeded(new), seeded(new));
         let jobs = jobs_of(&jobbed, store);
         let before = state(&jobbed, store);
+        let moving = moved(&spec).map(|(from, to)| (held(&jobbed, store, &from), to));
         let job = Job { id: 5, spec };
         let mut ops = Vec::new();
         loop {
@@ -118,6 +133,12 @@ fn each_job_does_what_its_methods_do_once(new: &dyn Fn() -> Stores) {
         assert_eq!(after, state(&methods, store), "{job:?}");
         for m in emptied(&job.spec) {
             assert_eq!(held(&jobbed, store, &m), "", "{job:?} left {m:?}");
+        }
+        if let Some((was, to)) = moving {
+            let now = held(&jobbed, store, &to);
+            let now: Vec<_> = now.split(' ').collect();
+            let lost: Vec<_> = (was.split(' ')).filter(|r| !now.contains(r)).collect();
+            assert!(lost.is_empty(), "{job:?} did not bring {lost:?} to {to:?}");
         }
         // Applied again, or one before it, the store is left alone.
         for id in [5, 4] {
@@ -204,8 +225,12 @@ fn seeded(new: &dyn Fn() -> Stores) -> Stores {
         news.subscribe(&m, SubScope::Category(general), 16, t(6))
             .unwrap();
     }
-    news.subscribe(&alice(), SubScope::Category(other), 16, t(6))
-        .unwrap();
+    // What the source holds and its destination does not, so a claim
+    // and a rotation each bring something over.
+    for m in [alice(), Mailbox::login("carol")] {
+        news.subscribe(&m, SubScope::Category(other), 16, t(6))
+            .unwrap();
+    }
     let post = NewPost {
         category: general,
         parent: None,
@@ -243,6 +268,11 @@ fn seeded(new: &dyn Fn() -> Stores) -> Stores {
             s.push.1.register(&device(&m, id), 8).unwrap();
         }
     }
+    let carol = Mailbox::login("carol");
+    s.push
+        .1
+        .register(&device(&carol, "laptop-install"), 8)
+        .unwrap();
     s
 }
 

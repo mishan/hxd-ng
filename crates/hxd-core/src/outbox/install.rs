@@ -27,6 +27,10 @@ pub struct Outbox {
     install: RwLock<()>,
     queues: BTreeMap<StoreName, Arc<dyn JobQueue>>,
     stale: AtomicBool,
+    /// Every thread refused, for the test of an abandoned install's
+    /// fallback.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) no_threads: AtomicBool,
 }
 
 #[derive(Default)]
@@ -69,6 +73,8 @@ impl Outbox {
             install: RwLock::new(()),
             queues,
             stale: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            no_threads: AtomicBool::new(false),
         }
     }
 
@@ -94,7 +100,8 @@ impl Outbox {
     /// Hold the install lock shared, for a live write or a read: busy
     /// while the outbox is stale, a write or a read resolved from a view
     /// behind the store being one that could land under the wrong
-    /// mailbox (§5.3).
+    /// mailbox (§5.3). A thread holding one never takes a second: a
+    /// writer waiting for the lock holds new readers back.
     pub fn live(&self) -> Result<Live<'_>, Refused> {
         let held = self.install.read().unwrap_or_else(|e| e.into_inner());
         match self.is_stale() {
@@ -121,6 +128,16 @@ impl Outbox {
         let mut turns = self.turns();
         while turns.last + 1 < seq {
             turns = self.turn.wait(turns).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// An abandoned install's jobs queued and its turn advanced, by
+    /// whoever takes them from `slot` first.
+    fn hand_off(&self, seq: u64, slot: &Mutex<Option<Vec<Job>>>) {
+        let jobs = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(jobs) = jobs {
+            self.enqueue_locked(&jobs);
+            self.advance(seq);
         }
     }
 
@@ -223,7 +240,25 @@ impl Drop for Pending {
             return;
         }
         drop(turns);
-        self.outbox.enqueue_locked(&jobs);
-        self.outbox.advance(self.seq);
+        // Its turn, but the dropping thread may hold the install lock
+        // shared: the jobs are queued once every reader lets go, by a
+        // thread that waits for that in its place. Where none can be
+        // made, this one does, which blocks while it holds a `Live`.
+        let (outbox, seq) = (self.outbox.clone(), self.seq);
+        let slot = Arc::new(Mutex::new(Some(jobs)));
+        #[cfg(any(test, feature = "test-support"))]
+        let refused = outbox.no_threads.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let refused = false;
+        let (theirs, held) = (slot.clone(), outbox.clone());
+        let spawned = (!refused).then(|| {
+            std::thread::Builder::new()
+                .name("outbox-install".into())
+                .spawn(move || held.hand_off(seq, &theirs))
+        });
+        if !matches!(spawned, Some(Ok(_))) {
+            tracing::error!("no thread for an abandoned install: queued in place");
+            outbox.hand_off(seq, &slot);
+        }
     }
 }

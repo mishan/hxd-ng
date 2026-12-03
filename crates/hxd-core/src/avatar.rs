@@ -172,6 +172,9 @@ pub trait AvatarStore: Send + Sync + 'static {
     /// an operator wrote, where an identity is a key anyone can mint, so
     /// only the second kind can grow the table without anyone's say.
     fn prune_identities(&self, before: SystemTime) -> Result<usize, StoreError>;
+    /// An identity rotated: its avatar becomes `to`'s where `to` has
+    /// none, and goes either way, in one operation.
+    fn rotate_identity(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<(), StoreError>;
 }
 
 /// The store a server with no database keeps: an account's avatar
@@ -226,6 +229,14 @@ impl AvatarStore for MemoryAvatars {
         let was = map.len();
         map.retain(|owner, (_, seen)| matches!(owner, AvatarOwner::Account(_)) || *seen >= before);
         Ok(was - map.len())
+    }
+
+    fn rotate_identity(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<(), StoreError> {
+        let mut map = self.by_owner.lock().unwrap();
+        if let Some(moved) = map.remove(&AvatarOwner::Identity(*from)) {
+            map.entry(AvatarOwner::Identity(*to)).or_insert(moved);
+        }
+        Ok(())
     }
 }
 
@@ -620,6 +631,28 @@ pub mod conformance {
         an_avatar_is_found_by_id_whoever_owns_it(&*new_store());
         an_avatar_without_a_legacy_rendition_stays_without_one(&*new_store());
         identities_unseen_are_aged_out_and_accounts_never_are(&*new_store());
+        a_rotated_identitys_avatar_moves_unless_its_successor_has_one(&*new_store());
+    }
+
+    fn a_rotated_identitys_avatar_moves_unless_its_successor_has_one(store: &dyn AvatarStore) {
+        let id = |n| AvatarOwner::Identity([n; 32]);
+        let (one, two) = (avatar(1, MediaType::Png), avatar(2, MediaType::Png));
+        store.save(&id(1), Some(&one)).unwrap();
+        store.rotate_identity(&[1; 32], &[2; 32]).unwrap();
+        assert_eq!(store.load(&id(1)).unwrap(), None);
+        assert_eq!(store.load(&id(2)).unwrap(), Some(one));
+        store.save(&id(3), Some(&two)).unwrap();
+        store.rotate_identity(&[3; 32], &[2; 32]).unwrap();
+        assert_eq!(store.load(&id(3)).unwrap(), None, "dropped");
+        assert_eq!(
+            store.load(&id(2)).unwrap().unwrap().meta.id,
+            avatar(1, MediaType::Png).meta.id
+        );
+        // Nothing to move is not an error, and a key onto itself is no
+        // rotation.
+        store.rotate_identity(&[9; 32], &[2; 32]).unwrap();
+        store.rotate_identity(&[2; 32], &[2; 32]).unwrap();
+        assert!(store.load(&id(2)).unwrap().is_some(), "kept onto itself");
     }
 
     pub fn avatar(seed: u8, mime: MediaType) -> Avatar {

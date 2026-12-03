@@ -272,4 +272,63 @@ mod tests {
         assert_eq!(s.apply_job(&job, 1).unwrap(), Applied::Done);
         assert!(found(&keyed) && !found(&login));
     }
+
+    /// A prolific reactor's forget is cut: each op takes at most its
+    /// budget, and only the last moves the marker.
+    #[test]
+    fn a_history_purge_takes_its_budget_an_op() {
+        use hxd_core::history::{ChatLog, LineFlags, NewLine};
+        use hxd_core::reaction::{ReactAct, ReactionKey};
+        let s = SqliteStore::in_memory().unwrap();
+        let line = NewLine {
+            channel: 0,
+            ghost: None,
+            from_nick: "bob".into(),
+            from_login: Some("bob".into()),
+            from_fingerprint: None,
+            from_proved: None,
+            icon: 0,
+            text: "hi".into(),
+            flags: LineFlags::default(),
+            at: UNIX_EPOCH,
+            guid: None,
+            signed: None,
+            home_key: None,
+            home: None,
+            re: None,
+            emoji: None,
+        };
+        let id = s.append_all(&[line]).unwrap()[0].id;
+        let alice = Mailbox::identified("alice", [1; 32]);
+        for e in ["👍", "🎉"] {
+            s.react(&ReactAct {
+                channel: 0,
+                line: id,
+                who: &alice,
+                nick: "alice",
+                key: &ReactionKey::emoji(e).unwrap(),
+                add: true,
+                at: UNIX_EPOCH,
+                max_keys: 8,
+                max_per_user: 8,
+            })
+            .unwrap();
+        }
+        let held = || s.reactors_on(&[id]).unwrap().len();
+        let job = Job {
+            id: 3,
+            spec: JobSpec::purge(StoreName::History, &alice),
+        };
+        let mut ops = Vec::new();
+        for left in [1, 0] {
+            ops.push(s.apply_job(&job, 1).unwrap());
+            assert_eq!(
+                (held(), s.applied_through(StoreName::History).unwrap()),
+                (left, 0)
+            );
+        }
+        ops.push(s.apply_job(&job, 1).unwrap());
+        assert_eq!(ops, [Applied::More, Applied::More, Applied::Done]);
+        assert_eq!(s.applied_through(StoreName::History).unwrap(), 3);
+    }
 }
