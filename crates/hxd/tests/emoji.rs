@@ -206,11 +206,22 @@ fn hxd_emoji_says_why_it_changed_nothing() {
     emoji(&unstarted, &["add", "party", image]).expect("set up before the first start");
     assert!(core(&unstarted).emoji_image(EmojiId(1)).is_some());
 
-    let bare = td.path().join("bare.toml");
-    std::fs::write(&bare, "[emoji]\n").unwrap();
+    // With no section naming a file, the catalog is in the core file
+    // beside the accounts, which only a start or an `add` makes.
+    let bare = fresh.path().join("bare.toml");
+    let accounts = fresh.path().join("bare/accounts");
+    std::fs::write(
+        &bare,
+        format!("[paths]\naccounts = {accounts:?}\n[emoji]\n"),
+    )
+    .unwrap();
     let bare = hxd::Config::load(&bare).unwrap();
+    std::fs::create_dir(fresh.path().join("bare")).unwrap();
     let refused = emoji(&bare, &["list"]).unwrap_err();
-    assert!(refused.contains("needs a database"), "{refused}");
+    assert!(
+        refused.contains("bare/hxd-ng.db: no database yet"),
+        "{refused}"
+    );
 }
 
 #[test]

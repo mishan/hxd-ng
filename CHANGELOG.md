@@ -9,6 +9,31 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Upgrading
 
+- Every server now has a core file (`[store] path`): the database that
+  holds the bans, the moderation trail and reports, the emoji catalog
+  and, with `[inbox]`, the inbox and relationships. Absent, it is
+  `[inbox] db`, else `[history] db`, else `[news] db`, the file that
+  held them already, so nothing moves. A server whose config names
+  none of those now creates `hxd-ng.db` in the directory holding `[paths]
+  accounts`, so its bans, reports, emoji catalog and avatars outlast a
+  restart where they used to live in memory. A start is refused, naming
+  both files, when core data is found in a file the config no longer
+  makes the core, for instance after adding `[inbox]` to a server that
+  kept its bans in its `[history]` file: set `[store] path`, and `[inbox]
+  db` to the same file. A server whose bans or reports were left in an
+  old `[history]` or `[news]` file, while its inbox is in another, is
+  refused either way until the two are made one by hand, or the old
+  rows deleted. `[inbox] db` naming another file than the core
+  is refused. `[history]`, `[news]` and `[push]` no longer need a `db`
+  or another section's: on a new install each store whose section names
+  no file goes in a file of its own beside the core
+  (`hxd-ng-history.db` and so on), while a server from before keeps each
+  where it was. Where each went is recorded at its first start and kept
+  from then on, and a `db` naming another file is refused. The Docker
+  image now writes `[store] path`; a fresh volume gets the separate
+  files, an existing one keeps its one file. The `inbox` Cargo feature
+  is gone: SQLite is in every build, and `--features inbox` is an error.
+
 - A code written by hand into the invites file (`[registrar] invites`)
   must now be 16 characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, as
   `hxd registrar invites --add` writes them, in any case and grouped by
@@ -20,8 +45,9 @@ as AGENTS.md's "Releasing" describes it.
   is refused `proof_invalid`. Mint new codes with `hxd registrar
   invites --add` for anyone holding one.
 
-- The main SQLite store migrates from schema 41 to 45 on first start,
-  adding an empty `friend_owed` table, where friendship work a failed
+- The main SQLite store migrates from schema 41 to 46 on first start,
+  adding an empty `store_meta` table, where the core file records where
+  each store was placed (below), an empty `friend_owed` table, where friendship work a failed
   store call leaves undone is kept across restarts (work whose recording
   fails too is kept in memory until it can be written, and a restart
   before then loses it), an empty
@@ -407,6 +433,9 @@ as AGENTS.md's "Releasing" describes it.
   with a space or a mark.
 
 ### Added
+
+- `[store]`, with `path`, the core file, and `sync`, which takes over
+  from `[inbox] sync` (docs/operating.md).
 
 - `hxd_lock_wait_seconds` and `hxd_lock_hold_seconds` now report the
   lock friendships, blocks and requests are written under, as

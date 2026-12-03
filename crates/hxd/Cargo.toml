@@ -11,13 +11,8 @@ default-run = "hxd"
 [features]
 # Voice chat. On by default so CI covers it; a server that doesn't want
 # a WebRTC stack in its binary builds with --no-default-features.
-default = ["voice", "inbox", "media", "markdown", "push", "uniqush", "feeds"]
+default = ["voice", "media", "markdown", "push", "uniqush", "feeds"]
 voice = ["dep:hxd-voice"]
-# The durable private-message inbox. On by default so CI covers it; a
-# server that wants neither offline messages nor a bundled SQLite in its
-# binary builds without it, and then an `[inbox]` config section is a
-# startup error rather than a silently ignored promise.
-inbox = ["dep:hxd-store-sqlite"]
 # The inline-media pipeline. On by default so CI covers it; a server
 # that wants no image decoder in its binary builds without it, and then
 # a `[media]` config section is a startup error rather than a silently
@@ -32,9 +27,8 @@ markdown = ["dep:hxd-markdown"]
 # CI covers it; a server that wants neither notifications nor a TLS
 # client and two elliptic curves in its binary builds without it, and
 # then a `[push]` config section is a startup error rather than a
-# silently ignored promise. Needs `inbox`: the devices live in that
-# store.
-push = ["dep:hxd-push-webpush", "inbox"]
+# silently ignored promise.
+push = ["dep:hxd-push-webpush"]
 # The uniqush-push sidecar as a second gateway beside the in-process one
 # (`docs/push-notifications.md` §4.1), chosen by `[push] gateway`. On by
 # default so CI covers it; without it, `gateway = "uniqush"` is a startup
@@ -43,9 +37,8 @@ uniqush = ["dep:hxd-push-uniqush", "push"]
 # News feeds (`docs/news-feeds.md`): RSS, Atom and JSON Feed polled into
 # read-only categories. On by default so CI covers it; a server that
 # wants no feed parser or outbound HTTP client builds without it, and
-# then a `[[news.feed]]` is a startup error. Needs `inbox`: the
-# articles live in that store.
-feeds = ["dep:hxd-feeds", "inbox"]
+# then a `[[news.feed]]` is a startup error.
+feeds = ["dep:hxd-feeds"]
 # `GET /metrics` on the ng port (`docs/metrics.md`): lock, store, pool
 # and fan-out timings, frame and disconnect counters, the roster's
 # census. Off by default, since every lock then reads the clock twice;
@@ -79,7 +72,7 @@ hl-identity = { workspace = true }
 hl-private-file = { workspace = true }
 hxd-registrar = { workspace = true }
 base64 = "0.22"
-hxd-store-sqlite = { workspace = true, optional = true }
+hxd-store-sqlite = { workspace = true }
 hxd-push-webpush = { workspace = true, optional = true }
 hxd-push-uniqush = { workspace = true, optional = true }
 hxd-feeds = { workspace = true, optional = true }
@@ -118,8 +111,6 @@ hxfiles-xfer = { workspace = true }
 hxcrypto = { workspace = true }
 # The media e2e stands real WebRTC clients up against the real SFU.
 hxd-voice = { workspace = true }
-# The inbox e2e uses the real store on a real file, not a fake.
-hxd-store-sqlite = { workspace = true }
 # The news e2e posts markdown through the real renderer.
 hxd-markdown = { workspace = true }
 # The media e2e uploads real images through the real pipeline, so it

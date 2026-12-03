@@ -10,6 +10,8 @@
  */
 
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
 import { fleet } from './harness/client.mjs';
@@ -96,10 +98,11 @@ describe('config', () => {
     assert.match(output, /max_page must be between 1 and 200/);
   });
 
-  test('[history] with nowhere to write is refused', async () => {
-    const { code, output } = await startFailing({ config: { history: { max_lines: 100 } } });
-    assert.notEqual(code, 0);
-    assert.match(output, /\[history\] needs db/);
+  test('[history] naming no file is placed beside the core file', async () => {
+    await withServer({ config: { history: { max_lines: 100 } } }, async (server) => {
+      assert.ok(existsSync(join(server.dir, 'hxd-ng.db')));
+      assert.ok(existsSync(join(server.dir, 'hxd-ng-history.db')));
+    });
   });
 
   test('[moderation] takes its keys and refuses a pin that would not outlive a look', async () => {

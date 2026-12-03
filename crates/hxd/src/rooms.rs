@@ -786,7 +786,6 @@ mod tests {
 
     /// A delete is a moderation act, recorded with its reason before the
     /// tombstone is written, where `hxd moderation log` reads it.
-    #[cfg(feature = "inbox")]
     #[test]
     fn a_delete_is_in_the_moderation_log() {
         let dir = tempfile::tempdir().unwrap();

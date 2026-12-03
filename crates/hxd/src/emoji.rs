@@ -7,7 +7,7 @@
 use crate::Config;
 
 /// `hxd emoji …`: `args` are the words after `emoji`.
-#[cfg(all(feature = "media", feature = "inbox"))]
+#[cfg(feature = "media")]
 pub fn command(config: &Config, args: &[String]) -> Result<String, String> {
     use std::io::Read;
     use std::sync::Arc;
@@ -41,20 +41,18 @@ pub fn command(config: &Config, args: &[String]) -> Result<String, String> {
     }
     let section = config.emoji.as_ref();
     let policy = section.map_or_else(|| Ok(Default::default()), |e| e.policy())?;
-    let path = crate::moderation::db(config).ok_or(
-        "[emoji] needs a database: the catalog is kept in the one [inbox], [history] or \
-         [news] names",
-    )?;
+    let layout = crate::store::Layout::resolve(config)?;
+    let path = layout.core.clone();
     // Only `add` may make the database, for a catalog set up before the
     // server first starts; anything else names a file that should exist.
     let store = match words[..] {
-        ["add", ..] => crate::open_sqlite(&path, hxd_store_sqlite::Synchronous::Normal)?,
+        ["add", ..] => layout.open_core(false)?,
         _ if !path.exists() => return Err(format!("{}: no database yet", path.display())),
         ["list"] => Arc::new(
             hxd_store_sqlite::SqliteStore::open_read_only(&path)
                 .map_err(|e| format!("{}: {e}", path.display()))?,
         ),
-        _ => crate::open_sqlite(&path, hxd_store_sqlite::Synchronous::Normal)?,
+        _ => layout.open_core(false)?,
     };
     let applied = if section.is_some_and(|e| e.enabled) {
         "a running server applies it on SIGHUP (`systemctl reload`)"
@@ -189,9 +187,8 @@ pub fn command(config: &Config, args: &[String]) -> Result<String, String> {
     }
 }
 
-/// Without the pipeline there is nothing to make an image with, and
-/// without SQLite nowhere to keep one.
-#[cfg(not(all(feature = "media", feature = "inbox")))]
+/// Without the pipeline there is nothing to make an image with.
+#[cfg(not(feature = "media"))]
 pub fn command(_config: &Config, _args: &[String]) -> Result<String, String> {
-    Err("`hxd emoji` needs a build with the `media` and `inbox` features".into())
+    Err("`hxd emoji` needs a build with the `media` feature".into())
 }

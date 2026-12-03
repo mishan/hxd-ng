@@ -335,7 +335,6 @@ describe('server emoji turned off', () => {
 
 test('a config whose [emoji] the server cannot serve is refused at startup', async () => {
   for (const [config, refusal] of [
-    [{ emoji: { enabled: true } }, /\[emoji\] needs a database/],
     [{ inbox: { db: 'server.sqlite' }, emoji: { enabled: true, max_dimension: 512 } }, /\[emoji\] max_dimension must be/],
   ]) {
     const { code: exit, output } = await startFailing({ config });

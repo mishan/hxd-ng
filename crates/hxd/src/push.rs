@@ -202,7 +202,8 @@ mod imp {
             .push
             .as_ref()
             .ok_or("[push] is not configured; there is no key to replace")?;
-        let dropped = match crate::push_db(config).filter(|p| p.exists()) {
+        let dropped = match crate::placed(config, crate::store::Store::Push)?.filter(|p| p.exists())
+        {
             Some(path) => {
                 let store = crate::open_sqlite(&path, hxd_store_sqlite::Synchronous::Normal)?;
                 PushStore::devices_clear(&*store).map_err(|e| e.to_string())?

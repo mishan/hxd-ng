@@ -29,19 +29,16 @@ cmake; the TLS stack's `ring` still wants the C compiler.
 
 ### Cargo features
 
-`voice`, `inbox`, `media`, `markdown`, `push`, `uniqush` and `feeds` are
-all on by default, so CI covers them. The `inbox` feature supplies the
-shared SQLite store for the inbox, history, news, moderation, avatars,
-the registrar, push devices and the emoji catalog; `media` supplies
-the image pipeline, which `hxd emoji` needs as well as `inbox`;
-`markdown` supplies the parser behind `[news] markdown = "render"`;
-`push` supplies the Web Push sender, and needs `inbox` for the store its
-devices live in; `uniqush` supplies the uniqush-push gateway beside it,
-and needs `push`; `feeds` supplies the feed fetcher and parser, and
-needs `inbox` for the articles. Building without one leaves its
-dependency out of the binary entirely — no WebRTC stack, no bundled
-SQLite, no image decoder, no markdown parser, no TLS client, no feed
-parser — and the matching config section, or for `markdown` the
+`voice`, `media`, `markdown`, `push`, `uniqush` and `feeds` are all on
+by default, so CI covers them. SQLite is not optional: every server
+keeps its core file ([`[store]`](#store)). `media` supplies the image
+pipeline, which `hxd emoji` needs too; `markdown` supplies the parser
+behind `[news] markdown = "render"`; `push` supplies the Web Push
+sender; `uniqush` supplies the uniqush-push gateway beside it, and
+needs `push`; `feeds` supplies the feed fetcher and parser. Building
+without one leaves its dependency out of the binary entirely -- no
+WebRTC stack, no image decoder, no markdown parser, no TLS client, no
+feed parser -- and the matching config section, or for `markdown` the
 `render` mode and for `uniqush` `[push] gateway = "uniqush"`, then
 becomes a startup error rather than a promise the build cannot keep.
 
@@ -802,7 +799,8 @@ row says otherwise; each is whatever its key names.
 | `accounts/` | `[paths] accounts` | Every account, its password and its identity link. |
 | `roles.toml` | `[roles] file` | Every grant the roles gave; accounts keep listing roles that no longer grant anything. |
 | `rooms.toml` | `[rooms] file` | Every room, its gates and topic; their lines stay in the database with no room to read them in. |
-| The SQLite database, with its `-wal` | `[inbox] db`, `[history] db`, `[news] db`, `[avatars] db`, `[push] db` | Private messages, chat history, news, avatars, push devices, the moderation trail, reports and bans, the emoji catalog, and the registrars' records the server has fetched. Copy it with the server stopped or with `sqlite3 .backup`, never mid-write. |
+| The core file, with its `-wal` | `[store] path` | Private messages and relationships, the moderation trail, reports and bans, the emoji catalog, the registrars' records the server has fetched, and where each store below was placed: without it, a start places them again. Copy it with the server stopped or with `sqlite3 .backup`, never mid-write, as for each below. |
+| The stores' SQLite files, beside the core on a new install | `[history] db`, `[news] db`, `[avatars] db`, `[push] db` | Chat history, news, avatars and push devices, each where its section's file, or the core file, says. |
 | `news-guest.key`, beside the news database | `[news] guest_secret` | The guests' articles already kept are counted against no address. |
 | `messaging-requests.key`, beside the inbox database | `[messaging] request_secret` | Every address's count of requests sent today starts again, no guest is held by its address any more, and approving a guest no longer releases what it had waiting. |
 | `news-blobs/` | `[news] blobs` | Every image attached to an article. |
@@ -826,6 +824,11 @@ owner-only too. The two secrets and the `[identity]`, `[registrar]`
 and `[link]` keys are still used when restored readable by group or
 others, with a warning naming the file and its mode. Back up the
 directory they are in rather than the database alone.
+
+Copy the stores' files before the core file, or stop the server first.
+Restore the core file together with the stores' files copied with it:
+they hold rows keyed by an account's login that a core restored alone
+could hand to a new account of that name.
 
 ## What SIGHUP reloads
 
@@ -1083,6 +1086,39 @@ accounts = "accounts"
 # agreement = "agreement.txt"   # e.g.; UTF-8 text shown at login. Absent, none
 ```
 
+### `[store]`
+
+The core file: one SQLite file holding the bans, the moderation trail
+and reports, the emoji catalog, the registrars' records the server has
+fetched and, with `[inbox]`, the relationships and the inbox. Every
+server has one.
+
+```toml
+[store]
+# path = "/var/lib/hxd/hxd-ng.db"  # e.g.; absent, [inbox] db, else [history] db,
+                                   # else [news] db, else hxd-ng.db in the
+                                   # directory that holds [paths] accounts
+# sync = "full"                    # e.g.; absent, [inbox] sync, else "normal"
+```
+
+Core data is never moved between files, so a start is refused, naming
+both files, when a file the sections could have made the core (`[history]
+db`, `[news] db`, or the default `hxd-ng.db`) holds core data and is not
+the core file: adding `[inbox]` to a server whose bans are in its
+`[history]` file is refused until `[store] path` and `[inbox] db` both
+name that file. `[inbox] db` must name the core file.
+
+The chat log, news, avatars and push devices are each kept in the file
+their section's `db` names. A section with no `db` is placed once, at the
+first start that configures it, and recorded in the core file, which
+keeps it there whatever the sections say later; a `db` naming another
+file is then refused. On a new install, where none of the files the
+config names exists yet, each goes in a file of its own beside the core
+(`<core>-history.db`, `-news.db`, `-avatars.db`, `-push.db`), so public
+chat and news never wait on the core file's writes. On a server that was
+running before this version, each stays in the file it was already
+sharing.
+
 ### `[roles]`
 
 ```toml
@@ -1271,11 +1307,12 @@ users in here as them.
 ### `[inbox]`
 
 Absent means no inbox, and that is the default. Naming the database is what
-turns it on. See [private-messages.md](private-messages.md).
+turns it on; it must be the core file ([`[store]`](#store)). See
+[private-messages.md](private-messages.md).
 
 ```toml
 [inbox]
-db = "messages.db"       # required
+db = "messages.db"       # required; the core file
 max_queued = 200         # messages waiting, per account; a full one refuses
 deliver_at_flush = 25    # queued messages handed over per login
 retain_unread = 2592000  # seconds; 30 days, from when it was sent
@@ -1283,7 +1320,7 @@ retain_read = 604800     # seconds; 7 days, from when it was read
 max_sent_per_day = 1000  # messages one account may store in a rolling day,
                          # delivered or waiting; 0 = no quota
 max_sent_bytes_per_day = 8388608  # the same in body bytes
-sync = "normal"          # or "full": fsync every commit
+sync = "normal"          # or "full": fsync every commit; [store] sync wins
 ```
 
 Retention keeps a delivered message as well as a waiting one, so the
@@ -1369,14 +1406,14 @@ held_kb = 256            # from everyone, per detached session
 
 ### `[history]`
 
-Absent means no server-held scrollback. When `db` is omitted, history uses
-the inbox database; without an inbox it is required. Either way public chat
-is written on a connection of its own, so the inbox, news and moderation
-never hold it up. See [chat-history.md](chat-history.md).
+Absent means no server-held scrollback. When `db` is omitted, history is
+placed as [`[store]`](#store) says. Either way public chat is written on a
+connection of its own, so the inbox, news and moderation never hold it
+up. See [chat-history.md](chat-history.md).
 
 ```toml
 [history]
-# db = "messages.db"      # e.g.; required only without [inbox]
+# db = "history.db"       # e.g.; absent, where [store] placed it
 max_lines = 10000         # 0 = unlimited
 max_days = 0              # 0 = unlimited
 max_page = 200            # maximum rows in one request
@@ -1453,8 +1490,8 @@ capability, with the emoji a line or message names relayed beside its
 text, and on the ng wire its ids as reaction keys
 ([server-emoji.md](server-emoji.md) §5, §7, §8). Absent, or `enabled`
 left off, means neither is offered and a client's references are
-dropped. It needs a database: the catalog is
-kept in the one `[inbox]`, `[history]` or `[news]` names.
+dropped. The catalog is kept in the core file
+([`[store]`](#store)).
 
 ```toml
 [emoji]
@@ -1502,8 +1539,7 @@ not to cache them across sessions.
 
 Absent means no news: the ng wire never offers the `news` cap, and a news
 request is answered the way a server without the feature answers it. When
-`db` is omitted, news uses the database `[inbox]` or `[history]` names, on
-the inbox's connection where there is one; with neither it is required. A 1.5 client
+`db` is omitted, news is placed as [`[store]`](#store) says. A 1.5 client
 browses the same tree over the threaded-news transactions, reading a
 markdown article's plain-text part. A 1.2 client reads and posts into the
 one category `flat_category` names, rendered newest first as a single
@@ -1513,7 +1549,7 @@ contains one cannot be named there. See [news.md](news.md) §12.
 
 ```toml
 [news]                    # presence turns it on
-# db = "messages.db"      # e.g.; required only without [inbox] or [history]
+# db = "news.db"          # e.g.; absent, where [store] placed it
 max_body = 65535          # the legacy NEWSDATA ceiling; ↓ freely, ↑ never
 max_subject = 255         # the 1.5 pstring
 markdown = "render"       # or "source", or "off"; see below
@@ -1592,8 +1628,8 @@ its badge and its `news_notify` either way, and `[push]` is what rings a
 device with no session open. A guest follows nothing; subscriptions are
 kept against the account, by the same rule as the inbox.
 
-`[news.attach]` needs the `media` image pipeline and the SQLite `inbox`
-feature. Uploads are canonicalized and staged before a post; the post binds
+`[news.attach]` needs the `media` image pipeline; SQLite is in every
+build. Uploads are canonicalized and staged before a post; the post binds
 their handles atomically. Staging permission defaults to the account's
 `send_media` bit and can be overridden with `[extra] attach_news`; a guest
 never stages, since a staged image belongs to the person who uploaded it.
@@ -1814,8 +1850,7 @@ tell the two gateways apart. See [webpush-gateway.md](webpush-gateway.md).
 contact = "mailto:admin@example.org"  # required; a push service may refuse a push without one
 content = "sender"                    # full | sender | generic
 vapid_key = "vapid.key"               # created on first start, mode 0600
-# db = "server.sqlite"                # e.g.; absent, the file [inbox], [history] or
-                                      # [news] names, in that order; required with none
+# db = "push.db"                      # e.g.; absent, where [store] placed it
 gateway = "webpush"                   # or "uniqush", with [push.uniqush]
 # timeout = 10                        # seconds to wait for a push service, name lookup
                                       # included. Absent, 10 with webpush and 40 with
@@ -1917,10 +1952,8 @@ envelope_fetches_per_address = 30 # an hour
 
 ### `[moderation]`
 
-Always on: kick and ban never needed a database, and neither do reports
-— on a server with none they last until it stops. Where `[inbox]`,
-`[history]` or `[news]` names a database (in that order), the audit
-trail, the reports and the bans are kept there. Who moderates is `[extra] moderate`
+Always on. The audit trail, the reports and the bans are kept in the core
+file ([`[store]`](#store)). Who moderates is `[extra] moderate`
 in the account file, which defaults to the kick bit (`disconnect_users`).
 The section is optional. See [moderation.md](moderation.md).
 
@@ -1977,7 +2010,7 @@ An optional `[avatars]` section lets users set a picture that every
 client can show without an icon set: fogWraith's GIF Icons extension on
 the legacy wire, the `avatars` capability on the ng one, and one avatar
 crossing between them. An avatar belongs to the account (or to a guest's
-proven identity) and is kept in the shared database, so it is there at
+proven identity) and is kept in its database, so it is there at
 the next login. Uploads go through the inline-media pipeline, so this
 needs the `media` feature, and are decoded one at a time on a budget
 apart from `[media]`'s. Setting one is the account's `[extra]
@@ -1991,8 +2024,7 @@ max_dimension = 128       # what an avatar is fitted to
 legacy_max_bytes = 32768  # the GIF legacy clients are sent
 set_interval = 10         # seconds between one owner's changes
 identity_retain_days = 90 # an identity's avatar, once it stops logging in; 0 keeps it
-# db = "avatars.db"       # e.g.; absent, [inbox], [history] or [news]'s database,
-                          # and with none, memory until the server stops
+# db = "avatars.db"       # e.g.; absent, where [store] placed it
 ```
 
 ### `[metrics]`

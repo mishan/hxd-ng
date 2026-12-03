@@ -605,7 +605,7 @@ it gets `[image]` only if it does not negotiate inline media.
 
 ```toml
 [history]
-db = "hxd.sqlite"      # optional when [inbox] names a file; then it is that file
+db = "hxd.sqlite"      # optional; absent, where [store] placed it (operating.md)
 max_lines = 10000      # 0 = unlimited; advertised as DATA_HISTORY_MAX_MSGS
 max_days = 0           # 0 = unlimited; advertised as DATA_HISTORY_MAX_DAYS
 max_page = 200         # the clamp on a client's limit
@@ -622,11 +622,9 @@ live_window = 200      # each room's most recent lines told live as they change
 batch_seconds = 1      # how long a room's changes are gathered for
 ```
 
-The section's presence is what turns history on, and it is a startup
-error in a build without the `inbox` feature, which is where the SQLite
-crate lives — the same shape as `[inbox]` itself. The feature is not
-renamed; a `store` feature that both sections require is a rename for
-the day a third table arrives.
+The section's presence is what turns history on. SQLite is in every
+build, since every server keeps its core file
+(`proposals/account-store.md` §4.1).
 
 ## 10. Staging
 

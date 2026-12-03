@@ -28,7 +28,7 @@ WORKDIR /src
 COPY . .
 
 # Cargo features to build with, passed straight to cargo:
-# `--build-arg CARGO_FEATURES="--no-default-features --features inbox"`
+# `--build-arg CARGO_FEATURES="--no-default-features"`
 # leaves voice, media, markdown and push out of the binary.
 ARG CARGO_FEATURES=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
