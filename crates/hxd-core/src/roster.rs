@@ -2166,7 +2166,7 @@ pub struct Core {
     /// order, and by a rotation from start to end. Taken before
     /// `rotations` and `friend_writes`, and never with the roster lock
     /// held.
-    pub(crate) account_writes: Mutex<()>,
+    pub(crate) account_writes: TimedMutex<AccountWrites>,
     /// Bumped by each of those as it begins and as it ends, so a login
     /// that read it before authenticating can tell an edit landed, or was
     /// under way, before its session was on the roster to be told
@@ -2198,7 +2198,7 @@ pub struct Core {
     /// Held across a whole rotation, from its read of where it goes to
     /// its last move, so a rotation of that key onward waits for it.
     /// Taken before `friend_writes`; nothing else takes it.
-    pub(crate) rotations: Mutex<()>,
+    pub(crate) rotations: TimedMutex<Rotating>,
     /// The device epochs each identity's stored friendships were last
     /// reconciled whole at, and what has changed them since
     /// (`Core::judge_floors`). Taken last, and held for no other lock.
@@ -2491,6 +2491,14 @@ pub(crate) struct PmReactions;
 /// What `Core::friend_writes` guards: nothing but mutual exclusion.
 #[derive(Default)]
 pub(crate) struct FriendWriting;
+
+/// What `Core::account_writes` guards: nothing but mutual exclusion.
+#[derive(Default)]
+pub(crate) struct AccountWrites;
+
+/// What `Core::rotations` guards: nothing but mutual exclusion.
+#[derive(Default)]
+pub(crate) struct Rotating;
 
 impl Core {
     pub fn with_bot_suffix(mut self, suffix: String) -> Self {

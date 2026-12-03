@@ -1,0 +1,193 @@
+//! The core file's one transaction (`docs/proposals/account-store.md`
+//! §5.1): each part the same `_in` operation its store's own method runs,
+//! all of them in one `BEGIN IMMEDIATE`.
+
+use std::path::Path;
+use std::time::Duration;
+
+use hxd_core::account_store::{AccountStore, Answer, Committed, Moved, StoreTx, TxPart};
+use hxd_core::ban::{Ban, BanTarget};
+use hxd_core::inbox::{Mailbox, StoreError};
+use rusqlite::{params, ErrorCode, Transaction, TransactionBehavior};
+
+use crate::{moderation, relationships, SqliteStore, Synchronous};
+
+/// How long a commit waits for another writer on the file before it is
+/// refused as busy (§9): the act holds the account and friendship locks
+/// meanwhile, so a writer that holds the file, an `hxd ban` or a long
+/// purge, costs one act a refusal rather than every act behind it a wait.
+const COMMIT_WAIT: Duration = Duration::from_secs(3);
+
+impl SqliteStore {
+    /// A connection of the core file's own for commits, beside `beside`
+    /// as [`Self::open_beside`]'s is, so a commit never queues behind the
+    /// mutex `beside`'s stores share with an hour's prune or a search, and
+    /// waits [`COMMIT_WAIT`] for the file's other writers.
+    pub fn open_for_commits(
+        path: impl AsRef<Path>,
+        sync: Synchronous,
+        beside: &SqliteStore,
+    ) -> Result<Self, StoreError> {
+        let store = Self::open_beside(path, sync, beside)?;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .busy_timeout(COMMIT_WAIT)
+            .map_err(StoreError::new)?;
+        Ok(store)
+    }
+}
+
+fn refused(e: rusqlite::Error) -> StoreError {
+    match e.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy) => {
+            StoreError(format!("busy: another writer held the core file: {e}"))
+        }
+        _ => StoreError::new(e),
+    }
+}
+
+impl AccountStore for SqliteStore {
+    fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let t = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(refused)?;
+        let committed = tx.apply(|part| part_in(&t, part))?;
+        t.commit().map_err(refused)?;
+        Ok(committed)
+    }
+}
+
+fn part_in(tx: &Transaction, part: &TxPart) -> Result<Answer, StoreError> {
+    #[allow(unreachable_patterns)]
+    Ok(match part {
+        TxPart::Purge(of) => Answer::Purged(crate::purge_in(tx, of)?),
+        TxPart::Claim { login, fp } => {
+            let rekeyed = relationships::claim_in(tx, login, fp, &[])?;
+            let restamped = crate::restamp_in(tx, &rekeyed.merged)?;
+            let mail = crate::claim_in(tx, login, fp)?;
+            let lost = crate::rekey_message_reactions_in(
+                tx,
+                &Mailbox::login(login.clone()),
+                &Mailbox::identified(login.clone(), *fp),
+            )?;
+            Answer::Claimed(Moved {
+                mail,
+                lost,
+                rekeyed,
+                restamped,
+            })
+        }
+        TxPart::Relationships(parts, report) => {
+            let (did, left) = relationships::write_in(tx, parts, report)?;
+            Answer::Wrote(did, left)
+        }
+        TxPart::RotateRows {
+            from,
+            to,
+            now,
+            report,
+            owe,
+        } => {
+            let mail = crate::rotate_in(tx, from, to)?;
+            let lost = crate::rekey_message_reactions_in(
+                tx,
+                &Mailbox::identified("", *from),
+                &Mailbox::identified("", *to),
+            )?;
+            let (rekeyed, left) = relationships::rotate_reporting_in(tx, from, to, report, owe)?;
+            let restamped = crate::restamp_in(tx, &rekeyed.merged)?;
+            let standing = moderation::bans_in(tx, Some(*now), None, usize::MAX)?;
+            let bans = (standing.into_iter())
+                .filter(|b| b.target == BanTarget::Identity(*from))
+                .map(|b| {
+                    moderation::ban_in(
+                        tx,
+                        &Ban {
+                            target: BanTarget::Identity(*to),
+                            ..b
+                        },
+                    )
+                })
+                .collect::<Result<_, _>>()?;
+            Answer::Rotated {
+                moved: Moved {
+                    mail,
+                    lost,
+                    rekeyed,
+                    restamped,
+                },
+                left,
+                bans,
+            }
+        }
+        TxPart::Meta(key, value) => {
+            tx.execute(
+                "INSERT INTO store_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key.as_str(), value],
+            )
+            .map_err(StoreError::new)?;
+            Answer::Nothing
+        }
+        _ => unreachable!("the walk fails a test's failing part"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{mpsc, Arc};
+
+    use hxd_core::account_store::conformance::{self, CoreFile};
+    use hxd_core::account_store::MetaKey;
+
+    use super::*;
+
+    #[test]
+    fn passes_the_conformance_suite() {
+        conformance::run(&|| {
+            let store = Arc::new(SqliteStore::in_memory().unwrap());
+            let meta = store.clone();
+            CoreFile {
+                store: store.clone(),
+                inbox: store.clone(),
+                relationships: store.clone(),
+                moderation: store,
+                meta: Box::new(move || meta.store_meta_init(&[]).unwrap()),
+            }
+        });
+    }
+
+    /// A writer that holds the file past the deadline costs the commit a
+    /// refusal, not a wait as long as the writer's.
+    #[test]
+    fn a_commit_behind_another_writer_is_refused_as_busy_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let main = SqliteStore::open(&path, Synchronous::Normal).unwrap();
+        let commits =
+            Arc::new(SqliteStore::open_for_commits(&path, Synchronous::Normal, &main).unwrap());
+        let meta = StoreTx {
+            parts: vec![TxPart::Meta(MetaKey::Imported, b"yes".to_vec())],
+        };
+        commits.commit(&meta).unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (done, answer) = mpsc::channel();
+        let (store, tx) = (commits.clone(), meta.clone());
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let _ = done.send((store.commit(&tx), started.elapsed()));
+        });
+        let (out, waited) = answer
+            .recv_timeout(COMMIT_WAIT * 3)
+            .expect("the commit waited past its deadline");
+        let e = out.expect_err("a commit while another writer holds the file");
+        assert!(e.0.starts_with("busy"), "{e}");
+        assert!(waited >= COMMIT_WAIT / 2, "refused after {waited:?}");
+        writer.execute_batch("COMMIT").unwrap();
+        commits.commit(&meta).unwrap();
+    }
+}

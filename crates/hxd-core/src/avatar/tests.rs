@@ -193,7 +193,7 @@ fn a_rotated_identity_s_avatar_is_its_successor_s() {
 #[test]
 fn a_rotation_reads_where_it_lands_and_moves_the_link_under_its_hold() {
     let core = core();
-    let held = || core.rotations.try_lock().is_err();
+    let held = || core.rotations.is_held();
     let (mut landed, mut linked) = (None, None);
     core.rotate_identity_linking(
         &[4; 32],

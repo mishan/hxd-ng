@@ -12,7 +12,7 @@ use hxd_core::moderation::{
     Act, ActId, ActKind, Closed, ModerationStore, Outcome, Report, ReportFilter, ReportId,
     ReportTarget, Subject,
 };
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 use super::{fp_from_hex, fp_hex, from_unix, unix, SqliteStore};
 
@@ -459,81 +459,7 @@ impl ModerationStore for SqliteStore {
     }
 
     fn ban(&self, ban: &Ban) -> Result<Ban, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = sql(conn.transaction())?;
-        let (target, prefix) = ban.target.to_row();
-        let standing = sql(tx
-            .query_row(
-                &format!(
-                    "SELECT {BAN_COLUMNS} FROM ban
-                      WHERE kind = ?1 AND target = ?2 AND coalesce(prefix_len, -1) = ?3
-                        AND lifted_at IS NULL"
-                ),
-                params![ban.target.kind_i64(), target, prefix.map_or(-1, i64::from)],
-                ban_of,
-            )
-            .optional())?
-        .transpose()?;
-        // Expired, never lifted: closed at its expiry, so the new ban
-        // is a row of its own and the old one's record stays as it was.
-        let standing = match standing {
-            Some(old) if !old.standing(ban.created_at) => {
-                sql(tx.execute(
-                    "UPDATE ban SET lifted_at = expires_at WHERE id = ?1",
-                    params![clamp(old.id)],
-                ))?;
-                None
-            }
-            standing => standing,
-        };
-        let row = match standing {
-            Some(old) => {
-                let row = hxd_core::moderation::extend_ban(&old, ban);
-                sql(tx.execute(
-                    "UPDATE ban SET reason = ?1, note = ?2, actor = ?3, actor_fp = ?4,
-                        source = ?5, expires_at = ?6, moderation_id = ?7 WHERE id = ?8",
-                    params![
-                        row.reason,
-                        row.note,
-                        row.actor,
-                        row.actor_fp.as_ref().map(fp_hex),
-                        row.source.as_i64(),
-                        row.expires_at.map(unix),
-                        row.act.map(clamp),
-                        clamp(row.id),
-                    ],
-                ))?;
-                row
-            }
-            None => {
-                sql(tx.execute(
-                    "INSERT INTO ban (kind, target, prefix_len, reason, note, actor, actor_fp,
-                        source, created_at, expires_at, moderation_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![
-                        ban.target.kind_i64(),
-                        target,
-                        prefix.map(i64::from),
-                        ban.reason,
-                        ban.note,
-                        ban.actor,
-                        ban.actor_fp.as_ref().map(fp_hex),
-                        ban.source.as_i64(),
-                        unix(ban.created_at),
-                        ban.expires_at.map(unix),
-                        ban.act.map(clamp),
-                    ],
-                ))?;
-                Ban {
-                    id: id_of(tx.last_insert_rowid(), "ban id")?,
-                    lifted_at: None,
-                    lifted_by: None,
-                    ..ban.clone()
-                }
-            }
-        };
-        sql(tx.commit())?;
-        Ok(row)
+        self.with_tx(|tx| ban_in(tx, ban))
     }
 
     fn lift_ban(&self, id: BanId, by: &str, at: SystemTime) -> Result<Option<Ban>, StoreError> {
@@ -561,28 +487,7 @@ impl ModerationStore for SqliteStore {
         before: Option<BanId>,
         limit: usize,
     ) -> Result<Vec<Ban>, StoreError> {
-        let conn = self.conn.lock().unwrap();
-        let standing = standing_at.is_some();
-        let mut stmt = sql(conn.prepare_cached(&format!(
-            "SELECT {BAN_COLUMNS} FROM ban
-              WHERE id < ?1
-                AND (?2 = 0 OR (lifted_at IS NULL AND (expires_at IS NULL OR expires_at > ?3)))
-              ORDER BY id DESC LIMIT ?4"
-        )))?;
-        let rows = sql(stmt.query_map(
-            params![
-                before.map_or(i64::MAX, clamp),
-                i64::from(standing),
-                standing_at.map_or(0, unix),
-                limit.min(i64::MAX as usize) as i64,
-            ],
-            ban_of,
-        ))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(sql(r)??);
-        }
-        Ok(out)
+        bans_in(&self.conn.lock().unwrap(), standing_at, before, limit)
     }
 
     fn prune_bans(&self, before: SystemTime) -> Result<usize, StoreError> {
@@ -699,6 +604,112 @@ impl ModerationStore for SqliteStore {
 
 const NETWORK_BAN_COLUMNS: &str = "id, home, home_tag, handle, nick, reason, actor, created_at, \
                                    expires_at, lift_asked, lifted_at, requester";
+
+/// [`ModerationStore::ban`] in `tx`.
+pub(crate) fn ban_in(tx: &Transaction, ban: &Ban) -> Result<Ban, StoreError> {
+    let (target, prefix) = ban.target.to_row();
+    let standing = sql(tx
+        .query_row(
+            &format!(
+                "SELECT {BAN_COLUMNS} FROM ban
+                  WHERE kind = ?1 AND target = ?2 AND coalesce(prefix_len, -1) = ?3
+                    AND lifted_at IS NULL"
+            ),
+            params![ban.target.kind_i64(), target, prefix.map_or(-1, i64::from)],
+            ban_of,
+        )
+        .optional())?
+    .transpose()?;
+    // Expired, never lifted: closed at its expiry, so the new ban
+    // is a row of its own and the old one's record stays as it was.
+    let standing = match standing {
+        Some(old) if !old.standing(ban.created_at) => {
+            sql(tx.execute(
+                "UPDATE ban SET lifted_at = expires_at WHERE id = ?1",
+                params![clamp(old.id)],
+            ))?;
+            None
+        }
+        standing => standing,
+    };
+    let row = match standing {
+        Some(old) => {
+            let row = hxd_core::moderation::extend_ban(&old, ban);
+            sql(tx.execute(
+                "UPDATE ban SET reason = ?1, note = ?2, actor = ?3, actor_fp = ?4,
+                    source = ?5, expires_at = ?6, moderation_id = ?7 WHERE id = ?8",
+                params![
+                    row.reason,
+                    row.note,
+                    row.actor,
+                    row.actor_fp.as_ref().map(fp_hex),
+                    row.source.as_i64(),
+                    row.expires_at.map(unix),
+                    row.act.map(clamp),
+                    clamp(row.id),
+                ],
+            ))?;
+            row
+        }
+        None => {
+            sql(tx.execute(
+                "INSERT INTO ban (kind, target, prefix_len, reason, note, actor, actor_fp,
+                    source, created_at, expires_at, moderation_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    ban.target.kind_i64(),
+                    target,
+                    prefix.map(i64::from),
+                    ban.reason,
+                    ban.note,
+                    ban.actor,
+                    ban.actor_fp.as_ref().map(fp_hex),
+                    ban.source.as_i64(),
+                    unix(ban.created_at),
+                    ban.expires_at.map(unix),
+                    ban.act.map(clamp),
+                ],
+            ))?;
+            Ban {
+                id: id_of(tx.last_insert_rowid(), "ban id")?,
+                lifted_at: None,
+                lifted_by: None,
+                ..ban.clone()
+            }
+        }
+    };
+    Ok(row)
+}
+
+/// [`ModerationStore::bans`] on `conn`, or in a transaction on it.
+pub(crate) fn bans_in(
+    conn: &Connection,
+    standing_at: Option<SystemTime>,
+    before: Option<BanId>,
+    limit: usize,
+) -> Result<Vec<Ban>, StoreError> {
+    let standing = standing_at.is_some();
+    let mut stmt = sql(conn.prepare_cached(&format!(
+        "SELECT {BAN_COLUMNS} FROM ban
+          WHERE id < ?1
+            AND (?2 = 0 OR (lifted_at IS NULL AND (expires_at IS NULL OR expires_at > ?3)))
+          ORDER BY id DESC LIMIT ?4"
+    )))?;
+    let rows = sql(stmt.query_map(
+        params![
+            before.map_or(i64::MAX, clamp),
+            i64::from(standing),
+            standing_at.map_or(0, unix),
+            limit.min(i64::MAX as usize) as i64,
+        ],
+        ban_of,
+    ))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(sql(r)??);
+    }
+    Ok(out)
+}
 
 fn network_ban_of(r: &Row<'_>) -> rusqlite::Result<Result<NetworkBan, StoreError>> {
     let id: i64 = r.get(0)?;

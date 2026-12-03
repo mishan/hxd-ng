@@ -1,17 +1,18 @@
 //! The moderation store in a few `Vec`s: what the domain tests use, and
 //! what a server with no database keeps its reports in until it stops.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use super::{
     Act, ActId, ActKind, Closed, Handle, ModerationStore, Report, ReportFilter, ReportId,
     ReportTarget,
 };
+use crate::account_store::memory::{Db, Locked};
 use crate::inbox::StoreError;
 
-#[derive(Default)]
-struct Inner {
+#[derive(Default, Clone)]
+pub(crate) struct Inner {
     acts: Vec<Act>,
     reports: Vec<Report>,
     /// Ids are never reused, even once retention has taken rows: a
@@ -32,7 +33,22 @@ struct Inner {
 /// A [`ModerationStore`] in memory.
 #[derive(Default)]
 pub struct MemoryModeration {
-    inner: Mutex<Inner>,
+    db: Arc<Db>,
+    pub(crate) inner: Mutex<Inner>,
+}
+
+impl MemoryModeration {
+    /// A store whose operations take `db`'s lock first.
+    pub(crate) fn on(db: Arc<Db>) -> Self {
+        MemoryModeration {
+            db,
+            inner: Mutex::default(),
+        }
+    }
+
+    fn lock(&self) -> Locked<'_, Inner> {
+        Locked::new(&self.db, &self.inner)
+    }
 }
 
 /// Does an open report name `target`? For a person, every open report on
@@ -48,7 +64,7 @@ fn names(r: &Report, target: &ReportTarget) -> bool {
 impl MemoryModeration {
     /// Write `n` more bans, then fail every one after.
     pub(crate) fn fail_bans_after(&self, n: usize) {
-        self.inner.lock().unwrap().bans_before_failing = Some(n);
+        self.lock().bans_before_failing = Some(n);
     }
 }
 
@@ -59,14 +75,14 @@ impl ModerationStore for MemoryModeration {
                 "act kind {n} is not one to record"
             )));
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let id = inner.acts.len() as ActId + 1;
         inner.acts.push(Act { id, ..act.clone() });
         Ok(id)
     }
 
     fn acts(&self, before: Option<ActId>, limit: usize) -> Result<Vec<Act>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .acts
             .iter()
@@ -78,7 +94,7 @@ impl ModerationStore for MemoryModeration {
     }
 
     fn file(&self, report: &Report) -> Result<ReportId, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.last_report += 1;
         let id = inner.last_report;
         inner.reports.push(Report {
@@ -89,7 +105,7 @@ impl ModerationStore for MemoryModeration {
     }
 
     fn report(&self, id: ReportId) -> Result<Option<Report>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner.reports.iter().find(|r| r.id == id).cloned())
     }
 
@@ -99,7 +115,7 @@ impl ModerationStore for MemoryModeration {
         before: Option<ReportId>,
         limit: usize,
     ) -> Result<Vec<Report>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .reports
             .iter()
@@ -111,12 +127,12 @@ impl ModerationStore for MemoryModeration {
     }
 
     fn open_count(&self) -> Result<usize, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner.reports.iter().filter(|r| r.closed.is_none()).count())
     }
 
     fn open_on(&self, target: &ReportTarget) -> Result<Vec<Report>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .reports
             .iter()
@@ -126,7 +142,7 @@ impl ModerationStore for MemoryModeration {
     }
 
     fn close(&self, id: ReportId, closed: &Closed) -> Result<bool, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         match inner
             .reports
             .iter_mut()
@@ -141,7 +157,7 @@ impl ModerationStore for MemoryModeration {
     }
 
     fn holds_media(&self, handle: &Handle) -> Result<bool, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .reports
             .iter()
@@ -149,7 +165,7 @@ impl ModerationStore for MemoryModeration {
     }
 
     fn block_hash(&self, hash: &[u8; 32], _by: &str, _at: SystemTime) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         if !inner.blocked.contains(hash) {
             inner.blocked.push(*hash);
         }
@@ -157,11 +173,11 @@ impl ModerationStore for MemoryModeration {
     }
 
     fn blocked_hashes(&self) -> Result<Vec<[u8; 32]>, StoreError> {
-        Ok(self.inner.lock().unwrap().blocked.clone())
+        Ok(self.lock().blocked.clone())
     }
 
     fn scrub_evidence(&self, before: SystemTime) -> Result<usize, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let mut n = 0;
         for act in inner
             .acts
@@ -178,7 +194,7 @@ impl ModerationStore for MemoryModeration {
     }
 
     fn prune_reports(&self, before: SystemTime) -> Result<usize, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let was = inner.reports.len();
         inner
             .reports
@@ -187,7 +203,121 @@ impl ModerationStore for MemoryModeration {
     }
 
     fn ban(&self, ban: &crate::ban::Ban) -> Result<crate::ban::Ban, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        self.lock().ban(ban)
+    }
+
+    fn lift_ban(
+        &self,
+        id: crate::ban::BanId,
+        by: &str,
+        at: SystemTime,
+    ) -> Result<Option<crate::ban::Ban>, StoreError> {
+        let mut inner = self.lock();
+        Ok(inner
+            .bans
+            .iter_mut()
+            .find(|b| b.id == id && b.lifted_at.is_none())
+            .map(|b| {
+                b.lifted_at = Some(at);
+                b.lifted_by = Some(by.to_owned());
+                b.clone()
+            }))
+    }
+
+    fn bans(
+        &self,
+        standing_at: Option<SystemTime>,
+        before: Option<crate::ban::BanId>,
+        limit: usize,
+    ) -> Result<Vec<crate::ban::Ban>, StoreError> {
+        Ok(self.lock().bans(standing_at, before, limit))
+    }
+
+    fn prune_bans(&self, before: SystemTime) -> Result<usize, StoreError> {
+        let mut inner = self.lock();
+        let was = inner.bans.len();
+        inner.bans.retain(|b| {
+            b.lifted_at.is_none_or(|at| at >= before) && b.expires_at.is_none_or(|at| at >= before)
+        });
+        let Inner {
+            bans, link_bans, ..
+        } = &mut *inner;
+        link_bans.retain(|_, (_, id)| bans.iter().any(|b| b.id == *id));
+        inner.network_bans.retain(|b| {
+            b.lifted_at.is_none_or(|at| at >= before) && b.expires_at.is_none_or(|at| at >= before)
+        });
+        Ok(was - inner.bans.len())
+    }
+
+    fn note_link_ban(
+        &self,
+        id: crate::ban::BanId,
+        requester: [u8; 8],
+        handle: [u8; 16],
+    ) -> Result<(), StoreError> {
+        let mut inner = self.lock();
+        inner.link_bans.insert(handle, (requester, id));
+        Ok(())
+    }
+
+    fn record_network_ban(
+        &self,
+        ban: &crate::server_link::NetworkBan,
+    ) -> Result<crate::server_link::NetworkBan, StoreError> {
+        let mut inner = self.lock();
+        inner.last_network_ban += 1;
+        let id = inner.last_network_ban;
+        let row = crate::server_link::NetworkBan { id, ..ban.clone() };
+        inner.network_bans.push(row.clone());
+        Ok(row)
+    }
+
+    fn network_bans(&self) -> Result<Vec<crate::server_link::NetworkBan>, StoreError> {
+        let inner = self.lock();
+        Ok(inner.network_bans.iter().rev().cloned().collect())
+    }
+
+    fn ask_network_unban(
+        &self,
+        id: u64,
+        at: SystemTime,
+    ) -> Result<Option<crate::server_link::NetworkBan>, StoreError> {
+        let mut inner = self.lock();
+        Ok(inner
+            .network_bans
+            .iter_mut()
+            .find(|b| b.id == id && b.standing(at))
+            .map(|b| {
+                b.lift_asked = Some(at);
+                b.clone()
+            }))
+    }
+
+    fn network_unbanned(&self, id: u64, at: SystemTime) -> Result<(), StoreError> {
+        let mut inner = self.lock();
+        if let Some(b) = inner.network_bans.iter_mut().find(|b| b.id == id) {
+            b.lifted_at.get_or_insert(at);
+        }
+        Ok(())
+    }
+
+    fn link_ban(
+        &self,
+        requester: [u8; 8],
+        handle: [u8; 16],
+    ) -> Result<Option<crate::ban::BanId>, StoreError> {
+        let inner = self.lock();
+        Ok(inner
+            .link_bans
+            .get(&handle)
+            .filter(|(by, _)| *by == requester)
+            .map(|(_, id)| *id))
+    }
+}
+
+impl Inner {
+    pub(crate) fn ban(&mut self, ban: &crate::ban::Ban) -> Result<crate::ban::Ban, StoreError> {
+        let inner = self;
         #[cfg(test)]
         if let Some(n) = inner.bans_before_failing.as_mut() {
             if *n == 0 {
@@ -215,33 +345,13 @@ impl ModerationStore for MemoryModeration {
         Ok(ban)
     }
 
-    fn lift_ban(
-        &self,
-        id: crate::ban::BanId,
-        by: &str,
-        at: SystemTime,
-    ) -> Result<Option<crate::ban::Ban>, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        Ok(inner
-            .bans
-            .iter_mut()
-            .find(|b| b.id == id && b.lifted_at.is_none())
-            .map(|b| {
-                b.lifted_at = Some(at);
-                b.lifted_by = Some(by.to_owned());
-                b.clone()
-            }))
-    }
-
-    fn bans(
+    pub(crate) fn bans(
         &self,
         standing_at: Option<SystemTime>,
         before: Option<crate::ban::BanId>,
         limit: usize,
-    ) -> Result<Vec<crate::ban::Ban>, StoreError> {
-        let inner = self.inner.lock().unwrap();
-        Ok(inner
-            .bans
+    ) -> Vec<crate::ban::Ban> {
+        self.bans
             .iter()
             .rev()
             .filter(|b| {
@@ -249,87 +359,6 @@ impl ModerationStore for MemoryModeration {
             })
             .take(limit)
             .cloned()
-            .collect())
-    }
-
-    fn prune_bans(&self, before: SystemTime) -> Result<usize, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        let was = inner.bans.len();
-        inner.bans.retain(|b| {
-            b.lifted_at.is_none_or(|at| at >= before) && b.expires_at.is_none_or(|at| at >= before)
-        });
-        let Inner {
-            bans, link_bans, ..
-        } = &mut *inner;
-        link_bans.retain(|_, (_, id)| bans.iter().any(|b| b.id == *id));
-        inner.network_bans.retain(|b| {
-            b.lifted_at.is_none_or(|at| at >= before) && b.expires_at.is_none_or(|at| at >= before)
-        });
-        Ok(was - inner.bans.len())
-    }
-
-    fn note_link_ban(
-        &self,
-        id: crate::ban::BanId,
-        requester: [u8; 8],
-        handle: [u8; 16],
-    ) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.link_bans.insert(handle, (requester, id));
-        Ok(())
-    }
-
-    fn record_network_ban(
-        &self,
-        ban: &crate::server_link::NetworkBan,
-    ) -> Result<crate::server_link::NetworkBan, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        inner.last_network_ban += 1;
-        let id = inner.last_network_ban;
-        let row = crate::server_link::NetworkBan { id, ..ban.clone() };
-        inner.network_bans.push(row.clone());
-        Ok(row)
-    }
-
-    fn network_bans(&self) -> Result<Vec<crate::server_link::NetworkBan>, StoreError> {
-        let inner = self.inner.lock().unwrap();
-        Ok(inner.network_bans.iter().rev().cloned().collect())
-    }
-
-    fn ask_network_unban(
-        &self,
-        id: u64,
-        at: SystemTime,
-    ) -> Result<Option<crate::server_link::NetworkBan>, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        Ok(inner
-            .network_bans
-            .iter_mut()
-            .find(|b| b.id == id && b.standing(at))
-            .map(|b| {
-                b.lift_asked = Some(at);
-                b.clone()
-            }))
-    }
-
-    fn network_unbanned(&self, id: u64, at: SystemTime) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(b) = inner.network_bans.iter_mut().find(|b| b.id == id) {
-            b.lifted_at.get_or_insert(at);
-        }
-        Ok(())
-    }
-
-    fn link_ban(
-        &self,
-        requester: [u8; 8],
-        handle: [u8; 16],
-    ) -> Result<Option<crate::ban::BanId>, StoreError> {
-        let inner = self.inner.lock().unwrap();
-        Ok(inner
-            .link_bans
-            .get(&handle)
-            .filter(|(by, _)| *by == requester)
-            .map(|(_, id)| *id))
+            .collect()
     }
 }
