@@ -2470,8 +2470,8 @@ degradation: an attached client still gets its badge, and only the
 doorbell for an absent one is missing. A gateway is `[push]`'s business,
 not news's.
 
-`[news.attach]` without the `media` and `inbox` features is a startup
-error, the way `[media]` and `[inbox]` already are, and
+`[news.attach]` without the `media` feature is a startup error, the
+way `[media]` already is, and
 `markdown = "render"` without
 the `markdown` feature is the same error for the same reason: a config
 that silently does less than it says is worse than one that refuses to

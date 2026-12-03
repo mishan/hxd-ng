@@ -1701,22 +1701,23 @@ async fn main() {
             tokio::spawn(hxd::voice::debounce(ctx.core.clone()));
         }
 
+        // Placed by the start that just opened them.
+        let layout = hxd::store::Layout::resolve(&config)?;
+        tracing::info!("core file {}", layout.core.display());
         // Inbox retention, when there is an inbox. Not the ng frontend's
         // business: a legacy-only server has inboxes too.
-        if let Some(inbox) = &config.inbox {
+        if config.inbox.is_some() {
             tracing::info!(
                 "private-message inbox at {} — it holds message bodies in the clear",
-                inbox.db.display()
+                layout.core.display()
             );
             tokio::spawn(hxd::inbox_pruner(ctx.core.clone()));
         }
 
         if let Some(history) = &config.history {
-            let db = history
-                .db
-                .as_ref()
-                .or_else(|| config.inbox.as_ref().map(|i| &i.db))
-                .expect("configuration validation requires a history database");
+            let db = layout
+                .path(hxd::store::Store::History)
+                .expect("placed at start");
             tracing::info!(
                 "public-chat history at {} — it holds chat bodies in the clear",
                 db.display()
@@ -1729,12 +1730,9 @@ async fn main() {
         }
 
         if let Some(news) = &config.news {
-            let db = news
-                .db
-                .as_ref()
-                .or_else(|| config.inbox.as_ref().map(|i| &i.db))
-                .or_else(|| config.history.as_ref().and_then(|h| h.db.as_ref()))
-                .expect("configuration validation requires a news database");
+            let db = layout
+                .path(hxd::store::Store::News)
+                .expect("placed at start");
             tracing::info!("threaded news at {}", db.display());
             if news.retain_days > 0 || news.attach.is_some() || !news.feed.is_empty() {
                 tokio::spawn(hxd::news_pruner(ctx.core.clone()));

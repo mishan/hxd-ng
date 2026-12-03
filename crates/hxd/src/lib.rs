@@ -36,6 +36,7 @@ pub mod push;
 pub mod registrar;
 pub mod roles;
 pub mod rooms;
+pub mod store;
 pub mod tls;
 pub mod voice;
 pub use files::Files;
@@ -57,6 +58,9 @@ pub struct Config {
     pub limits: LimitsSection,
     #[serde(default)]
     pub paths: PathsSection,
+    /// The core file (`store::StoreSection`).
+    #[serde(default)]
+    pub store: store::StoreSection,
     /// Roles (`docs/roles.md`): grants accounts share by name. Without
     /// its file there are none, and every account reads as its own.
     #[serde(default)]
@@ -88,7 +92,7 @@ pub struct Config {
     /// structured already.
     pub structured_chat: Option<StructuredChatSection>,
     /// The Server Emoji draft's catalog. Absent, or `enabled` left off,
-    /// = none. Kept in the shared database.
+    /// = none. Kept in the core file.
     pub emoji: Option<EmojiSection>,
     /// Inline media (`docs/inline-media.md` §11). Absent = disabled: no
     /// capability bit 3 on the legacy wire, no `media` cap on the ng
@@ -117,8 +121,7 @@ pub struct Config {
     pub registrar: Option<registrar::RegistrarSection>,
     /// Moderation's retention and legacy behavior
     /// (`docs/moderation.md` §7). Absent = the defaults: moderation is
-    /// always on, its trail kept in the database `[inbox]`, `[history]`
-    /// or `[news]` names, and in memory on a server with none.
+    /// always on, its trail kept in the core file.
     pub moderation: Option<moderation::ModerationSection>,
     /// The legacy wire over TLS, on a port of its own. Absent = the
     /// plaintext port only, as every Hotline server has always had.
@@ -883,16 +886,12 @@ impl NewsSection {
     /// `news-guest.key` in the directory of the database the news is
     /// kept in, which is where an operator backing the data up will find
     /// it, and apart from the database file itself.
-    pub fn guest_secret_path(&self, config: &Config) -> PathBuf {
+    pub fn guest_secret_path(&self, layout: &store::Layout) -> PathBuf {
         if let Some(path) = &self.guest_secret {
             return path.clone();
         }
-        let db = self
-            .db
-            .clone()
-            .or_else(|| config.inbox.as_ref().map(|i| i.db.clone()))
-            .or_else(|| config.history.as_ref().and_then(|h| h.db.clone()));
-        db.as_deref()
+        layout
+            .path(store::Store::News)
             .and_then(Path::parent)
             .unwrap_or(Path::new(""))
             .join("news-guest.key")
@@ -2907,7 +2906,7 @@ fn ng_caps(config: &Config, voice: Option<&Voice>, files: Option<&Files>) -> Vec
     }
     // ng only for now: the legacy news transactions are `docs/news.md`
     // W9, and 1.5 clients have never needed a capability bit for news.
-    if config.news.is_some() && cfg!(feature = "inbox") {
+    if config.news.is_some() {
         caps.push("news".to_string());
     }
     if files.is_some() {
@@ -2969,7 +2968,7 @@ fn with_media(
     })
 }
 
-#[cfg(all(feature = "media", feature = "inbox"))]
+#[cfg(feature = "media")]
 fn with_news_attachments(
     core: Core,
     config: &Config,
@@ -2987,18 +2986,6 @@ fn with_news_attachments(
         Arc::new(blobs),
         Arc::new(codec.with_max_bytes(attach.max_bytes)),
     ))
-}
-
-#[cfg(all(feature = "media", not(feature = "inbox")))]
-fn with_news_attachments(
-    core: Core,
-    config: &Config,
-    _codec: &hxd_media::Codec,
-) -> Result<Core, String> {
-    if config.news.as_ref().is_some_and(|n| n.attach.is_some()) {
-        return Err("[news.attach] requires the `media` and `inbox` features".into());
-    }
-    Ok(core)
 }
 
 /// The parser behind `[news] markdown = "render"`. Only then: `"source"`
@@ -3042,7 +3029,7 @@ fn with_media(
         );
     }
     if config.news.as_ref().is_some_and(|n| n.attach.is_some()) {
-        return Err("[news.attach] requires the `media` and `inbox` features".into());
+        return Err("[news.attach] requires the `media` feature".into());
     }
     Ok(core)
 }
@@ -3737,16 +3724,6 @@ pub fn check_config(config: &Config) -> Result<(), String> {
     }
     if let Some(emoji) = &config.emoji {
         emoji.policy()?;
-        let shared = config.inbox.is_some()
-            || config.history.as_ref().is_some_and(|h| h.db.is_some())
-            || config.news.as_ref().is_some_and(|n| n.db.is_some());
-        if emoji.enabled && !shared {
-            return Err(
-                "[emoji] needs a database: the catalog is kept in the one [inbox], [history] \
-                 or [news] names"
-                    .into(),
-            );
-        }
     }
     if let Some(messaging) = &config.messaging {
         messaging.policy(&config.limits)?;
@@ -3755,35 +3732,14 @@ pub fn check_config(config: &Config) -> Result<(), String> {
         }
     }
     if let Some(history) = &config.history {
-        if history.db.is_none() && config.inbox.is_none() {
-            return Err("[history] needs db unless [inbox] names the shared database".into());
-        }
         if !(1..=200).contains(&history.max_page) {
             return Err("[history] max_page must be between 1 and 200".into());
         }
     }
     if let Some(news) = &config.news {
-        let shared =
-            config.inbox.is_some() || config.history.as_ref().is_some_and(|h| h.db.is_some());
-        if news.db.is_none() && !shared {
-            return Err(
-                "[news] needs db unless [inbox] or [history] names the shared database".into(),
-            );
-        }
         news.check()?;
     }
     if let Some(push) = &config.push {
-        // Caught here, where the operator is told, rather than as "store
-        // was not opened" after the key file has been written.
-        let shared = config.inbox.is_some()
-            || config.history.as_ref().is_some_and(|h| h.db.is_some())
-            || config.news.as_ref().is_some_and(|n| n.db.is_some());
-        if push.db.is_none() && !shared {
-            return Err(
-                "[push] needs db unless [inbox], [history] or [news] names the shared database"
-                    .into(),
-            );
-        }
         if push.max_devices == 0 {
             return Err("[push] max_devices must be at least 1".into());
         }
@@ -3850,7 +3806,6 @@ pub fn check_config(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "inbox")]
 fn open_sqlite(
     path: &Path,
     sync: hxd_store_sqlite::Synchronous,
@@ -3859,7 +3814,6 @@ fn open_sqlite(
 }
 
 /// [`open_sqlite`], with the store opened by `open`.
-#[cfg(feature = "inbox")]
 fn open_sqlite_with(
     path: &Path,
     open: impl FnOnce(&Path) -> Result<hxd_store_sqlite::SqliteStore, hxd_core::StoreError>,
@@ -3894,124 +3848,72 @@ fn open_sqlite_with(
     Ok(store)
 }
 
-#[cfg(feature = "inbox")]
 struct RuntimeStores {
+    layout: store::Layout,
     inbox: Option<Arc<dyn hxd_core::MessageStore>>,
     /// In the inbox's file, where its block list was.
     relationships: Option<Arc<dyn hxd_core::RelationshipStore>>,
     history: Option<Arc<dyn hxd_core::ChatLog>>,
     news: Option<Arc<dyn hxd_core::NewsStore>>,
     devices: Option<Arc<dyn hxd_core::PushStore>>,
-    moderation: Option<Arc<dyn hxd_core::ModerationStore>>,
-    records: Option<Arc<dyn hxd_core::identity_records::RecordCache>>,
+    moderation: Arc<dyn hxd_core::ModerationStore>,
+    records: Arc<dyn hxd_core::identity_records::RecordCache>,
     avatars: Option<Arc<dyn hxd_core::AvatarStore>>,
-    /// In the file the trail is in, which `hxd emoji` writes.
-    emoji: Option<Arc<dyn hxd_core::emoji::EmojiStore>>,
+    /// In the core file, which `hxd emoji` writes.
+    emoji: Arc<dyn hxd_core::emoji::EmojiStore>,
     /// The chat log's store as itself, for the tests to ask how it was
     /// opened.
     #[cfg(test)]
     history_sqlite: Option<Arc<hxd_store_sqlite::SqliteStore>>,
 }
 
-/// Open the databases the config names, **one store object per file**
-/// however many sections name it, public chat's excepted. Two objects
-/// opened alike on one file would be two checkpointers taking turns at
-/// its checkpoint lock, and two connections whose writes wait five
-/// seconds for each other where one mutex waited as long as it took —
-/// for no better reason than a config that spelled a path twice. Public
-/// chat's second store on a file is opened for its own sake, and as the
-/// second: `SqliteStore::open_beside`, which leaves the checkpoints to
-/// the first and waits for its writes.
-#[cfg(feature = "inbox")]
+/// Open the core file and the databases the config places beside it,
+/// **one store object per file** however many sections name it, public
+/// chat's excepted. Two objects opened alike on one file would be two
+/// checkpointers taking turns at its checkpoint lock, and two connections
+/// whose writes wait five seconds for each other where one mutex waited
+/// as long as it took -- for no better reason than a config that spelled a
+/// path twice. Public chat's second store on a file is opened for its own
+/// sake, and as the second: `SqliteStore::open_beside`, which leaves the
+/// checkpoints to the first and waits for its writes.
 fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
     use hxd_store_sqlite::{SqliteStore, Synchronous};
-    let inbox_path = config.inbox.as_ref().map(|i| i.db.clone());
-    let history_path = config
-        .history
-        .as_ref()
-        .and_then(|h| h.db.clone().or_else(|| inbox_path.clone()));
-    let news_path = config.news.as_ref().and_then(|n| {
-        n.db.clone()
-            .or_else(|| inbox_path.clone())
-            .or_else(|| history_path.clone())
-    });
-    // Devices share whatever file there is, as news does, in the order
-    // `push_db` writes down — the same order the purge looks in.
-    let push_path = config.push.as_ref().and_then(|_| push_db(config));
-    let inbox_sync = config
-        .inbox
-        .as_ref()
-        .map_or(Synchronous::Normal, |i| match i.sync {
-            InboxSync::Normal => Synchronous::Normal,
-            InboxSync::Full => Synchronous::Full,
-        });
-
+    use store::Store;
+    let layout = store::Layout::resolve(config)?;
+    let placed = |s: Store, on: bool| on.then(|| layout.path(s).map(Path::to_path_buf))?;
     // Every path is resolved before any file is opened: opening creates
     // the file, and a path compared before and after its file exists is
     // resolved two different ways.
-    let keyed = |p: &Option<PathBuf>| -> Result<Option<(PathBuf, PathBuf)>, String> {
-        p.as_ref()
-            .map(|p| Ok((p.clone(), database_path(p)?)))
-            .transpose()
+    let keyed = |p: Option<PathBuf>| -> Result<Option<(PathBuf, PathBuf)>, String> {
+        p.map(|p| Ok((database_path(&p)?, p))).transpose()
     };
-    let (inbox_path, history_path, news_path, push_path) = (
-        keyed(&inbox_path)?,
-        keyed(&history_path)?,
-        keyed(&news_path)?,
-        keyed(&push_path)?,
-    );
+    let core_key = database_path(&layout.core)?;
+    let history_path = keyed(placed(Store::History, config.history.is_some()))?;
+    let news_path = keyed(placed(Store::News, config.news.is_some()))?;
+    let push_path = keyed(placed(Store::Push, config.push.is_some()))?;
+    let avatars_path = keyed(placed(Store::Avatars, config.avatars.is_some()))?;
 
-    let mut opened: Vec<(PathBuf, Arc<SqliteStore>)> = Vec::new();
-    let mut open = |(path, key): &(PathBuf, PathBuf), sync| -> Result<Arc<SqliteStore>, String> {
+    // The core first, with its `sync`: it holds what asked for durability.
+    let core = layout.open_core(true)?;
+    let mut opened: Vec<(PathBuf, Arc<SqliteStore>)> = vec![(core_key.clone(), core.clone())];
+    let mut open = |(key, path): &(PathBuf, PathBuf)| -> Result<Arc<SqliteStore>, String> {
         if let Some((_, store)) = opened.iter().find(|(k, _)| k == key) {
             return Ok(store.clone());
         }
-        let store = open_sqlite(path, sync)?;
+        let store = open_sqlite(path, Synchronous::Normal)?;
         opened.push((key.clone(), store.clone()));
         Ok(store)
     };
-    // The inbox first, so a shared file gets the inbox's `sync`: it is
-    // the section that asked for durability.
-    let inbox_store = match &inbox_path {
-        Some(p) => Some(open(p, inbox_sync)?),
-        None => None,
-    };
-    let inbox = inbox_store
-        .clone()
-        .map(|s| s as Arc<dyn hxd_core::MessageStore>);
-    let relationships = inbox_store.map(|s| s as Arc<dyn hxd_core::RelationshipStore>);
     let news = match &news_path {
-        Some(p) => Some(open(p, Synchronous::Normal)? as Arc<dyn hxd_core::NewsStore>),
+        Some(p) => Some(open(p)? as Arc<dyn hxd_core::NewsStore>),
         None => None,
     };
     let devices = match &push_path {
-        Some(p) => Some(open(p, Synchronous::Normal)? as Arc<dyn hxd_core::PushStore>),
+        Some(p) => Some(open(p)? as Arc<dyn hxd_core::PushStore>),
         None => None,
     };
-    // Already open: the trail shares whichever of those files comes first
-    // in `moderation::db`'s order.
-    let moderation_store = match keyed(&moderation::db(config))? {
-        Some(p) => Some(open(&p, Synchronous::Normal)?),
-        None => None,
-    };
-    let moderation = moderation_store
-        .clone()
-        .map(|s| s as Arc<dyn hxd_core::ModerationStore>);
-    // Beside the bans: what the registrars publish refuses keys as a ban
-    // does.
-    let records = moderation_store
-        .clone()
-        .map(|s| s as Arc<dyn hxd_core::identity_records::RecordCache>);
-    let emoji = moderation_store.map(|s| s as Arc<dyn hxd_core::emoji::EmojiStore>);
-    // Avatars share whatever file there is, like devices.
-    let avatars_path = config.avatars.as_ref().and_then(|a| {
-        a.db.clone()
-            .or_else(|| inbox_path.as_ref().map(|(p, _)| p.clone()))
-            .or_else(|| history_path.as_ref().map(|(p, _)| p.clone()))
-            .or_else(|| news_path.as_ref().map(|(p, _)| p.clone()))
-    });
-    let avatars = match keyed(&avatars_path)? {
-        Some(p) => Some(open(&p, Synchronous::Normal)? as Arc<dyn hxd_core::AvatarStore>),
+    let avatars = match &avatars_path {
+        Some(p) => Some(open(p)? as Arc<dyn hxd_core::AvatarStore>),
         None => None,
     };
     // Public chat gets a connection of its own, on a shared file too:
@@ -4020,7 +3922,7 @@ fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
     // news search, an inbox flush, a report listing — for as long as that
     // took. With a connection of its own it waits only for another write
     // to commit, which is what SQLite serializes; reads never block it.
-    // `synchronous` is a connection's, not a file's: the inbox's where
+    // `synchronous` is a connection's, not a file's: the core's where
     // the two share a file, which is what the shared connection had.
     //
     // Opened last, so it knows whether any other section's store is on
@@ -4028,10 +3930,9 @@ fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
     // its own, and a wait for that store's writes as long as the shared
     // mutex's was, rather than a failed commit (`open_beside`).
     let history = match &history_path {
-        Some((path, key)) => {
-            let shares_inbox = inbox_path.as_ref().is_some_and(|(_, k)| k == key);
-            let sync = if shares_inbox {
-                inbox_sync
+        Some((key, path)) => {
+            let sync = if *key == core_key {
+                layout.sync
             } else {
                 Synchronous::Normal
             };
@@ -4045,18 +3946,22 @@ fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
         }
         None => None,
     };
+    let inbox = config.inbox.as_ref().map(|_| core.clone());
     Ok(RuntimeStores {
-        inbox,
-        relationships,
+        layout,
+        inbox: inbox.clone().map(|s| s as Arc<dyn hxd_core::MessageStore>),
+        relationships: inbox.map(|s| s as Arc<dyn hxd_core::RelationshipStore>),
         #[cfg(test)]
         history_sqlite: history.clone(),
         history: history.map(|h| h as Arc<dyn hxd_core::ChatLog>),
         news,
         devices,
-        moderation,
-        records,
+        moderation: core.clone(),
+        // Beside the bans: what the registrars publish refuses keys as a
+        // ban does.
+        records: core.clone(),
         avatars,
-        emoji,
+        emoji: core,
     })
 }
 
@@ -4065,7 +3970,6 @@ fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
 /// The database itself need not exist yet, so canonicalise its parent and
 /// put the final component back. This catches `db` versus `./db` and a
 /// symlinked directory without creating either file just to compare them.
-#[cfg(feature = "inbox")]
 fn database_path(path: &Path) -> Result<PathBuf, String> {
     if path.exists() {
         return path
@@ -4085,111 +3989,24 @@ fn database_path(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("{}: {e}", parent.display()))
 }
 
-#[cfg(not(feature = "inbox"))]
-struct RuntimeStores {
-    inbox: Option<Arc<dyn hxd_core::MessageStore>>,
-    relationships: Option<Arc<dyn hxd_core::RelationshipStore>>,
-    history: Option<Arc<dyn hxd_core::ChatLog>>,
-    news: Option<Arc<dyn hxd_core::NewsStore>>,
-    devices: Option<Arc<dyn hxd_core::PushStore>>,
-    moderation: Option<Arc<dyn hxd_core::ModerationStore>>,
-    records: Option<Arc<dyn hxd_core::identity_records::RecordCache>>,
-    avatars: Option<Arc<dyn hxd_core::AvatarStore>>,
-    emoji: Option<Arc<dyn hxd_core::emoji::EmojiStore>>,
-}
-
-#[cfg(not(feature = "inbox"))]
-fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
-    if config.inbox.is_some()
-        || config.history.is_some()
-        || config.news.is_some()
-        || config.push.is_some()
-    {
-        return Err(
-            "[inbox], [history], [news] or [push] is configured, but this build has no \
-                    SQLite store (built without the `inbox` feature)"
-                .into(),
-        );
-    }
-    if config.avatars.as_ref().is_some_and(|a| a.db.is_some()) {
-        return Err(
-            "[avatars] db is configured, but this build has no SQLite store \
-                    (built without the `inbox` feature)"
-                .into(),
-        );
-    }
-    Ok(RuntimeStores {
-        inbox: None,
-        relationships: None,
-        history: None,
-        news: None,
-        devices: None,
-        moderation: None,
-        records: None,
-        avatars: None,
-        emoji: None,
-    })
-}
-
-/// Open the inbox database named by `[inbox]`, if any, creating and
-/// migrating it the way startup does.
-///
-/// Startup itself goes through [`open_runtime_stores`], which opens the
-/// one file the inbox and the chat log may share; this is what
-/// `inbox purge` needs when it is about to write. A build without the
-/// feature refuses a config that asks for a store in
-/// `open_runtime_stores`, so there is no second shape of this to keep.
-#[cfg(feature = "inbox")]
+/// Open the inbox, which is in the core file, the way startup does,
+/// migration included: what `inbox purge` needs when it is about to write.
 fn open_inbox(config: &Config) -> Result<Option<Arc<hxd_store_sqlite::SqliteStore>>, String> {
-    use hxd_store_sqlite::{SqliteStore, Synchronous};
-    let Some(section) = &config.inbox else {
+    if config.inbox.is_none() {
         return Ok(None);
-    };
-    let sync = match section.sync {
-        InboxSync::Normal => Synchronous::Normal,
-        InboxSync::Full => Synchronous::Full,
-    };
-    // Every private message on the server, in the clear. docs/operating.md
-    // says it is created 0600; make that true rather than
-    // leaving it to whatever the process umask happens to be.
-    //
-    // The empty file is created here rather than chmodded after
-    // `migrate`: SQLite creating it under the umask left a window,
-    // however short, in which the file another process could open was
-    // world-readable. An existing database is left alone until the loop
-    // below.
-    #[cfg(unix)]
-    if !section.db.exists() {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&section.db)
-            .map_err(|e| format!("{}: {e}", section.db.display()))?;
     }
-    let store = SqliteStore::open(&section.db, sync)
-        .map_err(|e| format!("{}: {e}", section.db.display()))?;
-    // WAL adds a `-wal` and a `-shm` beside the file, and they carry the
-    // same data.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for suffix in ["", "-wal", "-shm"] {
-            let mut p = section.db.clone().into_os_string();
-            p.push(suffix);
-            let p = PathBuf::from(p);
-            if p.exists() {
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
-                    .map_err(|e| format!("{}: {e}", p.display()))?;
-            }
-        }
-    }
-    Ok(Some(Arc::new(store)))
+    store::Layout::resolve(config)?.open_core(false).map(Some)
+}
+
+/// Where `store` is kept, as the server places it, for a command that
+/// cleans up after an account: `None` where it never was.
+fn placed(config: &Config, store: store::Store) -> Result<Option<PathBuf>, String> {
+    Ok(store::Layout::resolve(config)?
+        .path(store)
+        .map(Path::to_path_buf))
 }
 
 /// What an operator command finds where the inbox database should be.
-#[cfg(feature = "inbox")]
 enum InboxKind {
     /// No `[inbox]` section at all.
     Unconfigured,
@@ -4198,8 +4015,8 @@ enum InboxKind {
     At(PathBuf),
 }
 
-#[cfg(feature = "inbox")]
 fn open_inbox_kind(config: &Config) -> Result<InboxKind, String> {
+    store::Layout::resolve(config)?;
     let Some(section) = &config.inbox else {
         return Ok(InboxKind::Unconfigured);
     };
@@ -4211,7 +4028,6 @@ fn open_inbox_kind(config: &Config) -> Result<InboxKind, String> {
 }
 
 /// A handle that reads and does not write, for `--dry-run`.
-#[cfg(feature = "inbox")]
 fn open_read_only(path: &Path) -> Result<Arc<hxd_store_sqlite::SqliteStore>, String> {
     let store = hxd_store_sqlite::SqliteStore::open_read_only(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -4233,7 +4049,6 @@ fn open_read_only(path: &Path) -> Result<Arc<hxd_store_sqlite::SqliteStore>, Str
 /// longer addresses it. For an account already deleted, pass
 /// `--fingerprint` — the value from its `[identity]` table, which is the
 /// 52-character form an operator can actually copy from a file or a log.
-#[cfg(feature = "inbox")]
 pub fn inbox_purge(
     config: &Config,
     login: &str,
@@ -4247,9 +4062,8 @@ pub fn inbox_purge(
     // doing the schema upgrade the operator was still deciding about,
     // and against a server with no mail yet it left a file behind.
     //
-    // So: the feature check first (a build without an inbox should say
-    // that, not "no database"), then the file, then a handle that
-    // matches what the command is for.
+    // So: the file first, then a handle that matches what the command is
+    // for.
     let fingerprint = match fingerprint {
         Some(text) => Some(parse_fingerprint(text)?),
         None => None,
@@ -4268,9 +4082,16 @@ pub fn inbox_purge(
     // database of its own, and a later holder of the login must not
     // inherit what the previous one followed, or their phone, on a
     // server that keeps no mail.
-    let others = [news_db(config), push_db(config), history_db(config)]
-        .iter()
-        .any(|p| p.as_ref().is_some_and(|p| p.exists()));
+    let others = [
+        store::Store::News,
+        store::Store::Push,
+        store::Store::History,
+    ]
+    .into_iter()
+    .map(|s| placed(config, s))
+    .collect::<Result<Vec<_>, _>>()?
+    .iter()
+    .any(|p| p.as_ref().is_some_and(|p| p.exists()));
     let mail = match (dry_run, open_inbox_kind(config)?) {
         (_, InboxKind::Unconfigured | InboxKind::Missing(_)) if others => 0,
         (_, InboxKind::Unconfigured) => {
@@ -4314,27 +4135,15 @@ pub fn inbox_purge(
         + purge_reactions(config, &mailbox, dry_run)?)
 }
 
-/// Where the chat log is: `[history]`'s own `db`, else the file
-/// `[inbox]` names, as the server opens it.
-#[cfg(feature = "inbox")]
-fn history_db(config: &Config) -> Option<PathBuf> {
-    config
-        .history
-        .as_ref()
-        .and_then(|h| h.db.clone())
-        .or_else(|| config.inbox.as_ref().map(|i| i.db.clone()))
-}
-
 /// The reactions half of a purge (`docs/hotline-ng.md` §7.3): keyed as
 /// mail is, so a later holder of the login does not hold the previous
 /// one's. Counted on a dry run.
-#[cfg(feature = "inbox")]
 fn purge_reactions(
     config: &Config,
     mailbox: &hxd_core::inbox::Mailbox,
     dry_run: bool,
 ) -> Result<usize, String> {
-    let Some(path) = history_db(config).filter(|p| p.exists()) else {
+    let Some(path) = placed(config, store::Store::History)?.filter(|p| p.exists()) else {
         return Ok(0);
     };
     let store = match dry_run {
@@ -4349,35 +4158,16 @@ fn purge_reactions(
     Ok(held)
 }
 
-/// Where the shared store file is: `[news]`'s own `db`, or the file
-/// `[inbox]` or `[history]` names, which every other table then shares.
-///
-/// Answered without a `[news]` section too. With news turned off, the
-/// shared file still holds whatever it wrote, and a purge that stopped
-/// looking there would leave a login's subscriptions to be found again
-/// when news came back. A `db` of its own is only known while the section
-/// names it.
-#[cfg(feature = "inbox")]
-fn news_db(config: &Config) -> Option<PathBuf> {
-    config
-        .news
-        .as_ref()
-        .and_then(|n| n.db.clone())
-        .or_else(|| config.inbox.as_ref().map(|i| i.db.clone()))
-        .or_else(|| config.history.as_ref().and_then(|h| h.db.clone()))
-}
-
 /// The news half of a purge. Subscriptions are keyed as mail is
 /// (`docs/news.md` §10.2), so a later holder of the login must not
 /// inherit those either — and a later holder would be rung about threads
 /// the previous one followed. Counted on a dry run, the way mail is.
-#[cfg(feature = "inbox")]
 fn purge_news_subs(
     config: &Config,
     mailbox: &hxd_core::inbox::Mailbox,
     dry_run: bool,
 ) -> Result<usize, String> {
-    let Some(path) = news_db(config).filter(|p| p.exists()) else {
+    let Some(path) = placed(config, store::Store::News)?.filter(|p| p.exists()) else {
         return Ok(0);
     };
     if dry_run {
@@ -4391,35 +4181,17 @@ fn purge_news_subs(
     hxd_core::NewsStore::subs_purge(&*store, mailbox).map_err(|e| e.to_string())
 }
 
-/// Where push devices are kept: `[push]`'s own `db`, else the file
-/// `[inbox]` names, else `[history]`'s, else `[news]`'s — the order the
-/// server itself opens them in, and the one place that order is written
-/// down, so a purge cannot look in one file while the server writes to
-/// another. Answered without a `[push]` section too, for the reason
-/// [`news_db`] is: push turned off leaves its rows where they were.
-#[cfg(feature = "inbox")]
-pub(crate) fn push_db(config: &Config) -> Option<PathBuf> {
-    config
-        .push
-        .as_ref()
-        .and_then(|p| p.db.clone())
-        .or_else(|| config.inbox.as_ref().map(|i| i.db.clone()))
-        .or_else(|| config.history.as_ref().and_then(|h| h.db.clone()))
-        .or_else(|| config.news.as_ref().and_then(|n| n.db.clone()))
-}
-
 /// The push half of a purge (`docs/webpush-gateway.md` §2). Devices are
 /// keyed as mail is, so a later holder of the login must not inherit the
 /// previous one's phone — which would be that phone buzzing for a
 /// stranger's private messages, the failure the mailbox rule exists to
 /// prevent. Counted on a dry run, the way mail and subscriptions are.
-#[cfg(feature = "inbox")]
 fn purge_devices(
     config: &Config,
     mailbox: &hxd_core::inbox::Mailbox,
     dry_run: bool,
 ) -> Result<usize, String> {
-    let Some(path) = push_db(config).filter(|p| p.exists()) else {
+    let Some(path) = placed(config, store::Store::Push)?.filter(|p| p.exists()) else {
         return Ok(0);
     };
     if dry_run {
@@ -4437,18 +4209,6 @@ fn purge_devices(
         .map_err(|e| e.to_string())
 }
 
-/// Without the feature there is no store to inspect, and saying so beats
-/// saying "no database" about a build that could not read one anyway.
-#[cfg(not(feature = "inbox"))]
-pub fn inbox_purge(
-    _config: &Config,
-    _login: &str,
-    _fingerprint: Option<&str>,
-    _dry_run: bool,
-) -> Result<usize, String> {
-    Err("this build has no inbox (built without the `inbox` feature)".to_string())
-}
-
 /// `hxd friends retire --unlinked-for <days>`: each identity an unlink
 /// left with no account linking it at least `days` ago, owed its retire,
 /// as `[messaging] unlinked_retention_days` owes one: its friendships
@@ -4456,7 +4216,6 @@ pub fn inbox_purge(
 /// withdrawals aside, by the server's next owed-work tick, or its start's.
 /// With `dry_run`, nothing is written. Answers each identity, with when it
 /// was orphaned and its friendships.
-#[cfg(feature = "inbox")]
 pub fn friends_retire(config: &Config, days: u64, dry_run: bool) -> Result<Vec<String>, String> {
     use hxd_core::relationships::{Cause, Part, Report, Work};
     use hxd_core::RelationshipStore;
@@ -4522,11 +4281,6 @@ pub fn friends_retire(config: &Config, days: u64, dry_run: bool) -> Result<Vec<S
     Ok(found)
 }
 
-#[cfg(not(feature = "inbox"))]
-pub fn friends_retire(_config: &Config, _days: u64, _dry_run: bool) -> Result<Vec<String>, String> {
-    Err("this build has no inbox (built without the `inbox` feature)".to_string())
-}
-
 /// `hxd news-reindex`: rebuild the news search index from the articles
 /// (`docs/news.md` §6.4) — the repair for an index that has drifted.
 ///
@@ -4534,12 +4288,11 @@ pub fn friends_retire(_config: &Config, _days: u64, _dry_run: bool) -> Result<Ve
 /// index is only rebuilt on a schema that has one. The database must
 /// already exist, though; a reindex that created an empty one would be
 /// an operator's typo answered with a new file.
-#[cfg(feature = "inbox")]
 pub fn news_reindex(config: &Config) -> Result<u64, String> {
     if config.news.is_none() {
         return Err("[news] is not configured; there is no index to rebuild".into());
     }
-    let path = news_db(config).ok_or("[news] names no database")?;
+    let path = placed(config, store::Store::News)?.ok_or("[news] names no database")?;
     if !path.exists() {
         return Err(format!(
             "{}: no news database, so there is nothing to index",
@@ -4550,17 +4303,12 @@ pub fn news_reindex(config: &Config) -> Result<u64, String> {
     hxd_core::NewsStore::reindex(&*store).map_err(|e| e.to_string())
 }
 
-#[cfg(not(feature = "inbox"))]
-pub fn news_reindex(_config: &Config) -> Result<u64, String> {
-    Err("this build has no news store (built without the `inbox` feature)".to_string())
-}
-
 /// `hxd news feeds`: every feed the news database remembers, one block
 /// each — what it holds, when it last fetched, and what went wrong since
 /// (`docs/news-feeds.md` §10).
-#[cfg(feature = "inbox")]
 pub fn news_feeds(config: &Config) -> Result<String, String> {
-    let path = news_db(config).ok_or("[news] is not configured; there are no feeds")?;
+    let path = placed(config, store::Store::News)?
+        .ok_or("[news] is not configured; there are no feeds")?;
     if !path.exists() {
         return Err(format!("{}: no news database yet", path.display()));
     }
@@ -4595,11 +4343,6 @@ pub fn news_feeds(config: &Config) -> Result<String, String> {
         })
         .collect::<Vec<_>>()
         .join("\n"))
-}
-
-#[cfg(not(feature = "inbox"))]
-pub fn news_feeds(_config: &Config) -> Result<String, String> {
-    Err("this build has no news store (built without the `inbox` feature)".to_string())
 }
 
 /// A fingerprint as an operator has it: the 52-character Crockford form
@@ -5057,7 +4800,7 @@ pub fn build_ctx(
         (Some(store), Some(news)) => core
             .with_news(store, news.to_policy())
             .with_news_guest_keyer(hxd_core::news::GuestKeyer::new(load_secret(
-                &news.guest_secret_path(config),
+                &news.guest_secret_path(&stores.layout),
                 "news guest secret",
             )?))
             .with_accounts(auth.clone()),
@@ -5071,27 +4814,15 @@ pub fn build_ctx(
     let core = with_markdown(core, config);
     let core = with_media(core, config, stores.avatars)?;
     // After media, so the durable block list reaches the image store.
-    // Always on: kick and ban never needed a database, and reports on a
-    // server with none are kept until it stops.
-    let core = core.with_moderation(
-        stores
-            .moderation
-            .unwrap_or_else(|| Arc::new(hxd_core::MemoryModeration::default())),
-        moderation::policy(config),
-    );
+    let core = core.with_moderation(stores.moderation, moderation::policy(config));
     // One cache, the registrars' and the core's, which reads the device
     // epochs kept in it.
-    let core = core.with_record_cache(
-        stores
-            .records
-            .unwrap_or_else(|| Arc::new(hxd_core::identity_records::MemoryRecordCache::default())),
-    );
-    let core = match (stores.emoji, config.emoji.as_ref().filter(|e| e.enabled)) {
-        (Some(store), Some(emoji)) => core
-            .with_emoji(store, emoji.policy()?)
+    let core = core.with_record_cache(stores.records);
+    let core = match config.emoji.as_ref().filter(|e| e.enabled) {
+        Some(emoji) => core
+            .with_emoji(stores.emoji, emoji.policy()?)
             .map_err(|e| format!("[emoji] catalog: {e}"))?,
-        (None, Some(_)) => return Err("[emoji] needs a database".into()),
-        (_, None) => core,
+        None => core,
     };
     // The registry and the gateway together or not at all: a registry
     // with nothing to send from would take registrations and drop every
@@ -5259,7 +4990,6 @@ mod tests {
 
     /// Unnamed, the secret lives beside the database the news is kept
     /// in, and a server built from the config makes it there.
-    #[cfg(feature = "inbox")]
     #[test]
     fn the_news_guest_secret_defaults_to_beside_the_database() {
         let dir = tempfile::tempdir().unwrap();
@@ -5269,7 +4999,8 @@ mod tests {
         let config: Config = toml::from_str(&text).unwrap();
         let news = config.news.as_ref().unwrap();
         let path = dir.path().join("news-guest.key");
-        assert_eq!(news.guest_secret_path(&config), path);
+        let layout = store::Layout::resolve(&config).unwrap();
+        assert_eq!(news.guest_secret_path(&layout), path);
         assert!(!path.exists());
         build_ctx(&config, None, None, None, None).unwrap();
         assert!(path.exists(), "made at start");
@@ -5278,7 +5009,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            named.news.as_ref().unwrap().guest_secret_path(&named),
+            named.news.as_ref().unwrap().guest_secret_path(&layout),
             dir.path().join("elsewhere.key")
         );
     }
@@ -5287,7 +5018,6 @@ mod tests {
     /// start, owner-only, and read back unchanged by the next, so the
     /// per-address bound outlasts a restart; one that does not parse
     /// refuses the start.
-    #[cfg(feature = "inbox")]
     #[test]
     fn the_request_secret_is_made_once_owner_only_and_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -5314,7 +5044,6 @@ mod tests {
     }
 
     /// Unnamed, the requests' secret lives beside the inbox's database.
-    #[cfg(feature = "inbox")]
     #[test]
     fn the_request_secret_defaults_to_beside_the_inbox_database() {
         let dir = tempfile::tempdir().unwrap();
@@ -5714,8 +5443,7 @@ sync = "full"
             vec!["history".to_string(), "inbox".to_string()]
         );
 
-        let no_db = parse("[history]\n").unwrap();
-        assert!(check_config(&no_db).unwrap_err().contains("needs db"));
+        check_config(&parse("[history]\n").unwrap()).unwrap();
         let zero_page = parse("[history]\ndb = \"h.sqlite\"\nmax_page = 0\n").unwrap();
         assert!(check_config(&zero_page).unwrap_err().contains("max_page"));
         let huge_page = parse("[history]\ndb = \"h.sqlite\"\nmax_page = 201\n").unwrap();
@@ -5784,12 +5512,9 @@ sync = "full"
     }
 
     #[test]
-    fn emoji_needs_a_database_and_counts_a_catalog_can_hold() {
+    fn emoji_counts_a_catalog_can_hold() {
         for (toml, refused) in [
-            ("[inbox]\ndb = \"s.sqlite\"\n[emoji]\nenabled = true\n", None),
-            ("[history]\ndb = \"h.sqlite\"\n[emoji]\nenabled = true\n", None),
-            ("[news]\ndb = \"n.sqlite\"\n[emoji]\nenabled = true\n", None),
-            ("[emoji]\nenabled = true\n", Some("needs a database")),
+            ("[emoji]\nenabled = true\n", None),
             ("[emoji]\n", None),
             (
                 "[emoji]\nmax_count = 1000\nmax_bytes = 65535\nmax_dimension = 256\nmax_frames = 150\n",
@@ -5894,7 +5619,6 @@ sync = "full"
         }
     }
 
-    #[cfg(feature = "inbox")]
     #[test]
     fn the_chat_log_has_a_connection_of_its_own_on_a_shared_file() {
         use hxd_core::history::{HistoryQuery, NewLine};
@@ -5902,6 +5626,9 @@ sync = "full"
         use hxd_store_sqlite::Synchronous;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.sqlite");
+        // An existing server's file, which a section with none of its own
+        // shares.
+        hxd_store_sqlite::SqliteStore::open(&path, Synchronous::Normal).unwrap();
         let cfg = parse(&format!(
             "[inbox]\ndb = {:?}\nsync = \"full\"\n[history]\n",
             path.to_string_lossy()
@@ -5976,15 +5703,13 @@ sync = "full"
             },
             "render wherever there is a parser to render with"
         );
-        #[cfg(feature = "inbox")]
         assert!(ng_caps(&cfg, None, None).contains(&"news".to_string()));
         assert!(
             !legacy_caps(&cfg, None, None, false).has(cap::CHAT_HISTORY),
             "news claims no legacy capability bit"
         );
 
-        let alone = parse("[news]\n").unwrap();
-        assert!(check_config(&alone).unwrap_err().contains("needs db"));
+        check_config(&parse("[news]\n").unwrap()).unwrap();
         let own = parse("[news]\ndb = \"news.sqlite\"\n").unwrap();
         check_config(&own).unwrap();
         let beside_history = parse("[history]\ndb = \"h.sqlite\"\n[news]\n").unwrap();
@@ -6071,11 +5796,13 @@ sync = "full"
         assert!(err.contains("flat_masthead"), "{err}");
     }
 
-    #[cfg(feature = "inbox")]
     #[test]
     fn every_section_naming_one_file_shares_one_store() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.sqlite");
+        // An existing server's file, which the sections with none of
+        // their own share.
+        hxd_store_sqlite::SqliteStore::open(&path, hxd_store_sqlite::Synchronous::Normal).unwrap();
         let cfg = parse(&format!(
             "[inbox]\ndb = {:?}\n[history]\n[news]\n",
             path.to_string_lossy()
@@ -6087,6 +5814,9 @@ sync = "full"
         // Public chat excepted: the file, and a connection of its own.
         assert_ne!(inbox, Arc::as_ptr(&stores.history.unwrap()) as *const ());
 
+        // Another server, its news never placed in the shared file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sqlite");
         let apart = dir.path().join("news.sqlite");
         let cfg = parse(&format!(
             "[inbox]\ndb = {:?}\n[news]\ndb = {:?}\n",
@@ -6102,7 +5832,6 @@ sync = "full"
         );
     }
 
-    #[cfg(feature = "inbox")]
     #[test]
     fn equivalent_database_paths_share_one_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -6147,7 +5876,6 @@ sync = "full"
     /// `sync`, whatever the inbox asked of its own file; news on the
     /// chat log's file keeps a store of its own, and the chat log opens
     /// beside it.
-    #[cfg(feature = "inbox")]
     #[test]
     fn a_chat_log_on_its_own_file_checkpoints_it() {
         use hxd_store_sqlite::Synchronous;
@@ -6180,7 +5908,6 @@ sync = "full"
         assert!(!log.checkpoints(), "the news store checkpoints the file");
     }
 
-    #[cfg(feature = "inbox")]
     #[test]
     fn a_fingerprint_is_accepted_in_the_form_an_operator_has_it() {
         // The account file's `[identity] fingerprint` and the roster
@@ -6212,7 +5939,6 @@ sync = "full"
         assert!(ForwardedHeader::parse(&cfg.ng.unwrap().forwarded_header).is_err());
     }
 
-    #[cfg(feature = "inbox")]
     #[test]
     fn purging_a_server_with_no_database_makes_none() {
         // `open_inbox` creates the file when it is missing, which is
@@ -6262,13 +5988,8 @@ sync = "full"
                 .contains("max_inflight")
         );
 
-        // And where the devices go is a startup question, not a "store
-        // was not opened" after the key file has been written.
-        let alone = parse("[push]\ncontact = \"mailto:a@example.org\"\n").unwrap();
-        assert!(check_config(&alone)
-            .unwrap_err()
-            .contains("[push] needs db"));
         for toml in [
+            "[push]\ncontact = \"mailto:a@example.org\"\n",
             "[push]\ncontact = \"mailto:a@example.org\"\ndb = \"push.sqlite\"\n",
             "[inbox]\ndb = \"inbox.sqlite\"\n\n[push]\ncontact = \"mailto:a@example.org\"\n",
             "[news]\ndb = \"news.sqlite\"\n\n[push]\ncontact = \"mailto:a@example.org\"\n",
@@ -6443,7 +6164,6 @@ sync = "full"
     /// `hxd friends retire`: an identity orphaned long enough, and no
     /// other, listed by a dry run that writes nothing, then owed its
     /// retire.
-    #[cfg(feature = "inbox")]
     #[test]
     fn friends_retire_lists_what_a_dry_run_would_retire_and_owes_it_otherwise() {
         use hxd_core::relationships::{Part, Report, Work};
@@ -6514,7 +6234,6 @@ sync = "full"
         assert!(friends_retire(&cfg, 5, true).is_err(), "messaging off");
     }
 
-    #[cfg(feature = "inbox")]
     #[test]
     fn a_purge_takes_the_push_devices_too() {
         use hxd_core::push::{Device, DeviceId};
@@ -6595,7 +6314,6 @@ sync = "full"
         );
     }
 
-    #[cfg(feature = "inbox")]
     #[test]
     fn a_purge_takes_the_reactions_too() {
         use hxd_core::history::{ChatLog, NewLine};
@@ -6665,7 +6383,6 @@ sync = "full"
         }
     }
 
-    #[cfg(feature = "inbox")]
     #[test]
     fn a_purge_takes_the_news_subscriptions_too() {
         use hxd_core::news::{NewNode, NodeKind, SubScope};
@@ -6732,7 +6449,6 @@ sync = "full"
         assert_eq!(inbox_purge(&cfg, "alice", None, true).unwrap(), 0);
     }
 
-    #[cfg(feature = "inbox")]
     #[test]
     fn a_dry_run_against_a_real_database_leaves_the_database_alone() {
         // The other half: an existing file was opened the startup way,
@@ -6784,7 +6500,6 @@ sync = "full"
         );
     }
 
-    #[cfg(feature = "inbox")]
     #[test]
     fn a_dry_run_counts_every_row_the_real_purge_removes() {
         use hxd_core::inbox::{Mailbox, MessageKind, MessageStore, NewMessage};
@@ -6844,7 +6559,6 @@ sync = "full"
     /// The reactions on a mailbox's mail and its stubs, each once though
     /// it is also the mailbox's own, and those it made elsewhere, and
     /// none of anyone else's on anyone else's mail.
-    #[cfg(feature = "inbox")]
     #[test]
     fn inbox_purge_dry_run_counts_the_message_reactions_it_would_take() {
         use hxd_core::inbox::{Delivery, Mailbox, MessageStore, NewMessage, Pushed};
@@ -6933,7 +6647,7 @@ sync = "full"
         );
     }
 
-    #[cfg(all(feature = "inbox", unix))]
+    #[cfg(unix)]
     #[test]
     fn a_stopped_inbox_can_be_dry_run_from_a_read_only_directory() {
         use std::os::unix::fs::PermissionsExt;

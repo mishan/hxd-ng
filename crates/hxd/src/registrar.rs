@@ -1,10 +1,6 @@
 //! Wiring the registrar into the server (`docs/identity-registrar.md`
 //! §11), and the operator's commands for it.
 //!
-//! The registrar keeps its store in SQLite, so it rides the `inbox`
-//! Cargo feature that carries the SQLite stores: a build without it
-//! refuses a `[registrar]` section at startup rather than ignoring it.
-//!
 //! Two things come from outside the section. The names it reserves
 //! include every account login on this server and the system account's
 //! — `new_accounts = create` names accounts after handles, so a handle
@@ -381,7 +377,6 @@ pub fn reserved(config: &Config, section: &RegistrarSection) -> HashSet<String> 
 /// comments skipped. A missing file is no codes. A line that is not a
 /// whole code ([`hxd_registrar::is_invite_code`]) is skipped and named
 /// by its number alone, since it may be most of a secret.
-#[cfg_attr(not(feature = "inbox"), allow(dead_code))]
 fn read_invites(path: &Path) -> Result<Vec<String>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -418,7 +413,6 @@ fn read_invites(path: &Path) -> Result<Vec<String>, String> {
 
 pub use imp::{build, freeze, invites_add, open, publish, recover, reload, revoke, unlock};
 
-#[cfg(feature = "inbox")]
 mod imp {
     use super::*;
 
@@ -593,49 +587,8 @@ mod imp {
     }
 }
 
-#[cfg(not(feature = "inbox"))]
-mod imp {
-    use super::*;
-
-    const NO_STORE: &str =
-        "[registrar] is configured, but this build has no SQLite store (built without the \
-         `inbox` feature)";
-
-    pub fn build(config: &Config) -> Result<Option<Arc<Registrar>>, String> {
-        match config.registrar {
-            Some(_) => Err(NO_STORE.into()),
-            None => Ok(None),
-        }
-    }
-    pub fn open(_: &Config) -> Result<Registrar, String> {
-        Err(NO_STORE.into())
-    }
-    pub fn reload(_: &Registrar, _: &Path) -> Result<(usize, usize), String> {
-        Err(NO_STORE.into())
-    }
-    pub fn freeze(_: &Config, _: &str, _: bool) -> Result<u64, String> {
-        Err(NO_STORE.into())
-    }
-    pub fn publish(_: &Config, _: &str, _: &str) -> Result<u64, String> {
-        Err(NO_STORE.into())
-    }
-    pub fn revoke(_: &Config, _: &str, _: &str) -> Result<u64, String> {
-        Err(NO_STORE.into())
-    }
-    pub fn recover(_: &Config, _: &str, _: &str, _: bool) -> Result<u64, String> {
-        Err(NO_STORE.into())
-    }
-    pub fn invites_add(_: &Config, _: usize) -> Result<Vec<String>, String> {
-        Err(NO_STORE.into())
-    }
-    pub fn unlock(_: &Config, _: &str, _: Option<&str>) -> Result<(), String> {
-        Err(NO_STORE.into())
-    }
-}
-
 /// Append lines to a file only its owner can read: invite codes are
 /// secrets until they are spent.
-#[cfg_attr(not(feature = "inbox"), allow(dead_code))]
 fn append_private(path: &Path, lines: &[String]) -> std::io::Result<()> {
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     hl_private_file::append(path, b"", text.as_bytes())

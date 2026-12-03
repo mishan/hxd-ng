@@ -2,10 +2,6 @@
 //! built from a real `[registrar]` section, the `/registrar` routes and
 //! discovery over real sockets, the operator's commands acting on the
 //! running server's store, and `hlid` driven as a user would drive it.
-//!
-//! The registrar's store is SQLite, so a build without the `inbox`
-//! feature has no registrar, and these have nothing to run against.
-#![cfg(feature = "inbox")]
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -4089,9 +4085,14 @@ impl Away {
         rusqlite::Connection::open(self.dir.path().join("verifier/server.db")).unwrap()
     }
 
+    /// A new install's devices, in a file of their own beside the core.
+    fn push_db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.dir.path().join("verifier/server-push.db")).unwrap()
+    }
+
     /// The devids of the rows the store holds.
     fn rows(&self) -> Vec<String> {
-        let db = self.db();
+        let db = self.push_db();
         let mut rows = db
             .prepare("SELECT devid FROM push_device ORDER BY devid")
             .unwrap();
@@ -4115,7 +4116,7 @@ impl Away {
 
     /// The store's deletes fail until [`Self::release`].
     fn hold(&self) {
-        self.db()
+        self.push_db()
             .execute_batch(
                 "CREATE TRIGGER held BEFORE DELETE ON push_device \
                  BEGIN SELECT RAISE(ABORT, 'held'); END",
@@ -4124,7 +4125,7 @@ impl Away {
     }
 
     fn release(&self) {
-        self.db().execute_batch("DROP TRIGGER held").unwrap();
+        self.push_db().execute_batch("DROP TRIGGER held").unwrap();
     }
 }
 
@@ -4182,10 +4183,10 @@ async fn a_device_revoked_while_its_identity_is_away_loses_its_push_registration
         hxd_core::push::DeviceId::of_device(&alice.fingerprint().0).as_str(),
         devid(&phone)
     );
-    a.db().execute_batch(&phones).unwrap();
+    a.push_db().execute_batch(&phones).unwrap();
     identity.sweep_records().await;
     assert_eq!(a.delivered(), [devid(&laptop)], "a row written since");
-    a.db()
+    a.push_db()
         .execute_batch(&format!(
             "DELETE FROM push_device WHERE devid = '{}'",
             devid(&phone)

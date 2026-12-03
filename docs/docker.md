@@ -221,7 +221,7 @@ is off (`HXD_VIDEO` without voice, say) is reported and ignored.
 | `HXD_AGREEMENT_FILE` | `/var/lib/hxd-ng/agreement.txt` when it exists | The agreement shown at login (UTF-8). |
 | `HXD_BANNER_FILE` | | A JPEG, GIF or PNG of at most 1 MiB, mounted into the container, shown to clients as the server banner. Publish 5501 for classic clients to fetch it; ng clients fetch it over 5700. `docker kill -s HUP hxd-ng` re-reads it. |
 | `HXD_BANNER_URL` | | With `HXD_BANNER_FILE`, where a click on the banner goes. Alone, where clients fetch the banner from. |
-| `HXD_BAN_TIME` | 1800 | Seconds a kick-with-ban holds the person, and their address unless `HXD_LIMITS_EXEMPT` holds it. Kept in the database, when there is one, across restarts. |
+| `HXD_BAN_TIME` | 1800 | Seconds a kick-with-ban holds the person, and their address unless `HXD_LIMITS_EXEMPT` holds it. Kept in the database across restarts. |
 | `HXD_LOGIN_TIMEOUT` | 10 | Seconds a connection has to log in. |
 | `HXD_HOPE` | on | HOPE, the secure login, on the plain classic port (`docs/hope.md`). A client that does not speak it never notices. |
 | `HXD_HOPE_REQUIRE_CIPHER` | off | Refuse a HOPE login with no cipher in common, rather than check its password and go on in plaintext. |
@@ -291,7 +291,12 @@ the same way with `hxd-entrypoint room …` and applied on SIGHUP.
 
 ### Stored features
 
-All of these share one SQLite file, `/var/lib/hxd-ng/hxd-ng.sqlite`.
+`/var/lib/hxd-ng/hxd-ng.sqlite` is the core file (`[store] path`,
+[operating.md](operating.md#store)): the inbox, the bans and the
+moderation trail, the emoji catalog. A volume from before this version
+keeps chat history, news, avatars and push devices in it too; on a fresh
+volume they go in files of their own beside it, `hxd-ng-history.db` and
+so on.
 
 | Variable | Default | |
 |---|---|---|
@@ -315,7 +320,7 @@ All of these share one SQLite file, `/var/lib/hxd-ng/hxd-ng.sqlite`.
 | `HXD_NEWS_MAX_PER_AUTHOR` | 10000 | Articles one account may hold, the guests from one address counted together. |
 | `HXD_MEDIA` | `on` | Images in chat ([inline-media.md](inline-media.md)). Sending one needs the `send_media` bit: the account `HXD_ADMIN_LOGIN` writes has it, and any other account only if its file grants it. |
 | `HXD_AVATARS` | `on` | Users' pictures on both wires ([avatars.md](avatars.md)), kept in the database. |
-| `HXD_EMOJI` | `off` | The server's own emoji on both wires ([server-emoji.md](server-emoji.md)), kept in the database. Needs `HXD_INBOX`, `HXD_HISTORY` or `HXD_NEWS`. The catalog is edited with `hxd-entrypoint emoji`, from an image inside the container, and applied on SIGHUP ([below](#operating)). |
+| `HXD_EMOJI` | `off` | The server's own emoji on both wires ([server-emoji.md](server-emoji.md)), kept in the core file. The catalog is edited with `hxd-entrypoint emoji`, from an image inside the container, and applied on SIGHUP ([below](#operating)). |
 | `HXD_PUSH_CONTACT` | | Turns on Web Push; a `mailto:` or `https:` contact for push services ([webpush-gateway.md](webpush-gateway.md)). The VAPID key is generated into the volume, and losing it silently breaks every subscription — back it up. |
 | `HXD_PUSH_CONTENT` | `sender` | `full`, `sender` or `generic`. |
 | `HXD_PUSH_GATEWAY` | `webpush` | `webpush` sends from the server itself; `uniqush` through a uniqush-push sidecar ([below](#push-through-uniqush)). |
@@ -648,7 +653,7 @@ registry and target directory are BuildKit cache mounts, so a rebuild
 after a source change recompiles only what changed.
 
 ```sh
-docker build --build-arg CARGO_FEATURES="--no-default-features --features inbox" -t hxd-ng .
+docker build --build-arg CARGO_FEATURES="--no-default-features" -t hxd-ng .
 ```
 
 leaves voice, media, markdown and push out of the binary; their variables

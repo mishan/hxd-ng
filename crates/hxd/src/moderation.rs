@@ -108,21 +108,6 @@ pub(crate) fn policy(config: &Config) -> hxd_core::ModerationPolicy {
     )
 }
 
-/// Where the audit trail and the reports are kept: the file `[inbox]`
-/// names, else `[history]`'s, else `[news]`'s — the order the server
-/// opens them in, written down once so the commands below look where
-/// the server writes. `None` is a server with no database, whose reports
-/// live in memory until it stops.
-#[cfg(feature = "inbox")]
-pub(crate) fn db(config: &Config) -> Option<std::path::PathBuf> {
-    config
-        .inbox
-        .as_ref()
-        .map(|i| i.db.clone())
-        .or_else(|| config.history.as_ref().and_then(|h| h.db.clone()))
-        .or_else(|| config.news.as_ref().and_then(|n| n.db.clone()))
-}
-
 /// Retention for the trail, the reports and the bans that have ended:
 /// hourly, on the blocking pool, like every other sweeper.
 pub async fn pruner(core: Arc<Core>) {
@@ -220,13 +205,10 @@ fn refused(e: hxd_core::ModError) -> String {
 /// A `Core` around the server's own stores, for the operator to act
 /// through. `read_only` opens nothing for writing and migrates nothing,
 /// for `--dry-run`.
-#[cfg(feature = "inbox")]
 fn operator_core(config: &Config, read_only: bool) -> Result<Core, String> {
-    use hxd_store_sqlite::{SqliteStore, Synchronous};
-    let path = db(config).ok_or(
-        "there is no database to moderate: [inbox], [history] or [news] names the file \
-         the audit trail and the reports are kept in",
-    )?;
+    use hxd_store_sqlite::SqliteStore;
+    let layout = crate::store::Layout::resolve(config)?;
+    let path = layout.core.clone();
     if !path.exists() {
         return Err(format!(
             "{}: no database yet, so nothing to moderate",
@@ -238,7 +220,7 @@ fn operator_core(config: &Config, read_only: bool) -> Result<Core, String> {
             SqliteStore::open_read_only(&path).map_err(|e| format!("{}: {e}", path.display()))?,
         )
     } else {
-        crate::open_sqlite(&path, Synchronous::Normal)?
+        layout.open_core(false)?
     };
     let accounts = Arc::new(
         hxd_auth_file::FileAuth::new(&config.paths.accounts).with_roles(&config.roles.file)?,
@@ -248,12 +230,13 @@ fn operator_core(config: &Config, read_only: bool) -> Result<Core, String> {
     // with a database of its own keeps its articles where this cannot
     // see them, and a purge says what it took rather than guessing.
     let key = crate::database_path(&path)?;
-    let here = |p: &Option<std::path::PathBuf>| {
-        p.as_ref()
-            .is_none_or(|p| crate::database_path(p).is_ok_and(|k| k == key))
+    let here = |s: crate::store::Store| {
+        layout
+            .path(s)
+            .is_some_and(|p| crate::database_path(p).is_ok_and(|k| k == key))
     };
     let core = match config.history.as_ref() {
-        Some(h) if here(&h.db) => core.with_history(
+        Some(h) if here(crate::store::Store::History) => core.with_history(
             store.clone(),
             hxd_core::history::HistoryPolicy {
                 max_lines: h.max_lines,
@@ -265,20 +248,15 @@ fn operator_core(config: &Config, read_only: bool) -> Result<Core, String> {
         _ => core,
     };
     let core = match config.news.as_ref() {
-        Some(n) if here(&n.db) => core.with_news(store.clone(), n.to_policy()),
+        Some(n) if here(crate::store::Store::News) => core.with_news(store.clone(), n.to_policy()),
         _ => core,
     };
-    // The trail's file is `[inbox]`'s wherever there is one (`db`).
+    // The trail's file is `[inbox]`'s wherever there is one.
     let core = match config.inbox.as_ref() {
         Some(i) => core.with_inbox(store.clone(), accounts, i.policy()),
         None => core,
     };
     Ok(core.with_moderation(store, policy(config)))
-}
-
-#[cfg(not(feature = "inbox"))]
-fn operator_core(_config: &Config, _read_only: bool) -> Result<Core, String> {
-    Err("this build has no moderation store (built without the `inbox` feature)".into())
 }
 
 /// `hxd history redact <id> --reason R`.
@@ -288,23 +266,16 @@ pub fn redact(config: &Config, id: u64, reason: &str) -> Result<(), String> {
         .map_err(refused)
 }
 
-/// The audit row for `hxd room delete`, where there is a database to
-/// keep it in: a server without one keeps its trail in memory, out of
-/// this process's reach. `false` when there is none, or none yet.
-#[cfg(feature = "inbox")]
+/// The audit row for `hxd room delete`, once the core file it is kept
+/// in exists. `false` before then.
 pub fn room_delete(config: &Config, room: u32, name: &str, reason: &str) -> Result<bool, String> {
-    if !db(config).is_some_and(|p| p.exists()) {
+    if !crate::store::core_path(config).exists() {
         return Ok(false);
     }
     operator_core(config, false)?
         .room_delete_record(Actor::Operator, room, name, reason)
         .map_err(refused)?;
     Ok(true)
-}
-
-#[cfg(not(feature = "inbox"))]
-pub fn room_delete(_: &Config, _: u32, _: &str, _: &str) -> Result<bool, String> {
-    Ok(false)
 }
 
 /// `hxd media revoke`: images live in the running server's memory, and
@@ -598,9 +569,8 @@ pub fn ban_list(config: &Config, all: bool) -> Result<String, String> {
 
 /// Bans this server asked linked servers for that still stand: `hxd link
 /// reset-id` leaves no way to lift them.
-#[cfg(feature = "inbox")]
 pub fn network_bans_standing(config: &Config) -> Result<usize, String> {
-    if !db(config).is_some_and(|p| p.exists()) {
+    if !crate::store::core_path(config).exists() {
         return Ok(0);
     }
     let now = std::time::SystemTime::now();
@@ -608,11 +578,6 @@ pub fn network_bans_standing(config: &Config) -> Result<usize, String> {
         .network_bans()
         .map_err(refused)?;
     Ok(bans.iter().filter(|b| b.standing(now)).count())
-}
-
-#[cfg(not(feature = "inbox"))]
-pub fn network_bans_standing(_config: &Config) -> Result<usize, String> {
-    Ok(0)
 }
 
 /// `hxd ban lift n<id>`: ask for a ban this server asked of a linked
@@ -662,7 +627,6 @@ mod tests {
 
     /// `hxd purge` from a process of its own takes the reactions the
     /// person made on stored messages in `[inbox]`'s file, the trail's.
-    #[cfg(feature = "inbox")]
     #[test]
     fn an_operators_purge_reaches_the_inbox_on_its_file() {
         use hxd_core::inbox::{Mailbox, MessageKind, MessageStore, NewMessage, Pushed};

@@ -485,8 +485,6 @@ describe('a news section the server cannot honor', () => {
   test('refuses to start rather than doing less than it says', async () => {
     const { output } = await startFailing({ config: { news: { db: 'news.sqlite', markdown: 'html' } } });
     assert.match(output, /markdown/);
-    const alone = await startFailing({ config: { news: {} } });
-    assert.match(alone.output, /\[news\] needs db/);
     const none = await startFailing({ config: { news: { db: 'news.sqlite', attach: { max_count: 0 } } } });
     assert.match(none.output, /\[news\.attach\]/);
     const flat = await startFailing({ config: { news: { db: 'news.sqlite', flat_reply: 'newest' } } });

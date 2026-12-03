@@ -280,9 +280,13 @@ generate() {
         unused HXD_REVOKED_DEVICES "HXD_IDENTITY is off"
     fi
 
-    # One SQLite file holds everything. The first section that is on names
-    # it; the later ones default to it and share its connection.
+    # The core file. A volume from before keeps every store in it; on a
+    # fresh one the server places chat, news, avatars and push devices in
+    # files of their own beside it.
     db="\"$DATA/hxd-ng.sqlite\""
+    echo
+    echo "[store]"
+    echo "path = $db"
     if on HXD_INBOX on; then
         echo
         echo "[inbox]"
@@ -292,7 +296,6 @@ generate() {
         num HXD_INBOX_RETAIN_READ retain_read
         num HXD_INBOX_MAX_SENT_PER_DAY max_sent_per_day
         num HXD_INBOX_MAX_SENT_BYTES_PER_DAY max_sent_bytes_per_day
-        db=
     fi
     if on HXD_MESSAGING off; then
         on HXD_INBOX on || die "HXD_MESSAGING needs HXD_INBOX"
@@ -306,10 +309,8 @@ generate() {
     if on HXD_HISTORY on; then
         echo
         echo "[history]"
-        [ -z "$db" ] || echo "db = $db"
         num HXD_HISTORY_MAX_LINES max_lines
         num HXD_HISTORY_MAX_DAYS max_days
-        db=
     fi
     if on HXD_REACTIONS off; then
         on HXD_HISTORY on || die "HXD_REACTIONS needs HXD_HISTORY"
@@ -325,27 +326,21 @@ generate() {
     if on HXD_NEWS on; then
         echo
         echo "[news]"
-        [ -z "$db" ] || echo "db = $db"
         echo "blobs = \"$DATA/news-blobs\""
         num HXD_NEWS_RETAIN_DAYS retain_days
         num HXD_NEWS_MAX_ARTICLES max_articles
         num HXD_NEWS_MAX_TEXT_BYTES max_text_bytes
         num HXD_NEWS_MAX_PER_AUTHOR max_per_author
-        db=
     fi
     if on HXD_MEDIA on; then
         echo
         echo "[media]"
     fi
-    # Kept in the shared database, which [avatars] finds without being told.
     if on HXD_AVATARS on; then
         echo
         echo "[avatars]"
     fi
-    # And the emoji catalog, which needs one of the sections that name it.
     if on HXD_EMOJI off; then
-        on HXD_INBOX on || on HXD_HISTORY on || on HXD_NEWS on ||
-            die "HXD_EMOJI needs HXD_INBOX, HXD_HISTORY or HXD_NEWS: the catalog is kept in their database"
         echo
         echo "[emoji]"
         echo "enabled = true"
@@ -357,7 +352,6 @@ generate() {
         echo "[push]"
         kv contact "$HXD_PUSH_CONTACT"
         echo "vapid_key = \"$DATA/vapid.key\""
-        [ -z "$db" ] || echo "db = $db"
         str HXD_PUSH_CONTENT content
         num HXD_PUSH_TIMEOUT timeout
         case ${HXD_PUSH_GATEWAY:-webpush} in
