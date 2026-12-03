@@ -155,6 +155,20 @@ impl StoreTx {
         &self,
         mut apply: impl FnMut(&TxPart) -> Result<Answer, StoreError>,
     ) -> Result<Committed, StoreError> {
+        // A rotation moves one key to another once: a second in the same
+        // commit, or a key moved to itself, would leave the stores each
+        // resolving the moved key their own way.
+        let rotations: Vec<_> = (self.parts.iter())
+            .filter_map(|p| match p {
+                TxPart::RotateRows { from, to, .. } => Some(from == to),
+                _ => None,
+            })
+            .collect();
+        if rotations.len() > 1 || rotations.contains(&true) {
+            return Err(StoreError(
+                "a commit rotates at most one key, to another".into(),
+            ));
+        }
         let mut answers = vec![Answer::Nothing; self.parts.len()];
         #[cfg(any(test, feature = "test-support"))]
         let fail = self.parts.iter().find_map(|p| match p {

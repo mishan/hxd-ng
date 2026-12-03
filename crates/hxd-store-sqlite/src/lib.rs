@@ -3458,6 +3458,9 @@ impl MessageStore for SqliteStore {
         from: &Mailbox,
         to: &Mailbox,
     ) -> Result<Vec<MessageRef>, StoreError> {
+        if reactor_key(from) == reactor_key(to) {
+            return Ok(Vec::new());
+        }
         self.with_tx(|tx| rekey_message_reactions_in(tx, from, to))
     }
 

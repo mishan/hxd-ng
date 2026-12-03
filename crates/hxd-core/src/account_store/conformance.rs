@@ -33,6 +33,7 @@ pub struct CoreFile {
 pub fn run(new: &dyn Fn() -> CoreFile) {
     each_part_alone_answers_as_its_methods_do(new);
     a_commit_failing_at_any_part_changes_nothing(new);
+    a_rotation_no_store_can_place_is_refused(new);
     the_store_orders_the_parts_whatever_their_listed_order(new);
 }
 
@@ -371,6 +372,28 @@ fn a_commit_failing_at_any_part_changes_nothing(new: &dyn Fn() -> CoreFile) {
         let e = c.store.commit(&failing).unwrap_err();
         assert_eq!(e.0, format!("failed after {after} parts"));
         assert_eq!(state(&c), before, "failing after {after}");
+    }
+}
+
+fn a_rotation_no_store_can_place_is_refused(new: &dyn Fn() -> CoreFile) {
+    let rotate = |from, to| TxPart::RotateRows {
+        from,
+        to,
+        now: t(100),
+        report: Report::of(&successor(), &bob(), t(100)),
+        owe: vec![],
+    };
+    // A second rotation would find the first's moves under a key the
+    // three stores resolve each their own way.
+    let cases = [
+        ("one key to itself", vec![rotate(A, A)]),
+        ("two in one commit", vec![rotate(B, C), rotate(A, B)]),
+    ];
+    for (name, parts) in cases {
+        let c = seeded(new);
+        let before = state(&c);
+        assert!(c.store.commit(&StoreTx { parts }).is_err(), "{name}");
+        assert_eq!(state(&c), before, "{name}");
     }
 }
 
