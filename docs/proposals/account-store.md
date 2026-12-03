@@ -359,7 +359,8 @@ CREATE INDEX owed_job_pending ON owed_job (store, id) WHERE done_at IS NULL;
 
 CREATE TABLE store_meta (
   key   TEXT PRIMARY KEY,   -- bootstrapped, imported, hope_key_id, next_generation,
-                            -- core_id, core_origin, placed:<store>, compacted_through:<store>
+                            -- core_id, core_origin, placed:<store>, compacted_through:<store>,
+                            -- run_id, run_pending, run_id:<store>
   value BLOB NOT NULL
 );
 ```
@@ -369,11 +370,8 @@ file's random id, so a store is never brought forward from another
 server's core), `applied_through:<store>` for each store the file
 serves (job ids are global and several stores can share a file, so one
 marker per file would let one store's writer skip another's jobs), and
-`seen_generation:<store>`, the highest value of the core's generation
-counter (`next_generation`) that any live write of that store resolved
-its mailbox against (D15), raised in the write's own transaction when it
-rises, which is once per account change and not once per write. No row
-is stamped.
+`run_id:<store>`, the lineage token of the last start that stamped it
+("A store that is not what it was", below). No row is stamped.
 
 The existing `identity_rotation` table (the records `keep_rotation_record`
 keeps) is unchanged; a record now goes there in the same transaction that
@@ -643,20 +641,56 @@ configured separate store is checked against the core:
   store's `applied_through:<store>`: refused, since the store needs a job
   that is gone; the operator recreates it or restores a newer copy. Each
   store's floor is its own (`compacted_through:<store>`);
-- its `seen_generation:<store>` at or above the core's
-  `next_generation`, the next value the core will issue: refused, since a
-  value a store has seen was issued. Job ids catch a core restored from before a job; this catches
-  one restored from before an account change no job came of (a link, a
-  create, a password), where both markers can be equal, 0 included,
-  while the store holds writes resolved against account state the
-  restored core no longer has and whose counter values it would issue
-  again. A core restored from after every account change the store saw
-  is accepted: its accounts are the ones the store's writes resolved
-  against. A restore must therefore be of the core and its separate
-  stores from one moment (stores no newer than the core), or the core
-  alone with `hxd store recreate` for each store that is newer;
-  `--keep` keeps the file and with it the store's `seen_generation`, so
-  it does not lift this refusal.
+- its `run_id:<store>` not the core's (the lineage check, below):
+  refused.
+
+**The lineage check.** Job ids catch a core restored from before a job,
+and the id sequences one restored from before a line or article the core
+names; neither catches a core and a store from two different histories
+when no job and no such id came between them, as when matching backups
+from before an account existed are restored and the restored server then
+lives a second history. So each start of the server draws a random
+128-bit run id, and before serving:
+
+1. in one core transaction, records it as `run_pending`;
+2. for each placed store whose section is configured, in that store's
+   file and its own transaction, sets the store's `run_id:<store>` to it;
+3. in one core transaction, sets `run_id:<store>` for each of those
+   stores and `run_id` to it, and deletes `run_pending`.
+
+The principle is that no id reaches a store before the core holds it, so
+a store may be ahead of the core's record only by an id the core itself
+wrote first. A crash after (1) leaves the core's record as it was and
+`run_pending` set, with any of the stores already stamped; a crash after
+(2) leaves every store stamped and the record not. The next start
+accepts a store whose id is the core's `run_id:<store>`, or the core's
+`run_pending`, and then stamps it afresh. Anything else refuses the
+start, naming the store, its id and the core's, and saying what a valid
+restore needs: the core and its separate stores from one moment, or the
+core alone with `hxd store recreate` for each other store. A core
+restored from before a start that stamped a store holds neither that id
+nor it as pending, so it is refused against the newer store; a store
+restored from before a start the core recorded is refused against the
+newer core.
+
+A section absent at a start is not stamped: the core keeps its old
+`run_id:<store>` and the store its old id, so re-enabling the section on
+the same lineage, with neither file restored, finds them equal and is
+accepted, while a restore of either side in between refuses. A store
+placed for the first time, or an existing file that never served a
+store, has no id on either side and is accepted and stamped. `hxd store
+recreate` gives the new file the core's `run_id:<store>`, since it holds
+nothing of any history. An operator command in direct mode draws no run
+id and writes none (D10): it makes the same comparison read-only, and
+refuses as the start would.
+
+What this does not tell apart is a core and its stores restored from one
+moment, which is a valid restore, and copies taken within one run with
+no start between them, which only the job ids and id sequences above
+catch; a backup of a running server is taken of the core after its
+stores, or with the server stopped (`operating.md`). The cost is two
+small core transactions and one small transaction per placed store at
+each start, nothing per write.
 
 A replay that fails refuses the start, naming the job and the error;
 nothing after it is applied, and the store is as the last applied job
@@ -1728,7 +1762,8 @@ at the next start, or by the operator.
 | Crash between a store's job transaction and the core's `JobDone` | Replay finds the marker past it and only marks it done |
 | A job against a store that is down or failing | Retried with backoff; the store's queue fills behind it and then refuses live writes and mailbox-keyed reads as busy, nothing else waiting on it; logged with the store and the error; `hxd store jobs` lists it |
 | A separate store restored from an older backup | Replay of every job above its marker, before it serves, takes again what deleted, claimed or rotated mailboxes it brought back; every such job came after every row the copy holds |
-| The core file restored from a backup older than a separate store | A store's `applied_through:<store>` above the core's highest issued job id, its `seen_generation:<store>` at or above the core's `next_generation`, or a `core_id` not this core's, refuses the start: the core would issue those values again; the operator restores matching backups or runs `hxd store recreate` for that store |
+| The core file restored from a backup older than a separate store | A store's `applied_through:<store>` above the core's highest issued job id, its `run_id:<store>` neither the core's record nor its `run_pending` (§4.4, the lineage check), or a `core_id` not this core's, refuses the start: the core would issue those values again; the operator restores matching backups or runs `hxd store recreate` for that store |
+| A crash during a start's stamping of run ids | Stores stamped with the core's `run_pending` are accepted at the next start and stamped afresh (§4.4) |
 | An account made under a login whose delete's jobs are still queued | Made at once; its writes and mailbox-keyed reads queue behind the old purge, which takes only the old rows (§7.1) |
 | The sections' resolution changes to another file (an `[inbox]` added or removed) | Cannot move the core: `[store] path` is required once anything is imported, and a fresh core while `<accounts path>.imported` exists refuses (§4.1) |
 | A separate store's file missing (a volume not mounted, a store lost) | The start is refused, naming it; `hxd store recreate <section>` on the operator's word (§4.4, C4) |
@@ -1915,6 +1950,7 @@ test.
 | A history job that fails, then a reaction under its mailbox | the desk | S: the forget fails, a re-created login reacts, the store comes back; the reaction is parked behind the forget and kept, and other mailboxes' reactions are applied meanwhile |
 | The news thread fan-out during a queued purge | news notifications | S and E: delete, re-create the login, post in a thread the old account followed; the new account is not notified |
 | A restored store's id sequence | start | E: a history file restored from before a reported line refused, and `recreate --keep` raising it |
+| The lineage check | start, direct CLI | E: a core and a store restored from one moment accepted; a core restored from before a start that stamped the store, and a store from before one the core recorded, refused; matching backups from before an account, restored and run, then the first history's store refused; a crash after `run_pending` and after the stores' stamps each accepted at the next start; a section disabled and re-enabled with neither file restored accepted, and with either restored refused; a direct CLI refusing a mismatch and writing no id |
 | `hxd store jobs` | CLI | E |
 | HOPE secrets kept with HOPE off and with `classic = false`; `hxd hope clear` | config, CLI | E `hope.rs` (off then on: HOPE works; a password set while off: refused over HOPE until set again; clear, and a crash after its commit finishing the rotation from `.next`, never adopting the old key) |
 | Chat-reaction forget and rekey | the desk, as the history store's writer | S (Delete then react, Rotate), E `reactions.rs` |
@@ -2006,7 +2042,8 @@ waits for the last.
    separate store, the reaction desk serving as the history store's;
    the commit sequence, the install lock and enqueue at install; the
    marker in the job's transaction, replay before serving, chunked jobs
-   with parking, `hxd store recreate`, the start-time checks, and the
+   with parking, `hxd store recreate`, the start-time checks with the
+   lineage check's run ids, and the
    ranked-mutex wrapper. Its test harness is the spike's, ported: the
    deterministic driver choosing every interleaving (commit, install,
    live write, writer step, `JobDone`, injected faults in the core and in
