@@ -669,19 +669,20 @@ impl World {
             }
             for i in 0..self.writers.len() {
                 self.poll(i);
-                while !matches!(
-                    self.writers[i].step_and_settle(&*self.core, late),
-                    Stepped::Idle(_)
-                ) {
-                    self.settle_reads();
-                    busy = true;
+                loop {
+                    let stepped = self.writers[i].step_and_settle(&*self.core, late);
                     steps += 1;
                     if steps > 100_000 {
                         let store = StoreName::ALL[i];
-                        self.broken
-                            .push(format!("never quiet: {store:?} still stepping"));
+                        let broke = format!("never quiet: {store:?} last stepped {stepped:?}");
+                        self.broken.push(broke);
                         return;
                     }
+                    if matches!(stepped, Stepped::Idle(_)) {
+                        break;
+                    }
+                    self.settle_reads();
+                    busy = true;
                 }
                 busy |= (self.writers[i].flush_done(&*self.core)).is_ok_and(|n| n > 0);
             }

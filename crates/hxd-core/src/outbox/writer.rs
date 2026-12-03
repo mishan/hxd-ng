@@ -96,6 +96,8 @@ struct State<S: ?Sized> {
     running: Option<(u64, Vec<MailboxKey>)>,
     /// Applied, by the marker; not yet recorded done in the core.
     done: Vec<i64>,
+    /// After a failed settlement, when a busy writer tries again.
+    settle_at: Option<Instant>,
     next_ticket: u64,
     live: usize,
     /// Whether the last step took a live write, so a cut job and the
@@ -162,6 +164,7 @@ impl<S: JobStore + ?Sized> Writer<S> {
                 current: None,
                 running: None,
                 done: Vec::new(),
+                settle_at: None,
                 next_ticket: 1,
                 live: 0,
                 live_turn: false,
@@ -409,9 +412,15 @@ impl<S: JobStore + ?Sized> Writer<S> {
     /// recording.
     pub(crate) fn step_and_settle(&self, core: &dyn AccountStore, now: Instant) -> Stepped {
         let stepped = self.step(now);
-        if self.lock().done.len() >= FLUSH_BATCH {
-            // Kept for the next try on failure, as at idle.
-            let _ = self.flush_done(core);
+        let due = {
+            let st = self.lock();
+            st.done.len() >= FLUSH_BATCH && st.settle_at.is_none_or(|t| t <= now)
+        };
+        if due {
+            // Kept for the next try on failure, as at idle; a busy writer
+            // waits before it, rather than copying the batch every step.
+            let failed = self.flush_done(core).is_err();
+            self.lock().settle_at = failed.then(|| now + BACKOFF_FIRST);
         }
         stepped
     }

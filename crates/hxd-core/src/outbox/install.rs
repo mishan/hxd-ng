@@ -47,9 +47,11 @@ pub struct Live<'a>(#[allow(dead_code)] RwLockReadGuard<'a, ()>);
 
 /// A commit made and not yet installed. Dropped uninstalled, by a caller
 /// that returned early, it marks the outbox stale, since the view is
-/// behind the store, and its jobs are queued in its turn without anyone
-/// waiting for it, so the installs behind it are not held; a step that
-/// panics does the same under the install lock it holds.
+/// behind the store, and its jobs are queued in its turn without the
+/// dropping thread waiting for it: by a thread of its own, or, where none
+/// can be made, by the next install, so until one comes they are only
+/// in the job table, for a restart's replay. A step that panics marks it
+/// stale and queues them under the install lock it holds.
 pub struct Pending {
     outbox: Arc<Outbox>,
     seq: u64,
@@ -101,7 +103,8 @@ impl Outbox {
     /// while the outbox is stale, a write or a read resolved from a view
     /// behind the store being one that could land under the wrong
     /// mailbox (§5.3). A thread holding one never takes a second: a
-    /// writer waiting for the lock holds new readers back.
+    /// writer waiting for the lock holds new readers back. An install
+    /// dropped by a thread holding one never waits on it.
     pub fn live(&self) -> Result<Live<'_>, Refused> {
         let held = self.install.read().unwrap_or_else(|e| e.into_inner());
         match self.is_stale() {
@@ -124,10 +127,21 @@ impl Outbox {
         self.installed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Wait for the installs before `seq`, queueing in its turn any an
+    /// abandoned one left with nobody to queue it.
     fn wait_turn(&self, seq: u64) {
         let mut turns = self.turns();
         while turns.last + 1 < seq {
-            turns = self.turn.wait(turns).unwrap_or_else(|e| e.into_inner());
+            let next = turns.last + 1;
+            match turns.abandoned.remove(&next) {
+                Some(jobs) => {
+                    drop(turns);
+                    self.enqueue_locked(&jobs);
+                    self.advance(next);
+                    turns = self.turns();
+                }
+                None => turns = self.turn.wait(turns).unwrap_or_else(|e| e.into_inner()),
+            }
         }
     }
 
@@ -243,7 +257,8 @@ impl Drop for Pending {
         // Its turn, but the dropping thread may hold the install lock
         // shared: the jobs are queued once every reader lets go, by a
         // thread that waits for that in its place. Where none can be
-        // made, this one does, which blocks while it holds a `Live`.
+        // made, they wait for the next install, which queues them in
+        // this turn before its own; the outbox is stale meanwhile.
         let (outbox, seq) = (self.outbox.clone(), self.seq);
         let slot = Arc::new(Mutex::new(Some(jobs)));
         #[cfg(any(test, feature = "test-support"))]
@@ -257,8 +272,13 @@ impl Drop for Pending {
                 .spawn(move || held.hand_off(seq, &theirs))
         });
         if !matches!(spawned, Some(Ok(_))) {
-            tracing::error!("no thread for an abandoned install: queued in place");
-            outbox.hand_off(seq, &slot);
+            tracing::error!("no thread for an abandoned install: left to the next");
+            let jobs = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(jobs) = jobs {
+                // An install may already be waiting for this turn.
+                outbox.turns().abandoned.insert(seq, jobs);
+                outbox.turn.notify_all();
+            }
         }
     }
 }

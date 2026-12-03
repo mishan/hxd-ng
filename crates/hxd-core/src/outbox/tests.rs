@@ -367,27 +367,32 @@ fn a_start_replays_what_its_store_missed_and_records_every_job_done() {
     assert!(done(StoreName::Push));
 }
 
+/// A core whose commits all fail, counting them.
+struct Refusing(Arc<dyn AccountStore>, std::sync::atomic::AtomicUsize);
+impl AccountStore for Refusing {
+    fn commit_then(
+        &self,
+        _: &StoreTx,
+        _: &mut dyn FnMut(),
+    ) -> Result<crate::account_store::Committed, StoreError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(StoreError("down".into()))
+    }
+    fn jobs(&self, s: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {
+        self.0.jobs(s, above)
+    }
+}
+
 #[test]
 fn a_flush_that_fails_keeps_what_it_would_have_recorded() {
-    struct Refusing(Arc<dyn AccountStore>);
-    impl AccountStore for Refusing {
-        fn commit_then(
-            &self,
-            _: &StoreTx,
-            _: &mut dyn FnMut(),
-        ) -> Result<crate::account_store::Committed, StoreError> {
-            Err(StoreError("down".into()))
-        }
-        fn jobs(&self, s: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {
-            self.0.jobs(s, above)
-        }
-    }
     let core = core();
     let (_, w) = outbox(&*core, Arc::new(Recorder::default()));
     core.commit(&job_tx("a")).unwrap();
     w.push_job(core.jobs(StoreName::History, 0).unwrap()[0].job.clone());
     w.step(Instant::now());
-    assert!(w.flush_done(&Refusing(core.clone())).is_err());
+    assert!(w
+        .flush_done(&Refusing(core.clone(), Default::default()))
+        .is_err());
     assert_eq!(w.flush_done(&*core), Ok(1));
     assert!(core.jobs(StoreName::History, 0).unwrap()[0].done);
 }
@@ -508,19 +513,100 @@ fn a_busy_writer_records_its_jobs_done_in_batches() {
     assert_eq!(done.iter().filter(|r| r.done).count(), FLUSH_BATCH);
 }
 
-/// Where no thread can be made for an install dropped in its turn, its
-/// jobs are queued in place and the installs behind it go on.
+/// A busy writer whose settlement failed tries again once its wait is
+/// up, not at every step behind it.
 #[test]
-fn an_install_dropped_in_its_turn_without_a_thread_is_queued_in_place() {
+fn a_busy_writer_waits_to_settle_again_after_a_failure() {
+    let core = core();
+    let (_, w) = outbox(&*core, Arc::new(Recorder::default()));
+    let tx = StoreTx {
+        parts: (0..FLUSH_BATCH + 4)
+            .map(|n| {
+                TxPart::Job(JobSpec::purge(
+                    StoreName::History,
+                    &Mailbox::login(n.to_string()),
+                ))
+            })
+            .collect(),
+    };
+    core.commit(&tx).unwrap();
+    for row in core.jobs(StoreName::History, 0).unwrap() {
+        w.push_job(row.job);
+    }
+    let down = Refusing(core.clone(), Default::default());
+    let now = Instant::now();
+    for _ in 0..FLUSH_BATCH + 4 {
+        w.step_and_settle(&down, now);
+    }
+    assert_eq!(down.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    w.step_and_settle(&*core, now + std::time::Duration::from_secs(120));
+    let done = core.jobs(StoreName::History, 0).unwrap();
+    assert!(done.iter().all(|r| r.done), "settled once the wait was up");
+}
+
+/// An install already waiting its turn when the one before it is
+/// abandoned with no thread to be had is woken to queue its jobs.
+#[test]
+fn an_install_waiting_when_the_one_before_is_left_to_it_goes_on() {
     let core = core();
     let store = Arc::new(Recorder::default());
     let (outbox, w) = outbox(&*core, store.clone());
     outbox
         .no_threads
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    drop(outbox.commit(&*core, &job_tx("a")).unwrap());
-    assert_eq!(outbox.next_install(), 2, "its turn taken at once");
-    outbox.commit(&*core, &job_tx("b")).unwrap().install(|_| {});
+    let first = outbox.commit(&*core, &job_tx("a")).unwrap();
+    let second = outbox.commit(&*core, &job_tx("b")).unwrap();
+    let (done, installed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        second.install(|_| {});
+        let _ = done.send(());
+    });
+    // Long enough for the second install to be waiting for the first.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(first);
+    installed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the waiting install was never told its turn had come");
+    while w.step(Instant::now()) != Stepped::Idle(None) {}
+    assert_eq!(*store.applied.lock().unwrap(), ["job 1", "job 2"]);
+}
+
+/// With no thread to be had and the install lock held shared by the
+/// dropping thread, the drop still returns: the next install queues the
+/// abandoned jobs first, once the lock is let go.
+#[test]
+fn an_install_dropped_in_its_turn_under_a_live_guard_without_a_thread_is_left_to_the_next() {
+    let core = core();
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(&*core, store.clone());
+    outbox
+        .no_threads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = outbox.commit(&*core, &job_tx("a")).unwrap();
+    let (done, dropped) = std::sync::mpsc::channel();
+    let held = outbox.clone();
+    std::thread::spawn(move || {
+        let live = held.live().unwrap();
+        drop(first);
+        let _ = done.send(());
+        drop(live);
+    });
+    dropped
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the drop blocked on the lock its own thread held");
+    assert!(
+        outbox.live().is_err(),
+        "a stale outbox admits no live write"
+    );
+    let second = outbox.commit(&*core, &job_tx("b")).unwrap();
+    let (done, installed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        second.install(|_| {});
+        let _ = done.send(());
+    });
+    installed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the next install waited on a turn nobody took");
     while w.step(Instant::now()) != Stepped::Idle(None) {}
     assert_eq!(*store.applied.lock().unwrap(), ["job 1", "job 2"]);
 }
