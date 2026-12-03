@@ -31,6 +31,9 @@ pub struct Outbox {
     /// fallback.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) no_threads: AtomicBool,
+    /// Installs waiting for an earlier turn, for a test to know one is.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) waiting: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -77,6 +80,8 @@ impl Outbox {
             stale: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             no_threads: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            waiting: Default::default(),
         }
     }
 
@@ -140,7 +145,11 @@ impl Outbox {
                     self.advance(next);
                     turns = self.turns();
                 }
-                None => turns = self.turn.wait(turns).unwrap_or_else(|e| e.into_inner()),
+                None => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.waiting.fetch_add(1, Ordering::SeqCst);
+                    turns = self.turn.wait(turns).unwrap_or_else(|e| e.into_inner());
+                }
             }
         }
     }

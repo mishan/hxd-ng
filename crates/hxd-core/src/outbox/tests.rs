@@ -544,6 +544,23 @@ fn a_busy_writer_waits_to_settle_again_after_a_failure() {
     assert!(done.iter().all(|r| r.done), "settled once the wait was up");
 }
 
+/// An idle writer whose settlement failed waits to try again too.
+#[test]
+fn an_idle_writer_waits_to_settle_again_after_a_failure() {
+    let core = core();
+    let (_, w) = outbox(&*core, Arc::new(Recorder::default()));
+    core.commit(&job_tx("a")).unwrap();
+    w.push_job(core.jobs(StoreName::History, 0).unwrap()[0].job.clone());
+    let now = Instant::now();
+    w.step(now);
+    let down = Refusing(core.clone(), Default::default());
+    assert!(!w.settle(&down, now, 1));
+    assert!(!w.settle(&down, now, 1));
+    assert_eq!(down.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(w.settle(&*core, now + Duration::from_secs(120), 1));
+    assert!(core.jobs(StoreName::History, 0).unwrap()[0].done);
+}
+
 /// An install already waiting its turn when the one before it is
 /// abandoned with no thread to be had is woken to queue its jobs.
 #[test]
@@ -561,8 +578,11 @@ fn an_install_waiting_when_the_one_before_is_left_to_it_goes_on() {
         second.install(|_| {});
         let _ = done.send(());
     });
-    // Long enough for the second install to be waiting for the first.
-    std::thread::sleep(Duration::from_millis(200));
+    // The count rises under the turns lock the wait then releases, so
+    // the drop's notice cannot come before the wait.
+    while outbox.waiting.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        std::thread::yield_now();
+    }
     drop(first);
     installed
         .recv_timeout(Duration::from_secs(5))

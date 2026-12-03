@@ -412,17 +412,26 @@ impl<S: JobStore + ?Sized> Writer<S> {
     /// recording.
     pub(crate) fn step_and_settle(&self, core: &dyn AccountStore, now: Instant) -> Stepped {
         let stepped = self.step(now);
-        let due = {
-            let st = self.lock();
-            st.done.len() >= FLUSH_BATCH && st.settle_at.is_none_or(|t| t <= now)
-        };
-        if due {
-            // Kept for the next try on failure, as at idle; a busy writer
-            // waits before it, rather than copying the batch every step.
-            let failed = self.flush_done(core).is_err();
-            self.lock().settle_at = failed.then(|| now + BACKOFF_FIRST);
-        }
+        self.settle(core, now, FLUSH_BATCH);
         stepped
+    }
+
+    /// Record what it applied done once `at_least` of it waits, answering
+    /// whether nothing is left failed. After a failure the ids are kept
+    /// and the writer waits before trying again, rather than copying the
+    /// whole of them at every step or every return to idle.
+    pub(crate) fn settle(&self, core: &dyn AccountStore, now: Instant, at_least: usize) -> bool {
+        let (due, waiting) = {
+            let st = self.lock();
+            let due = st.done.len() >= at_least.max(1);
+            (due && st.settle_at.is_none_or(|t| t <= now), due)
+        };
+        if !due {
+            return !waiting;
+        }
+        let failed = self.flush_done(core).is_err();
+        self.lock().settle_at = failed.then(|| now + BACKOFF_FIRST);
+        !failed
     }
 
     /// Record in the core every job applied since the last flush,
@@ -460,7 +469,7 @@ impl<S: JobStore + ?Sized> Writer<S> {
                 let Stepped::Idle(wake) = writer.step_and_settle(&*core, Instant::now()) else {
                     continue;
                 };
-                let flushed = writer.flush_done(&*core).is_ok();
+                let flushed = writer.settle(&*core, Instant::now(), 1);
                 let most = if flushed { BACKOFF_MOST } else { BACKOFF_FIRST };
                 let wait = wake.map_or(most, |t| t.saturating_duration_since(Instant::now()));
                 let st = writer.lock();
