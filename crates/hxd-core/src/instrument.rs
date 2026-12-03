@@ -127,8 +127,12 @@ impl<T> TimedMutex<T> {
         let site = Location::caller();
         #[cfg(feature = "metrics")]
         let asked = Instant::now();
+        #[cfg(any(test, feature = "test-support"))]
+        let rank = order::taking(self.name, std::panic::Location::caller());
         let wrap = |guard| TimedGuard {
             guard: Some(guard),
+            #[cfg(any(test, feature = "test-support"))]
+            rank,
             #[cfg(feature = "metrics")]
             held: Held::start(self.name, site, asked),
         };
@@ -173,6 +177,8 @@ pub struct TimedGuard<'a, T> {
     /// Always `Some` until `drop` takes it, so that the lock is released
     /// before the hold is recorded.
     guard: Option<MutexGuard<'a, T>>,
+    #[cfg(any(test, feature = "test-support"))]
+    rank: Option<usize>,
     #[cfg(feature = "metrics")]
     held: Held,
 }
@@ -193,8 +199,61 @@ impl<T> DerefMut for TimedGuard<'_, T> {
 impl<T> Drop for TimedGuard<'_, T> {
     fn drop(&mut self) {
         drop(self.guard.take());
+        #[cfg(any(test, feature = "test-support"))]
+        order::released(self.rank);
         #[cfg(feature = "metrics")]
         self.held.finish();
+    }
+}
+
+/// The lock order of `docs/proposals/account-store.md` §9, asserted at
+/// each acquisition in test builds: a lock taken while one at or after
+/// it is held panics, naming both and where each was taken, so every
+/// suite checks the order without a test that races for the deadlock.
+#[cfg(any(test, feature = "test-support"))]
+mod order {
+    use std::cell::RefCell;
+    use std::panic::Location;
+
+    /// By the names the locks report, in the order they are taken.
+    const ORDER: &[&str] = &[
+        "AccountWrites",
+        "RoomWrites",
+        "Rotating",
+        "FriendWriting",
+        "InboxFlush",
+        "PmReactions",
+        "RosterInner",
+    ];
+
+    thread_local! {
+        static HELD: RefCell<Vec<(usize, &'static Location<'static>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn taking(name: &str, site: &'static Location<'static>) -> Option<usize> {
+        let rank = ORDER.iter().position(|n| *n == name)?;
+        HELD.with_borrow_mut(|held| {
+            if let Some((r, at)) = held.iter().find(|(r, _)| *r >= rank) {
+                panic!(
+                    "lock order: {name} taken at {site} while {} is held, taken at {at}",
+                    ORDER[*r]
+                );
+            }
+            held.push((rank, site));
+        });
+        Some(rank)
+    }
+
+    pub(super) fn released(rank: Option<usize>) {
+        let Some(rank) = rank else { return };
+        // A thread being torn down has no record left to keep.
+        let _ = HELD.try_with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(i) = held.iter().rposition(|(r, _)| *r == rank) {
+                held.remove(i);
+            }
+        });
     }
 }
 
@@ -788,6 +847,34 @@ mod tests {
         assert_eq!(m.name, "Guarded");
         *m.lock().unwrap() = Guarded(7);
         assert_eq!(m.lock().unwrap().0, 7);
+    }
+
+    /// Taken in order, and again once the later one is let go, they are
+    /// let be; the earlier taken under the later is refused.
+    #[test]
+    fn a_lock_taken_under_one_after_it_in_the_order_panics() {
+        let (account, roster) = (
+            TimedMutex::named("AccountWrites", ()),
+            TimedMutex::named("RosterInner", ()),
+        );
+        {
+            let _a = account.lock().unwrap();
+            let _r = roster.lock().unwrap();
+        }
+        let r = roster.lock().unwrap();
+        drop(r);
+        let _a = account.lock().unwrap();
+        drop(_a);
+        let _r = roster.lock().unwrap();
+        let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(account.lock());
+        }));
+        let message = taken.expect_err("account_writes under the roster");
+        let message = message.downcast_ref::<String>().unwrap();
+        assert!(
+            message.starts_with("lock order: AccountWrites"),
+            "{message}"
+        );
     }
 
     #[test]

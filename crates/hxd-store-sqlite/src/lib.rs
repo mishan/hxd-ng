@@ -43,7 +43,7 @@ use hxd_core::reaction::{
 };
 use hxd_core::relationships::{RelationId, SentOn};
 use hxd_core::reply::Reply;
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 
 /// How hard a commit tries to survive the machine losing power.
 ///
@@ -67,6 +67,7 @@ impl Synchronous {
     }
 }
 
+mod account_store;
 mod avatar;
 mod blobs;
 mod emoji;
@@ -1718,6 +1719,22 @@ impl SqliteStore {
         })
     }
 
+    /// `f` in one transaction that takes the write lock as it begins: a
+    /// deferred one taking it at its first write fails under WAL, beside
+    /// another connection, where no busy wait can save it.
+    pub(crate) fn with_tx<T>(
+        &self,
+        f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(StoreError::new)?;
+        let out = f(&tx)?;
+        tx.commit().map_err(StoreError::new)?;
+        Ok(out)
+    }
+
     /// The `synchronous` this store's connection commits with.
     pub fn synchronous(&self) -> Result<Synchronous, StoreError> {
         let level: i64 = self
@@ -2595,6 +2612,216 @@ fn pending_where(which: Pending) -> String {
     }
 }
 
+/// [`MessageStore::claim`] in `tx`.
+pub(crate) fn claim_in(
+    tx: &Transaction,
+    login: &str,
+    fingerprint: &[u8; 32],
+) -> Result<usize, StoreError> {
+    let fingerprint = fp_hex(fingerprint);
+    // A guid is unique *per pair of mailboxes*, and this call merges
+    // two mailboxes into one — so the same guid can legitimately
+    // exist on both sides of the merge. Unlink, retry with the same
+    // guid, relink, and the UPDATEs below would hit the constraint
+    // and roll the whole transaction back, stranding every one of
+    // this login's messages rather than the one that collided. On
+    // the recipient side that strands mail *to* this login; on the
+    // sender side it strands the same mail just as thoroughly,
+    // because the transaction is one.
+    //
+    // After the merge those rows *are* one message by the guid rule
+    // ("two sends of the same guid between the same pair are one
+    // message"), and the one already on the fingerprint is the older
+    // claim on the name. So collapse rather than collide, on both
+    // sides.
+    let mut collapsed = 0;
+    for half in CLAIM_COLLAPSE {
+        tx.execute(&half.promote(), params![fingerprint, login])
+            .map_err(StoreError::new)?;
+        for (carry, delete) in half.deletes() {
+            tx.execute(&carry, params![fingerprint, login])
+                .map_err(StoreError::new)?;
+            collapsed += tx
+                .execute(&delete, params![fingerprint, login])
+                .map_err(StoreError::new)?;
+        }
+    }
+    if collapsed > 0 {
+        tracing::info!(
+            collapsed,
+            login,
+            "claim: duplicate guids merged with the identity's mailbox"
+        );
+    }
+    let mut moved = renumber(
+        tx,
+        "recipient = ?2 AND recipient_fp IS NULL",
+        &fingerprint,
+        login,
+    )?;
+    // Its count went with its mail: a later holder of the login must
+    // not count on from it. An unlink raises it again.
+    tx.execute("DELETE FROM mailbox_seq WHERE mailbox = ?1", params![login])
+        .map_err(StoreError::new)?;
+    for sql in [
+        "UPDATE message SET recipient_fp = ?1 WHERE recipient = ?2 AND recipient_fp IS NULL",
+        "UPDATE message SET sender_fp = ?1 WHERE sender = ?2 AND sender_fp IS NULL",
+    ] {
+        moved += tx
+            .execute(sql, params![fingerprint, login])
+            .map_err(StoreError::new)?;
+    }
+    for sql in [
+        "UPDATE message_stub SET recipient_fp = ?1 WHERE recipient = ?2 AND recipient_fp IS NULL",
+        "UPDATE message_stub SET sender_fp = ?1 WHERE sender = ?2 AND sender_fp IS NULL",
+    ] {
+        tx.execute(sql, params![fingerprint, login])
+            .map_err(StoreError::new)?;
+    }
+    Ok(moved)
+}
+
+/// [`MessageStore::rotate`] in `tx`.
+pub(crate) fn rotate_in(
+    tx: &Transaction,
+    from: &[u8; 32],
+    to: &[u8; 32],
+) -> Result<usize, StoreError> {
+    let (from, to) = (fp_hex(from), fp_hex(to));
+    // The same merge `claim` does, for the same reason: a successor
+    // key that already holds a row with this guid makes the update
+    // hit the unique index, and a rotation that fails outright over
+    // one duplicate strands every message the identity had.
+    let mut collapsed = 0;
+    for half in ROTATE_COLLAPSE {
+        tx.execute(&half.promote(), params![to, from])
+            .map_err(StoreError::new)?;
+        for (carry, delete) in half.deletes() {
+            tx.execute(&carry, params![to, from])
+                .map_err(StoreError::new)?;
+            collapsed += tx
+                .execute(&delete, params![to, from])
+                .map_err(StoreError::new)?;
+        }
+    }
+    if collapsed > 0 {
+        tracing::info!(
+            collapsed,
+            "rotate: duplicate guids merged with the successor"
+        );
+    }
+    let mut moved = renumber(tx, "recipient_fp = ?2", &to, &from)?;
+    for sql in [
+        "UPDATE message SET recipient_fp = ?1 WHERE recipient_fp = ?2",
+        "UPDATE message SET sender_fp = ?1 WHERE sender_fp = ?2",
+    ] {
+        moved += tx
+            .execute(sql, params![to, from])
+            .map_err(StoreError::new)?;
+    }
+    for sql in [
+        "UPDATE message_stub SET recipient_fp = ?1 WHERE recipient_fp = ?2",
+        "UPDATE message_stub SET sender_fp = ?1 WHERE sender_fp = ?2",
+    ] {
+        tx.execute(sql, params![to, from])
+            .map_err(StoreError::new)?;
+    }
+    Ok(moved)
+}
+
+/// [`MessageStore::purge`] in `tx`.
+pub(crate) fn purge_in(tx: &Transaction, of: &Mailbox) -> Result<usize, StoreError> {
+    let mut gone = 0;
+    for sql in [
+        format!(
+            "DELETE FROM message WHERE {}",
+            mailbox_sql(of, "recipient", 1)
+        ),
+        format!("DELETE FROM message WHERE {}", mailbox_sql(of, "sender", 1)),
+    ] {
+        gone += tx
+            .execute(&sql, params![bind(of)])
+            .map_err(StoreError::new)?;
+    }
+    for side in ["recipient", "sender"] {
+        tx.execute(
+            &format!(
+                "DELETE FROM message_stub WHERE {}",
+                mailbox_sql(of, side, 1)
+            ),
+            params![bind(of)],
+        )
+        .map_err(StoreError::new)?;
+    }
+    tx.execute(
+        "DELETE FROM mailbox_seq WHERE mailbox = ?1",
+        params![bind(of)],
+    )
+    .map_err(StoreError::new)?;
+    // So a later holder of the login holds none, wherever they are.
+    tx.execute(
+        "DELETE FROM message_reaction WHERE reactor = ?1",
+        params![reactor_key(of)],
+    )
+    .map_err(StoreError::new)?;
+    Ok(gone)
+}
+
+/// [`MessageStore::rekey_message_reactions`] in `tx`.
+pub(crate) fn rekey_message_reactions_in(
+    tx: &Transaction,
+    from: &Mailbox,
+    to: &Mailbox,
+) -> Result<Vec<MessageRef>, StoreError> {
+    let (from, to) = (reactor_key(from), reactor_key(to));
+    if from == to {
+        // Nothing moves, and the collision rule would take them all.
+        return Ok(Vec::new());
+    }
+    const TWICE: &str = "reactor = ?1 AND EXISTS (
+       SELECT 1 FROM message_reaction AS held
+        WHERE held.ref = message_reaction.ref AND held.key = message_reaction.key
+          AND held.reactor = ?2)";
+    let lost: Vec<Vec<u8>> = tx
+        .prepare(&format!(
+            "SELECT DISTINCT ref FROM message_reaction WHERE {TWICE} ORDER BY ref"
+        ))
+        .and_then(|mut stmt| stmt.query_map(params![from, to], |r| r.get(0))?.collect())
+        .map_err(StoreError::new)?;
+    tx.execute(
+        &format!("DELETE FROM message_reaction WHERE {TWICE}"),
+        params![from, to],
+    )
+    .map_err(StoreError::new)?;
+    tx.execute(
+        "UPDATE message_reaction SET reactor = ?2 WHERE reactor = ?1",
+        params![from, to],
+    )
+    .map_err(StoreError::new)?;
+    Ok(refs_from(lost))
+}
+
+/// [`MessageStore::restamp`] in `tx`.
+pub(crate) fn restamp_in(
+    tx: &Transaction,
+    merged: &[(RelationId, RelationId)],
+) -> Result<usize, StoreError> {
+    let mut n = 0;
+    for (lost, kept) in merged {
+        let (lost, kept) = (
+            SentOn::Relation(*lost).as_i64(),
+            SentOn::Relation(*kept).as_i64(),
+        );
+        n += tx
+            .execute(
+                "UPDATE message SET friendship = ?2 WHERE friendship = ?1",
+                params![lost, kept],
+            )
+            .map_err(StoreError::new)?;
+    }
+    Ok(n)
+}
+
 impl MessageStore for SqliteStore {
     fn push(&self, m: &NewMessage, cap: usize) -> Result<Pushed, StoreError> {
         let mut conn = self.conn.lock().unwrap();
@@ -2933,160 +3160,15 @@ impl MessageStore for SqliteStore {
     }
 
     fn claim(&self, login: &str, fingerprint: &[u8; 32]) -> Result<usize, StoreError> {
-        let fingerprint = fp_hex(fingerprint);
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(StoreError::new)?;
-        // A guid is unique *per pair of mailboxes*, and this call merges
-        // two mailboxes into one — so the same guid can legitimately
-        // exist on both sides of the merge. Unlink, retry with the same
-        // guid, relink, and the UPDATEs below would hit the constraint
-        // and roll the whole transaction back, stranding every one of
-        // this login's messages rather than the one that collided. On
-        // the recipient side that strands mail *to* this login; on the
-        // sender side it strands the same mail just as thoroughly,
-        // because the transaction is one.
-        //
-        // After the merge those rows *are* one message by the guid rule
-        // ("two sends of the same guid between the same pair are one
-        // message"), and the one already on the fingerprint is the older
-        // claim on the name. So collapse rather than collide, on both
-        // sides.
-        let mut collapsed = 0;
-        for half in CLAIM_COLLAPSE {
-            tx.execute(&half.promote(), params![fingerprint, login])
-                .map_err(StoreError::new)?;
-            for (carry, delete) in half.deletes() {
-                tx.execute(&carry, params![fingerprint, login])
-                    .map_err(StoreError::new)?;
-                collapsed += tx
-                    .execute(&delete, params![fingerprint, login])
-                    .map_err(StoreError::new)?;
-            }
-        }
-        if collapsed > 0 {
-            tracing::info!(
-                collapsed,
-                login,
-                "claim: duplicate guids merged with the identity's mailbox"
-            );
-        }
-        let mut moved = renumber(
-            &tx,
-            "recipient = ?2 AND recipient_fp IS NULL",
-            &fingerprint,
-            login,
-        )?;
-        // Its count went with its mail: a later holder of the login must
-        // not count on from it. An unlink raises it again.
-        tx.execute("DELETE FROM mailbox_seq WHERE mailbox = ?1", params![login])
-            .map_err(StoreError::new)?;
-        for sql in [
-            "UPDATE message SET recipient_fp = ?1 WHERE recipient = ?2 AND recipient_fp IS NULL",
-            "UPDATE message SET sender_fp = ?1 WHERE sender = ?2 AND sender_fp IS NULL",
-        ] {
-            moved += tx
-                .execute(sql, params![fingerprint, login])
-                .map_err(StoreError::new)?;
-        }
-        for sql in [
-            "UPDATE message_stub SET recipient_fp = ?1 WHERE recipient = ?2 AND recipient_fp IS NULL",
-            "UPDATE message_stub SET sender_fp = ?1 WHERE sender = ?2 AND sender_fp IS NULL",
-        ] {
-            tx.execute(sql, params![fingerprint, login])
-                .map_err(StoreError::new)?;
-        }
-        tx.commit().map_err(StoreError::new)?;
-        Ok(moved)
+        self.with_tx(|tx| claim_in(tx, login, fingerprint))
     }
 
     fn rotate(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<usize, StoreError> {
-        let (from, to) = (fp_hex(from), fp_hex(to));
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(StoreError::new)?;
-        // The same merge `claim` does, for the same reason: a successor
-        // key that already holds a row with this guid makes the update
-        // hit the unique index, and a rotation that fails outright over
-        // one duplicate strands every message the identity had.
-        let mut collapsed = 0;
-        for half in ROTATE_COLLAPSE {
-            tx.execute(&half.promote(), params![to, from])
-                .map_err(StoreError::new)?;
-            for (carry, delete) in half.deletes() {
-                tx.execute(&carry, params![to, from])
-                    .map_err(StoreError::new)?;
-                collapsed += tx
-                    .execute(&delete, params![to, from])
-                    .map_err(StoreError::new)?;
-            }
-        }
-        if collapsed > 0 {
-            tracing::info!(
-                collapsed,
-                "rotate: duplicate guids merged with the successor"
-            );
-        }
-        let mut moved = renumber(&tx, "recipient_fp = ?2", &to, &from)?;
-        for sql in [
-            "UPDATE message SET recipient_fp = ?1 WHERE recipient_fp = ?2",
-            "UPDATE message SET sender_fp = ?1 WHERE sender_fp = ?2",
-        ] {
-            moved += tx
-                .execute(sql, params![to, from])
-                .map_err(StoreError::new)?;
-        }
-        for sql in [
-            "UPDATE message_stub SET recipient_fp = ?1 WHERE recipient_fp = ?2",
-            "UPDATE message_stub SET sender_fp = ?1 WHERE sender_fp = ?2",
-        ] {
-            tx.execute(sql, params![to, from])
-                .map_err(StoreError::new)?;
-        }
-        tx.commit().map_err(StoreError::new)?;
-        Ok(moved)
+        self.with_tx(|tx| rotate_in(tx, from, to))
     }
 
     fn purge(&self, of: &Mailbox) -> Result<usize, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().map_err(StoreError::new)?;
-        let mut gone = 0;
-        for sql in [
-            format!(
-                "DELETE FROM message WHERE {}",
-                mailbox_sql(of, "recipient", 1)
-            ),
-            format!("DELETE FROM message WHERE {}", mailbox_sql(of, "sender", 1)),
-        ] {
-            gone += tx
-                .execute(&sql, params![bind(of)])
-                .map_err(StoreError::new)?;
-        }
-        for side in ["recipient", "sender"] {
-            tx.execute(
-                &format!(
-                    "DELETE FROM message_stub WHERE {}",
-                    mailbox_sql(of, side, 1)
-                ),
-                params![bind(of)],
-            )
-            .map_err(StoreError::new)?;
-        }
-        tx.execute(
-            "DELETE FROM mailbox_seq WHERE mailbox = ?1",
-            params![bind(of)],
-        )
-        .map_err(StoreError::new)?;
-        // So a later holder of the login holds none, wherever they are.
-        tx.execute(
-            "DELETE FROM message_reaction WHERE reactor = ?1",
-            params![reactor_key(of)],
-        )
-        .map_err(StoreError::new)?;
-        tx.commit().map_err(StoreError::new)?;
-        Ok(gone)
+        self.with_tx(|tx| purge_in(tx, of))
     }
 
     fn purge_count(&self, of: &Mailbox) -> Result<usize, StoreError> {
@@ -3376,57 +3458,14 @@ impl MessageStore for SqliteStore {
         from: &Mailbox,
         to: &Mailbox,
     ) -> Result<Vec<MessageRef>, StoreError> {
-        let (from, to) = (reactor_key(from), reactor_key(to));
-        if from == to {
-            // Nothing moves, and the collision rule would take them all.
-            return Ok(Vec::new());
-        }
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(StoreError::new)?;
-        const TWICE: &str = "reactor = ?1 AND EXISTS (
-           SELECT 1 FROM message_reaction AS held
-            WHERE held.ref = message_reaction.ref AND held.key = message_reaction.key
-              AND held.reactor = ?2)";
-        let lost: Vec<Vec<u8>> = tx
-            .prepare(&format!(
-                "SELECT DISTINCT ref FROM message_reaction WHERE {TWICE} ORDER BY ref"
-            ))
-            .and_then(|mut stmt| stmt.query_map(params![from, to], |r| r.get(0))?.collect())
-            .map_err(StoreError::new)?;
-        tx.execute(
-            &format!("DELETE FROM message_reaction WHERE {TWICE}"),
-            params![from, to],
-        )
-        .map_err(StoreError::new)?;
-        tx.execute(
-            "UPDATE message_reaction SET reactor = ?2 WHERE reactor = ?1",
-            params![from, to],
-        )
-        .map_err(StoreError::new)?;
-        tx.commit().map_err(StoreError::new)?;
-        Ok(refs_from(lost))
+        self.with_tx(|tx| rekey_message_reactions_in(tx, from, to))
     }
 
     fn restamp(&self, merged: &[(RelationId, RelationId)]) -> Result<usize, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction().map_err(StoreError::new)?;
-        let mut n = 0;
-        for (lost, kept) in merged {
-            let (lost, kept) = (
-                SentOn::Relation(*lost).as_i64(),
-                SentOn::Relation(*kept).as_i64(),
-            );
-            n += tx
-                .execute(
-                    "UPDATE message SET friendship = ?2 WHERE friendship = ?1",
-                    params![lost, kept],
-                )
-                .map_err(StoreError::new)?;
+        if merged.is_empty() {
+            return Ok(0);
         }
-        tx.commit().map_err(StoreError::new)?;
-        Ok(n)
+        self.with_tx(|tx| restamp_in(tx, merged))
     }
 
     fn sent_since(&self, from: &Mailbox, since: SystemTime) -> Result<Sent, StoreError> {

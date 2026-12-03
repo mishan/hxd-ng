@@ -346,6 +346,10 @@ pub(crate) struct RoomChannel {
 }
 
 /// What `Core` keeps for rooms beside the roster.
+/// What `RoomState::writes` guards: nothing but mutual exclusion.
+#[derive(Default)]
+pub(crate) struct RoomWrites;
+
 #[derive(Default)]
 pub(crate) struct RoomState {
     pub(crate) store: Option<Arc<dyn RoomStore>>,
@@ -353,7 +357,7 @@ pub(crate) struct RoomState {
     /// Held by a write to the file across it and the roster change it
     /// makes, so no two land in the other order (§4). Taken after the
     /// account-write lock, never with the roster's held.
-    pub(crate) writes: Mutex<()>,
+    pub(crate) writes: crate::instrument::TimedMutex<RoomWrites>,
     /// Topics changed since the file was last written, by room id, 0 for
     /// the lobby: a stream of topic changes is not a stream of writes.
     /// May be taken with the roster's lock held, never the other way.

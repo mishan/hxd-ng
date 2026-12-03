@@ -9,6 +9,7 @@
 
 pub mod access;
 pub mod account;
+pub mod account_store;
 pub mod admin;
 pub mod avatar;
 pub mod ban;

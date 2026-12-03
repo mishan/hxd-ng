@@ -1,0 +1,209 @@
+//! The core file in memory: the inbox, the relationships and the
+//! moderation store of one test's core, behind one lock every one of their
+//! operations takes first, so a commit across them is one hold.
+
+use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::{AccountStore, Answer, Committed, Moved, StoreTx, TxPart};
+use crate::ban::{Ban, BanTarget};
+use crate::inbox::{Mailbox, MemoryStore, StoreError};
+use crate::moderation::MemoryModeration;
+use crate::relationships::MemoryRelationships;
+
+/// The lock, and `store_meta`, which nothing but a commit writes.
+#[derive(Default)]
+pub(crate) struct Db(Mutex<BTreeMap<&'static str, Vec<u8>>>);
+
+/// A memory store's state, held under its file's lock: dropped before it.
+pub(crate) struct Locked<'a, T> {
+    inner: MutexGuard<'a, T>,
+    _db: MutexGuard<'a, BTreeMap<&'static str, Vec<u8>>>,
+}
+
+impl<'a, T> Locked<'a, T> {
+    pub(crate) fn new(db: &'a Db, inner: &'a Mutex<T>) -> Self {
+        let db = db.0.lock().unwrap();
+        Locked {
+            inner: inner.lock().unwrap(),
+            _db: db,
+        }
+    }
+}
+
+impl<T> Deref for Locked<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> DerefMut for Locked<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
+
+/// The memory stores of one core file, the inbox gated on the
+/// relationships as SQLite's is on the tables beside it.
+pub struct MemoryDb {
+    db: Arc<Db>,
+    pub inbox: Arc<MemoryStore>,
+    pub relationships: Arc<MemoryRelationships>,
+    pub moderation: Arc<MemoryModeration>,
+}
+
+impl Default for MemoryDb {
+    fn default() -> Self {
+        let db = Arc::new(Db::default());
+        let relationships = Arc::new(MemoryRelationships::on(db.clone()));
+        MemoryDb {
+            inbox: Arc::new(MemoryStore::gated_on(db.clone(), relationships.clone())),
+            moderation: Arc::new(MemoryModeration::on(db.clone())),
+            relationships,
+            db,
+        }
+    }
+}
+
+impl MemoryDb {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `store_meta` as it reads.
+    pub fn meta(&self) -> BTreeMap<String, Vec<u8>> {
+        let meta = self.db.0.lock().unwrap();
+        meta.iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+}
+
+/// `slot`'s copy of `of`, made the first time a part touches it.
+fn copy<'a, T: Clone>(slot: &'a mut Option<T>, of: &T) -> &'a mut T {
+    slot.get_or_insert_with(|| of.clone())
+}
+
+impl AccountStore for MemoryDb {
+    /// Applied to copies of the stores the parts touch, swapped in only
+    /// once every part has applied: one hold alone would keep a part's
+    /// writes when a later one fails.
+    fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
+        let mut meta = self.db.0.lock().unwrap();
+        // In the order an inbox operation takes them, through its gate.
+        let mut inbox = self.inbox.inner.lock().unwrap();
+        let mut relationships = self.relationships.inner.lock().unwrap();
+        let mut moderation = self.moderation.inner.lock().unwrap();
+        let (mut i, mut r, mut m, mut d) = (None, None, None, None);
+        let committed = tx.apply(|part| {
+            Ok(match part {
+                TxPart::Purge(of) => Answer::Purged(copy(&mut i, &*inbox).purge(of)),
+                TxPart::Claim { login, fp } => {
+                    let rekeyed = copy(&mut r, &*relationships).claim(login, fp, &[]);
+                    let inbox = copy(&mut i, &*inbox);
+                    let restamped = inbox.restamp(&rekeyed.merged);
+                    let mail = inbox.claim(login, fp);
+                    let lost = inbox.rekey_message_reactions(
+                        &Mailbox::login(login.clone()),
+                        &Mailbox::identified(login.clone(), *fp),
+                    );
+                    Answer::Claimed(Moved {
+                        mail,
+                        lost,
+                        rekeyed,
+                        restamped,
+                    })
+                }
+                TxPart::Relationships(parts, report) => {
+                    let rel = copy(&mut r, &*relationships);
+                    let (did, left) = rel.write(parts, report)?;
+                    Answer::Wrote(did, left)
+                }
+                TxPart::RotateRows {
+                    from,
+                    to,
+                    now,
+                    report,
+                    owe,
+                } => {
+                    let inbox = copy(&mut i, &*inbox);
+                    let mail = inbox.rotate(from, to);
+                    let lost = inbox.rekey_message_reactions(
+                        &Mailbox::identified("", *from),
+                        &Mailbox::identified("", *to),
+                    );
+                    let rel = copy(&mut r, &*relationships);
+                    let (rekeyed, left) = rel.rotate_reporting(from, to, report, owe)?;
+                    let restamped = inbox.restamp(&rekeyed.merged);
+                    let bans = copy(&mut m, &*moderation);
+                    let standing = bans.bans(Some(*now), None, usize::MAX);
+                    let placed = (standing.into_iter())
+                        .filter(|b| b.target == BanTarget::Identity(*from))
+                        .map(|b| {
+                            bans.ban(&Ban {
+                                target: BanTarget::Identity(*to),
+                                ..b
+                            })
+                        })
+                        .collect::<Result<_, _>>()?;
+                    Answer::Rotated {
+                        moved: Moved {
+                            mail,
+                            lost,
+                            rekeyed,
+                            restamped,
+                        },
+                        left,
+                        bans: placed,
+                    }
+                }
+                TxPart::Meta(key, value) => {
+                    copy(&mut d, &*meta).insert(key.as_str(), value.clone());
+                    Answer::Nothing
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                TxPart::Fail { .. } => unreachable!("the walk fails it"),
+            })
+        })?;
+        if let Some(copy) = i {
+            *inbox = copy;
+        }
+        if let Some(copy) = r {
+            *relationships = copy;
+        }
+        if let Some(copy) = m {
+            *moderation = copy;
+        }
+        if let Some(copy) = d {
+            *meta = copy;
+        }
+        Ok(committed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::account_store::conformance::{self, CoreFile};
+
+    #[test]
+    fn passes_the_conformance_suite() {
+        conformance::run(&|| {
+            let db = Arc::new(MemoryDb::new());
+            let meta = db.clone();
+            CoreFile {
+                inbox: db.inbox.clone(),
+                relationships: db.relationships.clone(),
+                moderation: db.moderation.clone(),
+                meta: Box::new(move || {
+                    let meta = meta.meta().into_iter();
+                    meta.map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned()))
+                        .collect()
+                }),
+                store: db,
+            }
+        });
+    }
+}

@@ -16,7 +16,7 @@ use hxd_core::relationships::{
     RequestKind, Requester, RotationRecord, StoredOffer, Waiting, Work, MAX_LANGUAGES,
 };
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
 
 use super::{bind, fp_from_hex, fp_hex, from_unix, mailbox, mailbox_sql, unix, SqliteStore};
 
@@ -1657,17 +1657,6 @@ fn end_edge(tx: &Connection, a: &Mailbox, b: &Mailbox) -> Result<Option<EndedEdg
 }
 
 impl SqliteStore {
-    fn with_tx<T>(
-        &self,
-        f: impl FnOnce(&Connection) -> Result<T, StoreError>,
-    ) -> Result<T, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = sql(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let out = f(&tx)?;
-        sql(tx.commit())?;
-        Ok(out)
-    }
-
     fn edit<T>(
         &self,
         owner: &Mailbox,
@@ -1692,150 +1681,180 @@ impl SqliteStore {
             Ok(out)
         })
     }
+}
 
-    /// Fold the rows a re-key makes duplicates of into the rows already
-    /// at the destination, then re-key everything else.
-    /// With `portable`, a rotation's: presentations, offers and
-    /// withdrawals move in the same transaction.
-    fn rekey(
-        &self,
-        moves: Moves,
-        to: &str,
-        from: &str,
-        portable: bool,
-        report: &Report,
-        owe: &[(Work, Cause)],
-    ) -> Result<(Rekeyed, Vec<Left>), StoreError> {
-        self.with_tx(|tx| {
-            let dest = match portable {
-                true => {
-                    let end = fp_from_hex(&tail(tx, to)?)?;
-                    hxd_core::relationships::destination(
-                        &fp_from_hex(from)?,
-                        &fp_from_hex(to)?,
-                        end,
-                    )
-                    .map(|d| fp_hex(&d))
-                }
-                false => Some(to.to_string()),
-            };
-            let Some(to) = dest.as_deref() else {
-                let owed = (owe.iter()).map(|(w, c)| self::owe(tx, w, c));
-                let rekeyed = Rekeyed {
-                    owed: owed.collect::<Result<_, _>>()?,
-                    ..Rekeyed::default()
-                };
-                return Ok((rekeyed, left(tx, report)?));
-            };
-            // What waits for the key that retires goes first; then each
-            // upgrade the key that moves has waiting, with the record it
-            // was taken on, where the successor has nothing pending for
-            // the same party to keep in its place.
-            if portable {
-                drop_offers_where(tx, "other = ?1", "other_fp = ?1", &[&from])?;
-            }
-            let moving = match portable {
-                true => moving_upgrades(tx, from, to)?,
-                false => Vec::new(),
-            };
-            let after = |r: &str, col: &str| {
-                format!(
-                    "CASE WHEN {} THEN ?1 ELSE IFNULL({r}.{col}_fp, {r}.{col}) END",
-                    moves(r, col)
-                )
-            };
-            let pairs: Vec<(i64, i64)> = {
-                let text = format!(
-                    "SELECT dup.id, kept.id FROM relationship AS dup
-                       JOIN relationship AS kept
-                         ON IFNULL(kept.owner_fp, kept.owner) = {}
-                        AND IFNULL(kept.other_fp, kept.other) = {}
-                        AND kept.id <> dup.id
-                      WHERE ({} OR {}) AND NOT ({} OR {})",
-                    after("dup", "owner"),
-                    after("dup", "other"),
-                    moves("dup", "owner"),
-                    moves("dup", "other"),
-                    moves("kept", "owner"),
-                    moves("kept", "other"),
-                );
-                let mut stmt = sql(tx.prepare(&text))?;
-                let found = sql(stmt.query_map(params![to, from], |r| Ok((r.get(0)?, r.get(1)?))))?;
-                sql(found.collect())?
-            };
-            let mut merged = Vec::new();
-            let mut n = 0;
-            for (dup, kept) in pairs {
-                let (Some(d), Some(mut k)) = (load_id(tx, dup)?, load_id(tx, kept)?) else {
-                    continue;
-                };
-                sql(tx.execute("DELETE FROM relationship WHERE id = ?1", params![dup]))?;
-                let lost = k.absorb(d);
-                write(tx, Some(kept), &mut k)?;
-                forget(tx, lost.iter().map(|(l, _)| *l))?;
-                for (l, k) in &lost {
-                    sql(tx.execute(
-                        "UPDATE friend_presentation SET edge = ?2 WHERE edge = ?1",
-                        params![*l as i64, *k as i64],
-                    ))?;
-                }
-                merged.extend(lost);
-                n += 1;
-            }
-            sql(tx.execute(
-                &format!(
-                    "DELETE FROM messaging_account AS r WHERE {}
-                       AND EXISTS (SELECT 1 FROM messaging_account WHERE owner_fp = ?1)",
-                    moves("r", "owner")
-                ),
-                params![to, from],
-            ))?;
-            for (table, col) in REKEYED {
-                n += sql(tx.execute(
-                    &format!(
-                        "UPDATE {table} AS r SET {col}_fp = ?1 WHERE {}",
-                        moves("r", col)
-                    ),
-                    params![to, from],
-                ))?;
-            }
-            merged.sort_unstable();
-            merged.dedup();
-            let mut rekeyed = Rekeyed {
-                moved: n,
-                merged,
-                ..Rekeyed::default()
-            };
-            if portable {
-                rotate_portable(tx, from, to, &mut rekeyed)?;
-                rekeyed.owed_merged = restamp_owed(tx, from, to)?;
-                restamp_orphaned(tx, from, to)?;
-                record_move(tx, from, to)?;
-                settle_upgrades(tx, to)?;
-                for (other, record) in moving {
-                    let owner = to.to_string();
-                    let kept: Option<Vec<u8>> = sql(tx
-                        .query_row(
-                            "SELECT reset FROM friend_presentation
-                              WHERE presenter = ?1 AND other = ?2",
-                            params![other, owner],
-                            |r| r.get(0),
-                        )
-                        .optional())?
-                    .flatten();
-                    if kept.as_ref() != Some(&record) {
-                        drop_upgrade(tx, &owner, &other)?;
-                    }
-                }
-            }
-            rekeyed.owed = (owe.iter())
-                .map(|(w, c)| self::owe(tx, w, c))
-                .collect::<Result<_, _>>()?;
-            rekeyed.judging = owe_judging(tx, &rekeyed.dropped)?;
-            let left = left(tx, &report.and_ended(&rekeyed.ended))?;
-            Ok((rekeyed, left))
-        })
+/// Fold the rows a re-key makes duplicates of into the rows already
+/// at the destination, then re-key everything else.
+/// With `portable`, a rotation's: presentations, offers and
+/// withdrawals move in the same transaction.
+fn rekey_in(
+    tx: &Connection,
+    moves: Moves,
+    to: &str,
+    from: &str,
+    portable: bool,
+    report: &Report,
+    owe: &[(Work, Cause)],
+) -> Result<(Rekeyed, Vec<Left>), StoreError> {
+    let dest = match portable {
+        true => {
+            let end = fp_from_hex(&tail(tx, to)?)?;
+            hxd_core::relationships::destination(&fp_from_hex(from)?, &fp_from_hex(to)?, end)
+                .map(|d| fp_hex(&d))
+        }
+        false => Some(to.to_string()),
+    };
+    let Some(to) = dest.as_deref() else {
+        let owed = (owe.iter()).map(|(w, c)| self::owe(tx, w, c));
+        let rekeyed = Rekeyed {
+            owed: owed.collect::<Result<_, _>>()?,
+            ..Rekeyed::default()
+        };
+        return Ok((rekeyed, left(tx, report)?));
+    };
+    // What waits for the key that retires goes first; then each
+    // upgrade the key that moves has waiting, with the record it
+    // was taken on, where the successor has nothing pending for
+    // the same party to keep in its place.
+    if portable {
+        drop_offers_where(tx, "other = ?1", "other_fp = ?1", &[&from])?;
     }
+    let moving = match portable {
+        true => moving_upgrades(tx, from, to)?,
+        false => Vec::new(),
+    };
+    let after = |r: &str, col: &str| {
+        format!(
+            "CASE WHEN {} THEN ?1 ELSE IFNULL({r}.{col}_fp, {r}.{col}) END",
+            moves(r, col)
+        )
+    };
+    let pairs: Vec<(i64, i64)> = {
+        let text = format!(
+            "SELECT dup.id, kept.id FROM relationship AS dup
+               JOIN relationship AS kept
+                 ON IFNULL(kept.owner_fp, kept.owner) = {}
+                AND IFNULL(kept.other_fp, kept.other) = {}
+                AND kept.id <> dup.id
+              WHERE ({} OR {}) AND NOT ({} OR {})",
+            after("dup", "owner"),
+            after("dup", "other"),
+            moves("dup", "owner"),
+            moves("dup", "other"),
+            moves("kept", "owner"),
+            moves("kept", "other"),
+        );
+        let mut stmt = sql(tx.prepare(&text))?;
+        let found = sql(stmt.query_map(params![to, from], |r| Ok((r.get(0)?, r.get(1)?))))?;
+        sql(found.collect())?
+    };
+    let mut merged = Vec::new();
+    let mut n = 0;
+    for (dup, kept) in pairs {
+        let (Some(d), Some(mut k)) = (load_id(tx, dup)?, load_id(tx, kept)?) else {
+            continue;
+        };
+        sql(tx.execute("DELETE FROM relationship WHERE id = ?1", params![dup]))?;
+        let lost = k.absorb(d);
+        write(tx, Some(kept), &mut k)?;
+        forget(tx, lost.iter().map(|(l, _)| *l))?;
+        for (l, k) in &lost {
+            sql(tx.execute(
+                "UPDATE friend_presentation SET edge = ?2 WHERE edge = ?1",
+                params![*l as i64, *k as i64],
+            ))?;
+        }
+        merged.extend(lost);
+        n += 1;
+    }
+    sql(tx.execute(
+        &format!(
+            "DELETE FROM messaging_account AS r WHERE {}
+               AND EXISTS (SELECT 1 FROM messaging_account WHERE owner_fp = ?1)",
+            moves("r", "owner")
+        ),
+        params![to, from],
+    ))?;
+    for (table, col) in REKEYED {
+        n += sql(tx.execute(
+            &format!(
+                "UPDATE {table} AS r SET {col}_fp = ?1 WHERE {}",
+                moves("r", col)
+            ),
+            params![to, from],
+        ))?;
+    }
+    merged.sort_unstable();
+    merged.dedup();
+    let mut rekeyed = Rekeyed {
+        moved: n,
+        merged,
+        ..Rekeyed::default()
+    };
+    if portable {
+        rotate_portable(tx, from, to, &mut rekeyed)?;
+        rekeyed.owed_merged = restamp_owed(tx, from, to)?;
+        restamp_orphaned(tx, from, to)?;
+        record_move(tx, from, to)?;
+        settle_upgrades(tx, to)?;
+        for (other, record) in moving {
+            let owner = to.to_string();
+            let kept: Option<Vec<u8>> = sql(tx
+                .query_row(
+                    "SELECT reset FROM friend_presentation
+                      WHERE presenter = ?1 AND other = ?2",
+                    params![other, owner],
+                    |r| r.get(0),
+                )
+                .optional())?
+            .flatten();
+            if kept.as_ref() != Some(&record) {
+                drop_upgrade(tx, &owner, &other)?;
+            }
+        }
+    }
+    rekeyed.owed = (owe.iter())
+        .map(|(w, c)| self::owe(tx, w, c))
+        .collect::<Result<_, _>>()?;
+    rekeyed.judging = owe_judging(tx, &rekeyed.dropped)?;
+    let left = left(tx, &report.and_ended(&rekeyed.ended))?;
+    Ok((rekeyed, left))
+}
+
+/// [`RelationshipStore::write`] in `tx`.
+pub(crate) fn write_in(
+    tx: &Transaction,
+    parts: &[Part],
+    report: &Report,
+) -> Result<(Vec<Did>, Vec<Left>), StoreError> {
+    let did = parts
+        .iter()
+        .map(|p| part(tx, p))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((did, left(tx, report)?))
+}
+
+/// [`RelationshipStore::claim`] in `tx`.
+pub(crate) fn claim_in(
+    tx: &Transaction,
+    login: &str,
+    fingerprint: &[u8; 32],
+    owe: &[(Work, Cause)],
+) -> Result<Rekeyed, StoreError> {
+    let fp = fp_hex(fingerprint);
+    rekey_in(tx, claim_moves, &fp, login, false, &Report::none(), owe).map(|(rekeyed, _)| rekeyed)
+}
+
+/// [`RelationshipStore::rotate_reporting`] in `tx`.
+pub(crate) fn rotate_reporting_in(
+    tx: &Transaction,
+    from: &[u8; 32],
+    to: &[u8; 32],
+    report: &Report,
+    owe: &[(Work, Cause)],
+) -> Result<(Rekeyed, Vec<Left>), StoreError> {
+    let (to, from) = (fp_hex(to), fp_hex(from));
+    rekey_in(tx, rotate_moves, &to, &from, true, report, owe)
 }
 
 impl RelationshipStore for SqliteStore {
@@ -2534,13 +2553,7 @@ impl RelationshipStore for SqliteStore {
     }
 
     fn write(&self, parts: &[Part], report: &Report) -> Result<(Vec<Did>, Vec<Left>), StoreError> {
-        self.with_tx(|tx| {
-            let did = parts
-                .iter()
-                .map(|p| part(tx, p))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((did, left(tx, report)?))
-        })
+        self.with_tx(|tx| write_in(tx, parts, report))
     }
 
     fn drop_offers(&self, pairs: &[FpPair]) -> Result<(), StoreError> {
@@ -2719,10 +2732,7 @@ impl RelationshipStore for SqliteStore {
         fingerprint: &[u8; 32],
         owe: &[(Work, Cause)],
     ) -> Result<Rekeyed, StoreError> {
-        let none = Report::none();
-        let fp = fp_hex(fingerprint);
-        self.rekey(claim_moves, &fp, login, false, &none, owe)
-            .map(|(rekeyed, _)| rekeyed)
+        self.with_tx(|tx| claim_in(tx, login, fingerprint, owe))
     }
 
     fn claimable(&self, login: &str) -> Result<bool, StoreError> {
@@ -2745,8 +2755,7 @@ impl RelationshipStore for SqliteStore {
         report: &Report,
         owe: &[(Work, Cause)],
     ) -> Result<(Rekeyed, Vec<Left>), StoreError> {
-        let (to, from) = (fp_hex(to), fp_hex(from));
-        self.rekey(rotate_moves, &to, &from, true, report, owe)
+        self.with_tx(|tx| rotate_reporting_in(tx, from, to, report, owe))
     }
 
     fn purge(&self, of: &Mailbox) -> Result<usize, StoreError> {

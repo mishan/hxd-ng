@@ -3,7 +3,7 @@
 //! to the SQLite store's answers.
 
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{
@@ -12,6 +12,7 @@ use super::{
     Recorded, Rekeyed, RelationId, Relationship, RelationshipStore, Report, RequestKind, Requester,
     RotationRecord, StoredOffer, Waiting, Work, MAX_LANGUAGES,
 };
+use crate::account_store::memory::{Db, Locked};
 use crate::inbox::{Mailbox, MessageGuid, Sent, StoreError};
 
 #[derive(Debug, Clone)]
@@ -117,7 +118,7 @@ struct Account {
 }
 
 #[derive(Default, Clone)]
-struct Inner {
+pub(crate) struct Inner {
     next_seq: u64,
     next_relation: RelationId,
     rows: Vec<Row>,
@@ -146,7 +147,8 @@ struct Inner {
 
 #[derive(Default)]
 pub struct MemoryRelationships {
-    inner: Mutex<Inner>,
+    db: Arc<Db>,
+    pub(crate) inner: Mutex<Inner>,
 }
 
 impl MemoryRelationships {
@@ -154,11 +156,23 @@ impl MemoryRelationships {
         Self::default()
     }
 
+    /// A store whose operations take `db`'s lock first.
+    pub(crate) fn on(db: Arc<Db>) -> Self {
+        MemoryRelationships {
+            db,
+            inner: Mutex::default(),
+        }
+    }
+
+    fn lock(&self) -> Locked<'_, Inner> {
+        Locked::new(&self.db, &self.inner)
+    }
+
     /// Everything the store holds, for a test to tell whether an act
     /// changed any of it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn dump(&self) -> String {
-        let i = self.inner.lock().unwrap();
+        let i = self.lock();
         let made: std::collections::BTreeMap<_, _> = i.made.iter().collect();
         format!(
             "{} {} {:?} {:?} {made:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {} {:?} {:?}",
@@ -181,12 +195,13 @@ impl MemoryRelationships {
     }
 
     /// Is this friendship or approval live? What the in-memory inbox's
-    /// gate asks ([`crate::inbox::MemoryStore::gated`]).
+    /// gate asks ([`crate::inbox::MemoryStore::gated`]), under its own
+    /// hold of the [`crate::account_store::MemoryDb`] lock, so this takes only the inner one.
     pub fn is_live(&self, id: RelationId) -> bool {
         self.inner.lock().unwrap().relations.contains(&id)
     }
 
-    /// Is this an approval rather than a friendship?
+    /// Is this an approval rather than a friendship? As `is_live`.
     pub fn is_approval(&self, id: RelationId) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.rows.iter().any(|r| r.rel.approval == Some(id))
@@ -1281,7 +1296,7 @@ impl RelationshipStore for MemoryRelationships {
         other: &Mailbox,
         now: SystemTime,
     ) -> Result<Option<Relationship>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .find(owner, other)
             .and_then(|i| inner.rows[i].rel.clone().as_of(floor(now))))
@@ -1292,7 +1307,7 @@ impl RelationshipStore for MemoryRelationships {
         owner: &Mailbox,
         now: SystemTime,
     ) -> Result<Vec<Relationship>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .rows
             .iter()
@@ -1302,7 +1317,7 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn naming(&self, other: &Mailbox, now: SystemTime) -> Result<Vec<Relationship>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .rows
             .iter()
@@ -1316,7 +1331,7 @@ impl RelationshipStore for MemoryRelationships {
         owner: &Mailbox,
         now: SystemTime,
     ) -> Result<Vec<Relationship>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .rows
             .iter()
@@ -1331,7 +1346,7 @@ impl RelationshipStore for MemoryRelationships {
         owner: &Mailbox,
         now: SystemTime,
     ) -> Result<Vec<Relationship>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let mut rows: Vec<(u64, u64, Relationship)> = inner
             .rows
             .iter()
@@ -1376,14 +1391,14 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn is_blocked(&self, owner: &Mailbox, other: &Mailbox) -> Result<bool, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .find(owner, other)
             .is_some_and(|i| inner.rows[i].rel.blocked_at.is_some()))
     }
 
     fn blocked(&self, owner: &Mailbox) -> Result<Vec<Mailbox>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let mut rows: Vec<(u64, u64, Mailbox)> = inner
             .rows
             .iter()
@@ -1410,17 +1425,17 @@ impl RelationshipStore for MemoryRelationships {
         other: &Mailbox,
         ignore: Option<&Ignore>,
     ) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.edit(owner, other, |r| r.ignore = ignore.cloned());
         Ok(())
     }
 
     fn befriend(&self, a: &Mailbox, b: &Mailbox, at: SystemTime) -> Result<RelationId, StoreError> {
-        Ok(self.inner.lock().unwrap().befriend(a, b, at))
+        Ok(self.lock().befriend(a, b, at))
     }
 
     fn unfriend(&self, a: &Mailbox, b: &Mailbox) -> Result<Option<RelationId>, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let mut ended = Vec::new();
         for (x, y) in [(a, b), (b, a)] {
             if inner.find(x, y).is_some() {
@@ -1437,7 +1452,7 @@ impl RelationshipStore for MemoryRelationships {
         other: &Mailbox,
         at: SystemTime,
     ) -> Result<RelationId, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         if let Some(id) = inner
             .find(owner, other)
             .and_then(|i| inner.rows[i].rel.approval)
@@ -1455,7 +1470,7 @@ impl RelationshipStore for MemoryRelationships {
         owner: &Mailbox,
         other: &Mailbox,
     ) -> Result<Option<RelationId>, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         if inner.find(owner, other).is_none() {
             return Ok(None);
         }
@@ -1471,7 +1486,7 @@ impl RelationshipStore for MemoryRelationships {
         id: RelationId,
         at: SystemTime,
     ) -> Result<(), StoreError> {
-        self.inner.lock().unwrap().refriend(a, b, id, at);
+        self.lock().refriend(a, b, id, at);
         Ok(())
     }
 
@@ -1483,19 +1498,15 @@ impl RelationshipStore for MemoryRelationships {
         id: Option<RelationId>,
         drop: &[[u8; 32]],
     ) -> Result<RelationId, StoreError> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap()
-            .befriend_dropping(a, b, at, id, drop))
+        Ok(self.lock().befriend_dropping(a, b, at, id, drop))
     }
 
     fn made_at(&self, id: RelationId) -> Result<Option<SystemTime>, StoreError> {
-        Ok(self.inner.lock().unwrap().made.get(&id).copied())
+        Ok(self.lock().made.get(&id).copied())
     }
 
     fn present(&self, p: &Presentation) -> Result<Option<Presentation>, StoreError> {
-        Ok(self.inner.lock().unwrap().present(p))
+        Ok(self.lock().present(p))
     }
 
     fn present_befriending(
@@ -1506,15 +1517,11 @@ impl RelationshipStore for MemoryRelationships {
         befriend: Option<Option<RelationId>>,
         at: SystemTime,
     ) -> Result<(Vec<Option<Presentation>>, Option<RelationId>), StoreError> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap()
-            .present_befriending(a, b, rows, befriend, at))
+        Ok(self.lock().present_befriending(a, b, rows, befriend, at))
     }
 
     fn lapse_resets(&self, before: SystemTime, now: SystemTime) -> Result<usize, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         // An upgrade offer waiting, or the pending out it shows its sender,
         // which lapses as a request would.
         let shown = inner.rows.iter().filter_map(|r| {
@@ -1544,7 +1551,7 @@ impl RelationshipStore for MemoryRelationships {
         presenter: &[u8; 32],
         other: &[u8; 32],
     ) -> Result<Option<Presentation>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .presentations
             .iter()
@@ -1557,7 +1564,7 @@ impl RelationshipStore for MemoryRelationships {
         after: Option<&Waiting>,
         limit: usize,
     ) -> Result<Vec<Waiting>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let whole = |a: &[u8; 32], b: &[u8; 32]| {
             inner
                 .presentations
@@ -1587,7 +1594,7 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn presentations(&self, of: &[u8; 32]) -> Result<Vec<Presentation>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .presentations
             .iter()
@@ -1602,9 +1609,7 @@ impl RelationshipStore for MemoryRelationships {
         other: &[u8; 32],
     ) -> Result<Option<Presentation>, StoreError> {
         Ok(self
-            .inner
             .lock()
-            .unwrap()
             .unpresent_pair(presenter, other, &[*presenter])
             .pop())
     }
@@ -1615,19 +1620,15 @@ impl RelationshipStore for MemoryRelationships {
         b: &[u8; 32],
         presenters: &[[u8; 32]],
     ) -> Result<Ended, StoreError> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap()
-            .drop_presentations(a, b, presenters))
+        Ok(self.lock().drop_presentations(a, b, presenters))
     }
 
     fn end_friendship(&self, a: &Mailbox, b: &Mailbox, end: &Ending) -> Result<Ended, StoreError> {
-        Ok(self.inner.lock().unwrap().end_friendship(a, b, end))
+        Ok(self.lock().end_friendship(a, b, end))
     }
 
     fn presented_by(&self, device: &[u8; 32]) -> Result<Vec<Presentation>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .presentations
             .iter()
@@ -1637,12 +1638,12 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn keep_withdrawal(&self, w: &HeldWithdrawal, cap: usize) -> Result<(), StoreError> {
-        self.inner.lock().unwrap().keep_withdrawal(w, cap);
+        self.lock().keep_withdrawal(w, cap);
         Ok(())
     }
 
     fn withdrawals(&self, pair: &[u8; 32]) -> Result<Vec<HeldWithdrawal>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .withdrawals
             .iter()
@@ -1652,7 +1653,7 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn withdrawals_by(&self, owner: &[u8; 32]) -> Result<Vec<HeldWithdrawal>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .withdrawals
             .iter()
@@ -1668,7 +1669,7 @@ impl RelationshipStore for MemoryRelationships {
         party: &[u8; 32],
         withdrawal: &[u8],
     ) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.drop_withdrawal(owner, pair, party, withdrawal);
         Ok(())
     }
@@ -1679,7 +1680,7 @@ impl RelationshipStore for MemoryRelationships {
         other: &[u8; 32],
         offer: Option<&StoredOffer>,
     ) -> Result<(), StoreError> {
-        self.inner.lock().unwrap().set_offer(owner, other, offer);
+        self.lock().set_offer(owner, other, offer);
         Ok(())
     }
 
@@ -1692,7 +1693,7 @@ impl RelationshipStore for MemoryRelationships {
         charge: Option<&Charge>,
         report: &Report,
     ) -> Result<Vec<Left>, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         if let Some(c) = charge {
             inner.ledger.push(LedgerEntry {
                 at: floor(c.entry.at),
@@ -1722,30 +1723,22 @@ impl RelationshipStore for MemoryRelationships {
         record: Option<&Presentation>,
         upgrade: Option<(&Mailbox, &Mailbox)>,
     ) -> Result<(Vec<Ended>, Option<Presentation>), StoreError> {
-        Ok(self
-            .inner
-            .lock()
-            .unwrap()
-            .answer_reset(drops, record, upgrade))
+        Ok(self.lock().answer_reset(drops, record, upgrade))
     }
 
     fn write(&self, parts: &[Part], report: &Report) -> Result<(Vec<Did>, Vec<Left>), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         // All or nothing: a part that fails leaves the store as it was.
         let before = parts.iter().any(Part::fails).then(|| inner.clone());
-        let mut did = Vec::new();
-        for p in parts {
-            if p.fails() {
-                *inner = before.expect("kept for a part that fails");
-                return Err(StoreError("a part of the write failed".into()));
-            }
-            did.push(inner.part(p));
+        let out = inner.write(parts, report);
+        if out.is_err() {
+            *inner = before.expect("kept for a part that fails");
         }
-        Ok((did, inner.left(report)))
+        out
     }
 
     fn drop_offers(&self, pairs: &[FpPair]) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         for (x, y) in pairs {
             inner.drop_offer(x, y);
         }
@@ -1753,7 +1746,7 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn drop_offers_naming(&self, fp: &[u8; 32]) -> Result<Vec<FpPair>, StoreError> {
-        Ok(self.inner.lock().unwrap().drop_offers_naming(fp))
+        Ok(self.lock().drop_offers_naming(fp))
     }
 
     fn offer(
@@ -1762,7 +1755,7 @@ impl RelationshipStore for MemoryRelationships {
         other: &[u8; 32],
         now: SystemTime,
     ) -> Result<Option<StoredOffer>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .offers
             .iter()
@@ -1771,7 +1764,7 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn offerers(&self, now: SystemTime) -> Result<Vec<[u8; 32]>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let asked = inner.rows.iter().filter_map(|r| {
             let rel = r.rel.clone().as_of(floor(now))?;
             rel.pending_out?.offer?;
@@ -1794,7 +1787,7 @@ impl RelationshipStore for MemoryRelationships {
         owner: &[u8; 32],
         now: SystemTime,
     ) -> Result<Vec<([u8; 32], StoredOffer)>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let asked = inner.rows.iter().filter_map(|r| {
             if r.rel.owner.fingerprint.as_ref() != Some(owner) {
                 return None;
@@ -1820,7 +1813,7 @@ impl RelationshipStore for MemoryRelationships {
         to: &[u8; 32],
         record: &[u8],
     ) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         if !inner.rotations.iter().any(|(f, _, _)| f == from) {
             inner.rotations.push((*from, *to, record.to_vec()));
         }
@@ -1828,7 +1821,7 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn rotation_from(&self, from: &[u8; 32]) -> Result<Option<RotationRecord>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .rotations
             .iter()
@@ -1837,29 +1830,29 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn owe(&self, owed: &[(Work, Cause)]) -> Result<Vec<OwedId>, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         Ok(owed.iter().map(|(w, c)| inner.owe(w, c)).collect())
     }
 
     fn owed(&self) -> Result<Vec<Owed>, StoreError> {
-        Ok(self.inner.lock().unwrap().owed.clone())
+        Ok(self.lock().owed.clone())
     }
 
     fn settle(&self, ids: &[OwedId]) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.owed.retain(|o| !ids.contains(&o.id));
         Ok(())
     }
 
     fn orphaned(&self, key: &[u8; 32]) -> Result<Option<SystemTime>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok((inner.orphaned.iter())
             .find(|(k, _)| k == key)
             .map(|(_, t)| *t))
     }
 
     fn orphans(&self, by: SystemTime) -> Result<Vec<([u8; 32], SystemTime)>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let mut out: Vec<_> = (inner.orphaned.iter())
             .filter(|(_, t)| *t <= by)
             .copied()
@@ -1869,11 +1862,11 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn moved(&self, key: &[u8; 32]) -> Result<[u8; 32], StoreError> {
-        self.inner.lock().unwrap().tail(key)
+        self.lock().tail(key)
     }
 
     fn rotation_to(&self, to: &[u8; 32]) -> Result<Option<RotationRecord>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .rotations
             .iter()
@@ -1882,7 +1875,7 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn hold(&self, owner: &Mailbox, held: &Requester, until: SystemTime) -> Result<(), StoreError> {
-        self.inner.lock().unwrap().holds.push(Hold {
+        self.lock().holds.push(Hold {
             owner: HoldKey::of(owner),
             held: Held::of(held),
             until: floor(until),
@@ -1896,7 +1889,7 @@ impl RelationshipStore for MemoryRelationships {
         sender: &Requester,
         now: SystemTime,
     ) -> Result<bool, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .holds
             .iter()
@@ -1904,7 +1897,7 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn record_request(&self, entry: &LedgerEntry) -> Result<Recorded, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         if let Some(guid) = entry.guid.as_ref() {
             let from = match &entry.sender {
                 Some(m) => Requester::Account(m.clone()),
@@ -1931,7 +1924,7 @@ impl RelationshipStore for MemoryRelationships {
         to: Option<&Mailbox>,
         guid: &MessageGuid,
     ) -> Result<Option<LedgerEntry>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .ledger
             .iter()
@@ -1950,7 +1943,7 @@ impl RelationshipStore for MemoryRelationships {
         kind: RequestKind,
         since: SystemTime,
     ) -> Result<usize, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .ledger
             .iter()
@@ -1961,7 +1954,7 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn recipients_since(&self, from: &Requester, since: SystemTime) -> Result<usize, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .ledger
             .iter()
@@ -1977,7 +1970,7 @@ impl RelationshipStore for MemoryRelationships {
         since: SystemTime,
         before: Option<SystemTime>,
     ) -> Result<Vec<String>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let mut out: Vec<String> = Vec::new();
         for e in &inner.ledger {
             if let Some(a) = e.address.as_ref().filter(|a| {
@@ -1999,7 +1992,7 @@ impl RelationshipStore for MemoryRelationships {
         to: &Mailbox,
         since: SystemTime,
     ) -> Result<usize, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .ledger
             .iter()
@@ -2018,7 +2011,7 @@ impl RelationshipStore for MemoryRelationships {
         address: &str,
         since: SystemTime,
     ) -> Result<usize, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .ledger
             .iter()
@@ -2029,7 +2022,7 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn requested_since(&self, from: &Requester, since: SystemTime) -> Result<Sent, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .ledger
             .iter()
@@ -2041,17 +2034,17 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn request_dropped(&self, owner: &Mailbox) -> Result<(), StoreError> {
-        self.inner.lock().unwrap().account_mut(owner).dropped += 1;
+        self.lock().account_mut(owner).dropped += 1;
         Ok(())
     }
 
     fn requests_listed(&self, owner: &Mailbox) -> Result<u64, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         Ok(std::mem::take(&mut inner.account_mut(owner).dropped))
     }
 
     fn account(&self, of: &Mailbox) -> Result<MessagingAccount, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .accounts
             .iter()
@@ -2061,7 +2054,7 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn update_account(&self, of: &Mailbox, update: &AccountUpdate) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let state = &mut inner.account_mut(of).state;
         if let Some(text) = &update.status_text {
             state.status_text = text.clone();
@@ -2091,14 +2084,11 @@ impl RelationshipStore for MemoryRelationships {
         fingerprint: &[u8; 32],
         owe: &[(Work, Cause)],
     ) -> Result<Rekeyed, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        let mut rekeyed = inner.rekey(|m| m.fingerprint.is_none() && m.login == login, fingerprint);
-        rekeyed.owed = owe.iter().map(|(w, c)| inner.owe(w, c)).collect();
-        Ok(rekeyed)
+        Ok(self.lock().claim(login, fingerprint, owe))
     }
 
     fn claimable(&self, login: &str) -> Result<bool, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let bare = |m: &Mailbox| m.fingerprint.is_none() && m.login == login;
         let held = |k: &HoldKey| k.fingerprint.is_none() && k.login.as_deref() == Some(login);
         Ok(inner
@@ -2123,83 +2113,15 @@ impl RelationshipStore for MemoryRelationships {
         report: &Report,
         owe: &[(Work, Cause)],
     ) -> Result<(Rekeyed, Vec<Left>), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        let Some(to) = &super::destination(from, to, inner.tail(to)?) else {
-            let rekeyed = Rekeyed {
-                owed: owe.iter().map(|(w, c)| inner.owe(w, c)).collect(),
-                ..Rekeyed::default()
-            };
-            return Ok((rekeyed, inner.left(report)));
-        };
-        // What waits for the key that retires goes, an upgrade's pending
-        // out with its offer.
-        let incoming: Vec<[u8; 32]> = inner
-            .offers_naming(from)
-            .into_iter()
-            .filter(|(_, y)| y == from)
-            .map(|(x, _)| x)
-            .chain(inner.rows.iter().filter_map(|r| {
-                r.rel.pending_out.as_ref().filter(|p| p.upgrade)?;
-                (r.rel.other.fingerprint.as_ref() == Some(from)).then_some(r.rel.owner.fingerprint?)
-            }))
-            .collect();
-        for x in incoming {
-            inner.drop_upgrade(&x, from);
-            inner.drop_offer(&x, from);
-        }
-        // Each upgrade the key that moves has waiting, with the record it
-        // was taken on, where the successor has nothing pending for the
-        // same party to keep in its place: once moved, it stands only on
-        // that record.
-        let moving: Vec<([u8; 32], Vec<u8>)> = inner
-            .rows
-            .iter()
-            .filter(|r| r.rel.pending_out.as_ref().is_some_and(|p| p.upgrade))
-            .filter(|r| r.rel.owner.fingerprint.as_ref() == Some(from))
-            .filter_map(|r| r.rel.other.fingerprint)
-            .filter(|t| {
-                let theirs = Mailbox::identified("", *t);
-                let succ = Mailbox::identified("", *to);
-                inner
-                    .find(&succ, &theirs)
-                    .is_none_or(|i| inner.rows[i].rel.pending_out.is_none())
-            })
-            .filter_map(|t| {
-                let p = inner
-                    .presentations
-                    .iter()
-                    .find(|p| p.presenter == t && p.other == *from)?;
-                Some((t, p.reset.clone()?))
-            })
-            .collect();
-        let mut rekeyed = inner.rekey(|m| m.fingerprint.as_ref() == Some(from), to);
-        inner.rotate_portable(from, to, &mut rekeyed);
-        rekeyed.owed_merged = inner.restamp_owed(from, to);
-        inner.restamp_orphaned(from, to);
-        inner.record_move(from, to);
-        rekeyed.owed = owe.iter().map(|(w, c)| inner.owe(w, c)).collect();
-        rekeyed.judging = inner.owe_judging(&rekeyed.dropped);
-        inner.settle_upgrades(to);
-        for (other, record) in moving {
-            let kept = inner
-                .presentations
-                .iter()
-                .find(|p| p.presenter == other && p.other == *to)
-                .and_then(|p| p.reset.clone());
-            if kept.as_ref() != Some(&record) {
-                inner.drop_upgrade(to, &other);
-            }
-        }
-        let left = inner.left(&report.and_ended(&rekeyed.ended));
-        Ok((rekeyed, left))
+        self.lock().rotate_reporting(from, to, report, owe)
     }
 
     fn purge(&self, of: &Mailbox) -> Result<usize, StoreError> {
-        Ok(self.inner.lock().unwrap().purge(of))
+        Ok(self.lock().purge(of))
     }
 
     fn purge_count(&self, of: &Mailbox) -> Result<usize, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let rows = inner
             .rows
             .iter()
@@ -2238,7 +2160,7 @@ impl RelationshipStore for MemoryRelationships {
         batch: usize,
     ) -> Result<usize, StoreError> {
         let (lapsed_before, ledger_before) = (floor(lapsed_before), floor(ledger_before));
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let mut n = 0;
         let mut held = 0;
         inner.holds.retain(|h| {
@@ -2307,6 +2229,114 @@ fn floor_presentation(p: &Presentation) -> Presentation {
         at: floor(p.at),
         taken: floor(p.taken),
         ..p.clone()
+    }
+}
+
+impl Inner {
+    /// [`RelationshipStore::write`]'s parts, in order; a part that fails
+    /// fails it where it stands, for the caller to put the store back.
+    pub(crate) fn write(
+        &mut self,
+        parts: &[Part],
+        report: &Report,
+    ) -> Result<(Vec<Did>, Vec<Left>), StoreError> {
+        let mut did = Vec::new();
+        for p in parts {
+            if p.fails() {
+                return Err(StoreError("a part of the write failed".into()));
+            }
+            did.push(self.part(p));
+        }
+        Ok((did, self.left(report)))
+    }
+
+    pub(crate) fn claim(
+        &mut self,
+        login: &str,
+        fingerprint: &[u8; 32],
+        owe: &[(Work, Cause)],
+    ) -> Rekeyed {
+        let mut rekeyed = self.rekey(|m| m.fingerprint.is_none() && m.login == login, fingerprint);
+        rekeyed.owed = owe.iter().map(|(w, c)| self.owe(w, c)).collect();
+        rekeyed
+    }
+
+    pub(crate) fn rotate_reporting(
+        &mut self,
+        from: &[u8; 32],
+        to: &[u8; 32],
+        report: &Report,
+        owe: &[(Work, Cause)],
+    ) -> Result<(Rekeyed, Vec<Left>), StoreError> {
+        let inner = self;
+        let Some(to) = &super::destination(from, to, inner.tail(to)?) else {
+            let rekeyed = Rekeyed {
+                owed: owe.iter().map(|(w, c)| inner.owe(w, c)).collect(),
+                ..Rekeyed::default()
+            };
+            return Ok((rekeyed, inner.left(report)));
+        };
+        // What waits for the key that retires goes, an upgrade's pending
+        // out with its offer.
+        let incoming: Vec<[u8; 32]> = inner
+            .offers_naming(from)
+            .into_iter()
+            .filter(|(_, y)| y == from)
+            .map(|(x, _)| x)
+            .chain(inner.rows.iter().filter_map(|r| {
+                r.rel.pending_out.as_ref().filter(|p| p.upgrade)?;
+                (r.rel.other.fingerprint.as_ref() == Some(from)).then_some(r.rel.owner.fingerprint?)
+            }))
+            .collect();
+        for x in incoming {
+            inner.drop_upgrade(&x, from);
+            inner.drop_offer(&x, from);
+        }
+        // Each upgrade the key that moves has waiting, with the record it
+        // was taken on, where the successor has nothing pending for the
+        // same party to keep in its place: once moved, it stands only on
+        // that record.
+        let moving: Vec<([u8; 32], Vec<u8>)> = inner
+            .rows
+            .iter()
+            .filter(|r| r.rel.pending_out.as_ref().is_some_and(|p| p.upgrade))
+            .filter(|r| r.rel.owner.fingerprint.as_ref() == Some(from))
+            .filter_map(|r| r.rel.other.fingerprint)
+            .filter(|t| {
+                let theirs = Mailbox::identified("", *t);
+                let succ = Mailbox::identified("", *to);
+                inner
+                    .find(&succ, &theirs)
+                    .is_none_or(|i| inner.rows[i].rel.pending_out.is_none())
+            })
+            .filter_map(|t| {
+                let p = inner
+                    .presentations
+                    .iter()
+                    .find(|p| p.presenter == t && p.other == *from)?;
+                Some((t, p.reset.clone()?))
+            })
+            .collect();
+        let mut rekeyed = inner.rekey(|m| m.fingerprint.as_ref() == Some(from), to);
+        inner.rotate_portable(from, to, &mut rekeyed);
+        rekeyed.owed_merged = inner.restamp_owed(from, to);
+        inner.restamp_orphaned(from, to);
+        inner.record_move(from, to);
+        rekeyed.owed = owe.iter().map(|(w, c)| inner.owe(w, c)).collect();
+        rekeyed.judging = inner.owe_judging(&rekeyed.dropped);
+        inner.settle_upgrades(to);
+        for (other, record) in moving {
+            let kept = inner
+                .presentations
+                .iter()
+                .find(|p| p.presenter == other && p.other == *to)
+                .and_then(|p| p.reset.clone());
+            if kept.as_ref() != Some(&record) {
+                inner.drop_upgrade(to, &other);
+            }
+        }
+        let left = inner.left(&report.and_ended(&rekeyed.ended));
+        Ok((rekeyed, left))
     }
 }
 

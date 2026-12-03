@@ -892,11 +892,14 @@ pub(crate) fn give_account(
 /// so a login that read the epoch meanwhile reads its account again.
 pub(crate) struct AccountWrite<'a> {
     epoch: &'a std::sync::atomic::AtomicU64,
-    _held: std::sync::MutexGuard<'a, ()>,
+    _held: crate::instrument::TimedGuard<'a, crate::roster::AccountWrites>,
 }
 
 impl<'a> AccountWrite<'a> {
-    fn begun(core: &'a Core, held: std::sync::MutexGuard<'a, ()>) -> Self {
+    fn begun(
+        core: &'a Core,
+        held: crate::instrument::TimedGuard<'a, crate::roster::AccountWrites>,
+    ) -> Self {
         let epoch = &core.account_epoch;
         epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         AccountWrite { epoch, _held: held }

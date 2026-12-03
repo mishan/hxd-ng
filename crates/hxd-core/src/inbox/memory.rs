@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use crate::account_store::memory::{Db, Locked};
 use crate::history::summarize;
 use crate::reaction::{
     reactor_key, MessageReactAct, MessageReacted, MessageState, Parties, ReactionKey, Reactions,
@@ -25,8 +26,8 @@ use super::{
     MessageStore, NewMessage, Pending, Pushed, Sent, StoreError, StoredMessage, Stub,
 };
 
-#[derive(Default)]
-struct Inner {
+#[derive(Default, Clone)]
+pub(crate) struct Inner {
     next_id: MessageId,
     msgs: Vec<StoredMessage>,
     /// Each mailbox's last cursor, by [`index_key`]: kept apart from the
@@ -143,7 +144,8 @@ fn carry(reactions: &mut Vec<Reaction>, pairs: &[(MessageRef, MessageRef)]) {
 /// A [`MessageStore`] in a `Vec`. Ordered by id, which is insertion order.
 #[derive(Default)]
 pub struct MemoryStore {
-    inner: Mutex<Inner>,
+    db: Arc<Db>,
+    pub(crate) inner: Mutex<Inner>,
     /// Whose friendships and approvals are live, for the gate; with none,
     /// nothing sent on one is.
     gate: Option<Arc<MemoryRelationships>>,
@@ -161,6 +163,19 @@ impl MemoryStore {
             gate: Some(relationships),
             ..Self::default()
         }
+    }
+
+    /// [`Self::gated`], its operations taking `db`'s lock first.
+    pub(crate) fn gated_on(db: Arc<Db>, relationships: Arc<MemoryRelationships>) -> Self {
+        MemoryStore {
+            db,
+            gate: Some(relationships),
+            ..Self::default()
+        }
+    }
+
+    fn lock(&self) -> Locked<'_, Inner> {
+        Locked::new(&self.db, &self.inner)
     }
 
     /// Does the gate let `m` through? Its own lock is taken under this
@@ -214,7 +229,7 @@ impl MemoryStore {
     /// Every message held, oldest first — for tests that want to look at
     /// the whole store rather than one mailbox's view of it.
     pub fn all(&self) -> Vec<StoredMessage> {
-        self.inner.lock().unwrap().msgs.clone()
+        self.lock().msgs.clone()
     }
 }
 
@@ -485,7 +500,7 @@ fn find_guid_in(
 
 impl MessageStore for MemoryStore {
     fn push(&self, m: &NewMessage, cap: usize) -> Result<Pushed, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         // Dedup and cap under the one lock the SQLite store does them
         // under too — see the trait docs for why neither can be the
         // caller's job.
@@ -567,11 +582,11 @@ impl MessageStore for MemoryStore {
         from: Option<&Mailbox>,
         guid: &MessageGuid,
     ) -> Result<Option<Found>, StoreError> {
-        Ok(find_guid_in(&self.inner.lock().unwrap(), to, from, guid))
+        Ok(find_guid_in(&self.lock(), to, from, guid))
     }
 
     fn find_sent(&self, from: &Mailbox, guid: &MessageGuid) -> Result<Option<Found>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let sent = |g: Option<&MessageGuid>, s: Option<&Mailbox>| {
             g == Some(guid) && s.is_some_and(|s| is(s, from))
         };
@@ -595,7 +610,7 @@ impl MessageStore for MemoryStore {
         limit: usize,
         which: Pending,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .msgs
             .iter()
@@ -606,7 +621,7 @@ impl MessageStore for MemoryStore {
     }
 
     fn pending_count_of(&self, to: &Mailbox, which: Pending) -> Result<usize, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .msgs
             .iter()
@@ -615,17 +630,17 @@ impl MessageStore for MemoryStore {
     }
 
     fn mark_handed(&self, ids: &[MessageId], _at: SystemTime) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         inner.handed.extend(ids.iter().copied());
         Ok(())
     }
 
     fn receipt_told(&self, id: MessageId, _at: SystemTime) -> Result<bool, StoreError> {
-        Ok(self.inner.lock().unwrap().receipted.insert(id))
+        Ok(self.lock().receipted.insert(id))
     }
 
     fn pending_count(&self, to: &Mailbox) -> Result<usize, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .msgs
             .iter()
@@ -639,7 +654,7 @@ impl MessageStore for MemoryStore {
         at: SystemTime,
         what: Delivery,
     ) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         for m in inner.msgs.iter_mut() {
             if !ids.contains(&m.id) {
                 continue;
@@ -655,7 +670,7 @@ impl MessageStore for MemoryStore {
     }
 
     fn is_pending(&self, to: &Mailbox, id: MessageId) -> Result<bool, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .msgs
             .iter()
@@ -663,7 +678,7 @@ impl MessageStore for MemoryStore {
     }
 
     fn mark_read(&self, to: &Mailbox, up_to: Cursor, at: SystemTime) -> Result<usize, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let mut n = 0;
         for m in inner.msgs.iter_mut() {
             if is_mail(m)
@@ -689,7 +704,7 @@ impl MessageStore for MemoryStore {
         before: Option<Cursor>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let mut mine: Vec<StoredMessage> = inner
             .msgs
             .iter()
@@ -709,7 +724,7 @@ impl MessageStore for MemoryStore {
     }
 
     fn counts(&self, to: &Mailbox) -> Result<InboxCounts, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let mut counts = InboxCounts::default();
         for m in inner
             .msgs
@@ -725,12 +740,12 @@ impl MessageStore for MemoryStore {
     }
 
     fn last_cursor(&self, of: &Mailbox) -> Result<Cursor, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner.cursors.get(&index_key(of)).copied().unwrap_or(0))
     }
 
     fn unlinked(&self, login: &str, fingerprint: &[u8; 32]) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let identity = index_key(&Mailbox::identified(login, *fingerprint));
         if let Some(&past) = inner.cursors.get(&identity) {
             let bare = inner.cursors.entry(login.to_string()).or_default();
@@ -740,107 +755,19 @@ impl MessageStore for MemoryStore {
     }
 
     fn claim(&self, login: &str, fingerprint: &[u8; 32]) -> Result<usize, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        let hex: String = fingerprint.iter().map(|b| format!("{b:02x}")).collect();
-        let moves = |m: &Mailbox| m.fingerprint.is_none() && m.login == login;
-        collapse(
-            &mut inner,
-            |m: &Mailbox| m.fingerprint.as_ref() == Some(fingerprint),
-            moves,
-            |m: &Mailbox| {
-                if moves(m) {
-                    hex.clone()
-                } else {
-                    index_key(m)
-                }
-            },
-        );
-        inner.forget_removed();
-        renumber(&mut inner, moves, login, &hex);
-        // Its count went with its mail: a later holder of the login
-        // must not count on from it. An unlink raises it again.
-        inner.cursors.remove(login);
-        for stub in inner.stubs.values_mut() {
-            claim_one(&mut stub.recipient, login, fingerprint);
-            if let Some(s) = stub.sender.as_mut() {
-                claim_one(s, login, fingerprint);
-            }
-        }
-        let mut n = 0;
-        for m in inner.msgs.iter_mut() {
-            if claim_one(&mut m.recipient, login, fingerprint) {
-                n += 1;
-            }
-            if let Some(s) = m.sender.as_mut() {
-                if claim_one(s, login, fingerprint) {
-                    n += 1;
-                }
-            }
-        }
-        Ok(n)
+        Ok(self.lock().claim(login, fingerprint))
     }
 
     fn rotate(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<usize, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        let hex: String = to.iter().map(|b| format!("{b:02x}")).collect();
-        let moves = |m: &Mailbox| m.fingerprint.as_ref() == Some(from);
-        collapse(
-            &mut inner,
-            |m: &Mailbox| m.fingerprint.as_ref() == Some(to),
-            moves,
-            |m: &Mailbox| {
-                if moves(m) {
-                    hex.clone()
-                } else {
-                    index_key(m)
-                }
-            },
-        );
-        inner.forget_removed();
-        renumber(
-            &mut inner,
-            moves,
-            &index_key(&Mailbox::identified("", *from)),
-            &hex,
-        );
-        for stub in inner.stubs.values_mut() {
-            rotate_one(&mut stub.recipient, from, to);
-            if let Some(s) = stub.sender.as_mut() {
-                rotate_one(s, from, to);
-            }
-        }
-        let mut n = 0;
-        for m in inner.msgs.iter_mut() {
-            if rotate_one(&mut m.recipient, from, to) {
-                n += 1;
-            }
-            if let Some(s) = m.sender.as_mut() {
-                if rotate_one(s, from, to) {
-                    n += 1;
-                }
-            }
-        }
-        Ok(n)
+        Ok(self.lock().rotate(from, to))
     }
 
     fn purge(&self, of: &Mailbox) -> Result<usize, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        let before = inner.msgs.len();
-        inner
-            .msgs
-            .retain(|m| !is(&m.recipient, of) && !m.sender.as_ref().is_some_and(|s| is(s, of)));
-        inner
-            .stubs
-            .retain(|_, s| !is(&s.recipient, of) && !s.sender.as_ref().is_some_and(|s| is(s, of)));
-        inner.cursors.remove(&index_key(of));
-        let reactor = reactor_key(of);
-        inner.reactions.retain(|r| r.reactor != reactor);
-        inner.forget_removed();
-        Ok(before - inner.msgs.len())
+        Ok(self.lock().purge(of))
     }
 
     fn purge_count(&self, of: &Mailbox) -> Result<usize, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .msgs
             .iter()
@@ -854,7 +781,7 @@ impl MessageStore for MemoryStore {
         unread: Duration,
         read: Duration,
     ) -> Result<usize, StoreError> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock();
         let inner = &mut *guard;
         let before = inner.msgs.len();
         let open = |m: &StoredMessage| elapsed(now, m.sent_at) < unread;
@@ -889,17 +816,7 @@ impl MessageStore for MemoryStore {
     }
 
     fn restamp(&self, merged: &[(RelationId, RelationId)]) -> Result<usize, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
-        let mut n = 0;
-        for (lost, kept) in merged {
-            for m in inner.msgs.iter_mut() {
-                if m.friendship == Some(SentOn::Relation(*lost)) {
-                    m.friendship = Some(SentOn::Relation(*kept));
-                    n += 1;
-                }
-            }
-        }
-        Ok(n)
+        Ok(self.lock().restamp(merged))
     }
 
     fn requests(
@@ -908,7 +825,7 @@ impl MessageStore for MemoryStore {
         since: SystemTime,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .msgs
             .iter()
@@ -925,7 +842,7 @@ impl MessageStore for MemoryStore {
         on: RelationId,
         since: SystemTime,
     ) -> Result<usize, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let mut n = 0;
         for m in inner.msgs.iter_mut() {
             if is_request(m)
@@ -947,7 +864,7 @@ impl MessageStore for MemoryStore {
         address: Option<&str>,
         since: SystemTime,
     ) -> Result<usize, StoreError> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock();
         let inner = &mut *guard;
         let mut n = 0;
         for m in inner.msgs.iter_mut() {
@@ -971,7 +888,7 @@ impl MessageStore for MemoryStore {
         from: &Mailbox,
         address: &str,
     ) -> Result<usize, StoreError> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock();
         let inner = &mut *guard;
         let before = inner.msgs.len();
         let addresses = &inner.addresses;
@@ -986,7 +903,7 @@ impl MessageStore for MemoryStore {
     }
 
     fn delete_requests(&self, to: &Mailbox, from: &Mailbox) -> Result<usize, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let before = inner.msgs.len();
         inner.msgs.retain(|m| {
             !(is_request(m)
@@ -998,7 +915,7 @@ impl MessageStore for MemoryStore {
     }
 
     fn sent_since(&self, from: &Mailbox, since: SystemTime) -> Result<Sent, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(inner
             .msgs
             .iter()
@@ -1020,11 +937,11 @@ impl MessageStore for MemoryStore {
         who: &Mailbox,
         open_since: SystemTime,
     ) -> Result<Option<Parties>, StoreError> {
-        Ok(self.inner.lock().unwrap().seen(r, who, open_since))
+        Ok(self.lock().seen(r, who, open_since))
     }
 
     fn react_message(&self, act: &MessageReactAct) -> Result<MessageReacted, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let r = act.reference;
         if inner.seen(&r, act.who, act.open_since).is_none() {
             return Ok(MessageReacted::Dropped);
@@ -1070,7 +987,7 @@ impl MessageStore for MemoryStore {
         open_since: SystemTime,
         key: Option<&ReactionKey>,
     ) -> Result<HashMap<MessageRef, (Reactions, Vec<String>)>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         let mine = reactor_key(reader);
         let key = key.map(ReactionKey::pack);
         Ok((refs.iter())
@@ -1095,7 +1012,7 @@ impl MessageStore for MemoryStore {
         &self,
         refs: &[MessageRef],
     ) -> Result<Vec<MessageState>, StoreError> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock();
         Ok(refs.iter().filter_map(|r| inner.state(r)).collect())
     }
 
@@ -1104,7 +1021,7 @@ impl MessageStore for MemoryStore {
         who: &Mailbox,
         since: SystemTime,
     ) -> Result<Vec<MessageRef>, StoreError> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock();
         let reactor = reactor_key(who);
         let mut lost = Vec::new();
         inner.reactions.retain(|r| {
@@ -1124,12 +1041,136 @@ impl MessageStore for MemoryStore {
         from: &Mailbox,
         to: &Mailbox,
     ) -> Result<Vec<MessageRef>, StoreError> {
+        Ok(self.lock().rekey_message_reactions(from, to))
+    }
+}
+
+impl Inner {
+    pub(crate) fn claim(&mut self, login: &str, fingerprint: &[u8; 32]) -> usize {
+        let inner = self;
+        let hex: String = fingerprint.iter().map(|b| format!("{b:02x}")).collect();
+        let moves = |m: &Mailbox| m.fingerprint.is_none() && m.login == login;
+        collapse(
+            inner,
+            |m: &Mailbox| m.fingerprint.as_ref() == Some(fingerprint),
+            moves,
+            |m: &Mailbox| {
+                if moves(m) {
+                    hex.clone()
+                } else {
+                    index_key(m)
+                }
+            },
+        );
+        inner.forget_removed();
+        renumber(inner, moves, login, &hex);
+        // Its count went with its mail: a later holder of the login
+        // must not count on from it. An unlink raises it again.
+        inner.cursors.remove(login);
+        for stub in inner.stubs.values_mut() {
+            claim_one(&mut stub.recipient, login, fingerprint);
+            if let Some(s) = stub.sender.as_mut() {
+                claim_one(s, login, fingerprint);
+            }
+        }
+        let mut n = 0;
+        for m in inner.msgs.iter_mut() {
+            if claim_one(&mut m.recipient, login, fingerprint) {
+                n += 1;
+            }
+            if let Some(s) = m.sender.as_mut() {
+                if claim_one(s, login, fingerprint) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    pub(crate) fn rotate(&mut self, from: &[u8; 32], to: &[u8; 32]) -> usize {
+        let inner = self;
+        let hex: String = to.iter().map(|b| format!("{b:02x}")).collect();
+        let moves = |m: &Mailbox| m.fingerprint.as_ref() == Some(from);
+        collapse(
+            inner,
+            |m: &Mailbox| m.fingerprint.as_ref() == Some(to),
+            moves,
+            |m: &Mailbox| {
+                if moves(m) {
+                    hex.clone()
+                } else {
+                    index_key(m)
+                }
+            },
+        );
+        inner.forget_removed();
+        renumber(
+            inner,
+            moves,
+            &index_key(&Mailbox::identified("", *from)),
+            &hex,
+        );
+        for stub in inner.stubs.values_mut() {
+            rotate_one(&mut stub.recipient, from, to);
+            if let Some(s) = stub.sender.as_mut() {
+                rotate_one(s, from, to);
+            }
+        }
+        let mut n = 0;
+        for m in inner.msgs.iter_mut() {
+            if rotate_one(&mut m.recipient, from, to) {
+                n += 1;
+            }
+            if let Some(s) = m.sender.as_mut() {
+                if rotate_one(s, from, to) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    pub(crate) fn purge(&mut self, of: &Mailbox) -> usize {
+        let inner = self;
+        let before = inner.msgs.len();
+        inner
+            .msgs
+            .retain(|m| !is(&m.recipient, of) && !m.sender.as_ref().is_some_and(|s| is(s, of)));
+        inner
+            .stubs
+            .retain(|_, s| !is(&s.recipient, of) && !s.sender.as_ref().is_some_and(|s| is(s, of)));
+        inner.cursors.remove(&index_key(of));
+        let reactor = reactor_key(of);
+        inner.reactions.retain(|r| r.reactor != reactor);
+        inner.forget_removed();
+        before - inner.msgs.len()
+    }
+
+    pub(crate) fn restamp(&mut self, merged: &[(RelationId, RelationId)]) -> usize {
+        let inner = self;
+        let mut n = 0;
+        for (lost, kept) in merged {
+            for m in inner.msgs.iter_mut() {
+                if m.friendship == Some(SentOn::Relation(*lost)) {
+                    m.friendship = Some(SentOn::Relation(*kept));
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    pub(crate) fn rekey_message_reactions(
+        &mut self,
+        from: &Mailbox,
+        to: &Mailbox,
+    ) -> Vec<MessageRef> {
         let (from, to) = (reactor_key(from), reactor_key(to));
         if from == to {
             // Nothing moves, and the collision rule would take them all.
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        let mut inner = self.inner.lock().unwrap();
+        let inner = self;
         let held: HashSet<(MessageRef, Vec<u8>)> = (inner.reactions.iter())
             .filter(|r| r.reactor == to)
             .map(|r| (r.reference, r.key.clone()))
@@ -1146,7 +1187,7 @@ impl MessageStore for MemoryStore {
             r.reactor = to.clone();
         }
         lost.sort_unstable();
-        Ok(lost)
+        lost
     }
 }
 
