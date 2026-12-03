@@ -680,8 +680,9 @@ core alone with `hxd store recreate` for each other store. A core
 restored from before a start that stamped a store has no row for that
 start's id, so it is refused against the newer store; matching backups
 from before an account existed, restored and then run, log new ids that
-a store of the first history never held, and its id was logged by no
-copy of the core the restore brought back.
+a store of the first history never held, so such a store stamped by a
+start after the copies is refused, its id logged by no copy of the core
+the restore brought back.
 
 A crash anywhere in a start leaves every id a store holds in the log,
 however many starts in a row are interrupted, so the next start accepts
@@ -702,9 +703,14 @@ moment, which is a valid restore, and copies taken within one run with
 no start between them. The job ids and id sequences above catch some of
 those, not all: a row keyed by a mailbox, such as a news subscription,
 written after the core's copy moves neither, and a new account taking
-that login would read it. So a start cannot be relied on to refuse a
-core restored alone: the operator restores the separate stores copied
-with it, or recreates them. A backup of a running server is taken of
+that login would read it. The same holds for histories that part within
+a run: a store copied later in the run the core's copy came from
+carries an id the core logged, though it holds rows the restored core's
+history never had. Telling those apart would cost something at every
+write, so the restore procedure carries it: the operator restores a
+core with the separate stores copied with it, or recreates them, and
+restores a separate store alone only from a copy taken since the core
+was last restored. A backup of a running server is taken of
 the core after its stores, or with the server stopped (`operating.md`).
 The cost is two
 small core transactions and one small transaction per placed store at
@@ -1780,7 +1786,7 @@ at the next start, or by the operator.
 | Crash between a store's job transaction and the core's `JobDone` | Replay finds the marker past it and only marks it done |
 | A job against a store that is down or failing | Retried with backoff; the store's queue fills behind it and then refuses live writes and mailbox-keyed reads as busy, nothing else waiting on it; logged with the store and the error; `hxd store jobs` lists it |
 | A separate store restored from an older backup | Replay of every job above its marker, before it serves, takes again what deleted, claimed or rotated mailboxes it brought back; every such job came after every row the copy holds |
-| The core file restored from a backup older than a separate store | A store's `applied_through:<store>` above the core's highest issued job id, its `run_id:<store>` not in the core's `run_log` for it (§4.4, the lineage check), or a `core_id` not this core's, refuses the start: the core would issue those values again; the operator restores matching backups or runs `hxd store recreate` for that store. Copies from within one run pass these checks, so a core restored alone is restored with its stores or they are recreated |
+| The core file restored from a backup older than a separate store | A store's `applied_through:<store>` above the core's highest issued job id, its `run_id:<store>` not in the core's `run_log` for it (§4.4, the lineage check), or a `core_id` not this core's, refuses the start: the core would issue those values again; the operator restores matching backups or runs `hxd store recreate` for that store. Copies from within one run pass these checks, so a core restored alone is restored with its stores or they are recreated, and a store restored alone comes from a copy taken since the core was last restored |
 | A crash during a start's stamping of run ids, once or at several starts in a row | Every id a store holds was logged first, so the next start accepts it and stamps it afresh (§4.4) |
 | An account made under a login whose delete's jobs are still queued | Made at once; its writes and mailbox-keyed reads queue behind the old purge, which takes only the old rows (§7.1) |
 | The sections' resolution changes to another file (an `[inbox]` added or removed) | Cannot move the core: `[store] path` is required once anything is imported, and a fresh core while `<accounts path>.imported` exists refuses (§4.1) |
@@ -1968,7 +1974,7 @@ test.
 | A history job that fails, then a reaction under its mailbox | the desk | S: the forget fails, a re-created login reacts, the store comes back; the reaction is parked behind the forget and kept, and other mailboxes' reactions are applied meanwhile |
 | The news thread fan-out during a queued purge | news notifications | S and E: delete, re-create the login, post in a thread the old account followed; the new account is not notified |
 | A restored store's id sequence | start | E: a history file restored from before a reported line refused, and `recreate --keep` raising it |
-| The lineage check | start, direct CLI | E: a core and a store restored from one moment accepted; a core restored from before a start that stamped the store refused; matching backups from before an account, restored and run, then the first history's store refused; a store restored from an older backup of this lineage accepted and replayed; a crash after the log and after the stores' stamps each accepted at the next start, and two interrupted starts in a row, one of them with the section disabled, then accepted; a store placed by a start that crashed before stamping it accepted; a section disabled and re-enabled with neither file restored accepted, and with the core restored from before the store's stamp refused; a direct CLI refusing a mismatch and writing no id |
+| The lineage check | start, direct CLI | E: a core and a store restored from one moment accepted; a core restored from before a start that stamped the store refused; matching backups from before an account, restored and run, then the first history's store, stamped by a start after the copies, refused; a store restored from an older backup of this lineage accepted and replayed; a crash after the log and after the stores' stamps each accepted at the next start, and two interrupted starts in a row, one of them with the section disabled, then accepted; a store placed by a start that crashed before stamping it accepted; a section disabled and re-enabled with neither file restored accepted, and with the core restored from before the store's stamp refused; a direct CLI refusing a mismatch and writing no id |
 | `hxd store jobs` | CLI | E |
 | HOPE secrets kept with HOPE off and with `classic = false`; `hxd hope clear` | config, CLI | E `hope.rs` (off then on: HOPE works; a password set while off: refused over HOPE until set again; clear, and a crash after its commit finishing the rotation from `.next`, never adopting the old key) |
 | Chat-reaction forget and rekey | the desk, as the history store's writer | S (Delete then react, Rotate), E `reactions.rs` |
