@@ -2125,9 +2125,15 @@ waits for the last.
      next, a new file it made before the failure taken as found; a
      file a start makes is made whole in its schema's transaction,
      `core_id`, marker and id sequences raised above the core's, as
-     `recreate`'s is, and its store placed only after; `recreate` builds the new
-     file beside the old, folds the old one's log into it, and renames
-     the new one over it with the old one's owner and mode, refuses `--keep` of a
+     `recreate`'s is, and its store placed only after; `recreate` builds a new,
+     empty file in a directory of its own beside the old, checkpoints
+     the old file's log into the old file in place, and renames the new
+     one over it with the old one's owner and mode, discarding the old
+     file's rows, its log's included; it touches nothing but the store's
+     file, its `-wal` and `-shm` and what it made, refuses a `-wal` left
+     without its file, replaces a file that is no database without
+     folding it and a linked file where it lies, and wherever it stops
+     the path holds the old store or the new one; refuses `--keep` of a
      file the jobs cannot bring forward, and, of a
      file several stores share, replaces it for each, naming the rows a
      store never placed left there, and `--keep` refuses a file of

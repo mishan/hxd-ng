@@ -472,7 +472,8 @@ From a bind-mounted directory, the same with
 Or, to keep it running, take one snapshot of the filesystem the volume
 is on (`docker volume inspect hxd-ng` gives a named volume's path):
 database files copied one after another from a running server can
-disagree, and a start refuses such a set (operating.md, Backups).
+disagree, and a start catches only some such sets (operating.md,
+Backups).
 
 **Other users, read-only root.** The generated config goes in
 `/run/hxd-ng`, the one place outside the volume the entry point writes.

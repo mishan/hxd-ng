@@ -113,6 +113,7 @@ use hxd::store::Stamp;
 const CORE: &str = "hxd-ng.db";
 const HISTORY: &str = "hxd-ng-history.db";
 const H: &str = "[history]\n";
+const HN: &str = "[history]\n[news]\n";
 
 /// A config for a server in `dir` whose files are named absolutely, so a
 /// start run in this process finds what the binary would.
@@ -130,8 +131,8 @@ fn write_config(dir: &Path, sections: &str) {
     .unwrap();
 }
 
-/// Start `hxd` with `sections`: `Ok` once it says it serves, which it
-/// says after its stores are open, killed then; the refusal it exited
+/// Start `hxd` with `sections`: `Ok` once it says its ng port is bound,
+/// which it says after its stores are open, killed then; the refusal it exited
 /// with otherwise.
 fn start(dir: &Path, sections: &str) -> Result<(), String> {
     serve(dir, sections).map(drop)
@@ -173,7 +174,7 @@ fn serve_once(dir: &Path, sections: &str) -> Result<Server, String> {
     let mut said = String::new();
     loop {
         match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(line) if line.contains("serving ng clients only") => return Ok(server),
+            Ok(line) if line.contains("hotline-ng WebSocket on") => return Ok(server),
             Ok(line) => said += &(line + "\n"),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(said),
             Err(_) => panic!("hxd neither served nor exited: {said}"),
@@ -330,6 +331,17 @@ fn the_lineage_check_accepts_one_history_and_refuses_two() {
         (
             "a crash after the stamps",
             &[Start(H), Crash(H, Stamp::Stores), Start(H)],
+        ),
+        (
+            "a crash between two stores' stamps",
+            &[
+                Start(HN),
+                Crash(HN, Stamp::FirstStore),
+                Start(HN),
+                Crash(HN, Stamp::FirstStore),
+                Crash(HN, Stamp::FirstStore),
+                Start(HN),
+            ],
         ),
         (
             "a first start crashing after the stamps",
@@ -733,9 +745,13 @@ fn state(dir: &Path) -> State {
     out
 }
 
-/// Whatever refuses or fails a start, the start leaves every file as it
-/// found it, so the start after the cause is put right goes on as if it
-/// had never run: a new store's file is made and placed then, not before.
+/// Whatever refuses a start, or fails it before its checks pass, leaves
+/// every file as it found it, so the start after the cause is put right
+/// goes on as if it had never run: a new store's file is made and placed
+/// then, not before. One that fails making a new file may leave another
+/// it made, whole and unplaced, which the next start takes as found; a
+/// start interrupted after its checks is finished by the next (the
+/// lineage table's crashes).
 #[test]
 fn a_start_that_fails_changes_nothing_a_later_start_reads() {
     type Act = fn(&Path);
@@ -956,40 +972,89 @@ fn keeping_a_store_the_jobs_cannot_bring_forward_is_refused() {
     }
 }
 
-/// A replacement that cannot be built leaves the file it was to replace;
-/// one that can takes the file's place, mode and all.
+/// However far `recreate` gets before it stops, as a crash would stop
+/// it: the store's path holds the old store or the new one, whole, which
+/// a start takes; files beside it that are not the store's are left as
+/// they were; and a run again finishes the job, mode and all.
 #[test]
-fn recreate_keeps_the_file_until_its_replacement_is_made() {
+fn recreate_stopped_anywhere_leaves_a_store_and_a_rerun_finishes() {
+    use hxd::store::Halt;
+    let strangers = [".new", ".old", ".recreate", ".new-wal"];
+    for halt in [
+        Halt::Staged,
+        Halt::Built,
+        Halt::Folded,
+        Halt::Moved,
+        Halt::Swept,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        start(dir, H).unwrap();
+        exec(
+            dir,
+            HISTORY,
+            "INSERT INTO chat_line (nick, body, at) VALUES ('a', 'old', 0);",
+        );
+        for s in strangers {
+            std::fs::write(dir.join(format!("{HISTORY}{s}")), "not the store's").unwrap();
+        }
+        let config = hxd::Config::load(&dir.join("hxd-ng.toml")).unwrap();
+        hxd::store::recreate_until(&config, "history", false, |_| true, Some(halt)).unwrap_err();
+        // Left as a crash leaves it, and nobody else's to write in.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let stage = (std::fs::read_dir(dir).unwrap())
+                .map(|e| e.unwrap().path())
+                .find(|p| p.to_string_lossy().contains(".recreate-"))
+                .expect("a halt leaves its stage");
+            let mode = std::fs::metadata(&stage).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{halt:?}");
+        }
+        let lines = count(dir, HISTORY, "SELECT count(*) FROM chat_line");
+        let replaced = matches!(halt, Halt::Moved | Halt::Swept);
+        assert_eq!(lines, if replaced { 0 } else { 1 }, "{halt:?}");
+        for s in strangers {
+            let kept = std::fs::read_to_string(dir.join(format!("{HISTORY}{s}"))).unwrap();
+            assert_eq!(kept, "not the store's", "{halt:?}: {s}");
+        }
+        start(dir, H).unwrap_or_else(|e| panic!("{halt:?}: {e}"));
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
+        std::fs::set_permissions(dir.join(HISTORY), std::fs::Permissions::from_mode(0o640))
+            .unwrap();
+        hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap();
+        assert_eq!(count(dir, HISTORY, "SELECT count(*) FROM chat_line"), 0);
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(dir.join(HISTORY))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640,
+            "{halt:?}: the replacement keeps the file's mode"
+        );
+        start(dir, H).unwrap();
+    }
+}
+
+/// A log whose store file is gone is refused, and nothing is made.
+#[test]
+fn recreate_refuses_a_log_without_its_file() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     start(dir, H).unwrap();
-    let id = meta(dir, HISTORY)["run_id:history"].clone();
-    std::fs::create_dir(dir.join(format!("{HISTORY}.new"))).unwrap();
-    hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap_err();
-    assert_eq!(meta(dir, HISTORY)["run_id:history"], id);
-    std::fs::remove_dir(dir.join(format!("{HISTORY}.new"))).unwrap();
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    #[cfg(unix)]
-    std::fs::set_permissions(dir.join(HISTORY), std::fs::Permissions::from_mode(0o640)).unwrap();
-    hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap();
-    #[cfg(unix)]
+    std::fs::remove_file(dir.join(HISTORY)).unwrap();
+    std::fs::write(sidecar(&dir.join(HISTORY), "-wal"), "a log").unwrap();
+    let said = hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap_err();
+    assert!(said.contains("a log left without its store file"), "{said}");
+    assert!(!dir.join(HISTORY).exists(), "nothing made");
     assert_eq!(
-        std::fs::metadata(dir.join(HISTORY))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o640,
-        "the replacement keeps the file's mode"
+        std::fs::read_to_string(sidecar(&dir.join(HISTORY), "-wal")).unwrap(),
+        "a log"
     );
-    let left: Vec<_> = std::fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n.contains(".new") || n.contains(".old"))
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
-    start(dir, H).unwrap();
 }
 
 /// A core named by a link to it is held by one lock, whichever name.
@@ -1005,4 +1070,68 @@ fn a_core_named_by_a_link_shares_its_lock() {
     write_config(dir, real);
     let said = hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap_err();
     assert!(said.contains("stop it first"), "{said}");
+}
+
+/// Whatever stops `recreate` with an error, it takes its stage with it,
+/// and the store's file is as it was.
+#[test]
+fn recreate_that_fails_leaves_no_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    exec(
+        dir,
+        HISTORY,
+        "INSERT INTO chat_line (nick, body, at) VALUES ('a', 'old', 0);",
+    );
+    let wal = sidecar(&dir.join(HISTORY), "-wal");
+    let _ = std::fs::remove_file(&wal);
+    // A log that is a directory: no file can be folded or swept there.
+    std::fs::create_dir(&wal).unwrap();
+    hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap_err();
+    let staged = (std::fs::read_dir(dir).unwrap())
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".recreate-"))
+        .count();
+    assert_eq!(staged, 0);
+    std::fs::remove_dir(&wal).unwrap();
+    assert_eq!(count(dir, HISTORY, "SELECT count(*) FROM chat_line"), 1);
+}
+
+/// A store file that is no database is replaced like any other: its rows
+/// are what is being discarded.
+#[test]
+fn recreate_replaces_a_file_that_is_no_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    remove(dir, HISTORY);
+    std::fs::write(dir.join(HISTORY), "not a database at all").unwrap();
+    std::fs::write(sidecar(&dir.join(HISTORY), "-wal"), "nor this").unwrap();
+    hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap();
+    assert!(!sidecar(&dir.join(HISTORY), "-wal").exists());
+    start(dir, H).unwrap();
+}
+
+/// A store reached through a link is the file it links to that is
+/// replaced; the link stays.
+#[cfg(unix)]
+#[test]
+fn recreate_replaces_the_file_a_link_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    exec(
+        dir,
+        HISTORY,
+        "INSERT INTO chat_line (nick, body, at) VALUES ('a', 'old', 0);",
+    );
+    std::fs::create_dir(dir.join("disk")).unwrap();
+    std::fs::rename(dir.join(HISTORY), dir.join("disk/h.db")).unwrap();
+    std::os::unix::fs::symlink(dir.join("disk/h.db"), dir.join(HISTORY)).unwrap();
+    hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap();
+    let link = std::fs::symlink_metadata(dir.join(HISTORY)).unwrap();
+    assert!(link.file_type().is_symlink(), "the link kept");
+    assert_eq!(count(dir, "disk/h.db", "SELECT count(*) FROM chat_line"), 0);
+    start(dir, H).unwrap();
 }

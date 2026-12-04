@@ -558,10 +558,10 @@ fn survey(
 }
 
 /// Each configured store checked against the core, every file read
-/// before the core so a store's marker is never newer than the job ids
-/// it is compared with, and nothing written: a start or a command that
-/// refuses leaves every file as it found it. Answers the stores whose
-/// file a start is to make.
+/// first, before the core, so a store's marker is never newer than the
+/// job ids it is compared with, and nothing written: a start or a
+/// command that refuses leaves every file as it found it. Answers the
+/// stores whose file a start is to make.
 fn check_all(
     layout: &Layout,
     config: &Config,
@@ -573,7 +573,19 @@ fn check_all(
     let mut made = Vec::new();
     for (store, path, peek) in &found {
         match peek {
-            Some(peek) => says.judge(core, *store, path, peek)?,
+            // A command beside a running server may have read the file
+            // before a write the core then shows (a start's stamps, a
+            // line then reported), so it reads the file again, after the
+            // core, before it refuses; that read may be newer than the
+            // core's, so a refusal is the first read's.
+            Some(peek) => match says.judge(core, *store, path, peek) {
+                Err(first) if !start => {
+                    if says.judge(core, *store, path, &peek_at(path)?).is_err() {
+                        return Err(first);
+                    }
+                }
+                judged => judged?,
+            },
             None => made.push(*store),
         }
     }
@@ -641,6 +653,8 @@ fn new_file(
 pub enum Stamp {
     None,
     Logged,
+    /// The first configured store stamped, the rest not.
+    FirstStore,
     Stores,
     All,
 }
@@ -691,6 +705,9 @@ pub fn prepare(
         let path = layout.path(*store).expect("placed");
         file.store_meta_set(&[(run_key(*store), Some(run.clone()))])
             .map_err(store_err(path))?;
+        if stamp == Stamp::FirstStore {
+            return Ok(());
+        }
     }
     if stamp == Stamp::Stores {
         return Ok(());
@@ -813,12 +830,51 @@ pub fn command(config: &Config, args: &[String]) -> Result<String, String> {
 /// whose file is lost, or with `keep` the file there kept and made this
 /// core's again on the operator's word. `confirm` is asked, with what is
 /// lost, before a file is replaced.
+///
+/// It touches only the store's file, that file's `-wal` and `-shm`, and
+/// what it made itself, in a directory of its own beside the file; and
+/// however far it gets, the store's path holds the old store or the new
+/// one, whole, which the next start takes as it finds it, or which a run
+/// again replaces.
 pub fn recreate(
     config: &Config,
     name: &str,
     keep: bool,
     confirm: impl FnOnce(&str) -> bool,
 ) -> Result<String, String> {
+    recreate_until(config, name, keep, confirm, None)
+}
+
+/// Where a test stops [`recreate`] short, as a crash there would: after
+/// each step that changes a file.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Halt {
+    Staged,
+    Built,
+    Folded,
+    Moved,
+    Swept,
+}
+
+#[doc(hidden)]
+pub fn recreate_until(
+    config: &Config,
+    name: &str,
+    keep: bool,
+    confirm: impl FnOnce(&str) -> bool,
+    halt: Option<Halt>,
+) -> Result<String, String> {
+    // A halt stands in for a crash, which cleans nothing up: the stage is
+    // left as one would leave it.
+    let halted = std::cell::Cell::new(false);
+    let stop = |at: Halt| match halt == Some(at) {
+        true => {
+            halted.set(true);
+            Err(format!("halted after {at:?}"))
+        }
+        false => Ok(()),
+    };
     let store = Store::parse(name)
         .ok_or_else(|| format!("no store {name:?}: history, news, avatars or push"))?;
     // Locked before the layout is read, so it is the one a server left.
@@ -842,6 +898,14 @@ pub fn recreate(
                 "the {name} store was never placed: a start with [{name}] configured places it"
             ))
         }
+    };
+    // A store reached through a link is the file it links to: renaming
+    // over the link would leave that file, rows and all.
+    let path = match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() => path
+            .canonicalize()
+            .map_err(|e| format!("{}: a link to no store file ({e})", path.display()))?,
+        _ => path,
     };
     let key = crate::database_path(&path)?;
     if key == crate::database_path(&layout.core)? {
@@ -897,6 +961,18 @@ pub fn recreate(
             }
         }
     }
+    let beside = |suffix: &str| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        PathBuf::from(p)
+    };
+    // A log whose file is gone would be played into the new one.
+    if !path.exists() && beside("-wal").exists() {
+        return Err(format!(
+            "{}: a log left without its store file; move it aside and run this again",
+            beside("-wal").display()
+        ));
+    }
     if path.exists() {
         let names = |placing: bool| -> Vec<_> {
             (sharing.iter())
@@ -923,62 +999,111 @@ pub fn recreate(
             return Err("nothing changed".into());
         }
     }
-    // Made whole beside it and renamed over it, so the path always holds
-    // the old file or the new one. The old one's log is folded in first,
-    // so none of its rows lives only in a `-wal` that could outlast it
-    // beside the new file.
-    let beside = |suffix: &str| {
-        let mut p = path.as_os_str().to_owned();
-        p.push(suffix);
-        PathBuf::from(p)
-    };
-    let gone = |p: PathBuf| match std::fs::remove_file(&p) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", p.display())),
-        _ => Ok(()),
-    };
-    for suffix in [".new", ".new-wal", ".new-shm"] {
-        gone(beside(suffix))?;
-    }
-    let new = beside(".new");
-    new_file(&new, &says, &sharing, newest)?;
+    // Made whole in a directory only this run uses, beside the file so
+    // one rename publishes it. The old file's log is folded into the old
+    // file first, so what is left beside the new one is an empty log; a
+    // file that is no database has its log, which nothing could read,
+    // removed before the rename instead.
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let old = std::fs::metadata(&path).ok();
-    if old.is_some() {
-        checkpoint(&path)?;
-    }
-    #[cfg(unix)]
-    if let Some(old) = &old {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mode = std::fs::Permissions::from_mode(old.mode() & 0o7777);
-        std::fs::set_permissions(&new, mode).map_err(|e| format!("{}: {e}", new.display()))?;
-        // Only root may give a file away; anyone else already owns it.
-        if (old.uid(), old.gid())
-            != std::fs::metadata(&new)
-                .map(|m| (m.uid(), m.gid()))
-                .unwrap_or_default()
-        {
-            std::os::unix::fs::chown(&new, Some(old.uid()), Some(old.gid())).map_err(|e| {
-                format!(
-                    "{}: giving it {}'s owner: {e}",
-                    new.display(),
-                    path.display()
-                )
-            })?;
+    let database = old.is_some() && hxd_store_sqlite::peek(&path).is_ok();
+    let sweep = || -> Result<(), String> {
+        for suffix in ["-wal", "-shm"] {
+            match std::fs::remove_file(beside(suffix)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(format!("{}: {e}", beside(suffix).display()))
+                }
+                _ => {}
+            }
         }
+        Ok(())
+    };
+    let stage = Stage::new(
+        dir.join(format!(".{file_name}.recreate-{}", random_hex())),
+        &halted,
+    )?;
+    stop(Halt::Staged)?;
+    let new = stage.path.join(&*file_name);
+    {
+        new_file(&new, &says, &sharing, newest)?;
+        stop(Halt::Built)?;
+        match database {
+            true => checkpoint(&path)?,
+            false => sweep()?,
+        }
+        stop(Halt::Folded)?;
+        #[cfg(unix)]
+        if let Some(old) = &old {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = std::fs::Permissions::from_mode(old.mode() & 0o7777);
+            std::fs::set_permissions(&new, mode).map_err(|e| format!("{}: {e}", new.display()))?;
+            // Only root may give a file away; anyone else already owns it.
+            if (old.uid(), old.gid())
+                != std::fs::metadata(&new)
+                    .map(|m| (m.uid(), m.gid()))
+                    .unwrap_or_default()
+            {
+                std::os::unix::fs::chown(&new, Some(old.uid()), Some(old.gid())).map_err(|e| {
+                    format!(
+                        "{}: giving it {}'s owner: {e}",
+                        new.display(),
+                        path.display()
+                    )
+                })?;
+            }
+        }
+        std::fs::rename(&new, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        stop(Halt::Moved)?;
+        sweep()?;
+        stop(Halt::Swept)?;
     }
-    std::fs::rename(&new, &path).map_err(|e| format!("{}: {e}", path.display()))?;
-    for suffix in ["-wal", "-shm"] {
-        gone(beside(suffix))?;
-    }
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    drop(stage);
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut said = format!("made {} empty for the {name} store", path.display());
     if sharing.contains(&Store::History) {
         said += &room_marks(config, None);
     }
     Ok(said)
+}
+
+/// The directory a [`recreate`] builds its file in, made owner-only so
+/// nobody else can swap what it holds before it is published, and
+/// removed when the run ends, however it ends, but at a halt, which
+/// stands for a crash.
+struct Stage<'a> {
+    path: PathBuf,
+    halted: &'a std::cell::Cell<bool>,
+}
+
+impl<'a> Stage<'a> {
+    fn new(path: PathBuf, halted: &'a std::cell::Cell<bool>) -> Result<Self, String> {
+        let mut make = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+        make.create(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(Stage { path, halted })
+    }
+}
+
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        if self.halted.get() {
+            return;
+        }
+        if let Err(e) = std::fs::remove_dir_all(&self.path) {
+            tracing::warn!(
+                "{}: {e}; it holds nothing still needed",
+                self.path.display()
+            );
+        }
+    }
 }
 
 /// Fold `path`'s log into it before it is replaced.

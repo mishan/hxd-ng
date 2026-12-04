@@ -800,7 +800,7 @@ row says otherwise; each is whatever its key names.
 | `roles.toml` | `[roles] file` | Every grant the roles gave; accounts keep listing roles that no longer grant anything. |
 | `rooms.toml` | `[rooms] file` | Every room, its gates and topic; their lines stay in the database with no room to read them in. |
 | The core file, with its `-wal` | `[store] path` | Private messages and relationships, the moderation trail, reports and bans, the emoji catalog, the registrars' records the server has fetched, and where each store below was placed: without it, a start places them again. Copy it, and each below, with the server stopped, or as one filesystem snapshot of them all ([below](#backups)). |
-| The stores' SQLite files, beside the core on a new install | `[history] db`, `[news] db`, `[avatars] db`, `[push] db` | Chat history, news, avatars and push devices, each where its section's file, or the core file, says. |
+| The stores' SQLite files, each with its `-wal`, beside the core on a new install | `[history] db`, `[news] db`, `[avatars] db`, `[push] db` | Chat history, news, avatars and push devices, each where its section's file, or the core file, says. |
 | `news-guest.key`, beside the news database | `[news] guest_secret` | The guests' articles already kept are counted against no address. |
 | `messaging-requests.key`, beside the inbox database | `[messaging] request_secret` | Every address's count of requests sent today starts again, no guest is held by its address any more, and approving a guest no longer releases what it had waiting. |
 | `news-blobs/` | `[news] blobs` | Every image attached to an article. |
@@ -829,7 +829,7 @@ Copy the core file and the stores' files with the server stopped, or
 in one snapshot of the filesystem that holds them all: copies of the
 files taken one after another from a running server can disagree (a
 line logged between them and reported in the core file), and a start
-refuses the set. Restore the core file together with the stores' files
+catches only some of the ways they can. Restore the core file together with the stores' files
 copied with it:
 they hold rows keyed by an account's login that a core restored alone
 could hand to a new account of that name. Restore a store's file alone
@@ -865,8 +865,13 @@ above every one the core names, with the old file's owner and mode
 (or, where there was none, owner-only and owned by whoever runs it, so
 run it as the server's user); it asks first, saying what is lost
 (for the history store, the rooms' signing marks, taken from the rooms
-file again at the next start), unless `--yes`. `--keep` keeps the file
-instead, raising its ids above the core's and making it this history's
+file again at the next start), unless `--yes`. It folds the old file's
+`-wal` into the old file in place, then renames the new, empty one over
+it, so whatever the old file held, in it or in its `-wal`, is gone; a
+run stopped part way leaves the old store or the new one at the path,
+and a crash may leave a `.<file>.recreate-<id>` directory beside it,
+which can be deleted. A store's file reached through a link is replaced
+where the link points, the link kept. `--keep` keeps the file instead, raising its ids above the core's and making it this history's
 again: for a copy the checks cannot place, such as one taken before its
 store was first stamped. The operator commands that open a store, the
 moderation commands such as `hxd history redact` and `hxd purge`, `hxd
