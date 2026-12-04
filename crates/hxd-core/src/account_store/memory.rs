@@ -10,16 +10,38 @@ use super::{AccountStore, Answer, Committed, Moved, StoreTx, TxPart};
 use crate::ban::{Ban, BanTarget};
 use crate::inbox::{Mailbox, MemoryStore, StoreError};
 use crate::moderation::MemoryModeration;
+use crate::outbox::{Job, JobRow, JobSpec, StoreName};
 use crate::relationships::MemoryRelationships;
 
-/// The lock, and `store_meta`, which nothing but a commit writes.
+/// The lock, and what nothing but a commit writes.
 #[derive(Default)]
-pub(crate) struct Db(Mutex<BTreeMap<&'static str, Vec<u8>>>);
+pub(crate) struct Db(Mutex<Own>);
+
+/// `store_meta` and `owed_job`.
+#[derive(Default, Clone)]
+pub(crate) struct Own {
+    meta: BTreeMap<&'static str, Vec<u8>>,
+    jobs: Vec<(Job, bool)>,
+    /// The last job id issued, never issued again.
+    last_job: i64,
+}
+
+impl Own {
+    fn done(&mut self, id: i64) -> Result<(), StoreError> {
+        match self.jobs.iter_mut().find(|(j, _)| j.id == id) {
+            Some((_, done)) => {
+                *done = true;
+                Ok(())
+            }
+            None => Err(StoreError(format!("no job {id}"))),
+        }
+    }
+}
 
 /// A memory store's state, held under its file's lock: dropped before it.
 pub(crate) struct Locked<'a, T> {
     inner: MutexGuard<'a, T>,
-    _db: MutexGuard<'a, BTreeMap<&'static str, Vec<u8>>>,
+    _db: MutexGuard<'a, Own>,
 }
 
 impl<'a, T> Locked<'a, T> {
@@ -74,8 +96,9 @@ impl MemoryDb {
 
     /// `store_meta` as it reads.
     pub fn meta(&self) -> BTreeMap<String, Vec<u8>> {
-        let meta = self.db.0.lock().unwrap();
-        meta.iter()
+        let own = self.db.0.lock().unwrap();
+        own.meta
+            .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect()
     }
@@ -90,8 +113,8 @@ impl AccountStore for MemoryDb {
     /// Applied to copies of the stores the parts touch, swapped in only
     /// once every part has applied: one hold alone would keep a part's
     /// writes when a later one fails.
-    fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
-        let mut meta = self.db.0.lock().unwrap();
+    fn commit_then(&self, tx: &StoreTx, then: &mut dyn FnMut()) -> Result<Committed, StoreError> {
+        let mut own = self.db.0.lock().unwrap();
         // In the order an inbox operation takes them, through its gate.
         let mut inbox = self.inbox.inner.lock().unwrap();
         let mut relationships = self.relationships.inner.lock().unwrap();
@@ -160,7 +183,26 @@ impl AccountStore for MemoryDb {
                     }
                 }
                 TxPart::Meta(key, value) => {
-                    copy(&mut d, &*meta).insert(key.as_str(), value.clone());
+                    copy(&mut d, &*own).meta.insert(key.as_str(), value.clone());
+                    Answer::Nothing
+                }
+                TxPart::Job(spec) => {
+                    let own = copy(&mut d, &*own);
+                    own.last_job += 1;
+                    let id = own.last_job;
+                    let spec: JobSpec = spec.clone();
+                    own.jobs.push((Job { id, spec }, false));
+                    Answer::Job(id)
+                }
+                TxPart::JobDone(id) => {
+                    copy(&mut d, &*own).done(*id)?;
+                    Answer::Nothing
+                }
+                TxPart::Settle(ids) => {
+                    let own = copy(&mut d, &*own);
+                    for id in ids {
+                        own.done(*id)?;
+                    }
                     Answer::Nothing
                 }
                 #[cfg(any(test, feature = "test-support"))]
@@ -177,9 +219,21 @@ impl AccountStore for MemoryDb {
             *moderation = copy;
         }
         if let Some(copy) = d {
-            *meta = copy;
+            *own = copy;
         }
+        then();
         Ok(committed)
+    }
+
+    fn jobs(&self, store: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {
+        let own = self.db.0.lock().unwrap();
+        Ok((own.jobs.iter())
+            .filter(|(j, _)| j.spec.store() == store && j.id > above)
+            .map(|(job, done)| JobRow {
+                job: job.clone(),
+                done: *done,
+            })
+            .collect())
     }
 }
 

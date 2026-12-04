@@ -222,15 +222,7 @@ impl PushStore for SqliteStore {
     }
 
     fn unregister_all(&self, owner: &Mailbox) -> Result<Vec<Device>, StoreError> {
-        let conn = self.conn.lock().unwrap();
-        collect(
-            &conn,
-            &format!(
-                "DELETE FROM push_device WHERE {} RETURNING {COLUMNS}",
-                mailbox_sql(owner, "owner", 1)
-            ),
-            params![bind(owner)],
-        )
+        devices_purge_in(&self.conn.lock().unwrap(), owner)
     }
 
     fn devices(&self, owner: &Mailbox, now: SystemTime) -> Result<Vec<Device>, StoreError> {
@@ -267,44 +259,11 @@ impl PushStore for SqliteStore {
         login: &str,
         fingerprint: &[u8; 32],
     ) -> Result<Vec<Device>, StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = sql(conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-        let fp = fp_hex(fingerprint);
-        let held = collect(
-            &tx,
-            &format!(
-                "SELECT {COLUMNS} FROM push_device WHERE owner_fp IS NULL AND owner = ?1 \
-                 ORDER BY id"
-            ),
-            params![login],
-        )?;
-        // A device the identity already holds keeps the identity's row:
-        // that is the one the device itself last registered, and the
-        // login's is the older fact.
-        sql(tx.execute(
-            "DELETE FROM push_device \
-              WHERE owner_fp IS NULL AND owner = ?1 \
-                AND devid IN (SELECT devid FROM push_device WHERE owner_fp = ?2)",
-            params![login, fp],
-        ))?;
-        sql(tx.execute(
-            "UPDATE push_device SET owner_fp = ?2, delivery_point = NULL \
-              WHERE owner_fp IS NULL AND owner = ?1",
-            params![login, fp],
-        ))?;
-        sql(tx.commit())?;
-        Ok(held)
+        self.with_tx(|tx| devices_claim_in(tx, login, fingerprint))
     }
 
     fn devices_rotate(&self, from: &[u8; 32], _to: &[u8; 32]) -> Result<Vec<Device>, StoreError> {
-        // Drops, and does not move: see the trait's documentation and
-        // push-notifications.md §5.1.
-        let conn = self.conn.lock().unwrap();
-        collect(
-            &conn,
-            &format!("DELETE FROM push_device WHERE owner_fp = ?1 RETURNING {COLUMNS}"),
-            params![fp_hex(from)],
-        )
+        devices_rotate_in(&self.conn.lock().unwrap(), from)
     }
 
     fn devices_revoke_device(
@@ -493,4 +452,62 @@ impl PushStore for SqliteStore {
         ))?;
         Ok(())
     }
+}
+
+pub(crate) fn devices_purge_in(
+    conn: &Connection,
+    owner: &Mailbox,
+) -> Result<Vec<Device>, StoreError> {
+    collect(
+        conn,
+        &format!(
+            "DELETE FROM push_device WHERE {} RETURNING {COLUMNS}",
+            mailbox_sql(owner, "owner", 1)
+        ),
+        params![bind(owner)],
+    )
+}
+
+pub(crate) fn devices_claim_in(
+    tx: &Connection,
+    login: &str,
+    fingerprint: &[u8; 32],
+) -> Result<Vec<Device>, StoreError> {
+    let fp = fp_hex(fingerprint);
+    let held = collect(
+        tx,
+        &format!(
+            "SELECT {COLUMNS} FROM push_device WHERE owner_fp IS NULL AND owner = ?1 \
+             ORDER BY id"
+        ),
+        params![login],
+    )?;
+    // A device the identity already holds keeps the identity's row:
+    // that is the one the device itself last registered, and the
+    // login's is the older fact.
+    sql(tx.execute(
+        "DELETE FROM push_device \
+          WHERE owner_fp IS NULL AND owner = ?1 \
+            AND devid IN (SELECT devid FROM push_device WHERE owner_fp = ?2)",
+        params![login, fp],
+    ))?;
+    sql(tx.execute(
+        "UPDATE push_device SET owner_fp = ?2, delivery_point = NULL \
+          WHERE owner_fp IS NULL AND owner = ?1",
+        params![login, fp],
+    ))?;
+    Ok(held)
+}
+
+/// Drops, and does not move: see the trait's documentation and
+/// push-notifications.md §5.1.
+pub(crate) fn devices_rotate_in(
+    conn: &Connection,
+    from: &[u8; 32],
+) -> Result<Vec<Device>, StoreError> {
+    collect(
+        conn,
+        &format!("DELETE FROM push_device WHERE owner_fp = ?1 RETURNING {COLUMNS}"),
+        params![fp_hex(from)],
+    )
 }

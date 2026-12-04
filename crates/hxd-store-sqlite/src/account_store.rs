@@ -8,6 +8,7 @@ use std::time::Duration;
 use hxd_core::account_store::{AccountStore, Answer, Committed, Moved, StoreTx, TxPart};
 use hxd_core::ban::{Ban, BanTarget};
 use hxd_core::inbox::{Mailbox, StoreError};
+use hxd_core::outbox::{JobRow, StoreName};
 use rusqlite::{params, ErrorCode, Transaction, TransactionBehavior};
 
 use crate::{moderation, relationships, SqliteStore, Synchronous};
@@ -49,14 +50,19 @@ fn refused(e: rusqlite::Error) -> StoreError {
 }
 
 impl AccountStore for SqliteStore {
-    fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
+    fn commit_then(&self, tx: &StoreTx, then: &mut dyn FnMut()) -> Result<Committed, StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let t = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(refused)?;
         let committed = tx.apply(|part| part_in(&t, part))?;
         t.commit().map_err(refused)?;
+        then();
         Ok(committed)
+    }
+
+    fn jobs(&self, store: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {
+        crate::jobs::jobs_in(&self.conn.lock().unwrap(), store, above)
     }
 }
 
@@ -130,6 +136,17 @@ fn part_in(tx: &Transaction, part: &TxPart) -> Result<Answer, StoreError> {
                 params![key.as_str(), value],
             )
             .map_err(StoreError::new)?;
+            Answer::Nothing
+        }
+        TxPart::Job(spec) => Answer::Job(crate::jobs::job_in(tx, spec)?),
+        TxPart::JobDone(id) => {
+            crate::jobs::job_done_in(tx, *id)?;
+            Answer::Nothing
+        }
+        TxPart::Settle(ids) => {
+            for id in ids {
+                crate::jobs::job_done_in(tx, *id)?;
+            }
             Answer::Nothing
         }
         _ => unreachable!("the walk fails a test's failing part"),

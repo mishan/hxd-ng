@@ -122,6 +122,37 @@ impl AvatarStore for SqliteStore {
             params![unix(before)],
         ))
     }
+
+    fn rotate_identity(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<(), StoreError> {
+        self.with_tx(|tx| rotate_identity_in(tx, from, to))
+    }
+}
+
+/// An account's avatar goes with it.
+pub(crate) fn purge_account_in(tx: &rusqlite::Connection, login: &str) -> Result<(), StoreError> {
+    let owner = key(&AvatarOwner::Account(login.to_string()));
+    sql(tx.execute("DELETE FROM avatar WHERE owner = ?1", params![owner])).map(drop)
+}
+
+/// An identity's avatar becomes its successor's where the successor has
+/// none, and otherwise goes: nothing is left under a key rotated away.
+pub(crate) fn rotate_identity_in(
+    tx: &rusqlite::Connection,
+    from: &[u8; 32],
+    to: &[u8; 32],
+) -> Result<(), StoreError> {
+    if from == to {
+        return Ok(());
+    }
+    let (from, to) = (
+        key(&AvatarOwner::Identity(*from)),
+        key(&AvatarOwner::Identity(*to)),
+    );
+    sql(tx.execute(
+        "UPDATE OR IGNORE avatar SET owner = ?2 WHERE owner = ?1",
+        params![from, to],
+    ))?;
+    sql(tx.execute("DELETE FROM avatar WHERE owner = ?1", params![from])).map(drop)
 }
 
 #[cfg(test)]

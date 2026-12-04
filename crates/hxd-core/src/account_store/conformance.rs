@@ -16,6 +16,7 @@ use crate::inbox::{
     Mailbox, MessageKind, MessageRef, MessageStore, NewMessage, Pushed, StoreError,
 };
 use crate::moderation::ModerationStore;
+use crate::outbox::{Job, JobRow, JobSpec, StoreName};
 use crate::reaction::{MessageReactAct, MessageReacted, ReactionKey};
 use crate::relationships::{Cause, Part, RelationshipStore, Report, SentOn, Work};
 
@@ -35,6 +36,7 @@ pub fn run(new: &dyn Fn() -> CoreFile) {
     a_commit_failing_at_any_part_changes_nothing(new);
     a_rotation_no_store_can_place_is_refused(new);
     the_store_orders_the_parts_whatever_their_listed_order(new);
+    owed_jobs_are_listed_by_store_and_marked_done(new);
 }
 
 const A: [u8; 32] = [1; 32];
@@ -193,6 +195,7 @@ fn parts() -> Vec<TxPart> {
             },
         ),
         TxPart::Meta(MetaKey::Imported, b"yes".to_vec()),
+        TxPart::Job(JobSpec::purge(StoreName::News, &dave())),
     ]
 }
 
@@ -253,7 +256,9 @@ fn by_methods(c: &CoreFile, part: &TxPart) -> Result<Answer, StoreError> {
                 bans,
             }
         }
-        TxPart::Meta(..) => Answer::Nothing,
+        TxPart::Meta(..) | TxPart::Job(_) | TxPart::JobDone(_) | TxPart::Settle(_) => {
+            unreachable!("no method stands for it")
+        }
         TxPart::Fail { .. } => unreachable!("not a part of an act"),
     })
 }
@@ -310,6 +315,9 @@ fn state(c: &CoreFile) -> String {
         c.moderation.bans(None, None, usize::MAX).unwrap(),
         (c.meta)(),
     );
+    for store in StoreName::ALL {
+        out += &format!("{:?}\n", c.store.jobs(store, 0).unwrap());
+    }
     out
 }
 
@@ -345,6 +353,16 @@ fn each_part_alone_answers_as_its_methods_do(new: &dyn Fn() -> CoreFile) {
                 (committed.meta)().get(key.as_str()).map(String::as_bytes),
                 Some(&value[..]),
             );
+            continue;
+        }
+        if let TxPart::Job(spec) = &part {
+            assert_eq!(answers[0], Answer::Job(1));
+            let job = Job {
+                id: 1,
+                spec: spec.clone(),
+            };
+            let listed = committed.store.jobs(spec.store(), 0).unwrap();
+            assert_eq!(listed, [JobRow { job, done: false }]);
             continue;
         }
         let answer = by_methods(&methods, &part).unwrap();
@@ -423,4 +441,48 @@ fn the_store_orders_the_parts_whatever_their_listed_order(new: &dyn Fn() -> Core
         assert_eq!(got, expected, "listed as {order:?}");
         assert_eq!(state(&c), expected_state, "listed as {order:?}");
     }
+}
+
+fn owed_jobs_are_listed_by_store_and_marked_done(new: &dyn Fn() -> CoreFile) {
+    let c = new();
+    let commit = |parts: Vec<TxPart>| c.store.commit(&StoreTx { parts });
+    let specs = [
+        JobSpec::purge(StoreName::History, &alice()),
+        JobSpec::claim(StoreName::News, "carol", C),
+        JobSpec::rotate(StoreName::History, Some("alice"), A, B),
+        JobSpec::rotate(StoreName::Push, None, A, B),
+    ];
+    let answers = commit(specs.iter().cloned().map(TxPart::Job).collect())
+        .unwrap()
+        .answers;
+    assert_eq!(answers, (1..=4).map(Answer::Job).collect::<Vec<_>>());
+    let listed = |store, above| -> Vec<(i64, bool)> {
+        let rows = c.store.jobs(store, above).unwrap();
+        rows.iter().map(|r| (r.job.id, r.done)).collect()
+    };
+    let history = c.store.jobs(StoreName::History, 0).unwrap();
+    assert_eq!(history[1].job.spec, specs[2], "read back as written");
+    assert_eq!(listed(StoreName::History, 0), [(1, false), (3, false)]);
+    assert_eq!(listed(StoreName::History, 1), [(3, false)]);
+    assert_eq!(listed(StoreName::Avatars, 0), []);
+
+    commit(vec![TxPart::JobDone(1)]).unwrap();
+    commit(vec![TxPart::JobDone(1)]).expect("done again is no change");
+    commit(vec![TxPart::Settle(vec![2, 3])]).unwrap();
+    assert_eq!(listed(StoreName::History, 0), [(1, true), (3, true)]);
+    assert_eq!(listed(StoreName::News, 0), [(2, true)]);
+
+    // A job never written refuses the whole commit, and a commit that
+    // fails writes no job and issues no id.
+    let before = state(&c);
+    for parts in [
+        vec![TxPart::JobDone(99)],
+        vec![TxPart::Settle(vec![4, 99])],
+        vec![TxPart::Job(specs[0].clone()), TxPart::Fail { after: 1 }],
+    ] {
+        assert!(commit(parts.clone()).is_err(), "{parts:?}");
+        assert_eq!(state(&c), before, "{parts:?}");
+    }
+    let answers = commit(vec![TxPart::Job(specs[0].clone())]).unwrap().answers;
+    assert_eq!(answers, [Answer::Job(5)]);
 }

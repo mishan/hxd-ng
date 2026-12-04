@@ -1,0 +1,293 @@
+//! The commit sequence and the install lock (§4.4 "Enqueued at install,
+//! in commit order", §5.3 steps 1, 2 and 4's enqueue).
+//!
+//! A commit takes the sequence's next value while it still holds the
+//! core's commit connection, so the sequence is the commit order; an
+//! install waits for the one before it, then, holding the install lock
+//! exclusive, runs its caller's step (the view and the sessions, once
+//! there is a view) and queues the commit's jobs. A live write or a
+//! mailbox-keyed read holds the lock shared while it resolves its
+//! mailbox and queues, so it lands wholly before an install or wholly
+//! after it.
+
+use std::collections::BTreeMap;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
+
+use super::{Job, JobQueue, Refused, StoreName};
+use crate::account_store::{AccountStore, Committed, StoreTx};
+use crate::inbox::StoreError;
+
+pub struct Outbox {
+    /// The next commit's place.
+    next: AtomicU64,
+    installed: Mutex<Turns>,
+    turn: Condvar,
+    install: RwLock<()>,
+    queues: BTreeMap<StoreName, Arc<dyn JobQueue>>,
+    stale: AtomicBool,
+    /// Every thread refused, for the test of an abandoned install's
+    /// fallback.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) no_threads: AtomicBool,
+    /// Installs waiting for an earlier turn, for a test to know one is.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) waiting: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct Turns {
+    /// The last place installed.
+    last: u64,
+    /// The jobs of installs abandoned before their turn, queued when it
+    /// comes.
+    abandoned: BTreeMap<u64, Vec<Job>>,
+}
+
+/// The install lock, held shared.
+pub struct Live<'a>(#[allow(dead_code)] RwLockReadGuard<'a, ()>);
+
+/// A commit made and not yet installed. Dropped uninstalled, by a caller
+/// that returned early, it marks the outbox stale, since the view is
+/// behind the store, and its jobs are queued in its turn without the
+/// dropping thread waiting for it: by a thread of its own, or, where none
+/// can be made, by the next install, so until one comes they are only
+/// in the job table, for a restart's replay. A step that panics marks it
+/// stale and queues them under the install lock it holds.
+pub struct Pending {
+    outbox: Arc<Outbox>,
+    seq: u64,
+    pub committed: Committed,
+    jobs: Vec<Job>,
+    installed: bool,
+}
+
+impl Outbox {
+    /// One queue for each store.
+    pub fn new(queues: Vec<Arc<dyn JobQueue>>) -> Self {
+        let queues: BTreeMap<_, _> = queues.into_iter().map(|q| (q.store(), q)).collect();
+        assert!(
+            StoreName::ALL.iter().all(|s| queues.contains_key(s)),
+            "every store has a queue, if only to mark its jobs done"
+        );
+        Outbox {
+            next: AtomicU64::new(1),
+            installed: Mutex::default(),
+            turn: Condvar::new(),
+            install: RwLock::new(()),
+            queues,
+            stale: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            no_threads: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            waiting: Default::default(),
+        }
+    }
+
+    /// Commit `tx`, taking its place in the sequence only if it commits.
+    pub fn commit(
+        self: &Arc<Self>,
+        core: &dyn AccountStore,
+        tx: &StoreTx,
+    ) -> Result<Pending, StoreError> {
+        let mut seq = 0;
+        let committed = core.commit_then(tx, &mut || {
+            seq = self.next.fetch_add(1, Ordering::SeqCst);
+        })?;
+        Ok(Pending {
+            outbox: self.clone(),
+            seq,
+            jobs: committed.jobs(tx),
+            committed,
+            installed: false,
+        })
+    }
+
+    /// Hold the install lock shared, for a live write or a read: busy
+    /// while the outbox is stale, a write or a read resolved from a view
+    /// behind the store being one that could land under the wrong
+    /// mailbox (§5.3). A thread holding one never takes a second: a
+    /// writer waiting for the lock holds new readers back. An install
+    /// dropped by a thread holding one never waits on it.
+    pub fn live(&self) -> Result<Live<'_>, Refused> {
+        let held = self.install.read().unwrap_or_else(|e| e.into_inner());
+        match self.is_stale() {
+            true => Err(Refused::Busy),
+            false => Ok(Live(held)),
+        }
+    }
+
+    /// Whether an install was abandoned, leaving the view behind.
+    pub fn is_stale(&self) -> bool {
+        self.stale.load(Ordering::SeqCst)
+    }
+
+    /// The place the next install takes.
+    pub fn next_install(&self) -> u64 {
+        self.turns().last + 1
+    }
+
+    fn turns(&self) -> std::sync::MutexGuard<'_, Turns> {
+        self.installed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait for the installs before `seq`, queueing in its turn any an
+    /// abandoned one left with nobody to queue it.
+    fn wait_turn(&self, seq: u64) {
+        let mut turns = self.turns();
+        while turns.last + 1 < seq {
+            let next = turns.last + 1;
+            match turns.abandoned.remove(&next) {
+                Some(jobs) => {
+                    drop(turns);
+                    self.enqueue_locked(&jobs);
+                    self.advance(next);
+                    turns = self.turns();
+                }
+                None => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.waiting.fetch_add(1, Ordering::SeqCst);
+                    turns = self.turn.wait(turns).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+
+    /// An abandoned install's jobs queued and its turn advanced, by
+    /// whoever takes them from `slot` first.
+    fn hand_off(&self, seq: u64, slot: &Mutex<Option<Vec<Job>>>) {
+        let jobs = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(jobs) = jobs {
+            self.enqueue_locked(&jobs);
+            self.advance(seq);
+        }
+    }
+
+    fn enqueue_locked(&self, jobs: &[Job]) {
+        let _held = self.install.write().unwrap_or_else(|e| e.into_inner());
+        self.enqueue(jobs);
+    }
+
+    fn enqueue(&self, jobs: &[Job]) {
+        for job in jobs {
+            self.queues[&job.spec.store()].push_job(job.clone());
+        }
+    }
+
+    /// `seq` installed, and each abandoned install after it, queued in
+    /// its turn.
+    fn advance(&self, mut seq: u64) {
+        loop {
+            let mut turns = self.turns();
+            turns.last = turns.last.max(seq);
+            let next = turns.last + 1;
+            let Some(jobs) = turns.abandoned.remove(&next) else {
+                self.turn.notify_all();
+                return;
+            };
+            drop(turns);
+            self.enqueue_locked(&jobs);
+            seq = next;
+        }
+    }
+}
+
+impl Pending {
+    /// Install: after the install before it, under the install lock
+    /// exclusive, `step`, then the jobs queued on their stores in id
+    /// order, as one step against every live write.
+    pub fn install(mut self, step: impl FnOnce(&Committed)) {
+        self.outbox.wait_turn(self.seq);
+        self.locked(step);
+    }
+
+    /// [`Self::install`] without waiting its turn: the ablation a harness
+    /// scenario shows caught.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn install_out_of_turn(mut self, step: impl FnOnce(&Committed)) {
+        self.locked(step);
+    }
+
+    /// Install with its jobs left for the writers to find some other
+    /// way: the ablation of a writer that learns of jobs by polling.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn install_without_jobs(mut self, step: impl FnOnce(&Committed)) {
+        self.jobs.clear();
+        self.install(step);
+    }
+
+    /// Gone with the process that made it: nothing is installed or
+    /// queued, as after a crash, where a start's replay applies its jobs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn crash(mut self) {
+        self.installed = true;
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn jobs(&self) -> &[Job] {
+        &self.jobs
+    }
+
+    fn locked(&mut self, step: impl FnOnce(&Committed)) {
+        let held = (self.outbox.install.write()).unwrap_or_else(|e| e.into_inner());
+        // Marked stale before the lock goes, so no live write resolves
+        // against what a panicking step left half made.
+        let stepped = catch_unwind(AssertUnwindSafe(|| step(&self.committed)));
+        if stepped.is_err() {
+            self.outbox.stale.store(true, Ordering::SeqCst);
+        }
+        self.outbox.enqueue(&self.jobs);
+        self.installed = true;
+        drop(held);
+        self.outbox.advance(self.seq);
+        if let Err(panic) = stepped {
+            resume_unwind(panic);
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if self.installed {
+            return;
+        }
+        self.outbox.stale.store(true, Ordering::SeqCst);
+        let jobs = std::mem::take(&mut self.jobs);
+        let mut turns = self.outbox.turns();
+        if turns.last + 1 < self.seq {
+            turns.abandoned.insert(self.seq, jobs);
+            return;
+        }
+        drop(turns);
+        // Its turn, but the dropping thread may hold the install lock
+        // shared: the jobs are queued once every reader lets go, by a
+        // thread that waits for that in its place. Where none can be
+        // made, they wait for the next install, which queues them in
+        // this turn before its own; the outbox is stale meanwhile.
+        let (outbox, seq) = (self.outbox.clone(), self.seq);
+        let slot = Arc::new(Mutex::new(Some(jobs)));
+        #[cfg(any(test, feature = "test-support"))]
+        let refused = outbox.no_threads.load(Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let refused = false;
+        let (theirs, held) = (slot.clone(), outbox.clone());
+        let spawned = (!refused).then(|| {
+            std::thread::Builder::new()
+                .name("outbox-install".into())
+                .spawn(move || held.hand_off(seq, &theirs))
+        });
+        if !matches!(spawned, Some(Ok(_))) {
+            tracing::error!("no thread for an abandoned install: left to the next");
+            let jobs = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(jobs) = jobs {
+                // An install may already be waiting for this turn.
+                outbox.turns().abandoned.insert(seq, jobs);
+                outbox.turn.notify_all();
+            }
+        }
+    }
+}

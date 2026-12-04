@@ -1,0 +1,634 @@
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::harness;
+use super::writer::FLUSH_BATCH;
+use super::*;
+use crate::account_store::MemoryDb;
+
+fn core() -> Arc<dyn AccountStore> {
+    Arc::new(MemoryDb::new())
+}
+
+#[test]
+fn memory_stores_pass_the_job_conformance_suite() {
+    conformance::run(&|| {
+        let log: Arc<dyn ChatLog> = Arc::new(crate::history::MemoryLog::default());
+        let news: Arc<dyn NewsStore> = Arc::new(crate::news::memory::MemoryNews::new());
+        let avatars: Arc<dyn AvatarStore> = Arc::new(crate::avatar::MemoryAvatars::default());
+        let push: Arc<dyn PushStore> = Arc::new(crate::push::memory::MemoryDevices::default());
+        conformance::Stores {
+            history: (Arc::new(Marked::new(log.clone())), log),
+            news: (Arc::new(Marked::new(news.clone())), news),
+            avatars: (Arc::new(Marked::new(avatars.clone())), avatars),
+            push: (Arc::new(Marked::new(push.clone())), push),
+        }
+    });
+}
+
+#[test]
+fn keeps_the_pinned_outbox_scenarios_and_catches_each_ablation() {
+    harness::check_scenarios(&core);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(1000))]
+    #[test]
+    fn keeps_every_outbox_invariant_over_drawn_sequences(
+        steps in proptest::collection::vec(proptest::prelude::any::<u32>(), 1..80)
+    ) {
+        harness::run_drawn(&core, &steps);
+    }
+}
+
+#[test]
+fn keeps_every_outbox_invariant_with_installs_racing() {
+    for seed in 1..4 {
+        harness::run_threaded(&core, seed).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+    }
+}
+
+/// A store that records what it applied, failing when told to.
+#[derive(Default)]
+struct Recorder {
+    applied: Mutex<Vec<String>>,
+    fail: Mutex<u32>,
+    marker: Mutex<i64>,
+}
+
+impl JobStore for Recorder {
+    fn applied_through(&self, _: StoreName) -> Result<i64, StoreError> {
+        Ok(*self.marker.lock().unwrap())
+    }
+
+    fn apply_job(&self, job: &Job, _: usize) -> Result<Applied, StoreError> {
+        let mut fail = self.fail.lock().unwrap();
+        if *fail > 0 {
+            *fail -= 1;
+            return Err(StoreError("down".into()));
+        }
+        let mut marker = self.marker.lock().unwrap();
+        if job.id <= *marker {
+            return Ok(Applied::Skipped);
+        }
+        self.applied.lock().unwrap().push(format!("job {}", job.id));
+        *marker = job.id;
+        Ok(Applied::Done)
+    }
+}
+
+fn wrote(what: &str) -> LiveOp<Recorder> {
+    let what = what.to_string();
+    Box::new(move |s: &Recorder| {
+        s.applied.lock().unwrap().push(what);
+        Ok(())
+    })
+}
+
+fn login(l: &str) -> MailboxKey {
+    MailboxKey::Login(l.into())
+}
+
+fn purge(id: i64, of: &str) -> Job {
+    Job {
+        id,
+        spec: JobSpec::purge(StoreName::History, &Mailbox::login(of)),
+    }
+}
+
+/// An outbox over a history writer on `store`, the other stores absent.
+fn outbox(core: &dyn AccountStore, store: Arc<Recorder>) -> (Arc<Outbox>, Arc<Writer<Recorder>>) {
+    let history = Writer::start(StoreName::History, Some(store), core, 2, 1).unwrap();
+    let mut queues: Vec<Arc<dyn JobQueue>> = vec![history.clone()];
+    for name in &StoreName::ALL[1..] {
+        queues.push(Writer::<Recorder>::start(*name, None, core, 2, 1).unwrap());
+    }
+    (Arc::new(Outbox::new(queues)), history)
+}
+
+#[test]
+fn a_failing_job_parks_its_own_mailboxes_and_lets_the_rest_through() {
+    let core = core();
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(&*core, store.clone());
+    *store.fail.lock().unwrap() = 1;
+    w.push_job(purge(1, "a"));
+    let live = outbox.live().unwrap();
+    w.write(&live, vec![login("a")], wrote("a")).unwrap();
+    w.write(&live, vec![login("b")], wrote("b")).unwrap();
+    w.push_job(purge(2, "c"));
+    drop(live);
+    let t0 = Instant::now();
+    assert_eq!(w.step(t0), Stepped::Failed(1));
+    assert_eq!(w.step(t0), Stepped::Live, "b goes ahead of the failing job");
+    let retry = match w.step(t0) {
+        Stepped::Idle(Some(at)) => at,
+        other => panic!("a parked write and a job in backoff, but {other:?}"),
+    };
+    assert!(retry > t0);
+    assert_eq!(w.step(retry), Stepped::Job(1, Applied::Done));
+    assert_eq!(w.step(retry), Stepped::Live);
+    assert_eq!(w.step(retry), Stepped::Job(2, Applied::Done));
+    assert_eq!(w.step(retry), Stepped::Idle(None));
+    assert_eq!(*store.applied.lock().unwrap(), ["b", "job 1", "a", "job 2"]);
+}
+
+#[test]
+fn live_writes_past_the_bound_are_busy_and_jobs_always_enter() {
+    let core = core();
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(&*core, store.clone());
+    let live = outbox.live().unwrap();
+    for n in 0..2 {
+        w.write(&live, vec![login("a")], wrote(&n.to_string()))
+            .unwrap();
+    }
+    let refused = w.write(&live, vec![login("a")], wrote("late"));
+    assert_eq!(refused.err(), Some(Refused::Busy));
+    w.push_job(purge(1, "a"));
+    drop(live);
+    while w.step(Instant::now()) != Stepped::Idle(None) {}
+    assert_eq!(*store.applied.lock().unwrap(), ["0", "1", "job 1"]);
+
+    // A store not configured: its writes refused, its jobs done once
+    // an install routes them to it.
+    let ws: Vec<_> = (StoreName::ALL.iter())
+        .map(|n| Writer::<Recorder>::start(*n, None, &*core, 2, 1).unwrap())
+        .collect();
+    let routed = Arc::new(Outbox::new(
+        ws.iter().map(|w| w.clone() as Arc<dyn JobQueue>).collect(),
+    ));
+    let avatars = &ws[2];
+    assert_eq!(avatars.store(), StoreName::Avatars);
+    let refused = avatars.write(&routed.live().unwrap(), vec![login("a")], wrote("x"));
+    assert_eq!(refused.err(), Some(Refused::NotConfigured));
+    let gone = Mailbox::login("a");
+    let tx = StoreTx {
+        parts: vec![TxPart::Job(JobSpec::purge(StoreName::Avatars, &gone))],
+    };
+    let p = routed.commit(&*core, &tx).unwrap();
+    let id = p.jobs()[0].id;
+    p.install(|_| {});
+    assert_eq!(
+        avatars.step(Instant::now()),
+        Stepped::Job(id, Applied::Done)
+    );
+    assert_eq!(avatars.flush_done(&*core), Ok(1));
+    assert!(core.jobs(StoreName::Avatars, 0).unwrap()[0].done);
+}
+
+#[test]
+fn a_read_waits_for_what_is_queued_under_its_mailbox_alone() {
+    let core = core();
+    let (outbox, w) = outbox(&*core, Arc::new(Recorder::default()));
+    w.push_job(purge(1, "a"));
+    let live = outbox.live().unwrap();
+    let (a, b) = (
+        w.read_after(&live, &login("a")),
+        w.read_after(&live, &login("b")),
+    );
+    drop(live);
+    assert!(w.job_names(&login("a")) && !w.job_names(&login("b")));
+    assert!(!w.read_ready(&a) && w.read_ready(&b));
+    assert_eq!(
+        w.wait_read(&a, Duration::from_millis(10)),
+        Err(Refused::Busy)
+    );
+    // What is queued after the read does not hold it.
+    w.write(&outbox.live().unwrap(), vec![login("a")], wrote("later"))
+        .unwrap();
+    w.step(Instant::now());
+    assert!(w.read_ready(&a));
+    assert!(w.wait_read(&a, Duration::ZERO).is_ok());
+}
+
+fn job_tx(of: &str) -> StoreTx {
+    StoreTx {
+        parts: vec![TxPart::Job(JobSpec::purge(
+            StoreName::History,
+            &Mailbox::login(of),
+        ))],
+    }
+}
+
+#[test]
+fn installs_go_in_commit_order_and_an_abandoned_one_holds_nobody() {
+    let core = core();
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(&*core, store.clone());
+    let failed = outbox.commit(
+        &*core,
+        &StoreTx {
+            parts: vec![TxPart::JobDone(99)],
+        },
+    );
+    assert!(failed.is_err(), "a failed commit takes no place");
+    let first = outbox.commit(&*core, &job_tx("a")).unwrap();
+    let second = outbox.commit(&*core, &job_tx("b")).unwrap();
+    let third = outbox.commit(&*core, &job_tx("c")).unwrap();
+    assert_eq!((first.seq(), second.seq(), third.seq()), (1, 2, 3));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let later = {
+        let order = order.clone();
+        std::thread::spawn(move || second.install(|_| order.lock().unwrap().push(2)))
+    };
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        order.lock().unwrap().is_empty(),
+        "the second waited for the first"
+    );
+    // The first's step panics: its jobs are queued all the same, the view
+    // marked stale, and the installs behind it go on.
+    let panicked = std::thread::spawn(move || first.install(|_| panic!("in the step")));
+    assert!(panicked.join().is_err());
+    later.join().unwrap();
+    third.install(|_| order.lock().unwrap().push(3));
+    assert_eq!(*order.lock().unwrap(), [2, 3]);
+    assert!(outbox.is_stale());
+    assert_eq!(outbox.live().err(), Some(Refused::Busy), "stale: no writes");
+    while w.step(Instant::now()) != Stepped::Idle(None) {}
+    assert_eq!(*store.applied.lock().unwrap(), ["job 1", "job 2", "job 3"]);
+}
+
+/// An install dropped before its turn waits for nobody: its jobs are
+/// queued in its turn by the install that brings it.
+#[test]
+fn an_install_dropped_before_its_turn_is_queued_in_it() {
+    let core = core();
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(&*core, store.clone());
+    let first = outbox.commit(&*core, &job_tx("a")).unwrap();
+    let second = outbox.commit(&*core, &job_tx("b")).unwrap();
+    assert!(outbox.live().is_ok());
+    let (dropped, gone) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(second);
+        let _ = dropped.send(());
+    });
+    gone.recv_timeout(Duration::from_secs(5))
+        .expect("the drop waited for the first install");
+    assert_eq!(outbox.live().err(), Some(Refused::Busy));
+    first.install(|_| {});
+    let third = outbox.commit(&*core, &job_tx("c")).unwrap();
+    assert_eq!(
+        outbox.next_install(),
+        third.seq(),
+        "the second's turn taken"
+    );
+    third.install(|_| {});
+    while w.step(Instant::now()) != Stepped::Idle(None) {}
+    assert_eq!(*store.applied.lock().unwrap(), ["job 1", "job 2", "job 3"]);
+}
+
+/// A store that panics instead of answering.
+struct Panicking(Mutex<u32>);
+
+impl JobStore for Panicking {
+    fn applied_through(&self, _: StoreName) -> Result<i64, StoreError> {
+        Ok(0)
+    }
+    fn apply_job(&self, _: &Job, _: usize) -> Result<Applied, StoreError> {
+        let mut left = self.0.lock().unwrap();
+        if *left > 0 {
+            *left -= 1;
+            drop(left);
+            panic!("the store panicked");
+        }
+        Ok(Applied::Done)
+    }
+}
+
+#[test]
+fn a_panic_in_a_write_or_a_job_is_answered_and_the_writer_goes_on() {
+    let core = core();
+    let w = Writer::start(
+        StoreName::History,
+        Some(Arc::new(Panicking(Mutex::new(1)))),
+        &*core,
+        4,
+        1,
+    )
+    .unwrap();
+    let queues: Vec<Arc<dyn JobQueue>> = std::iter::once(w.clone() as Arc<dyn JobQueue>)
+        .chain(StoreName::ALL[1..].iter().map(|n| {
+            Writer::<Panicking>::start(*n, None, &*core, 2, 1).unwrap() as Arc<dyn JobQueue>
+        }))
+        .collect();
+    let outbox = Outbox::new(queues);
+    let live = outbox.live().unwrap();
+    let panics = w.write(
+        &live,
+        vec![login("b")],
+        Box::new(|_| panic!("in the write")),
+    );
+    let fine = w.write(&live, vec![login("b")], Box::new(|_| Ok(())));
+    drop(live);
+    w.push_job(purge(1, "a"));
+    let t0 = Instant::now();
+    assert_eq!(w.step(t0), Stepped::Live);
+    assert!(
+        panics.unwrap().recv().unwrap().is_err(),
+        "answered with an error"
+    );
+    assert_eq!(w.step(t0), Stepped::Live);
+    assert_eq!(fine.unwrap().recv().unwrap(), Ok(()));
+    assert_eq!(w.step(t0), Stepped::Failed(1), "a panicking job fails");
+    let later = t0 + Duration::from_secs(120);
+    assert_eq!(
+        w.step(later),
+        Stepped::Job(1, Applied::Done),
+        "and is retried"
+    );
+}
+
+#[test]
+fn a_start_replays_what_its_store_missed_and_records_every_job_done() {
+    let core = core();
+    let commit = |parts| core.commit(&StoreTx { parts }).unwrap();
+    for of in ["a", "b", "c"] {
+        commit(job_tx(of).parts);
+    }
+    commit(vec![TxPart::JobDone(1)]);
+    // Applied through 2, which a crash left unrecorded: 3 is replayed,
+    // 1 done before is not, and 2 and 3 are recorded done.
+    let store = Arc::new(Recorder::default());
+    *store.marker.lock().unwrap() = 2;
+    Writer::start(StoreName::History, Some(store.clone()), &*core, 2, 1).unwrap();
+    assert_eq!(*store.applied.lock().unwrap(), ["job 3"]);
+    let done = |s| core.jobs(s, 0).unwrap().iter().all(|r| r.done);
+    assert!(done(StoreName::History));
+    // A store not configured holds nobody's place.
+    commit(vec![TxPart::Job(JobSpec::purge(
+        StoreName::Push,
+        &Mailbox::login("a"),
+    ))]);
+    assert!(!done(StoreName::Push));
+    Writer::<Recorder>::start(StoreName::Push, None, &*core, 2, 1).unwrap();
+    assert!(done(StoreName::Push));
+}
+
+/// A core whose commits all fail, counting them.
+struct Refusing(Arc<dyn AccountStore>, std::sync::atomic::AtomicUsize);
+impl AccountStore for Refusing {
+    fn commit_then(
+        &self,
+        _: &StoreTx,
+        _: &mut dyn FnMut(),
+    ) -> Result<crate::account_store::Committed, StoreError> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(StoreError("down".into()))
+    }
+    fn jobs(&self, s: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {
+        self.0.jobs(s, above)
+    }
+}
+
+#[test]
+fn a_flush_that_fails_keeps_what_it_would_have_recorded() {
+    let core = core();
+    let (_, w) = outbox(&*core, Arc::new(Recorder::default()));
+    core.commit(&job_tx("a")).unwrap();
+    w.push_job(core.jobs(StoreName::History, 0).unwrap()[0].job.clone());
+    w.step(Instant::now());
+    assert!(w
+        .flush_done(&Refusing(core.clone(), Default::default()))
+        .is_err());
+    assert_eq!(w.flush_done(&*core), Ok(1));
+    assert!(core.jobs(StoreName::History, 0).unwrap()[0].done);
+}
+
+/// A thread dropping an install in its turn while it holds the install
+/// lock shared is not blocked by it: the jobs are queued once it lets go.
+#[test]
+fn an_install_dropped_in_its_turn_under_a_live_guard_does_not_block() {
+    let core = core();
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(&*core, store.clone());
+    let first = outbox.commit(&*core, &job_tx("a")).unwrap();
+    let (done, dropped) = std::sync::mpsc::channel();
+    let held = outbox.clone();
+    std::thread::spawn(move || {
+        let live = held.live().unwrap();
+        drop(first);
+        drop(live);
+        let _ = done.send(());
+    });
+    dropped
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the drop blocked on the lock its own thread held");
+    let second = outbox.commit(&*core, &job_tx("b")).unwrap();
+    second.install(|_| {});
+    while w.step(Instant::now()) != Stepped::Idle(None) {}
+    assert_eq!(*store.applied.lock().unwrap(), ["job 1", "job 2"]);
+}
+
+/// A store whose every op takes a while, counting how many run at once.
+#[derive(Default)]
+struct Slow {
+    inside: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
+}
+
+impl Slow {
+    fn enter(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.inside.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        std::thread::sleep(Duration::from_millis(10));
+        self.inside.fetch_sub(1, SeqCst);
+    }
+}
+
+impl JobStore for Slow {
+    fn applied_through(&self, _: StoreName) -> Result<i64, StoreError> {
+        Ok(0)
+    }
+    fn apply_job(&self, _: &Job, _: usize) -> Result<Applied, StoreError> {
+        self.enter();
+        Ok(Applied::Done)
+    }
+}
+
+#[test]
+fn two_threads_stepping_one_writer_never_apply_at_once() {
+    let core = core();
+    let store = Arc::new(Slow::default());
+    let w = Writer::start(StoreName::History, Some(store.clone()), &*core, 16, 1).unwrap();
+    let queues: Vec<Arc<dyn JobQueue>> =
+        std::iter::once(w.clone() as Arc<dyn JobQueue>)
+            .chain(StoreName::ALL[1..].iter().map(|n| {
+                Writer::<Slow>::start(*n, None, &*core, 2, 1).unwrap() as Arc<dyn JobQueue>
+            }))
+            .collect();
+    let outbox = Outbox::new(queues);
+    let live = outbox.live().unwrap();
+    for n in 0..6 {
+        let op: LiveOp<Slow> = Box::new(|s: &Slow| {
+            s.enter();
+            Ok(())
+        });
+        w.write(&live, vec![login(&n.to_string())], op).unwrap();
+        w.push_job(purge(n + 1, &format!("j{n}")));
+    }
+    drop(live);
+    let steppers: Vec<_> = (0..2)
+        .map(|_| {
+            let w = w.clone();
+            std::thread::spawn(move || while w.step(Instant::now()) != Stepped::Idle(None) {})
+        })
+        .collect();
+    for s in steppers {
+        s.join().expect("a stepper panicked");
+    }
+    assert_eq!(store.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A writer kept busy still records what it applied, a batch at a time,
+/// rather than only once it runs out of work.
+#[test]
+fn a_busy_writer_records_its_jobs_done_in_batches() {
+    let core = core();
+    let (_, w) = outbox(&*core, Arc::new(Recorder::default()));
+    let tx = StoreTx {
+        parts: (0..FLUSH_BATCH + 2)
+            .map(|n| {
+                TxPart::Job(JobSpec::purge(
+                    StoreName::History,
+                    &Mailbox::login(n.to_string()),
+                ))
+            })
+            .collect(),
+    };
+    core.commit(&tx).unwrap();
+    for row in core.jobs(StoreName::History, 0).unwrap() {
+        w.push_job(row.job);
+    }
+    for _ in 0..FLUSH_BATCH {
+        assert!(matches!(
+            w.step_and_settle(&*core, Instant::now()),
+            Stepped::Job(..)
+        ));
+    }
+    let done = core.jobs(StoreName::History, 0).unwrap();
+    assert_eq!(done.iter().filter(|r| r.done).count(), FLUSH_BATCH);
+}
+
+/// A busy writer whose settlement failed tries again once its wait is
+/// up, not at every step behind it.
+#[test]
+fn a_busy_writer_waits_to_settle_again_after_a_failure() {
+    let core = core();
+    let (_, w) = outbox(&*core, Arc::new(Recorder::default()));
+    let tx = StoreTx {
+        parts: (0..FLUSH_BATCH + 4)
+            .map(|n| {
+                TxPart::Job(JobSpec::purge(
+                    StoreName::History,
+                    &Mailbox::login(n.to_string()),
+                ))
+            })
+            .collect(),
+    };
+    core.commit(&tx).unwrap();
+    for row in core.jobs(StoreName::History, 0).unwrap() {
+        w.push_job(row.job);
+    }
+    let down = Refusing(core.clone(), Default::default());
+    let now = Instant::now();
+    for _ in 0..FLUSH_BATCH + 4 {
+        w.step_and_settle(&down, now);
+    }
+    assert_eq!(down.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    w.step_and_settle(&*core, now + std::time::Duration::from_secs(120));
+    let done = core.jobs(StoreName::History, 0).unwrap();
+    assert!(done.iter().all(|r| r.done), "settled once the wait was up");
+}
+
+/// An idle writer whose settlement failed waits to try again too.
+#[test]
+fn an_idle_writer_waits_to_settle_again_after_a_failure() {
+    let core = core();
+    let (_, w) = outbox(&*core, Arc::new(Recorder::default()));
+    core.commit(&job_tx("a")).unwrap();
+    w.push_job(core.jobs(StoreName::History, 0).unwrap()[0].job.clone());
+    let now = Instant::now();
+    w.step(now);
+    let down = Refusing(core.clone(), Default::default());
+    assert!(!w.settle(&down, now, 1));
+    assert!(!w.settle(&down, now, 1));
+    assert_eq!(down.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(w.settle(&*core, now + Duration::from_secs(120), 1));
+    assert!(core.jobs(StoreName::History, 0).unwrap()[0].done);
+}
+
+/// An install already waiting its turn when the one before it is
+/// abandoned with no thread to be had is woken to queue its jobs.
+#[test]
+fn an_install_waiting_when_the_one_before_is_left_to_it_goes_on() {
+    let core = core();
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(&*core, store.clone());
+    outbox
+        .no_threads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = outbox.commit(&*core, &job_tx("a")).unwrap();
+    let second = outbox.commit(&*core, &job_tx("b")).unwrap();
+    let (done, installed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        second.install(|_| {});
+        let _ = done.send(());
+    });
+    // The count rises under the turns lock the wait then releases, so
+    // the drop's notice cannot come before the wait.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while outbox.waiting.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the second install never waited");
+        std::thread::yield_now();
+    }
+    drop(first);
+    installed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the waiting install was never told its turn had come");
+    while w.step(Instant::now()) != Stepped::Idle(None) {}
+    assert_eq!(*store.applied.lock().unwrap(), ["job 1", "job 2"]);
+}
+
+/// With no thread to be had and the install lock held shared by the
+/// dropping thread, the drop still returns: the next install queues the
+/// abandoned jobs first, once the lock is let go.
+#[test]
+fn an_install_dropped_in_its_turn_under_a_live_guard_without_a_thread_is_left_to_the_next() {
+    let core = core();
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(&*core, store.clone());
+    outbox
+        .no_threads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = outbox.commit(&*core, &job_tx("a")).unwrap();
+    let (done, dropped) = std::sync::mpsc::channel();
+    let held = outbox.clone();
+    std::thread::spawn(move || {
+        let live = held.live().unwrap();
+        drop(first);
+        let _ = done.send(());
+        drop(live);
+    });
+    dropped
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the drop blocked on the lock its own thread held");
+    assert!(
+        outbox.live().is_err(),
+        "a stale outbox admits no live write"
+    );
+    let second = outbox.commit(&*core, &job_tx("b")).unwrap();
+    let (done, installed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        second.install(|_| {});
+        let _ = done.send(());
+    });
+    installed
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the next install waited on a turn nobody took");
+    while w.step(Instant::now()) != Stepped::Idle(None) {}
+    assert_eq!(*store.applied.lock().unwrap(), ["job 1", "job 2"]);
+}
