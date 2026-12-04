@@ -367,7 +367,7 @@ CREATE TABLE store_meta (
 
 CREATE TABLE run_log (      -- every run id a start stamped, or began to, on a store
   store   TEXT NOT NULL,
-  run_id  BLOB NOT NULL,
+  run_id  TEXT NOT NULL,    -- hex, as store_meta holds it
   PRIMARY KEY (store, run_id)
 );
 ```
@@ -717,9 +717,12 @@ history never had. Telling those apart would cost something at every
 write, so the restore procedure carries it: the operator restores a
 core with the separate stores copied with it, or recreates them, and
 restores a separate store alone only from a copy taken since the core
-was last restored. A backup of a running server is taken of
-the core after its stores, or with the server stopped, and
-`operating.md`'s Backups section says so with the restore rules above.
+was last restored. A backup is taken with the server stopped, or as one
+snapshot of the filesystem holding the core and its stores: copies of a
+running server's files taken one after another can disagree (a line
+logged between them and reported in the core), which the id sequences
+refuse; `operating.md`'s Backups section says so with the restore rules
+above.
 The cost is two
 small core transactions and one small transaction per placed store at
 each start, nothing per write.
@@ -2108,9 +2111,38 @@ waits for the last.
      against real acts lands in slice 6, when they write jobs. While an
      install is abandoned the outbox is stale and refuses live writes
      and mailbox-keyed reads as busy until the view is rebuilt.
-   - **2c**: the start-time checks of §4.4 "A store that is not what it
+   - **2c** (done): the start-time checks of §4.4 "A store that is not what it
      was", the lineage check's run ids and `run_log`, the placement
-     marker of "A section added later", and `hxd store recreate`.
+     marker of "A section added later", and `hxd store recreate`. Built
+     beside them, ahead of slice 5: §12's lock on `<core>.lock`, which
+     the server holds and `recreate` takes, so `recreate` is refused
+     while a server runs. Where the build is narrower or says more: a start
+     that refuses writes nothing of the stores, so every store is read
+     and checked, a newer hxd's schema refused, before anything of them
+     is written (the core alone may be migrated and given its origin and
+     `core_id` first, which a later start reads the same); a start that
+     fails or is interrupted once its checks pass is finished by the
+     next, a new file it made before the failure taken as found; a
+     file a start makes is made whole in its schema's transaction,
+     `core_id`, marker and id sequences raised above the core's, as
+     `recreate`'s is, and its store placed only after; `recreate` builds a new,
+     empty file in a directory of its own beside the old, checkpoints
+     the old file's log into the old file in place, and renames the new
+     one over it with the old one's owner and mode, discarding the old
+     file's rows, its log's included; it touches nothing but the store's
+     file, its `-wal` and `-shm` and what it made, refuses a `-wal` left
+     without its file, replaces a file that is no database without
+     folding it and a linked file where it lies, and wherever it stops
+     the path holds the old store or the new one; refuses `--keep` of a
+     file the jobs cannot bring forward, and, of a
+     file several stores share, replaces it for each, naming the rows a
+     store never placed left there, and `--keep` refuses a file of
+     another core; and the operator commands that make the comparison
+     read-only, refusing a placed store whose file is missing as a start
+     does, are the moderation commands, `inbox purge` and `push rekey`,
+     which also takes the lock. The rest move to it as they move to the
+     socket. The lock is a Unix `flock`, and the server refuses to start
+     where there is none.
 
    Moved out of slice 2: the reaction desk as the history store's
    writer (§4.4 "The desk becomes a job's writer") goes to slice 6,

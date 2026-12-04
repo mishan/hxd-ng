@@ -5,8 +5,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use hxd_core::reply::Reply;
 use hxd_core::StoreError;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::SqliteStore;
 
@@ -51,10 +52,15 @@ const CORE_TABLES: &[&str] = &[
 pub struct Peek {
     /// Any table at all: a file without one is as good as absent.
     pub schema: bool,
+    /// `user_version`: the schema version the file was left at.
+    pub version: i64,
     /// A row in any core table.
     pub core_rows: bool,
     /// `store_meta`, empty in a file from before it.
     pub meta: BTreeMap<String, String>,
+    /// `sqlite_sequence`: the highest id each `AUTOINCREMENT` table has
+    /// issued, a table that has issued none absent.
+    pub sequences: BTreeMap<String, i64>,
 }
 
 /// Read `path` without changing it: an older build's file is read as it
@@ -73,6 +79,9 @@ pub fn peek(path: &Path) -> Result<Peek, StoreError> {
         .map_err(StoreError::new)
     };
     let mut peek = Peek {
+        version: conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(StoreError::new)?,
         schema: conn
             .query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
             .optional()
@@ -102,6 +111,18 @@ pub fn peek(path: &Path) -> Result<Peek, StoreError> {
         for row in rows {
             let (k, v) = row.map_err(StoreError::new)?;
             peek.meta.insert(k, v);
+        }
+    }
+    if has("sqlite_sequence")? {
+        let mut stmt = conn
+            .prepare("SELECT name, seq FROM sqlite_sequence")
+            .map_err(StoreError::new)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(StoreError::new)?;
+        for row in rows {
+            let (k, v) = row.map_err(StoreError::new)?;
+            peek.sequences.insert(k, v);
         }
     }
     Ok(peek)
@@ -139,5 +160,168 @@ impl SqliteStore {
             tx.commit().map_err(StoreError::new)?;
         }
         Ok(meta)
+    }
+}
+
+/// Fold `path`'s WAL into the file and empty it, so whatever was
+/// committed is in the file itself, without migrating anything.
+pub fn fold_log(path: &Path) -> Result<(), StoreError> {
+    let conn = Connection::open(path).map_err(StoreError::new)?;
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        .map_err(StoreError::new)?;
+    match busy {
+        0 => Ok(()),
+        _ => Err(StoreError::new("its log is in use")),
+    }
+}
+
+fn sql<T>(r: rusqlite::Result<T>) -> Result<T, StoreError> {
+    r.map_err(StoreError::new)
+}
+
+fn meta_in(conn: &Connection) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut stmt = sql(conn.prepare("SELECT key, CAST(value AS TEXT) FROM store_meta"))?;
+    let rows = sql(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))))?;
+    sql(rows.collect())
+}
+
+/// The start-time checks' reads and writes (`docs/proposals/account-store.md`
+/// §4.4, "A store that is not what it was").
+impl SqliteStore {
+    /// `store_meta` as it reads now.
+    pub fn store_meta(&self) -> Result<BTreeMap<String, String>, StoreError> {
+        meta_in(&self.conn.lock().unwrap())
+    }
+
+    /// Write each row over whatever it held, `None` deleting it, in one
+    /// transaction.
+    pub fn store_meta_set(&self, rows: &[(String, Option<String>)]) -> Result<(), StoreError> {
+        self.with_tx(|tx| {
+            for (k, v) in rows {
+                match v {
+                    Some(v) => sql(tx.execute(
+                        "INSERT INTO store_meta (key, value) VALUES (?1, ?2)
+                         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                        params![k, v],
+                    ))?,
+                    None => sql(tx.execute("DELETE FROM store_meta WHERE key = ?1", params![k]))?,
+                };
+            }
+            Ok(())
+        })
+    }
+
+    /// The highest job id this core ever issued, which compaction does
+    /// not lower: `owed_job`'s sequence, 0 for none.
+    pub fn last_job(&self) -> Result<i64, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let seq = sql(conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'owed_job'",
+                [],
+                |r| r.get(0),
+            )
+            .optional())?;
+        Ok(seq.unwrap_or(0))
+    }
+
+    /// The highest `chat_line` and `news_article` ids this core names, in
+    /// its reports, its moderation trail and its messages' replies, by
+    /// table: what a separate store's file must not issue again.
+    pub fn named_ids(&self) -> Result<[(&'static str, i64); 2], StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let max = |q: &str| -> Result<i64, StoreError> {
+            sql(conn.query_row(q, [], |r| r.get::<_, Option<i64>>(0))).map(|n| n.unwrap_or(0))
+        };
+        let mut line = max(
+            "SELECT max(n) FROM (SELECT max(target_line) n FROM moderation
+                             UNION ALL SELECT max(target_line) FROM report)",
+        )?;
+        let mut stmt = sql(conn.prepare("SELECT re FROM message WHERE re IS NOT NULL"))?;
+        let res = sql(stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)))?;
+        for re in res {
+            if let Some(Reply::Line { id, .. }) = Reply::unpack(&sql(re)?) {
+                // An id past i64 is one no sequence issues, so no new
+                // line can take it.
+                if let Ok(id) = i64::try_from(id) {
+                    line = line.max(id);
+                }
+            }
+        }
+        let article = max(
+            "SELECT max(n) FROM (SELECT max(target_article) n FROM moderation
+                            UNION ALL SELECT max(target_article) FROM report)",
+        )?;
+        Ok([("chat_line", line), ("news_article", article)])
+    }
+
+    /// Raise each table's sequence to at least its id, so the ids after
+    /// it are new.
+    pub fn raise_sequences(&self, ids: &[(&str, i64)]) -> Result<(), StoreError> {
+        self.with_tx(|tx| {
+            for (table, id) in ids {
+                sql(tx.execute(
+                    "UPDATE sqlite_sequence SET seq = ?2 WHERE name = ?1 AND seq < ?2",
+                    params![table, id],
+                ))?;
+                sql(tx.execute(
+                    "INSERT INTO sqlite_sequence (name, seq) SELECT ?1, ?2
+                      WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = ?1)",
+                    params![table, id],
+                ))?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Every run id a start logged for `store`, oldest first.
+    pub fn run_log(&self, store: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            sql(conn.prepare("SELECT run_id FROM run_log WHERE store = ?1 ORDER BY rowid"))?;
+        let rows = sql(stmt.query_map(params![store], |r| r.get(0)))?;
+        sql(rows.collect())
+    }
+
+    /// Log `run` for each of `stores`, in one transaction.
+    pub fn run_log_add(&self, stores: &[&str], run: &str) -> Result<(), StoreError> {
+        self.with_tx(|tx| {
+            for store in stores {
+                sql(tx.execute(
+                    "INSERT OR IGNORE INTO run_log (store, run_id) VALUES (?1, ?2)",
+                    params![store, run],
+                ))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hxd_core::reply::Reply;
+    use rusqlite::params;
+
+    use crate::SqliteStore;
+
+    /// A reply naming a line id no sequence could issue raises no floor,
+    /// which would leave the log nothing to issue; one it could, does.
+    #[test]
+    fn named_ids_counts_the_reply_ids_a_sequence_can_issue() {
+        let s = SqliteStore::in_memory().unwrap();
+        for id in [7, u64::MAX] {
+            let re = Reply::Line { room: 0, id }.pack();
+            s.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO message (recipient, sender_nick, body, sent_at, re)
+                     VALUES ('a', 'b', 'hi', 0, ?1)",
+                    params![re],
+                )
+                .unwrap();
+        }
+        assert_eq!(s.named_ids().unwrap()[0], ("chat_line", 7));
     }
 }

@@ -799,8 +799,8 @@ row says otherwise; each is whatever its key names.
 | `accounts/` | `[paths] accounts` | Every account, its password and its identity link. |
 | `roles.toml` | `[roles] file` | Every grant the roles gave; accounts keep listing roles that no longer grant anything. |
 | `rooms.toml` | `[rooms] file` | Every room, its gates and topic; their lines stay in the database with no room to read them in. |
-| The core file, with its `-wal` | `[store] path` | Private messages and relationships, the moderation trail, reports and bans, the emoji catalog, the registrars' records the server has fetched, and where each store below was placed: without it, a start places them again. Copy it with the server stopped or with `sqlite3 .backup`, never mid-write, as for each below. |
-| The stores' SQLite files, beside the core on a new install | `[history] db`, `[news] db`, `[avatars] db`, `[push] db` | Chat history, news, avatars and push devices, each where its section's file, or the core file, says. |
+| The core file, with its `-wal` | `[store] path` | Private messages and relationships, the moderation trail, reports and bans, the emoji catalog, the registrars' records the server has fetched, and where each store below was placed: without it, a start places them again. Copy it, and each below, with the server stopped, or as one filesystem snapshot of them all ([below](#backups)). |
+| The stores' SQLite files, each with its `-wal`, beside the core on a new install | `[history] db`, `[news] db`, `[avatars] db`, `[push] db` | Chat history, news, avatars and push devices, each where its section's file, or the core file, says. |
 | `news-guest.key`, beside the news database | `[news] guest_secret` | The guests' articles already kept are counted against no address. |
 | `messaging-requests.key`, beside the inbox database | `[messaging] request_secret` | Every address's count of requests sent today starts again, no guest is held by its address any more, and approving a guest no longer releases what it had waiting. |
 | `news-blobs/` | `[news] blobs` | Every image attached to an article. |
@@ -825,10 +825,65 @@ and `[link]` keys are still used when restored readable by group or
 others, with a warning naming the file and its mode. Back up the
 directory they are in rather than the database alone.
 
-Copy the stores' files before the core file, or stop the server first.
-Restore the core file together with the stores' files copied with it:
+Copy the core file and the stores' files with the server stopped, or
+in one snapshot of the filesystem that holds them all: copies of the
+files taken one after another from a running server can disagree (a
+line logged between them and reported in the core file), and a start
+catches only some of the ways they can. Restore the core file together with the stores' files
+copied with it:
 they hold rows keyed by an account's login that a core restored alone
-could hand to a new account of that name.
+could hand to a new account of that name. Restore a store's file alone
+only from a copy taken since the core file was last restored.
+
+Each start checks every configured store's file against the core file
+before it serves, and refuses, naming the store and its file, when:
+
+- the file of a store placed at an earlier start is missing: a volume
+  that did not mount looks the same, so no empty one is made in its
+  place (a store configured for the first time has its file made);
+- it was written by a newer hxd;
+- it belongs to another server's core file;
+- it would issue chat line or article ids the core file already names,
+  in a report, the moderation trail or a reply: it is older than the
+  core;
+- it has applied account jobs the core file has not issued yet: the
+  core is older than it;
+- it is from a history the core file does not know: each start logs a
+  run id in the core file and then stamps it on each store, so a core
+  restored from before a start refuses the stores that start stamped,
+  and a store from copies that were restored and run apart refuses
+  too. A store restored from an older copy of the same history passes
+  this check, and is brought forward by the account jobs since, so long
+  as it passes the others and the jobs it needs have not been compacted
+  away.
+
+A valid restore is the core file and its stores copied at one moment,
+or the core file alone with `hxd store recreate <store>` for each other
+store. `hxd store recreate <store>`, with the server stopped, replaces
+the store's file with an empty one that owes nothing and issues ids
+above every one the core names, with the old file's owner and mode
+(or, where there was none, owner-only and owned by whoever runs it, so
+run it as the server's user); it asks first, saying what is lost
+(for the history store, the rooms' signing marks, taken from the rooms
+file again at the next start), unless `--yes`. It folds the old file's
+`-wal` into the old file in place, then renames the new, empty one over
+it, so whatever the old file held, in it or in its `-wal`, is gone; a
+run stopped part way leaves the old store or the new one at the path,
+and a crash may leave a `.<file>.recreate-<id>` directory beside it,
+which can be deleted. A store's file reached through a link is replaced
+where the link points, the link kept. `--keep` keeps the file instead, raising its ids above the core's and making it this history's
+again: for a copy the checks cannot place, such as one taken before its
+store was first stamped. The operator commands that open a store, the
+moderation commands such as `hxd history redact` and `hxd purge`, `hxd
+inbox purge` and `hxd push rekey`, make the same checks, a missing file
+of a placed store included, and change no store's file when they
+refuse. A start that refuses changes no store's file either, and a
+store first configured at it is not placed until a start passes; the
+core file alone may already have been brought to this version's
+schema, by the start or by a command that writes it. A start that fails
+making a new store's file may leave another new one made beside it,
+whole and not yet placed, which the next start takes as it finds it;
+and one interrupted after its checks passed is finished by the next.
 
 ## What SIGHUP reloads
 
@@ -1118,6 +1173,13 @@ config names exists yet, each goes in a file of its own beside the core
 chat and news never wait on the core file's writes. On a server that was
 running before this version, each stays in the file it was already
 sharing.
+
+A running server holds a lock on `<core file>.lock`; a second server on
+the same core file waits a while for it and then refuses to start, and
+`hxd store recreate` and `hxd push rekey` refuse while a server holds
+it. The lock needs a
+Unix system, and a filesystem whose `flock` works, as SQLite's own
+locking does; elsewhere the server refuses to start.
 
 ### `[roles]`
 
