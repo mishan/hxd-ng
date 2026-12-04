@@ -103,6 +103,21 @@ async fn a_start_is_refused_while_core_data_is_in_another_file() {
     assert!(!dir.path().join("mail.db").exists(), "nothing made");
 }
 
+/// A core whose only rows are its own record, as a first start with no
+/// section leaves it, is still the core: a section naming a file later
+/// does not make that file the core in its place.
+#[test]
+fn a_core_holding_only_its_record_is_not_moved_by_a_section_naming_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    start(dir.path(), "").unwrap();
+    assert!(meta(dir.path(), CORE).contains_key("core_origin"));
+    refused(
+        start(dir.path(), "[news]\ndb = \"@/news.db\"\n"),
+        &["hxd-ng.db holds core data", "news.db"],
+    );
+    assert!(!dir.path().join("news.db").exists(), "nothing made");
+}
+
 // --- A store that is not what it was (§4.4) ------------------------------
 
 use std::collections::BTreeMap;
@@ -462,7 +477,8 @@ fn a_store_moved_out_with_its_run_id_is_accepted() {
     exec(
         dir,
         "h.db",
-        "DELETE FROM run_log; DELETE FROM store_meta WHERE key LIKE 'placed:%';",
+        "DELETE FROM run_log; DELETE FROM store_meta WHERE key <> 'core_id'
+         AND key NOT LIKE 'applied_through:%' AND key NOT LIKE 'run_id:%';",
     );
     let own = "[store]\npath = \"@/hx.db\"\n[history]\ndb = \"@/h.db\"\n";
     start(dir, own).unwrap();
