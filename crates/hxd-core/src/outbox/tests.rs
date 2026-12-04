@@ -580,7 +580,9 @@ fn an_install_waiting_when_the_one_before_is_left_to_it_goes_on() {
     });
     // The count rises under the turns lock the wait then releases, so
     // the drop's notice cannot come before the wait.
+    let deadline = Instant::now() + Duration::from_secs(5);
     while outbox.waiting.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the second install never waited");
         std::thread::yield_now();
     }
     drop(first);
