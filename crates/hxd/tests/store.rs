@@ -1115,6 +1115,23 @@ fn recreate_replaces_a_file_that_is_no_database() {
     start(dir, H).unwrap();
 }
 
+/// A store file that cannot be read is refused, its log kept: only a
+/// file read and found to be no database has its log swept.
+#[test]
+fn recreate_refuses_a_file_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    remove(dir, HISTORY);
+    // A directory opens, and every read of it fails, whoever runs this.
+    std::fs::create_dir(dir.join(HISTORY)).unwrap();
+    std::fs::write(sidecar(&dir.join(HISTORY), "-wal"), "frames").unwrap();
+    let e = hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap_err();
+    assert!(e.contains("cannot read"), "{e}");
+    let wal = std::fs::read(sidecar(&dir.join(HISTORY), "-wal")).unwrap();
+    assert_eq!(wal, b"frames", "the log kept");
+}
+
 /// A store reached through a link is the file it links to that is
 /// replaced; the link stays.
 #[cfg(unix)]

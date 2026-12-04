@@ -1012,13 +1012,21 @@ pub fn recreate_until(
         .unwrap_or(Path::new("."));
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let old = std::fs::metadata(&path).ok();
-    // By its header, not by reading it: a database whose log cannot be
-    // read now is still folded, never swept as if it were none.
-    let database = old.is_some() && {
-        let mut head = [0u8; 16];
-        std::fs::File::open(&path)
-            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
-            .is_ok_and(|()| &head == b"SQLite format 3\0")
+    // By its header, not by opening it as a database: one whose log
+    // cannot be read now is still folded, and only a file read and found
+    // to be none has its log swept. One that cannot be read is refused.
+    let database = match old {
+        None => false,
+        Some(_) => {
+            let mut head = [0u8; 16];
+            match std::fs::File::open(&path)
+                .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head))
+            {
+                Ok(()) => &head == b"SQLite format 3\0",
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+                Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+            }
+        }
     };
     let sweep = || -> Result<(), String> {
         for suffix in ["-wal", "-shm"] {
