@@ -68,6 +68,7 @@ impl Synchronous {
 }
 
 mod account_store;
+mod accounts;
 mod avatar;
 mod blobs;
 mod emoji;
@@ -86,7 +87,7 @@ pub use registrar::SqliteRegistrarStore;
 
 /// The schema this build writes. Bumping it means adding an arm to
 /// [`migrate`].
-pub const SCHEMA_VERSION: i64 = 48;
+pub const SCHEMA_VERSION: i64 = 49;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE message (
@@ -1234,6 +1235,87 @@ CREATE TABLE run_log (
 );
 ";
 
+/// The accounts, the roles, the HOPE secrets, the successor commitments
+/// and the rotations (`docs/proposals/account-store.md` §4.2). The
+/// bundled SQLite enforces the `REFERENCES`; the account store deletes
+/// what names a deleted row itself all the same, as the memory store
+/// must.
+const SCHEMA_V49: &str = "
+CREATE TABLE account (
+  login           TEXT    PRIMARY KEY
+                  CHECK (login = lower(login) AND length(login) BETWEEN 1 AND 31),
+  name            TEXT,
+  password_hash   TEXT,
+  bot             INTEGER NOT NULL DEFAULT 0,
+  identity_fp     BLOB    UNIQUE CHECK (identity_fp IS NULL OR length(identity_fp) = 32),
+  identity_login  INTEGER,
+  allow_self_link INTEGER,
+  reserve_name    INTEGER,
+  pronouns        TEXT,
+  generation      INTEGER NOT NULL,
+  cred_gen        INTEGER NOT NULL,
+  created_at      INTEGER NOT NULL,
+  CHECK (NOT bot OR (password_hash IS NULL AND identity_fp IS NULL AND login <> 'guest'))
+);
+CREATE TABLE account_access (
+  login   TEXT    NOT NULL REFERENCES account (login) ON DELETE CASCADE,
+  bit     INTEGER NOT NULL CHECK (bit BETWEEN 0 AND 63),
+  granted INTEGER NOT NULL CHECK (granted IN (0, 1)),
+  PRIMARY KEY (login, bit)
+) WITHOUT ROWID;
+CREATE TABLE account_extra (
+  login TEXT    NOT NULL REFERENCES account (login) ON DELETE CASCADE,
+  key   TEXT    NOT NULL CHECK (key IN ('can_detach', 'set_subject', 'inbox', 'file_list',
+                'file_getinfo', 'attach_news', 'set_avatar', 'pronouns', 'moderate',
+                'can_spam', 'manage_roles', 'manage_rooms', 'personal')),
+  value INTEGER NOT NULL CHECK (value IN (0, 1)),
+  PRIMARY KEY (login, key)
+) WITHOUT ROWID;
+CREATE TABLE role (
+  name        TEXT    PRIMARY KEY,
+  title       TEXT    NOT NULL,
+  color       INTEGER CHECK (color IS NULL OR color BETWEEN 0 AND 16777215),
+  position    INTEGER NOT NULL DEFAULT 0,
+  mentionable INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE role_access (
+  role TEXT    NOT NULL REFERENCES role (name) ON DELETE CASCADE,
+  bit  INTEGER NOT NULL CHECK (bit BETWEEN 0 AND 63),
+  PRIMARY KEY (role, bit)
+) WITHOUT ROWID;
+CREATE TABLE role_extra (
+  role TEXT NOT NULL REFERENCES role (name) ON DELETE CASCADE,
+  key  TEXT NOT NULL,
+  PRIMARY KEY (role, key)
+) WITHOUT ROWID;
+CREATE TABLE account_role (
+  login TEXT    NOT NULL REFERENCES account (login) ON DELETE CASCADE,
+  role  TEXT    NOT NULL REFERENCES role (name) ON DELETE CASCADE,
+  ord   INTEGER NOT NULL,
+  PRIMARY KEY (login, role)
+) WITHOUT ROWID;
+CREATE INDEX account_role_role ON account_role (role);
+CREATE TABLE hope_secret (
+  login  TEXT PRIMARY KEY REFERENCES account (login) ON DELETE CASCADE,
+  key_id BLOB NOT NULL,
+  nonce  BLOB NOT NULL,
+  sealed BLOB NOT NULL
+);
+CREATE TABLE identity_anchor (
+  identity  BLOB PRIMARY KEY CHECK (length(identity) = 32),
+  successor BLOB NOT NULL    CHECK (length(successor) = 32),
+  via_next  INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE TABLE identity_rotation_state (
+  predecessor BLOB PRIMARY KEY CHECK (length(predecessor) = 32),
+  successor   BLOB NOT NULL    CHECK (length(successor) = 32),
+  state       INTEGER NOT NULL CHECK (state IN (0, 1, 2)),
+  accepted_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX identity_rotation_state_into
+  ON identity_rotation_state (successor) WHERE state <> 2;
+";
+
 /// The bans this server asked linked servers for (`docs/server-link.md`
 /// §7.5), which its operator lists and lifts: a ban of another server's
 /// user is that server's row, and this is only the record of asking.
@@ -2105,6 +2187,9 @@ fn migrate(
     }
     if version < 48 {
         steps.push_str(SCHEMA_V48);
+    }
+    if version < 49 {
+        steps.push_str(SCHEMA_V49);
     }
     steps.push_str(&first);
     steps.push_str(&format!(
@@ -5734,6 +5819,16 @@ mod tests {
                  DROP TABLE store_meta;
                  DROP TABLE owed_job;
                  DROP TABLE run_log;
+                 DROP TABLE account_access;
+                 DROP TABLE account_extra;
+                 DROP TABLE account_role;
+                 DROP TABLE hope_secret;
+                 DROP TABLE role_access;
+                 DROP TABLE role_extra;
+                 DROP TABLE account;
+                 DROP TABLE role;
+                 DROP TABLE identity_anchor;
+                 DROP TABLE identity_rotation_state;
                  PRAGMA user_version = 42;",
             )
             .unwrap();
@@ -5770,6 +5865,16 @@ mod tests {
                  DROP TABLE store_meta;
                  DROP TABLE owed_job;
                  DROP TABLE run_log;
+                 DROP TABLE account_access;
+                 DROP TABLE account_extra;
+                 DROP TABLE account_role;
+                 DROP TABLE hope_secret;
+                 DROP TABLE role_access;
+                 DROP TABLE role_extra;
+                 DROP TABLE account;
+                 DROP TABLE role;
+                 DROP TABLE identity_anchor;
+                 DROP TABLE identity_rotation_state;
                  PRAGMA user_version = 43;",
             )
             .unwrap();

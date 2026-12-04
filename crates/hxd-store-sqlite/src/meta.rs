@@ -44,7 +44,25 @@ const CORE_TABLES: &[&str] = &[
     "identity_device_floor",
     "identity_first_seen",
     "owed_job",
+    "run_log",
+    "account",
+    "account_access",
+    "account_extra",
+    "role",
+    "role_access",
+    "role_extra",
+    "account_role",
+    "hope_secret",
+    "identity_anchor",
+    "identity_rotation_state",
 ];
+
+/// Whether a `store_meta` key is one only the core writes: a separate
+/// store's file records the core's id, its marker and its run id, and
+/// nothing else, so any other key is the core's record of itself.
+fn core_key(key: &str) -> bool {
+    key != "core_id" && !key.starts_with("applied_through:") && !key.starts_with("run_id:")
+}
 
 /// What an existing file says about itself, whatever schema version it
 /// was left at.
@@ -54,7 +72,8 @@ pub struct Peek {
     pub schema: bool,
     /// `user_version`: the schema version the file was left at.
     pub version: i64,
-    /// A row in any core table.
+    /// A row in any core table, or a `store_meta` key only the core
+    /// writes.
     pub core_rows: bool,
     /// `store_meta`, empty in a file from before it.
     pub meta: BTreeMap<String, String>,
@@ -112,6 +131,7 @@ pub fn peek(path: &Path) -> Result<Peek, StoreError> {
             let (k, v) = row.map_err(StoreError::new)?;
             peek.meta.insert(k, v);
         }
+        peek.core_rows |= peek.meta.keys().any(|k| core_key(k));
     }
     if has("sqlite_sequence")? {
         let mut stmt = conn

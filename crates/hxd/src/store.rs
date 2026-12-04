@@ -187,11 +187,11 @@ impl Layout {
             }
             if peek(&candidate)?.core_rows {
                 return Err(format!(
-                    "{} holds core data (bans, the moderation trail, relationships or mail), \
-                     but this config makes {} the core file, and core data is never moved \
-                     between files. Set [store] path = {:?}, with [inbox] db naming the same \
-                     file if there is an [inbox]; if {} holds core data too, the two must be \
-                     made one by hand",
+                    "{} holds core data (bans, the moderation trail, relationships, mail, or \
+                     its record of being the core), but this config makes {} the core file, \
+                     and core data is never moved between files. Set [store] path = {:?}, \
+                     with [inbox] db naming the same file if there is an [inbox]; if {} holds \
+                     core data too, the two must be made one by hand",
                     candidate.display(),
                     core.display(),
                     candidate,

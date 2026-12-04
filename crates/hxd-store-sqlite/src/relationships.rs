@@ -2638,13 +2638,7 @@ impl RelationshipStore for SqliteStore {
         to: &[u8; 32],
         record: &[u8],
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().unwrap();
-        sql(conn.execute(
-            "INSERT OR IGNORE INTO identity_rotation (predecessor, successor, record)
-             VALUES (?1, ?2, ?3)",
-            params![fp_hex(from), fp_hex(to), record],
-        ))?;
-        Ok(())
+        keep_rotation_in(&self.conn.lock().unwrap(), from, to, record)
     }
 
     fn rotation_from(&self, from: &[u8; 32]) -> Result<Option<RotationRecord>, StoreError> {
@@ -2917,4 +2911,34 @@ fn purges(of: &Mailbox) -> Vec<(String, Vec<Value>)> {
         ));
     }
     out
+}
+
+/// The first record from `from` stands.
+pub(crate) fn keep_rotation_in(
+    c: &rusqlite::Connection,
+    from: &[u8; 32],
+    to: &[u8; 32],
+    record: &[u8],
+) -> Result<(), StoreError> {
+    sql(c.execute(
+        "INSERT OR IGNORE INTO identity_rotation (predecessor, successor, record)
+         VALUES (?1, ?2, ?3)",
+        params![fp_hex(from), fp_hex(to), record],
+    ))?;
+    Ok(())
+}
+
+/// The successor of the record kept from `from`.
+pub(crate) fn kept_successor_in(
+    c: &rusqlite::Connection,
+    from: &[u8; 32],
+) -> Result<Option<[u8; 32]>, StoreError> {
+    let to: Option<String> = sql(c
+        .query_row(
+            "SELECT successor FROM identity_rotation WHERE predecessor = ?1",
+            params![fp_hex(from)],
+            |r| r.get(0),
+        )
+        .optional())?;
+    to.map(|t| fp_from_hex(&t)).transpose()
 }

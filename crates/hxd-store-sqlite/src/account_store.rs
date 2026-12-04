@@ -5,12 +5,15 @@
 use std::path::Path;
 use std::time::Duration;
 
-use hxd_core::account_store::{AccountStore, Answer, Committed, Moved, StoreTx, TxPart};
+use hxd_core::account_store::{
+    AccountStore, Answer, Committed, Moved, Snapshot, StoreTx, Touched, TxPart,
+};
 use hxd_core::ban::{Ban, BanTarget};
 use hxd_core::inbox::{Mailbox, StoreError};
 use hxd_core::outbox::{JobRow, StoreName};
 use rusqlite::{params, ErrorCode, Transaction, TransactionBehavior};
 
+use crate::accounts::{self, Read};
 use crate::{moderation, relationships, SqliteStore, Synchronous};
 
 /// How long a commit waits for another writer on the file before it is
@@ -55,10 +58,25 @@ impl AccountStore for SqliteStore {
         let t = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(refused)?;
-        let committed = tx.apply(|part| part_in(&t, part))?;
+        tx.check(&Read(&t))?;
+        let g = match tx.writes_accounts() {
+            true => accounts::next_generation(&t)?,
+            false => 0,
+        };
+        let (mut committed, touched) = tx.apply(|part, touched| part_in(&t, part, g, touched))?;
+        committed.rows = touched.read(&Read(&t))?;
         t.commit().map_err(refused)?;
         then();
         Ok(committed)
+    }
+
+    /// In one read transaction: a commit on the file's other connections
+    /// lands wholly before it or wholly after.
+    fn load(&self) -> Result<Snapshot, StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let read = (conn.transaction_with_behavior(TransactionBehavior::Deferred))
+            .map_err(StoreError::new)?;
+        accounts::load(&read)
     }
 
     fn jobs(&self, store: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {
@@ -66,7 +84,15 @@ impl AccountStore for SqliteStore {
     }
 }
 
-fn part_in(tx: &Transaction, part: &TxPart) -> Result<Answer, StoreError> {
+fn part_in(
+    tx: &Transaction,
+    part: &TxPart,
+    g: u64,
+    touched: &mut Touched,
+) -> Result<Answer, StoreError> {
+    if let Some(done) = accounts::part_in(tx, part, g, touched) {
+        return done.map(|()| Answer::Nothing);
+    }
     #[allow(unreachable_patterns)]
     Ok(match part {
         TxPart::Purge(of) => Answer::Purged(crate::purge_in(tx, of)?),
@@ -149,7 +175,7 @@ fn part_in(tx: &Transaction, part: &TxPart) -> Result<Answer, StoreError> {
             }
             Answer::Nothing
         }
-        _ => unreachable!("the walk fails a test's failing part"),
+        _ => unreachable!("an account part, or the walk's failing one"),
     })
 }
 
@@ -187,6 +213,7 @@ mod tests {
         let commits =
             Arc::new(SqliteStore::open_for_commits(&path, Synchronous::Normal, &main).unwrap());
         let meta = StoreTx {
+            expect: Vec::new(),
             parts: vec![TxPart::Meta(MetaKey::Imported, b"yes".to_vec())],
         };
         commits.commit(&meta).unwrap();

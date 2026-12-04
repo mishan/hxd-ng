@@ -37,310 +37,25 @@
 //! constraint, not an oversight; see `hxd_core::account`'s module docs.
 //! Keep the accounts directory readable by the server user only.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
 use hxd_core::access::{self, bit, AccessBits, NAMES};
+use hxd_core::account::resolve::{self as resolution, is_reserved_login};
 use hxd_core::account::FIELD_MAX_CHARS;
 use hxd_core::inbox::Mailbox;
 use hxd_core::{
-    Account, AccountAdmin, AccountConfig, AccountDirectory, AccountEdit, AdminError, AuthBackend,
-    AuthError, Extras, IdentityLink, LinkCheck, LinkOutcome, Proof, RoleChange, RoleCheck,
-    RoleEdit, RoleView, UnlinkOutcome, WriteCheck,
+    Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, AuthBackend, AuthError,
+    LinkCheck, LinkOutcome, Proof, RoleCheck, RoleEdit, RoleView, UnlinkOutcome, WriteCheck,
 };
-use serde::Deserialize;
 
+pub mod codec;
 pub mod roles;
+pub use codec::named_bit;
+use codec::AccountFile;
 pub use roles::{Role, Roles, EVERYONE};
-
-/// The bit an account file's access key names, if any. Exposed so the
-/// binary can validate `[identity.default_access]` against the same
-/// table an account file is read with, rather than a second copy of it.
-pub fn named_bit(key: &str) -> Option<u8> {
-    // Accepted for account files written while the capability bit existed
-    // but the server side did not. New files use the spec's access name.
-    if key == "chat_history" {
-        return Some(bit::CHAT_HISTORY);
-    }
-    access::named(key)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AccountFile {
-    /// Display name; defaults to the login.
-    name: Option<String>,
-    /// Plaintext-equivalent secret; omit/empty = password-less.
-    password: Option<String>,
-    /// A bot's account, which no password logs in to.
-    #[serde(default)]
-    bot: bool,
-    /// The roles whose grants come before this file's own keys.
-    #[serde(default)]
-    roles: Vec<String>,
-    #[serde(default)]
-    access: AccessTable,
-    /// Server-local policy that never crosses the wire (mhxd's
-    /// `access_extra` concept). Absent keys fall back to derived defaults
-    /// — see `AccountConfig::derive`.
-    #[serde(default)]
-    extra: ExtraTable,
-    #[serde(default)]
-    identity: IdentityTable,
-    #[serde(default)]
-    profile: ProfileTable,
-}
-
-/// What the user says about themselves: set by the user alone.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProfileTable {
-    /// Any value, so one of the wrong type is dropped like any other
-    /// the server would not have written.
-    pronouns: Option<toml::Value>,
-}
-
-impl ProfileTable {
-    /// The pronouns as written, and whether they may be shown.
-    fn pronouns(&self) -> Option<(String, bool)> {
-        let v = self.pronouns.as_ref()?;
-        Some(match v.as_str() {
-            Some(p) => (p.to_owned(), hxd_core::pronouns::valid(p)),
-            None => (v.to_string(), false),
-        })
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IdentityTable {
-    fingerprint: Option<String>,
-    login: Option<bool>,
-    allow_self_link: Option<bool>,
-    reserve_name: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExtraTable {
-    /// May sessions survive their connection (Hotline-ng detach)?
-    /// Default: true iff the account has a password — a drive-by guest
-    /// shouldn't get to park a nick on the roster.
-    can_detach: Option<bool>,
-    /// May this account set the public chat subject? Default: tracks the
-    /// disconnect_users (admin) bit, preserving the reference server's
-    /// spirit (a config-granted privilege, not a wire access bit).
-    set_subject: Option<bool>,
-    /// May private messages be stored for this account and delivered
-    /// later? Default: a password *or* a linked identity — either is
-    /// proof of one person, where a bare `guest` login is shared by
-    /// everyone who walks through it and queuing mail there hands it to
-    /// whoever logs in next.
-    inbox: Option<bool>,
-    /// May this account list folders? Default: true, as mhxd's
-    /// `file_list` extra is for every account that does not turn it off.
-    file_list: Option<bool>,
-    /// May this account ask for file and folder info? Default: true, as
-    /// mhxd's `file_getinfo` extra.
-    file_getinfo: Option<bool>,
-    /// May this account stage durable news attachments? Default: the
-    /// shared send-media access bit.
-    attach_news: Option<bool>,
-    /// May this account set an avatar? Default: a password or a linked
-    /// identity, as `can_detach` — the bootstrap guest cannot, since
-    /// every change is decoded here and announced to everyone.
-    set_avatar: Option<bool>,
-    /// May this account's pronouns be shown, and may it set them?
-    /// Default: a password or a linked identity, as `set_avatar`.
-    pronouns: Option<bool>,
-    /// May this account redact, revoke, purge and read reports? Default:
-    /// the disconnect_users (kick) bit (`docs/moderation.md` §2).
-    moderate: Option<bool>,
-    /// Is this account held to no flood limit? mhxd's `can_spam`.
-    /// Default: the disconnect_users (kick) bit.
-    can_spam: Option<bool>,
-    /// May this account create and edit roles? Default: false.
-    manage_roles: Option<bool>,
-    /// May this account manage rooms (`docs/chat-rooms.md` §5)? Default:
-    /// false, even for an administrator.
-    manage_rooms: Option<bool>,
-    /// Are this account's sessions one person's, grouped as one row
-    /// without a linked identity to say so? Default: false.
-    personal: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct AccessTable {
-    /// Escape hatch for bits without a name (reserved / future).
-    #[serde(default)]
-    raw_bits: Vec<u8>,
-    /// Bits withheld by number, whatever a role grants: a list of numbers
-    /// has no way to say `false`.
-    #[serde(default)]
-    raw_deny: Vec<u8>,
-    /// Named bits — collected loosely so a typo is a startup-log warning,
-    /// not a silently ignored key.
-    #[serde(flatten)]
-    named: BTreeMap<String, bool>,
-}
-
-impl AccountFile {
-    /// Everything but the password check: shared by `authenticate` and
-    /// `lookup`.
-    fn into_account(self, login: String, roles: &Roles) -> Account {
-        // A bot's password is never checked, so it is none.
-        let has_password = !self.password.as_deref().unwrap_or("").is_empty() && !self.bot;
-        let fingerprint = self
-            .identity
-            .fingerprint
-            .as_deref()
-            .and_then(hl_identity::Fingerprint::parse)
-            .map(|fp| fp.0);
-        let mut config = self.configure(roles);
-        // A shared password must never merge strangers into one row.
-        config.personal &= !is_reserved_login(&login);
-        let identity = IdentityLink {
-            fingerprint,
-            // Derived true on an account with no password, whatever
-            // the file says, as the identity spec has it: there the
-            // flag would refuse the only way in, and an account nobody can reach
-            // is a state worth making unrepresentable rather than
-            // warning about. The flag is the account's own only where
-            // a password is left to fall back on.
-            // A bot is reached by neither.
-            identity_login: !self.bot && (!has_password || self.identity.login.unwrap_or(true)),
-            allow_self_link: self.identity.allow_self_link.unwrap_or(true),
-            reserve_name: self.identity.reserve_name.unwrap_or(false),
-        };
-        // A name that shows as nothing is no name: every nick that falls
-        // back to it must have one to show.
-        let name = self
-            .name
-            .filter(|n| !hxd_core::nameless(n))
-            .unwrap_or_else(|| login.clone());
-        // A hand edit the server would not have written is not shown,
-        // and costs the account nothing else (`audit` says so).
-        let pronouns = self.profile.pronouns().and_then(|(p, ok)| ok.then_some(p));
-        let mut account = Account::new(login, name, has_password, identity, config);
-        account.roles = self.roles;
-        account.pronouns = pronouns;
-        account
-    }
-
-    /// The configuration half of `docs/roles.md` §3: what `everyone` and
-    /// the listed roles grant, then this file's own keys over it either
-    /// way. A role names bit 56 only by granting it; the file names it
-    /// with either key or by withholding it in `raw_deny`.
-    fn configure(&self, roles: &Roles) -> AccountConfig {
-        let (mut access, granted) = roles.held(&self.roles).fold(
-            (AccessBits::empty(), Extras::<bool>::default()),
-            |(access, extra), role| {
-                (
-                    AccessBits::from_raw(access.raw() | role.access.raw()),
-                    extra.zip_with(role.extra, |a, b| a || b),
-                )
-            },
-        );
-        let mut history_named = access.has(bit::CHAT_HISTORY);
-        let (mut grant, mut deny) = (AccessBits::empty(), AccessBits::empty());
-        for (key, on) in &self.access.named {
-            if let Some(b) = named_bit(key) {
-                (access, grant, deny) = if *on {
-                    (access.with(b), grant.with(b), deny.without(b))
-                } else {
-                    (access.without(b), grant.without(b), deny.with(b))
-                };
-                history_named |= b == bit::CHAT_HISTORY;
-            }
-        }
-        for b in &self.access.raw_bits {
-            (access, grant, deny) = (access.with(*b), grant.with(*b), deny.without(*b));
-        }
-        for b in &self.access.raw_deny {
-            (access, grant, deny) = (access.without(*b), grant.without(*b), deny.with(*b));
-            history_named |= *b == bit::CHAT_HISTORY;
-        }
-        let x = &self.extra;
-        let own = Extras {
-            can_detach: x.can_detach,
-            set_subject: x.set_subject,
-            inbox: x.inbox,
-            file_list: x.file_list,
-            file_getinfo: x.file_getinfo,
-            attach_news: x.attach_news,
-            set_avatar: x.set_avatar,
-            pronouns: x.pronouns,
-            moderate: x.moderate,
-            can_spam: x.can_spam,
-            manage_roles: x.manage_roles,
-            manage_rooms: x.manage_rooms,
-        };
-        AccountConfig {
-            access,
-            history_named,
-            extra: own.zip_with(granted, |own, role| own.or(role.then_some(true))),
-            grant,
-            deny,
-            roles: roles
-                .held(&self.roles)
-                .filter(|r| r.name != EVERYONE)
-                .map(|r| r.name.clone())
-                .collect(),
-            personal: self.extra.personal == Some(true),
-            bot: self.bot,
-        }
-    }
-
-    /// What a bot's file holds that no bot may, if anything: a way in
-    /// other than its tokens, or the login everyone shares.
-    fn bot_refusal(&self, login: &str) -> Option<&'static str> {
-        if !self.bot {
-            return None;
-        }
-        if !self.password.as_deref().unwrap_or("").is_empty() {
-            return Some("A bot account has no password.");
-        }
-        if self.identity.fingerprint.is_some() {
-            return Some("A bot account has no linked identity.");
-        }
-        (login == "guest").then_some("The guest account cannot be a bot.")
-    }
-
-    /// Does this file say `personal` where it cannot apply: on the guest,
-    /// whose password, if it has one, is shared, or on an account that is
-    /// not one person at all?
-    fn personal_ignored(&self, login: &str) -> bool {
-        self.extra.personal == Some(true)
-            && (is_reserved_login(login)
-                || (self.password.as_deref().unwrap_or("").is_empty()
-                    && self.identity.fingerprint.is_none()))
-    }
-
-    /// Is this a combination an operator should be told about at
-    /// startup? An invalid fingerprint on a password-less
-    /// file locks everyone out; `identity.login = false` on one would
-    /// too, so it is read as true, and the operator who wrote it is told
-    /// their setting is not the one in force.
-    fn unreachable_reason(&self) -> Option<&'static str> {
-        let has_password = !self.password.as_deref().unwrap_or("").is_empty();
-        if has_password {
-            return None;
-        }
-        match self.identity.fingerprint.as_deref() {
-            Some(fp) if hl_identity::Fingerprint::parse(fp).is_none() => Some(
-                "no password and identity.fingerprint is invalid, so neither password nor \
-                 identity login can reach this account; fix the fingerprint or set a password",
-            ),
-            Some(_) if !self.identity.login.unwrap_or(true) => Some(
-                "identity.login = false is ignored on an account with no password, because it \
-                 would leave nothing able to log in; set a password for it to take effect",
-            ),
-            _ => None,
-        }
-    }
-}
 
 /// The flat-file backend.
 pub struct FileAuth {
@@ -405,7 +120,7 @@ impl FileAuth {
     /// a server must not come up without roles it was configured with.
     pub fn with_roles(mut self, path: impl Into<PathBuf>) -> Result<Self, String> {
         let path = path.into();
-        self.roles = RwLock::new(Arc::new(Roles::load(&path)?));
+        self.roles = RwLock::new(Arc::new(roles::load(&path)?));
         self.roles_file = Some(path);
         Ok(self)
     }
@@ -718,12 +433,6 @@ fn is_role_login(login: &str) -> bool {
     login.starts_with('@')
 }
 
-/// Logins the server gives its own meaning to, so an account created
-/// for an identity may not be named one.
-fn is_reserved_login(login: &str) -> bool {
-    login == "guest"
-}
-
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -1033,60 +742,14 @@ impl AccountAdmin for FileAuth {
             }
             None => {}
         }
-        let mut listed = existing.as_ref().map_or_else(Vec::new, |a| a.roles.clone());
+        let listed = existing.as_ref().map_or_else(Vec::new, |a| a.roles.clone());
+        let listed = resolution::edit_roles(listed, &edit.roles, &roles)?;
         if !edit.roles.is_empty() {
-            for change in &edit.roles {
-                match change {
-                    RoleChange::Add(name) if name == EVERYONE || roles.get(name).is_none() => {
-                        return Err(AdminError::NoSuchRole)
-                    }
-                    RoleChange::Add(name) if !listed.contains(name) => listed.push(name.clone()),
-                    RoleChange::Add(_) => {}
-                    // A name no role has any more can still be taken
-                    // away, but only one the file lists.
-                    RoleChange::Remove(name) if !listed.contains(name) => {
-                        return Err(AdminError::NoSuchRole)
-                    }
-                    RoleChange::Remove(name) => listed.retain(|n| n != name),
-                    // A name no role has any more can stay, but only one
-                    // the file already lists.
-                    RoleChange::Set(names) => {
-                        if names.iter().any(|name| {
-                            name == EVERYONE || roles.get(name).is_none() && !listed.contains(name)
-                        }) {
-                            return Err(AdminError::NoSuchRole);
-                        }
-                        listed.clear();
-                        for name in names {
-                            if !listed.contains(name) {
-                                listed.push(name.clone());
-                            }
-                        }
-                    }
-                }
-            }
             edit_listed(&mut doc, |l| *l = listed.clone());
         }
-        // A bit the editor sends as it was shown keeps what the account
-        // has now, which may have moved under the editor.
-        let access = match (edit.access, edit.shown, &existing) {
-            (Some(sent), Some(shown), Some(now)) => {
-                let changed = sent.raw() ^ shown.raw();
-                Some(AccessBits::from_raw(
-                    now.access.raw() & !changed | sent.raw() & changed,
-                ))
-            }
-            (access, ..) => access,
-        };
-        // A bot's sessions are derived without it, so what was shown
-        // says nothing of the bit its file keeps for when it is not one.
-        let access = access.map(|a| match &existing {
-            Some(now) if now.is_bot() && now.config.access.has(bit::MESSAGING) => {
-                a.with(bit::MESSAGING)
-            }
-            Some(now) if now.is_bot() => a.without(bit::MESSAGING),
-            _ => a,
-        });
+        let access = (edit.access)
+            .map(|sent| resolution::merge_shown(sent, edit.shown, existing.as_ref()))
+            .map(|a| resolution::keep_bot_messaging(a, existing.as_ref()));
         if let Some((grant, deny)) = edit.overrides {
             let table = doc["access"].or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
             let table = table
@@ -1286,7 +949,7 @@ impl AccountAdmin for FileAuth {
             return Ok(());
         };
         let roles =
-            Roles::load(path).map_err(|e| format!("{e}; the roles in use are unchanged"))?;
+            roles::load(path).map_err(|e| format!("{e}; the roles in use are unchanged"))?;
         *self.roles.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(roles);
         Ok(())
     }
@@ -3351,7 +3014,7 @@ mod tests {
             ),
         ];
         for (roles, account, key, want) in rows {
-            let roles = Roles::parse(roles).unwrap();
+            let roles = roles::parse(roles).unwrap();
             let file: AccountFile = toml::from_str(account).unwrap();
             let got = has(&file.into_account("x".into(), &roles), key);
             assert_eq!(
@@ -3385,7 +3048,7 @@ mod tests {
             ),
         ];
         for (text, said) in rows {
-            let e = Roles::parse(text).unwrap_err();
+            let e = roles::parse(text).unwrap_err();
             assert!(e.contains(said), "{text:?}: {e}");
         }
     }
@@ -3535,6 +3198,11 @@ mod tests {
                 ..Default::default()
             };
             auth.write_account(&edit, &|_, _| Ok(())).unwrap();
+            let saved = std::fs::read_to_string(td.path().join("al.toml")).unwrap();
+            assert_eq!(
+                own_rows(&saved),
+                resolution::overrides(bits(grant), bits(deny))
+            );
             let config = auth.read_account("al").unwrap().config;
             assert_eq!(
                 (config.grant, config.deny),
@@ -3546,6 +3214,27 @@ mod tests {
                 assert!(text.contains(k), "{before} -> {text}");
             }
         }
+    }
+
+    /// The bits an account file's text names.
+    fn own_rows(text: &str) -> std::collections::BTreeMap<u8, bool> {
+        toml::from_str::<AccountFile>(text)
+            .unwrap()
+            .row("al")
+            .access
+    }
+
+    /// What the store's arithmetic makes of the save of `before` to
+    /// `access`: so the file and the rows a store would write agree.
+    fn own_access(
+        before: &str,
+        access: AccessBits,
+        roles: &str,
+        tier: Option<u8>,
+    ) -> std::collections::BTreeMap<u8, bool> {
+        let file: AccountFile = toml::from_str(before).unwrap();
+        let baseline = roles::parse(roles).unwrap().granted(&file.roles);
+        resolution::own_access(&own_rows(before), access, baseline, tier)
     }
 
     #[test]
@@ -3635,6 +3324,7 @@ mod tests {
             let saved = std::fs::read_to_string(td.path().join("al.toml")).unwrap();
             assert_eq!(&saved, after, "{before:?} with {flips:?}, tier {tier:?}");
             assert_eq!(auth.read_account("al").unwrap().access, access);
+            assert_eq!(own_rows(&saved), own_access(before, access, ROLES, *tier));
         }
 
         // A save leaves a role's bit the role's, so taking it from the
@@ -3692,9 +3382,11 @@ mod tests {
                 editor_tier: Some(*tier),
                 ..Default::default()
             };
+            let sent = edit.access.unwrap();
             auth.write_account(&edit, &|_, _| Ok(())).unwrap();
             let saved = std::fs::read_to_string(td.path().join("al.toml")).unwrap();
             assert_eq!(&saved, after, "tier {tier}, clearing {clear:?}");
+            assert_eq!(own_rows(&saved), own_access(FILE, sent, ROLES, Some(*tier)));
             let expected = match clear {
                 Some(b) if b <= tier => opened.without(*b),
                 _ => opened,

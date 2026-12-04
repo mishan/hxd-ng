@@ -260,8 +260,8 @@ CREATE TABLE account (
   pronouns        TEXT,              -- only a value pronouns::valid accepts
   generation      INTEGER NOT NULL,  -- from store_meta's counter, at every change: never reused
   cred_gen        INTEGER NOT NULL,  -- from the counter, at create and at every change
-                                     -- to how it authenticates: password, identity_login,
-                                     -- bot, link
+                                     -- to how it authenticates by a secret: password,
+                                     -- identity_login, bot (never the link, §8)
   created_at      INTEGER NOT NULL,
   CHECK (NOT bot OR (password_hash IS NULL AND identity_fp IS NULL AND login <> 'guest'))
 );
@@ -384,20 +384,18 @@ The existing `identity_rotation` table (the records `keep_rotation_record`
 keeps) is unchanged; a record now goes there in the same transaction that
 accepts its rotation, or in a part of its own when it is shown after.
 
-Foreign keys are not turned on. `PRAGMA foreign_keys` is per
-connection, not per table, and the news schema already declares
-`REFERENCES` that are not enforced today; turning it on would hold
-existing rows to them, and dropping a clause means rebuilding
-`news_article` with its generated columns, FTS content and triggers, a
-data move at upgrade of the kind §4.1 avoids. So the `REFERENCES` in the
-new tables above document intent, and what they would enforce is
-enforced by the account store itself: a role's delete takes it out of
+Foreign keys are on: the bundled SQLite is built with
+`SQLITE_DEFAULT_FOREIGN_KEYS=1`, so every connection enforces the
+`REFERENCES` above (and the news schema's, as it always has). The
+account store does not lean on them: a role's delete takes it out of
 `account_role` in the same transaction, an account's delete takes its
 `account_access`, `account_extra`, `account_role` and `hope_secret`
-rows, and a write naming a role that does not exist is refused, with a
-conformance case for each. No existing table gains a foreign key to
-`account`: the rows an account owns are keyed by mailbox (login, or
-fingerprint), and a delete purges them by mailbox in its own transaction.
+rows, and a write naming a role that does not exist is refused, each by
+its own statement, so the memory store, which has no references, is
+held to the same answers by a conformance case for each. No existing
+table gains a foreign key to `account`: the rows an account owns are
+keyed by mailbox (login, or fingerprint), and a delete purges them by
+mailbox in its own transaction.
 
 ### 4.3 What the constraints carry, and what the core does
 
@@ -840,7 +838,9 @@ deferred transaction upgraded to a write under WAL fails with
 `CHECK` and `UNIQUE` per statement, so parts run in a fixed order the
 store imposes, whatever order the core lists them in: unlinks before
 links, a password cleared before `bot` is set, deletes before creates,
-roles before the accounts that list them.
+roles before the accounts that list them. A part naming an account the
+same commit creates must be one that ranks after the create (a link or
+a password set, never an unlink or a password cleared).
 
 `SqliteStore` implements `AccountStore` on its main connection. The
 relationship, inbox and moderation modules each gain a
@@ -1256,7 +1256,7 @@ anything. Jobs (§4.4) are written in that commit and applied after it;
 | Unlink (ng identity unlink) | linked, password (a claim job into the key still queued is applied first, the unlink's own jobs, none, coming after it in commit order; what the claim moved under the key stays the account's to claim again if it links the key once more) | `Link(unlink)`, `inbox_unlinked`'s store half, `Relationships([Owe(DropOffersNaming, Unlinked), Owe(DropPresentationsOf, Unlinked), Orphan])` | - | unlinked, orphaned | sessions that proved it keep their session and lose friendships (`unlinked_held`; #511 refuses their friend acts); the drops run after |
 | Rotation accepted | `Expect::NoRotationFrom`, the anchor rules of §4.3 | `Rotation(accept)`, `Anchor(to, next, via_next)`, the record into `identity_rotation` | - | pending | predecessor's sessions refused and ended |
 | Rotation held | as accepted, trusted registrar, successor refused | `Rotation(hold)` | - | held | predecessor's sessions ended |
-| Rotation record shown later | the rotation stands here and is not a held one, no record kept | `Rotation(record)` | - | | - |
+| Rotation record shown later | the rotation stands here and is not a held one, no record kept | `Rotation(record)`; where the acceptance is only in the unwritten set, the record is folded into the upserted `Rotation(accept)` with `Expect::NoRotationFrom`, as for a move, since the store refuses a record of a rotation it does not hold | - | | - |
 | Rotation moved | pending and on file (an acceptance only in the unwritten set is upserted by this commit, `Rotation(accept)` with `Expect::NoRotationFrom`, so a move never stands on an acceptance that is not durable), not waiting; under `rotations`, which alone guards pending to moved; jobs of an earlier act still queued in a store do not stop it, since its own jobs queue after them | `Link(move)` where the successor is unlinked, `RotateRows` (inbox, message reactions, `rotate_reporting`, `restamp`, bans copied, and the bans index updated before `ban_writes` is released), `Rotation(moved)` | rotate in history, news, avatars, push | moved | as `rotate_identity_linking` tells today |
 | Anchor | a card with a successor, standing; not a rotation's successor; under the ceiling; under `anchor_writes` | `Anchor`, `Expect::AnchorIs(None)` | - | anchored | - |
 | Role create/modify | manages roles, `role_may` | `PutRole`, `Expect::RoleIs` | - | | holders reapplied from the view; `roles_changed` |
@@ -2149,11 +2149,38 @@ waits for the last.
    with the live writes and mailbox-keyed reads of every separate store
    moving onto their writers; recording a failing job's `attempts` and
    `last_error` goes to slice 8, with `hxd store jobs`.
-3. **The account schema and store.** Tables, `AccountStore`, both
-   backends, conformance; resolution and editor arithmetic moved into
-   hxd-core; the TOML codec carved out of `hxd-auth-file`; the import
-   mapping with its fuzz target and the differential check against
-   `FileAuth`. Not wired.
+3. **The account schema and store.** Not wired. In two parts:
+   - **3a** (done): the tables, `load`, the account parts and
+     expectations on both backends, `Committed` answering each touched
+     row as it reads, and conformance (each part, each expectation met
+     and unmet, each constraint refusing the whole commit, a failure at
+     each part, the store's order); resolution and the editor
+     arithmetic in `hxd_core::account::resolve`; the TOML codec carved
+     out of `FileAuth` (`hxd_auth_file::codec`), which reads every file
+     through it. Where the build says more: a commit that writes an
+     account row takes one generation from the counter for every row it
+     touches, a role's delete and `ClearHopeSecrets` among them, and
+     answers those rows too; `CreateAccount` carries its time;
+     `RoleIs` compares the whole role; nothing makes a hash yet, so the
+     `Password` part is made by `password::clear` and, for tests, a
+     setter of a given string; `FileAuth` keeps its `toml_edit`
+     renderer for the spelling and comments of a save, and a test holds
+     each of its editor fixtures to `own_access`; a bit 56 granted by
+     number now counts as named, as a row cannot say how it was named
+     (what an account may do is unchanged); `cred_gen` moves with
+     `bot` and `identity_login` as they resolve for the account's
+     password, so a flag a password-less account reads as true does not
+     move it; and both stores refuse a login holding a NUL, a role
+     granting an `[extra]` key no role may, a record of a rotation not on
+     file or held, a hold beside any kept record, and an acceptance or
+     a record beside a kept record naming another successor.
+   - **3b**: the import mapping (§11), the successors file read by
+     rules shared with `Anchors::load`, its fuzz target, and the
+     differential check against `FileAuth`. The store refuses a
+     rotation step beside a kept record naming another successor, which
+     a degraded install can leave in `identity_rotation`: the import
+     reports such a predecessor, leaving that rotation out, rather than
+     failing whole.
 4. **Passwords.** argon2id, the dummy, the verify bound; HOPE secrets and
    their key, `secure_delete` and the checkpoints, `hxd hope clear`;
    parameters measured with hxd-load.

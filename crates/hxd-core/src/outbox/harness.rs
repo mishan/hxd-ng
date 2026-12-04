@@ -135,6 +135,10 @@ struct Flaky {
 }
 
 impl AccountStore for Flaky {
+    fn load(&self) -> Result<crate::account_store::Snapshot, StoreError> {
+        self.inner.load()
+    }
+
     fn commit_then(&self, tx: &StoreTx, then: &mut dyn FnMut()) -> Result<Committed, StoreError> {
         let fail = self.fail.load(Ordering::SeqCst);
         if fail > 0 {
@@ -521,6 +525,7 @@ impl World {
             ));
         }
         let tx = StoreTx {
+            expect: Vec::new(),
             parts: named.into_iter().map(TxPart::Job).collect(),
         };
         if let Ok(p) = self.outbox.commit(&*self.core, &tx) {
@@ -1037,6 +1042,7 @@ pub fn run_threaded(new_core: &dyn Fn() -> Arc<dyn AccountStore>, seed: u64) -> 
                             continue;
                         };
                         let tx = StoreTx {
+                            expect: Vec::new(),
                             parts: named.into_iter().map(TxPart::Job).collect(),
                         };
                         let p = outbox.commit(&**core, &tx).expect("nothing fails here");

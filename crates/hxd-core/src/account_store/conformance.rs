@@ -31,7 +31,10 @@ pub struct CoreFile {
     pub meta: Box<dyn Fn() -> BTreeMap<String, String>>,
 }
 
+mod accounts;
+
 pub fn run(new: &dyn Fn() -> CoreFile) {
+    accounts::run(new);
     each_part_alone_answers_as_its_methods_do(new);
     a_commit_failing_at_any_part_changes_nothing(new);
     a_rotation_no_store_can_place_is_refused(new);
@@ -256,10 +259,8 @@ fn by_methods(c: &CoreFile, part: &TxPart) -> Result<Answer, StoreError> {
                 bans,
             }
         }
-        TxPart::Meta(..) | TxPart::Job(_) | TxPart::JobDone(_) | TxPart::Settle(_) => {
-            unreachable!("no method stands for it")
-        }
         TxPart::Fail { .. } => unreachable!("not a part of an act"),
+        _ => unreachable!("no method stands for it"),
     })
 }
 
@@ -318,6 +319,11 @@ fn state(c: &CoreFile) -> String {
     for store in StoreName::ALL {
         out += &format!("{:?}\n", c.store.jobs(store, 0).unwrap());
     }
+    out += &format!(
+        "{:?}\n{:?}\n",
+        c.store.load().unwrap(),
+        c.relationships.rotation_from(&[9; 32]).unwrap()
+    );
     out
 }
 
@@ -340,6 +346,7 @@ fn each_part_alone_answers_as_its_methods_do(new: &dyn Fn() -> CoreFile) {
         let answers = committed
             .store
             .commit(&StoreTx {
+                expect: Vec::new(),
                 parts: vec![part.clone()],
             })
             .unwrap()
@@ -376,7 +383,15 @@ fn each_part_alone_answers_as_its_methods_do(new: &dyn Fn() -> CoreFile) {
 }
 
 fn a_commit_failing_at_any_part_changes_nothing(new: &dyn Fn() -> CoreFile) {
-    let whole = StoreTx { parts: parts() };
+    let whole = StoreTx {
+        expect: Vec::new(),
+        parts: [parts(), accounts::parts()].concat(),
+    };
+    let seeded = |new| {
+        let c = seeded(new);
+        accounts::seed(&c);
+        c
+    };
     let c = seeded(new);
     let before = state(&c);
     c.store.commit(&whole).unwrap();
@@ -410,7 +425,15 @@ fn a_rotation_no_store_can_place_is_refused(new: &dyn Fn() -> CoreFile) {
     for (name, parts) in cases {
         let c = seeded(new);
         let before = state(&c);
-        assert!(c.store.commit(&StoreTx { parts }).is_err(), "{name}");
+        assert!(
+            c.store
+                .commit(&StoreTx {
+                    expect: Vec::new(),
+                    parts
+                })
+                .is_err(),
+            "{name}"
+        );
         assert_eq!(state(&c), before, "{name}");
     }
 }
@@ -421,6 +444,7 @@ fn the_store_orders_the_parts_whatever_their_listed_order(new: &dyn Fn() -> Core
     let answers = c
         .store
         .commit(&StoreTx {
+            expect: Vec::new(),
             parts: listed.clone(),
         })
         .unwrap()
@@ -433,7 +457,14 @@ fn the_store_orders_the_parts_whatever_their_listed_order(new: &dyn Fn() -> Core
         order.reverse();
         let c = seeded(new);
         let parts = order.iter().map(|&i| listed[i].clone()).collect();
-        let answers = c.store.commit(&StoreTx { parts }).unwrap().answers;
+        let answers = c
+            .store
+            .commit(&StoreTx {
+                expect: Vec::new(),
+                parts,
+            })
+            .unwrap()
+            .answers;
         let mut got = vec![String::new(); listed.len()];
         for (a, &i) in answers.iter().zip(&order) {
             got[i] = shown(&c, a);
@@ -445,7 +476,12 @@ fn the_store_orders_the_parts_whatever_their_listed_order(new: &dyn Fn() -> Core
 
 fn owed_jobs_are_listed_by_store_and_marked_done(new: &dyn Fn() -> CoreFile) {
     let c = new();
-    let commit = |parts: Vec<TxPart>| c.store.commit(&StoreTx { parts });
+    let commit = |parts: Vec<TxPart>| {
+        c.store.commit(&StoreTx {
+            expect: Vec::new(),
+            parts,
+        })
+    };
     let specs = [
         JobSpec::purge(StoreName::History, &alice()),
         JobSpec::claim(StoreName::News, "carol", C),

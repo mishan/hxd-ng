@@ -12,7 +12,7 @@ use crate::accounts::{backend, parse_change};
 use crate::Config;
 
 fn load(config: &Config) -> Result<Roles, String> {
-    Roles::load(&config.roles.file)
+    hxd_auth_file::roles::load(&config.roles.file)
 }
 
 /// Turn each `key=on|off` of `changes` in role `name`'s `table` (`access`

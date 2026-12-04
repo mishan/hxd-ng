@@ -444,6 +444,7 @@ impl<S: JobStore + ?Sized> Writer<S> {
         }
         let n = done.len();
         let tx = StoreTx {
+            expect: Vec::new(),
             parts: vec![TxPart::Settle(done.clone())],
         };
         if let Err(e) = core.commit(&tx) {

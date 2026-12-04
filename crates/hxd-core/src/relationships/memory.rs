@@ -145,6 +145,20 @@ pub(crate) struct Inner {
     orphaned: Vec<([u8; 32], SystemTime)>,
 }
 
+impl Inner {
+    /// The successor of the record kept from `from`.
+    pub(crate) fn kept_successor(&self, from: &[u8; 32]) -> Option<[u8; 32]> {
+        (self.rotations.iter()).find_map(|(f, t, _)| (f == from).then_some(*t))
+    }
+
+    /// The first record from `from` stands.
+    pub(crate) fn keep_rotation(&mut self, from: &[u8; 32], to: &[u8; 32], record: &[u8]) {
+        if !self.rotations.iter().any(|(f, _, _)| f == from) {
+            self.rotations.push((*from, *to, record.to_vec()));
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct MemoryRelationships {
     db: Arc<Db>,
@@ -1813,10 +1827,7 @@ impl RelationshipStore for MemoryRelationships {
         to: &[u8; 32],
         record: &[u8],
     ) -> Result<(), StoreError> {
-        let mut inner = self.lock();
-        if !inner.rotations.iter().any(|(f, _, _)| f == from) {
-            inner.rotations.push((*from, *to, record.to_vec()));
-        }
+        self.lock().keep_rotation(from, to, record);
         Ok(())
     }
 

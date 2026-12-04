@@ -311,6 +311,7 @@ pub fn replay<S: JobStore + ?Sized>(
         .collect();
     if !pending.is_empty() {
         core.commit(&StoreTx {
+            expect: Vec::new(),
             parts: vec![TxPart::Settle(pending)],
         })?;
     }
