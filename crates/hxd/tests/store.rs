@@ -746,7 +746,8 @@ fn state(dir: &Path) -> State {
 }
 
 /// Whatever refuses a start, or fails it before its checks pass, leaves
-/// every file as it found it, so the start after the cause is put right
+/// every store's file as it found it (the core may already be migrated
+/// and its origin recorded), so the start after the cause is put right
 /// goes on as if it had never run: a new store's file is made and placed
 /// then, not before. One that fails making a new file may leave another
 /// it made, whole and unplaced, which the next start takes as found; a

@@ -560,7 +560,8 @@ fn survey(
 /// Each configured store checked against the core, every file read
 /// first, before the core, so a store's marker is never newer than the
 /// job ids it is compared with, and nothing written: a start or a
-/// command that refuses leaves every file as it found it. Answers the
+/// command that refuses leaves every store's file as it found it, the
+/// core at most migrated and its origin recorded. Answers the
 /// stores whose file a start is to make.
 fn check_all(
     layout: &Layout,
