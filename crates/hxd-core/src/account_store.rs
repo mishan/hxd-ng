@@ -3,11 +3,12 @@
 //! whichever store holds the core's data, so a change that touches the
 //! inbox, the relationships and the bans at once never lands half made.
 //!
-//! The parts here are the core's foreign ones, each the composite an act
-//! runs today as separate calls; the account rows join them later.
+//! The account parts write the account rows (§4.2); the foreign parts are
+//! each the composite an act runs today as separate calls.
 
 use std::time::SystemTime;
 
+use crate::account::resolve::{AccountRow, Role};
 use crate::ban::Ban;
 use crate::inbox::{Mailbox, MessageRef, StoreError};
 use crate::outbox::{Job, JobRow, JobSpec, StoreName};
@@ -15,16 +16,28 @@ use crate::relationships::{self, Cause, Did, Left, Rekeyed, Report, Work};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod conformance;
+pub mod link;
 pub mod memory;
+pub mod password;
+pub mod rows;
 
 pub use memory::MemoryDb;
+pub use rows::{
+    AnchorRow, Expect, ReadRows, RotationChange, RotationRow, RotationState, Rows, Snapshot,
+    StoredAccount, Touched,
+};
 
 /// The store of the core file, as one transaction.
 pub trait AccountStore: Send + Sync + 'static {
-    /// Apply every part, in the order [`StoreTx::ordered`] gives whatever
-    /// order they are listed in, in one transaction (one lock hold in
-    /// memory), each reading inside it what it reads; answer each in the
-    /// order listed. Any failure changes nothing.
+    /// Everything the view is built from: every account with its rows,
+    /// the roles, the anchors, the rotations and `store_meta`.
+    fn load(&self) -> Result<Snapshot, StoreError>;
+    /// Check every expectation, then apply every part, in the order
+    /// [`StoreTx::ordered`] gives whatever order they are listed in, in
+    /// one transaction (one lock hold in memory), each reading inside it
+    /// what it reads; answer each in the order listed, and each account
+    /// row touched as it then reads. Any failure, an unmet expectation
+    /// included, changes nothing.
     fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
         self.commit_then(tx, &mut || {})
     }
@@ -39,11 +52,33 @@ pub trait AccountStore: Send + Sync + 'static {
 
 #[derive(Debug, Clone, Default)]
 pub struct StoreTx {
+    pub expect: Vec<Expect>,
     pub parts: Vec<TxPart>,
 }
 
 #[derive(Debug, Clone)]
 pub enum TxPart {
+    /// A new account, made at the time given. Its roles must exist.
+    CreateAccount(AccountRow, SystemTime),
+    /// Replaces an existing account's row, its own bits, extras and
+    /// roles; never its password or its link.
+    UpdateAccount(AccountRow),
+    /// The account and every row of it.
+    DeleteAccount(String),
+    Password(password::PasswordChange),
+    Link(link::LinkChange),
+    /// Made or replaced.
+    PutRole(Role),
+    /// Taken out of every account that lists it.
+    DeleteRole(String),
+    ClearHopeSecrets(password::AllSecrets),
+    /// A successor commitment; a second for one identity is refused.
+    Anchor {
+        identity: [u8; 32],
+        successor: [u8; 32],
+        via_next: bool,
+    },
+    Rotation(RotationChange),
     /// The inbox's purge: mail to and from the mailbox, and its message
     /// reactions.
     Purge(Mailbox),
@@ -86,18 +121,38 @@ pub enum TxPart {
 }
 
 impl TxPart {
+    /// Whether this part writes the account rows rather than another
+    /// store's.
+    pub fn is_account(&self) -> bool {
+        self.rank() < 8
+    }
+
     /// Where a part falls in the store's order. A purge goes before a
     /// move, so what it deletes is the old holder's and never what a
     /// move brought; the relationship writes after both, so what they
     /// owe or read lands where the rows now are.
+    ///
+    /// The account parts go first, in the order the schema checks each
+    /// statement in: deletes before creates, roles before the accounts
+    /// that list them, a link or a password taken away before what it
+    /// would stand in the way of, an account made before it is given one.
     fn rank(&self) -> u8 {
         match self {
-            TxPart::Purge(_) => 0,
-            TxPart::Claim { .. } => 1,
-            TxPart::RotateRows { .. } => 2,
-            TxPart::Relationships(..) => 3,
-            TxPart::Meta(..) => 4,
-            TxPart::Job(_) | TxPart::JobDone(_) | TxPart::Settle(_) => 5,
+            TxPart::DeleteAccount(_) => 0,
+            TxPart::DeleteRole(_) => 1,
+            TxPart::PutRole(_) => 2,
+            TxPart::Link(l) if l.fingerprint().is_none() => 3,
+            TxPart::Password(p) if p.hash().is_none() => 3,
+            TxPart::ClearHopeSecrets(_) => 4,
+            TxPart::CreateAccount(..) | TxPart::UpdateAccount(_) => 5,
+            TxPart::Link(_) | TxPart::Password(_) => 6,
+            TxPart::Anchor { .. } | TxPart::Rotation(_) => 7,
+            TxPart::Purge(_) => 8,
+            TxPart::Claim { .. } => 9,
+            TxPart::RotateRows { .. } => 10,
+            TxPart::Relationships(..) => 11,
+            TxPart::Meta(..) => 12,
+            TxPart::Job(_) | TxPart::JobDone(_) | TxPart::Settle(_) => 13,
             #[cfg(any(test, feature = "test-support"))]
             TxPart::Fail { .. } => u8::MAX,
         }
@@ -123,10 +178,12 @@ impl MetaKey {
     }
 }
 
-/// What a commit's parts answered, in the order they were listed.
+/// What a commit's parts answered, in the order they were listed, and
+/// each account row they touched as it now reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Committed {
     pub answers: Vec<Answer>,
+    pub rows: Rows,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,13 +242,32 @@ impl StoreTx {
         parts
     }
 
+    /// Refused unless every expectation is met by `rows`, read inside the
+    /// transaction the parts will run in.
+    pub fn check(&self, rows: &dyn ReadRows) -> Result<(), StoreError> {
+        for e in &self.expect {
+            if !e.met(rows)? {
+                return Err(StoreError(format!("expectation unmet: {e:?}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a part writes an account row, so the commit takes a
+    /// generation from the counter.
+    pub fn writes_accounts(&self) -> bool {
+        self.parts.iter().any(TxPart::is_account)
+    }
+
     /// Apply each part with `apply` in the store's order, answered in
     /// the order listed: the one walk both stores make, so they agree on
-    /// the order and on where a test's failure falls.
+    /// the order and on where a test's failure falls. `apply` adds to the
+    /// touched rows what a part touches beyond what it names (a deleted
+    /// role's holders); the caller reads them back into the answer.
     pub fn apply(
         &self,
-        mut apply: impl FnMut(&TxPart) -> Result<Answer, StoreError>,
-    ) -> Result<Committed, StoreError> {
+        mut apply: impl FnMut(&TxPart, &mut Touched) -> Result<Answer, StoreError>,
+    ) -> Result<(Committed, Touched), StoreError> {
         // A rotation moves one key to another once: a second in the same
         // commit, or a key moved to itself, would leave the stores each
         // resolving the moved key their own way.
@@ -207,6 +283,7 @@ impl StoreTx {
             ));
         }
         let mut answers = vec![Answer::Nothing; self.parts.len()];
+        let mut touched = Touched::default();
         #[cfg(any(test, feature = "test-support"))]
         let fail = self.parts.iter().find_map(|p| match p {
             TxPart::Fail { after } => Some(*after),
@@ -225,8 +302,15 @@ impl StoreTx {
                 }
                 applied += 1;
             }
-            answers[i] = apply(part)?;
+            touched.name(part);
+            answers[i] = apply(part, &mut touched)?;
         }
-        Ok(Committed { answers })
+        Ok((
+            Committed {
+                answers,
+                rows: Rows::default(),
+            },
+            touched,
+        ))
     }
 }

@@ -595,7 +595,7 @@ fn gate_roles_exist(config: &Config, edit: &RoomEdit) -> Result<(), String> {
     if named.is_empty() {
         return Ok(());
     }
-    let roles = hxd_auth_file::Roles::load(&config.roles.file)?;
+    let roles = hxd_auth_file::roles::load(&config.roles.file)?;
     match named.into_iter().find(|n| roles.get(n).is_none()) {
         Some(n) => Err(format!("there is no role {n:?}")),
         None => Ok(()),

@@ -164,6 +164,7 @@ fn live_writes_past_the_bound_are_busy_and_jobs_always_enter() {
     assert_eq!(refused.err(), Some(Refused::NotConfigured));
     let gone = Mailbox::login("a");
     let tx = StoreTx {
+        expect: Vec::new(),
         parts: vec![TxPart::Job(JobSpec::purge(StoreName::Avatars, &gone))],
     };
     let p = routed.commit(&*core, &tx).unwrap();
@@ -204,6 +205,7 @@ fn a_read_waits_for_what_is_queued_under_its_mailbox_alone() {
 
 fn job_tx(of: &str) -> StoreTx {
     StoreTx {
+        expect: Vec::new(),
         parts: vec![TxPart::Job(JobSpec::purge(
             StoreName::History,
             &Mailbox::login(of),
@@ -219,6 +221,7 @@ fn installs_go_in_commit_order_and_an_abandoned_one_holds_nobody() {
     let failed = outbox.commit(
         &*core,
         &StoreTx {
+            expect: Vec::new(),
             parts: vec![TxPart::JobDone(99)],
         },
     );
@@ -344,7 +347,13 @@ fn a_panic_in_a_write_or_a_job_is_answered_and_the_writer_goes_on() {
 #[test]
 fn a_start_replays_what_its_store_missed_and_records_every_job_done() {
     let core = core();
-    let commit = |parts| core.commit(&StoreTx { parts }).unwrap();
+    let commit = |parts| {
+        core.commit(&StoreTx {
+            expect: Vec::new(),
+            parts,
+        })
+        .unwrap()
+    };
     for of in ["a", "b", "c"] {
         commit(job_tx(of).parts);
     }
@@ -370,6 +379,9 @@ fn a_start_replays_what_its_store_missed_and_records_every_job_done() {
 /// A core whose commits all fail, counting them.
 struct Refusing(Arc<dyn AccountStore>, std::sync::atomic::AtomicUsize);
 impl AccountStore for Refusing {
+    fn load(&self) -> Result<crate::account_store::Snapshot, StoreError> {
+        self.0.load()
+    }
     fn commit_then(
         &self,
         _: &StoreTx,
@@ -490,6 +502,7 @@ fn a_busy_writer_records_its_jobs_done_in_batches() {
     let core = core();
     let (_, w) = outbox(&*core, Arc::new(Recorder::default()));
     let tx = StoreTx {
+        expect: Vec::new(),
         parts: (0..FLUSH_BATCH + 2)
             .map(|n| {
                 TxPart::Job(JobSpec::purge(
@@ -520,6 +533,7 @@ fn a_busy_writer_waits_to_settle_again_after_a_failure() {
     let core = core();
     let (_, w) = outbox(&*core, Arc::new(Recorder::default()));
     let tx = StoreTx {
+        expect: Vec::new(),
         parts: (0..FLUSH_BATCH + 4)
             .map(|n| {
                 TxPart::Job(JobSpec::purge(

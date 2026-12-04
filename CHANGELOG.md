@@ -66,10 +66,12 @@ as AGENTS.md's "Releasing" describes it.
   is refused `proof_invalid`. Mint new codes with `hxd registrar
   invites --add` for anyone holding one.
 
-- The main SQLite store migrates from schema 41 to 48 on first start,
+- The main SQLite store migrates from schema 41 to 49 on first start,
   adding an empty `store_meta` table, where the core file records where
   each store was placed (below), an empty `owed_job` table, which
-  nothing writes yet, a `run_log` table, where each start logs the run
+  nothing writes yet, empty tables for accounts, roles, HOPE secrets,
+  successor commitments and rotations, which nothing writes yet either
+  (accounts stay in their files), a `run_log` table, where each start logs the run
   id it stamps on the separate stores (below), an empty `friend_owed` table, where friendship work a failed
   store call leaves undone is kept across restarts (work whose recording
   fails too is kept in memory until it can be written, and a restart

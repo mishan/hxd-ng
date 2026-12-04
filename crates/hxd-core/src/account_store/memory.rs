@@ -1,25 +1,30 @@
-//! The core file in memory: the inbox, the relationships and the
-//! moderation store of one test's core, behind one lock every one of their
-//! operations takes first, so a commit across them is one hold.
+//! The core file in memory: the account rows, and the inbox, the
+//! relationships and the moderation store of one test's core, behind one
+//! lock every one of their operations takes first, so a commit across
+//! them is one hold.
 
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::{AccountStore, Answer, Committed, Moved, StoreTx, TxPart};
+use super::rows::GENERATION;
+use super::{AccountStore, Answer, Committed, Moved, RotationChange, Snapshot, StoreTx, TxPart};
 use crate::ban::{Ban, BanTarget};
 use crate::inbox::{Mailbox, MemoryStore, StoreError};
 use crate::moderation::MemoryModeration;
 use crate::outbox::{Job, JobRow, JobSpec, StoreName};
 use crate::relationships::MemoryRelationships;
 
+mod accounts;
+
 /// The lock, and what nothing but a commit writes.
 #[derive(Default)]
 pub(crate) struct Db(Mutex<Own>);
 
-/// `store_meta` and `owed_job`.
+/// The account rows, `store_meta` and `owed_job`.
 #[derive(Default, Clone)]
 pub(crate) struct Own {
+    accounts: accounts::AccountRows,
     meta: BTreeMap<&'static str, Vec<u8>>,
     jobs: Vec<(Job, bool)>,
     /// The last job id issued, never issued again.
@@ -27,6 +32,23 @@ pub(crate) struct Own {
 }
 
 impl Own {
+    fn meta(&self) -> BTreeMap<String, Vec<u8>> {
+        (self.meta.iter())
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+
+    /// The generation a commit's account writes take, from the counter
+    /// `store_meta` keeps as SQLite's does.
+    fn next_generation(&mut self) -> u64 {
+        let last = (self.meta.get(GENERATION))
+            .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
+            .unwrap_or(0u64);
+        self.meta
+            .insert(GENERATION, (last + 1).to_string().into_bytes());
+        last + 1
+    }
+
     fn done(&mut self, id: i64) -> Result<(), StoreError> {
         match self.jobs.iter_mut().find(|(j, _)| j.id == id) {
             Some((_, done)) => {
@@ -96,11 +118,7 @@ impl MemoryDb {
 
     /// `store_meta` as it reads.
     pub fn meta(&self) -> BTreeMap<String, Vec<u8>> {
-        let own = self.db.0.lock().unwrap();
-        own.meta
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect()
+        self.db.0.lock().unwrap().meta()
     }
 }
 
@@ -120,7 +138,28 @@ impl AccountStore for MemoryDb {
         let mut relationships = self.relationships.inner.lock().unwrap();
         let mut moderation = self.moderation.inner.lock().unwrap();
         let (mut i, mut r, mut m, mut d) = (None, None, None, None);
-        let committed = tx.apply(|part| {
+        tx.check(&own.accounts)?;
+        let g = match tx.writes_accounts() {
+            true => copy(&mut d, &*own).next_generation(),
+            false => 0,
+        };
+        let (mut committed, touched) = tx.apply(|part, touched| {
+            if let TxPart::Rotation(
+                RotationChange::Accept {
+                    from,
+                    to,
+                    record: Some(record),
+                    ..
+                }
+                | RotationChange::Record { from, to, record },
+            ) = part
+            {
+                copy(&mut r, &*relationships).keep_rotation(from, to, record);
+            }
+            if part.is_account() {
+                let rows = &mut copy(&mut d, &*own).accounts;
+                return rows.apply(part, g, touched).expect("an account part");
+            }
             Ok(match part {
                 TxPart::Purge(of) => Answer::Purged(copy(&mut i, &*inbox).purge(of)),
                 TxPart::Claim { login, fp } => {
@@ -207,8 +246,10 @@ impl AccountStore for MemoryDb {
                 }
                 #[cfg(any(test, feature = "test-support"))]
                 TxPart::Fail { .. } => unreachable!("the walk fails it"),
+                _ => unreachable!("an account part"),
             })
         })?;
+        committed.rows = touched.read(&d.as_ref().unwrap_or(&*own).accounts)?;
         if let Some(copy) = i {
             *inbox = copy;
         }
@@ -223,6 +264,11 @@ impl AccountStore for MemoryDb {
         }
         then();
         Ok(committed)
+    }
+
+    fn load(&self) -> Result<Snapshot, StoreError> {
+        let own = self.db.0.lock().unwrap();
+        Ok(own.accounts.snapshot(own.meta()))
     }
 
     fn jobs(&self, store: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {

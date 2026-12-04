@@ -45,6 +45,16 @@ const CORE_TABLES: &[&str] = &[
     "identity_first_seen",
     "owed_job",
     "run_log",
+    "account",
+    "account_access",
+    "account_extra",
+    "role",
+    "role_access",
+    "role_extra",
+    "account_role",
+    "hope_secret",
+    "identity_anchor",
+    "identity_rotation_state",
 ];
 
 /// Whether a `store_meta` key is one only the core writes: a separate

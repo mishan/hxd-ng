@@ -15,6 +15,8 @@
 
 use crate::access::{bit, AccessBits};
 
+pub mod resolve;
+
 /// A resolved account: what the auth backend hands the session layer after
 /// a successful authentication.
 #[derive(Debug, Clone, PartialEq, Eq)]

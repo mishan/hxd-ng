@@ -838,7 +838,10 @@ fn a_start_that_fails_changes_nothing_a_later_start_reads() {
         (
             "a newer hxd's",
             HISTORY,
-            |d| exec(d, HISTORY, "PRAGMA user_version = 49;"),
+            |d| {
+                let newer = hxd_store_sqlite::SCHEMA_VERSION + 1;
+                exec(d, HISTORY, &format!("PRAGMA user_version = {newer};"))
+            },
             "newer hxd",
         ),
     ];
