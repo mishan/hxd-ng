@@ -34,6 +34,22 @@ as AGENTS.md's "Releasing" describes it.
   files, an existing one keeps its one file. The `inbox` Cargo feature
   is gone: SQLite is in every build, and `--features inbox` is an error.
 
+- A start now checks each separate store's file (`[history]`, `[news]`,
+  `[avatars]`, `[push]`) against the core file before serving, and
+  refuses, naming the store and its file, when the file is missing,
+  belongs to another core file, would issue chat line or article ids
+  the core already names, has applied account jobs the core has not
+  issued, or comes from another history than the core's (each start
+  logs a run id in the core and stamps it on the stores). A valid
+  restore is the core and its stores copied at one moment, or the core
+  alone with the new `hxd store recreate <store>` for each other store
+  (docs/operating.md, Backups). A running server holds a lock on
+  `<core file>.lock`: a second server on the same core refuses to
+  start, and `hxd store recreate` and `hxd push rekey` refuse while one
+  runs. `hxd purge`, `hxd history redact`, `hxd inbox purge` and the
+  other commands that open a separate store make the same checks, and
+  refuse a store whose file is missing rather than purge nothing.
+
 - A code written by hand into the invites file (`[registrar] invites`)
   must now be 16 characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, as
   `hxd registrar invites --add` writes them, in any case and grouped by
@@ -45,10 +61,11 @@ as AGENTS.md's "Releasing" describes it.
   is refused `proof_invalid`. Mint new codes with `hxd registrar
   invites --add` for anyone holding one.
 
-- The main SQLite store migrates from schema 41 to 47 on first start,
+- The main SQLite store migrates from schema 41 to 48 on first start,
   adding an empty `store_meta` table, where the core file records where
   each store was placed (below), an empty `owed_job` table, which
-  nothing writes yet, an empty `friend_owed` table, where friendship work a failed
+  nothing writes yet, a `run_log` table, where each start logs the run
+  id it stamps on the separate stores (below), an empty `friend_owed` table, where friendship work a failed
   store call leaves undone is kept across restarts (work whose recording
   fails too is kept in memory until it can be written, and a restart
   before then loses it), an empty

@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hxd_store_sqlite::{SqliteStore, Synchronous};
+use hxd_core::outbox::StoreName;
+use hxd_store_sqlite::{Peek, SqliteStore, Synchronous};
 use serde::Deserialize;
 
 use crate::{database_path, Config, InboxSync};
@@ -33,9 +34,36 @@ pub enum Store {
 }
 
 impl Store {
-    const ALL: [Store; 4] = [Store::History, Store::News, Store::Avatars, Store::Push];
+    pub const ALL: [Store; 4] = [Store::History, Store::News, Store::Avatars, Store::Push];
 
-    fn name(self) -> &'static str {
+    pub fn parse(s: &str) -> Option<Store> {
+        Self::ALL.into_iter().find(|t| t.name() == s)
+    }
+
+    fn outbox(self) -> StoreName {
+        match self {
+            Store::History => StoreName::History,
+            Store::News => StoreName::News,
+            Store::Avatars => StoreName::Avatars,
+            Store::Push => StoreName::Push,
+        }
+    }
+
+    /// The table whose ids the core names, by the reports, the
+    /// moderation trail and the replies that point into this store.
+    fn named_table(self) -> Option<&'static str> {
+        match self {
+            Store::History => Some("chat_line"),
+            Store::News => Some("news_article"),
+            Store::Avatars | Store::Push => None,
+        }
+    }
+
+    pub fn configured(self, config: &Config) -> bool {
+        self.section(config).is_some()
+    }
+
+    pub fn name(self) -> &'static str {
         match self {
             Store::History => "history",
             Store::News => "news",
@@ -74,6 +102,9 @@ impl Store {
 }
 
 const ORIGIN: &str = "core_origin";
+/// The core file's random id, which each separate store's file carries,
+/// so no store is brought forward from another server's core.
+const CORE_ID: &str = "core_id";
 /// The core was made by a build that places stores: a section added later
 /// with no file of its own gets one beside the core.
 const CREATED: &str = "created";
@@ -206,6 +237,10 @@ impl Layout {
             }
         };
 
+        if !meta.contains_key(CORE_ID) {
+            due.push((CORE_ID.to_string(), random_hex()));
+        }
+
         let base = core.parent().unwrap_or(Path::new(""));
         // Placements are kept relative to the core's directory as it
         // resolves, whatever directory the next start runs from.
@@ -265,6 +300,12 @@ impl Layout {
         })
     }
 
+    /// Whether this start is the one placing `store`, so its file may be
+    /// made rather than found.
+    pub fn placing(&self, store: Store) -> bool {
+        self.due.iter().any(|(k, _)| *k == store.key())
+    }
+
     /// The file `store` lives in; `None` for a store that was never
     /// configured on this core.
     pub fn path(&self, store: Store) -> Option<&Path> {
@@ -272,38 +313,633 @@ impl Layout {
     }
 
     /// Open the core file, creating it if need be, and record its origin
-    /// if it was not recorded yet. `place` records the placements too: the
-    /// server's start does, an operator command never does (the design's
-    /// D10), so a store is placed by the server that will write it.
+    /// if it was not recorded yet. `place` records its id too, as the
+    /// server's start does before [`Layout::place`]; an operator command
+    /// places nothing (the design's D10), so a store is placed by the
+    /// server that will write it.
     pub fn open_core(&self, place: bool) -> Result<Arc<SqliteStore>, String> {
         let due: Vec<_> = self
             .due
             .iter()
-            .filter(|(k, _)| place || k == ORIGIN)
+            .filter(|(k, _)| k == ORIGIN || (place && k == CORE_ID))
             .cloned()
             .collect();
         // A new file is made with its rows in the schema's transaction.
-        let store =
-            crate::open_sqlite_with(&self.core, |p| SqliteStore::open_new(p, self.sync, &due))?;
-        if !due.is_empty() {
-            let meta = store
-                .store_meta_init(&due)
-                .map_err(|e| format!("{}: {e}", self.core.display()))?;
-            // Another start recorded first, from what it read: this one's
-            // layout is not the one later starts will read.
-            for (k, v) in &due {
-                if meta.get(k) != Some(v) {
-                    return Err(format!(
-                        "{}: {k} was recorded as {:?} while this start chose {v:?}; \
-                         start again",
-                        self.core.display(),
-                        meta.get(k).map_or("", String::as_str)
-                    ));
-                }
-            }
-        }
+        let store = crate::open_sqlite_with(&self.core, |p| {
+            SqliteStore::open_new(p, self.sync, &due, &[])
+        })?;
+        self.record(&store, &due)?;
         Ok(store)
     }
+
+    /// Record where each store this start places is: after its file is
+    /// made, so a start that fails first places nothing.
+    pub fn place(&self, core: &SqliteStore) -> Result<(), String> {
+        let due: Vec<_> = (self.due.iter())
+            .filter(|(k, _)| k.starts_with("placed:"))
+            .cloned()
+            .collect();
+        self.record(core, &due)
+    }
+
+    fn record(&self, core: &SqliteStore, due: &[(String, String)]) -> Result<(), String> {
+        if due.is_empty() {
+            return Ok(());
+        }
+        let meta = core
+            .store_meta_init(due)
+            .map_err(|e| format!("{}: {e}", self.core.display()))?;
+        // Another start recorded first, from what it read: this one's
+        // layout is not the one later starts will read.
+        for (k, v) in due {
+            if meta.get(k) != Some(v) {
+                return Err(format!(
+                    "{}: {k} was recorded as {:?} while this start chose {v:?}; \
+                     start again",
+                    self.core.display(),
+                    meta.get(k).map_or("", String::as_str)
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn random_hex() -> String {
+    use rand_core::{OsRng, RngCore};
+    let mut b = [0u8; 16];
+    OsRng.fill_bytes(&mut b);
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn store_err(path: &Path) -> impl Fn(hxd_core::StoreError) -> String + '_ {
+    move |e| format!("{}: {e}", path.display())
+}
+
+/// What a valid restore is, said with every refusal of a store that is
+/// not what it was.
+const RESTORE: &str = "A valid restore is the core file and its separate stores copied at one \
+                       moment, or the core file alone with `hxd store recreate <store>` for \
+                       each other store";
+
+fn applied_key(store: Store) -> String {
+    store.outbox().marker()
+}
+fn run_key(store: Store) -> String {
+    format!("run_id:{}", store.name())
+}
+fn stamped_key(store: Store) -> String {
+    format!("stamped:{}", store.name())
+}
+
+fn number(meta: &std::collections::BTreeMap<String, String>, key: &str) -> Result<i64, String> {
+    meta.get(key).map_or(Ok(0), |v| {
+        v.parse()
+            .map_err(|_| format!("store_meta {key} reads {v:?}"))
+    })
+}
+
+/// What the core says that a separate store is checked against.
+struct CoreSays {
+    path: PathBuf,
+    meta: std::collections::BTreeMap<String, String>,
+    last_job: i64,
+    named: [(&'static str, i64); 2],
+}
+
+impl CoreSays {
+    fn read(layout: &Layout, core: &SqliteStore) -> Result<Self, String> {
+        let err = store_err(&layout.core);
+        Ok(CoreSays {
+            path: layout.core.clone(),
+            meta: core.store_meta().map_err(&err)?,
+            last_job: core.last_job().map_err(&err)?,
+            named: core.named_ids().map_err(&err)?,
+        })
+    }
+
+    /// The ids `store`'s file must not issue again, by table.
+    fn named(&self, store: Store) -> Vec<(&'static str, i64)> {
+        let table = store.named_table();
+        self.named
+            .iter()
+            .filter(|(t, _)| Some(*t) == table)
+            .copied()
+            .collect()
+    }
+
+    /// Whether `store`'s file, as read, is the one this core's history
+    /// left: each check of "A store that is not what it was" but the
+    /// file's presence, the first failing refusing.
+    fn judge(
+        &self,
+        core: &SqliteStore,
+        store: Store,
+        path: &Path,
+        file: &Peek,
+    ) -> Result<(), String> {
+        let (at, name) = (path.display(), store.name());
+        if let (Some(theirs), Some(ours)) = (file.meta.get(CORE_ID), self.meta.get(CORE_ID)) {
+            if theirs != ours {
+                return Err(format!(
+                    "{at}: this {name} store belongs to another server's core file, not {}. {RESTORE}",
+                    self.path.display()
+                ));
+            }
+        }
+        for (table, named) in self.named(store) {
+            let seq = file.sequences.get(table).copied().unwrap_or(0);
+            if seq < named {
+                return Err(format!(
+                    "{at}: the {name} store would issue {table} ids from {}, but the core file \
+                     names ids up to {named}: the store is from a copy older than the core, and \
+                     would give those ids to new rows. {RESTORE}; or `hxd store recreate {name} \
+                     --keep` keeps this file and raises its ids above the core's",
+                    seq + 1
+                ));
+            }
+        }
+        let applied = number(&file.meta, &applied_key(store))?;
+        if applied > self.last_job {
+            return Err(format!(
+                "{at}: the {name} store has applied jobs up to {applied}, but the core file has \
+                 issued jobs only up to {}: the core is from a copy older than the store, and \
+                 would issue those job ids again. {RESTORE}",
+                self.last_job
+            ));
+        }
+        let compacted = number(&self.meta, &format!("compacted_through:{name}"))?;
+        if compacted > applied {
+            return Err(format!(
+                "{at}: the {name} store has applied jobs up to {applied}, but jobs up to \
+                 {compacted} were compacted away: it needs jobs that are gone. Restore a newer \
+                 copy of it, or run `hxd store recreate {name}`"
+            ));
+        }
+        let logged = core.run_log(name).map_err(store_err(&self.path))?;
+        let ok = match file.meta.get(&run_key(store)) {
+            Some(id) => logged.contains(id),
+            None => !self.meta.contains_key(&stamped_key(store)),
+        };
+        if !ok {
+            return Err(format!(
+                "{at}: the {name} store's run id is {}, which the core file never logged for it \
+                 (its newest is {}): the two are copies from different histories. {RESTORE}",
+                file.meta
+                    .get(&run_key(store))
+                    .map_or("none", String::as_str),
+                logged.last().map_or("none", String::as_str),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn peek_at(path: &Path) -> Result<Peek, String> {
+    hxd_store_sqlite::peek(path).map_err(store_err(path))
+}
+
+/// Each configured store's file as found: `None` where there is none to
+/// read, which a start that places the store makes. A missing file is
+/// as likely a volume that did not mount as a store lost, and a new one
+/// would issue again the ids the core names, so anywhere else it is
+/// refused. A command (`start` false) skips a store no start placed.
+fn survey(
+    layout: &Layout,
+    config: &Config,
+    start: bool,
+) -> Result<Vec<(Store, PathBuf, Option<Peek>)>, String> {
+    let mut found = Vec::new();
+    for store in Store::ALL.into_iter().filter(|s| s.configured(config)) {
+        let Some(path) = layout.path(store) else {
+            continue;
+        };
+        let placing = layout.placing(store);
+        if !start && placing {
+            continue;
+        }
+        let peek = match path.exists() {
+            true => Some(peek_at(path)?).filter(|p| p.schema),
+            false => None,
+        };
+        if peek.is_none() && !(start && placing) {
+            return Err(format!(
+                "the {} store's file {} is missing. A volume that did not mount looks the same, \
+                 so none is made in its place: mount or restore it, or run `hxd store recreate \
+                 {}` to start it empty. {RESTORE}",
+                store.name(),
+                path.display(),
+                store.name()
+            ));
+        }
+        found.push((store, path.to_path_buf(), peek));
+    }
+    Ok(found)
+}
+
+/// Each configured store checked against the core, every file read
+/// before the core so a store's marker is never newer than the job ids
+/// it is compared with, and nothing written: a start or a command that
+/// refuses leaves every file as it found it. Answers the stores whose
+/// file a start is to make.
+fn check_all(
+    layout: &Layout,
+    config: &Config,
+    core: &SqliteStore,
+    start: bool,
+) -> Result<Vec<Store>, String> {
+    let found = survey(layout, config, start)?;
+    let says = CoreSays::read(layout, core)?;
+    let mut made = Vec::new();
+    for (store, path, peek) in &found {
+        match peek {
+            Some(peek) => says.judge(core, *store, path, peek)?,
+            None => made.push(*store),
+        }
+    }
+    Ok(made)
+}
+
+/// A start's check of its stores, before it writes anything of them:
+/// the stores whose file it is to make.
+pub fn check(layout: &Layout, config: &Config, core: &SqliteStore) -> Result<Vec<Store>, String> {
+    check_all(layout, config, core, true)
+}
+
+/// Make each file `made` names, whole in the transaction that creates
+/// it: this core's id, owing nothing, and issuing no id the core names,
+/// for every store placed in it.
+pub fn make(layout: &Layout, core: &SqliteStore, made: &[Store]) -> Result<(), String> {
+    let says = CoreSays::read(layout, core)?;
+    let mut files: Vec<(PathBuf, PathBuf, Vec<Store>)> = Vec::new();
+    for store in made {
+        let path = layout.path(*store).expect("a store to make is placed");
+        let key = database_path(path)?;
+        match files.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, _, stores)) => stores.push(*store),
+            None => files.push((key, path.to_path_buf(), vec![*store])),
+        }
+    }
+    for (_, path, stores) in files {
+        new_file(&path, &says, &stores, |_| Ok(None))?;
+    }
+    Ok(())
+}
+
+/// An empty store file at `path` for `stores`, its rows written in its
+/// schema's transaction, each store's run id `run_id`'s answer.
+fn new_file(
+    path: &Path,
+    says: &CoreSays,
+    stores: &[Store],
+    run_id: impl Fn(Store) -> Result<Option<String>, String>,
+) -> Result<(), String> {
+    let mut meta: Vec<(String, String)> = says
+        .meta
+        .get(CORE_ID)
+        .map(|id| (CORE_ID.to_string(), id.clone()))
+        .into_iter()
+        .collect();
+    let mut sequences = Vec::new();
+    for s in stores {
+        meta.push((applied_key(*s), says.last_job.to_string()));
+        if let Some(id) = run_id(*s)? {
+            meta.push((run_key(*s), id));
+        }
+        sequences.extend(says.named(*s));
+    }
+    crate::open_sqlite_with(path, |p| {
+        SqliteStore::open_new(p, Synchronous::Normal, &meta, &sequences)
+    })
+    .map(drop)
+}
+
+/// How much of a start's stamping is done: all of it at a real start; a
+/// test stops short to stand in for a crash.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stamp {
+    None,
+    Logged,
+    Stores,
+    All,
+}
+
+/// The budget of rows a replayed op of a cut job takes.
+const REPLAY_BUDGET: usize = 1000;
+
+/// A start's work on the separate stores once [`check`] passed them and
+/// they are open, before anything is served
+/// (`docs/proposals/account-store.md` §4.4): a file from before core ids
+/// is given this core's; every store's jobs are replayed, an absent
+/// one's marked done; and the run id is logged, then stamped on each
+/// configured store, then recorded as stamped. `files` holds a store on
+/// each configured store's file.
+pub fn prepare(
+    layout: &Layout,
+    core: &SqliteStore,
+    files: &[(Store, Arc<SqliteStore>)],
+    stamp: Stamp,
+) -> Result<(), String> {
+    let says = CoreSays::read(layout, core)?;
+    if let Some(id) = says.meta.get(CORE_ID) {
+        for (store, file) in files {
+            let path = layout.path(*store).expect("a configured store is placed");
+            file.store_meta_init(&[(CORE_ID.to_string(), id.clone())])
+                .map_err(store_err(path))?;
+        }
+    }
+    for store in Store::ALL {
+        let target = files.iter().find(|(s, _)| *s == store).map(|(_, f)| &**f);
+        hxd_core::outbox::replay(core, target, store.outbox(), REPLAY_BUDGET)
+            .map_err(|e| format!("replaying the {} store's jobs: {e}", store.name()))?;
+    }
+
+    // No id reaches a store before the core has logged it, so a store
+    // whose id the core never logged comes from a history it does not know.
+    let run = random_hex();
+    let names: Vec<_> = files.iter().map(|(s, _)| s.name()).collect();
+    if stamp == Stamp::None {
+        return Ok(());
+    }
+    core.run_log_add(&names, &run)
+        .map_err(store_err(&layout.core))?;
+    if stamp == Stamp::Logged {
+        return Ok(());
+    }
+    for (store, file) in files {
+        let path = layout.path(*store).expect("placed");
+        file.store_meta_set(&[(run_key(*store), Some(run.clone()))])
+            .map_err(store_err(path))?;
+    }
+    if stamp == Stamp::Stores {
+        return Ok(());
+    }
+    let unstamped: Vec<_> = files
+        .iter()
+        .map(|(s, _)| stamped_key(*s))
+        .filter(|k| !says.meta.contains_key(k))
+        .map(|k| (k, Some("1".to_string())))
+        .collect();
+    core.store_meta_set(&unstamped)
+        .map_err(store_err(&layout.core))
+}
+
+/// An operator command's check of the configured stores, as the start's
+/// but writing nothing: no run id is drawn and none written (the
+/// design's D10).
+pub fn check_offline(layout: &Layout, config: &Config, core: &SqliteStore) -> Result<(), String> {
+    check_all(layout, config, core, false).map(drop)
+}
+
+/// [`check_offline`] for a command that opens no core of its own: a
+/// core no start has placed a store in has nothing to check against.
+pub fn check_command(config: &Config) -> Result<(), String> {
+    let layout = Layout::resolve(config)?;
+    let placed = layout.core.exists()
+        && peek_at(&layout.core)?
+            .meta
+            .keys()
+            .any(|k| k.starts_with("placed:"));
+    if !placed {
+        return Ok(());
+    }
+    let core = SqliteStore::open_read_only(&layout.core).map_err(store_err(&layout.core))?;
+    check_offline(&layout, config, &core)
+}
+
+/// The lock a running server holds on its core file, and an offline
+/// command takes to know none is running: `None` while another holds
+/// it. Held until the file is dropped.
+pub fn lock(core: &Path) -> Result<Option<std::fs::File>, String> {
+    let mut path = core.as_os_str().to_owned();
+    path.push(".lock");
+    let path = PathBuf::from(path);
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let f = open
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{flock, FlockOperation};
+        match flock(&f, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(e) if e == rustix::io::Errno::WOULDBLOCK => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(Some(f))
+}
+
+/// The server's hold on its core file for as long as it runs, waited
+/// for while an offline command has it.
+pub fn hold(core: &Path) -> Result<std::fs::File, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut said = false;
+    loop {
+        if let Some(f) = lock(core)? {
+            return Ok(f);
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!(
+                "{}: another hxd holds it (a server, or an offline command)",
+                core.display()
+            ));
+        }
+        if !said {
+            tracing::info!("waiting for another hxd to let go of {}", core.display());
+            said = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// `hxd store …`.
+pub fn command(config: &Config, args: &[String]) -> Result<String, String> {
+    let (mut keep, mut yes, mut words) = (false, false, Vec::new());
+    for arg in args {
+        match arg.as_str() {
+            "--keep" => keep = true,
+            "--yes" => yes = true,
+            "--config" | "-c" => return Err("--config goes before `store`".into()),
+            other if other.starts_with('-') => return Err(format!("unknown argument {other:?}")),
+            other => words.push(other),
+        }
+    }
+    match words[..] {
+        ["recreate", name] => recreate(config, name, keep, |lost| {
+            if yes {
+                return true;
+            }
+            eprintln!("{lost}\nType yes to go on:");
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer).is_ok() && answer.trim() == "yes"
+        }),
+        _ => Err("usage: hxd store recreate <history|news|avatars|push> [--keep] [--yes]".into()),
+    }
+}
+
+/// `hxd store recreate <store> [--keep]`: an empty file for a store
+/// whose file is lost, or with `keep` the file there kept and made this
+/// core's again on the operator's word. `confirm` is asked, with what is
+/// lost, before a file is replaced.
+pub fn recreate(
+    config: &Config,
+    name: &str,
+    keep: bool,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<String, String> {
+    let store = Store::parse(name)
+        .ok_or_else(|| format!("no store {name:?}: history, news, avatars or push"))?;
+    let layout = Layout::resolve(config)?;
+    if !layout.core.exists() || !peek_at(&layout.core)?.schema {
+        return Err(format!("{}: no core file yet", layout.core.display()));
+    }
+    let _lock = lock(&layout.core)?.ok_or_else(|| {
+        format!(
+            "a server is running on {}: stop it first",
+            layout.core.display()
+        )
+    })?;
+    let core = layout.open_core(false)?;
+    let says = CoreSays::read(&layout, &core)?;
+    let placed = |s: Store| says.meta.contains_key(&s.key());
+    let path = match layout.path(store) {
+        Some(p) if placed(store) => p.to_path_buf(),
+        _ => {
+            return Err(format!(
+                "the {name} store was never placed: a start with [{name}] configured places it"
+            ))
+        }
+    };
+    let key = crate::database_path(&path)?;
+    if key == crate::database_path(&layout.core)? {
+        return Err(format!(
+            "the {name} store is kept in the core file {}: there is nothing to recreate",
+            path.display()
+        ));
+    }
+    let core_id = says.meta.get(CORE_ID).cloned();
+    let newest = |s: Store| -> Result<Option<String>, String> {
+        Ok(core
+            .run_log(s.name())
+            .map_err(store_err(&layout.core))?
+            .pop())
+    };
+    if keep {
+        if !path.exists() {
+            return Err(format!("{}: no file to keep", path.display()));
+        }
+        let theirs = peek_at(&path)?.meta.get(CORE_ID).cloned();
+        if theirs.is_some() && core_id.is_some() && theirs != core_id {
+            return Err(format!(
+                "{}: this {name} store belongs to another server's core file; only a store of \
+                 this one can be kept",
+                path.display()
+            ));
+        }
+        let file = crate::open_sqlite(&path, Synchronous::Normal)?;
+        (file.raise_sequences(&says.named(store))).map_err(store_err(&path))?;
+        let id = newest(store)?;
+        let mut meta = vec![(run_key(store), id.clone())];
+        if let Some(core_id) = core_id {
+            meta.push((CORE_ID.to_string(), Some(core_id)));
+        }
+        file.store_meta_set(&meta).map_err(store_err(&path))?;
+        return Ok(format!(
+            "kept {} as the {name} store: its ids raised above the core's and its run id set to \
+             {}",
+            path.display(),
+            id.as_deref().unwrap_or("none")
+        ));
+    }
+
+    // Every store kept in the file goes with it, one placed there or one
+    // an earlier run of the server left its rows in.
+    let mut sharing = Vec::new();
+    for s in Store::ALL {
+        if let Some(p) = layout.path(s) {
+            if crate::database_path(p)? == key {
+                sharing.push(s);
+            }
+        }
+    }
+    if path.exists() {
+        let names = |placing: bool| -> Vec<_> {
+            (sharing.iter())
+                .filter(|s| placed(**s) == placing)
+                .map(|s| s.name())
+                .collect()
+        };
+        let mut lost = format!(
+            "{} is replaced by an empty file, and everything it holds is lost: the {} store",
+            path.display(),
+            names(true).join(" and ")
+        );
+        let unplaced = names(false);
+        if !unplaced.is_empty() {
+            lost += &format!(
+                ", and the rows an earlier run of the {} store left there",
+                unplaced.join(" and ")
+            );
+        }
+        if sharing.contains(&Store::History) {
+            lost += &room_marks(config, Some(&path));
+        }
+        if !confirm(&lost) {
+            return Err("nothing changed".into());
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            match std::fs::remove_file(PathBuf::from(&p)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", PathBuf::from(p).display())),
+            }
+        }
+    }
+    new_file(&path, &says, &sharing, newest)?;
+    let mut said = format!("made {} empty for the {name} store", path.display());
+    if sharing.contains(&Store::History) {
+        said += &room_marks(config, None);
+    }
+    Ok(said)
+}
+
+/// What a history store's loss takes of the rooms: the signing mark each
+/// keeps beside its log (`docs/e2e-messages.md` §4.8), which is taken
+/// from the rooms file again at the next start, a signed room's refused
+/// if lines in its log are unsigned.
+fn room_marks(config: &Config, old: Option<&Path>) -> String {
+    use hxd_core::rooms::RoomStore;
+    let kept = old
+        .and_then(|p| SqliteStore::open_read_only(p).ok())
+        .and_then(|s| hxd_core::ChatLog::room_marks(&s).ok())
+        .unwrap_or_default();
+    let file = crate::rooms::FileRooms::new(&config.rooms.file).load();
+    let mut out = String::from(
+        "\nThe rooms' signing marks kept with the log go too; each is taken from the rooms file \
+         again at the next start:",
+    );
+    match file {
+        Ok(file) => {
+            for room in file.rooms.iter().filter(|r| !r.deleted && r.id != 0) {
+                let mark = kept.get(&room.id).copied().unwrap_or(room.signed);
+                out += &format!(
+                    "\n  {} (#{}): {}",
+                    room.name,
+                    room.id,
+                    if mark { "signed" } else { "unsigned" }
+                );
+            }
+        }
+        Err(e) => out += &format!("\n  (the rooms file cannot be read: {e})"),
+    }
+    out
 }
 
 #[cfg(test)]
@@ -333,7 +969,7 @@ mod tests {
     /// What the server's start records and opens.
     fn start(config: &Config) -> Result<Layout, String> {
         let layout = Layout::resolve(config)?;
-        layout.open_core(true)?;
+        layout.place(&*layout.open_core(true)?)?;
         Ok(layout)
     }
 
@@ -569,16 +1205,12 @@ mod tests {
         other
             .store_meta_init(&[("placed:news".into(), "elsewhere.db".into())])
             .unwrap();
-        let refused = layout.open_core(true).unwrap_err();
+        let refused = layout.place(&layout.open_core(true).unwrap()).unwrap_err();
         assert!(refused.contains("placed:news"), "{refused}");
         let meta = hxd_store_sqlite::peek(&dir.path().join("hx.db"))
             .unwrap()
             .meta;
-        assert_eq!(
-            meta.keys().collect::<Vec<_>>(),
-            ["placed:news"],
-            "nothing of its own written"
-        );
+        assert_eq!(meta["placed:news"], "elsewhere.db");
     }
 
     /// An operator command decides as the server would and records no

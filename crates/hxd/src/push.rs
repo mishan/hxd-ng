@@ -202,6 +202,14 @@ mod imp {
             .push
             .as_ref()
             .ok_or("[push] is not configured; there is no key to replace")?;
+        let core = crate::store::core_path(config);
+        let _lock = match core.exists() {
+            true => Some(crate::store::lock(&core)?.ok_or_else(|| {
+                format!("a server is running on {}: stop it first", core.display())
+            })?),
+            false => None,
+        };
+        crate::store::check_command(config)?;
         let dropped = match crate::placed(config, crate::store::Store::Push)?.filter(|p| p.exists())
         {
             Some(path) => {

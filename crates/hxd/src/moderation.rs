@@ -222,6 +222,7 @@ fn operator_core(config: &Config, read_only: bool) -> Result<Core, String> {
     } else {
         layout.open_core(false)?
     };
+    crate::store::check_offline(&layout, config, &store)?;
     let accounts = Arc::new(
         hxd_auth_file::FileAuth::new(&config.paths.accounts).with_roles(&config.roles.file)?,
     );
@@ -717,7 +718,7 @@ mod tests {
         ))
         .unwrap();
         let layout = crate::store::Layout::resolve(&cfg).unwrap();
-        layout.open_core(true).unwrap();
+        layout.place(&layout.open_core(true).unwrap()).unwrap();
         let (history, news) = (
             dir.path().join("hx-history.db"),
             dir.path().join("hx-news.db"),
@@ -796,23 +797,24 @@ mod tests {
         );
     }
 
-    /// A store's file whose making stopped before its schema holds
-    /// nothing, to a dry run as to the server.
+    /// A placed store's file with no schema is no store at all: a dry run
+    /// refuses it as missing, as the server's start does, rather than
+    /// report that it purged nothing.
     #[test]
-    fn a_dry_run_reads_a_file_with_no_schema_as_empty() {
+    fn a_dry_run_refuses_a_placed_store_with_no_schema_as_missing() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().display();
         let cfg: Config = toml::from_str(&format!(
             "[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n[history]\n"
         ))
         .unwrap();
-        crate::store::Layout::resolve(&cfg)
-            .unwrap()
-            .open_core(true)
-            .unwrap();
+        let layout = crate::store::Layout::resolve(&cfg).unwrap();
+        layout.place(&layout.open_core(true).unwrap()).unwrap();
         std::fs::write(dir.path().join("hx-history.db"), b"").unwrap();
         let hour = Duration::from_secs(3600);
-        let took = purge(&cfg, "alice", None, hour, "spam", true).unwrap();
-        assert_eq!((took.lines, took.articles), (0, 0));
+        let Err(refused) = purge(&cfg, "alice", None, hour, "spam", true) else {
+            panic!("purged from a missing store");
+        };
+        assert!(refused.contains("hx-history.db is missing"), "{refused}");
     }
 }

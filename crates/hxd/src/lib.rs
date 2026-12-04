@@ -3877,6 +3877,18 @@ struct RuntimeStores {
 /// sake, and as the second: `SqliteStore::open_beside`, which leaves the
 /// checkpoints to the first and waits for its writes.
 fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
+    open_runtime_stores_to(config, store::Stamp::All)
+}
+
+/// A start's opening of its stores, its checks, replay and stamping, run
+/// no further than `stamp`, as a crash would leave it: what the tests'
+/// interrupted starts are.
+#[doc(hidden)]
+pub fn start_stores(config: &Config, stamp: store::Stamp) -> Result<(), String> {
+    open_runtime_stores_to(config, stamp).map(drop)
+}
+
+fn open_runtime_stores_to(config: &Config, stamp: store::Stamp) -> Result<RuntimeStores, String> {
     use hxd_store_sqlite::{SqliteStore, Synchronous};
     use store::Store;
     let layout = store::Layout::resolve(config)?;
@@ -3894,7 +3906,12 @@ fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
     let avatars_path = keyed(placed(Store::Avatars, config.avatars.is_some()))?;
 
     // The core first, with its `sync`: it holds what asked for durability.
+    // Each store is checked against it before anything of the stores is
+    // written, then the files to make are made whole and placed.
     let core = layout.open_core(true)?;
+    let made = store::check(&layout, config, &core)?;
+    store::make(&layout, &core, &made)?;
+    layout.place(&core)?;
     let mut opened: Vec<(PathBuf, Arc<SqliteStore>)> = vec![(core_key.clone(), core.clone())];
     let mut open = |(key, path): &(PathBuf, PathBuf)| -> Result<Arc<SqliteStore>, String> {
         if let Some((_, store)) = opened.iter().find(|(k, _)| k == key) {
@@ -3904,18 +3921,9 @@ fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
         opened.push((key.clone(), store.clone()));
         Ok(store)
     };
-    let news = match &news_path {
-        Some(p) => Some(open(p)? as Arc<dyn hxd_core::NewsStore>),
-        None => None,
-    };
-    let devices = match &push_path {
-        Some(p) => Some(open(p)? as Arc<dyn hxd_core::PushStore>),
-        None => None,
-    };
-    let avatars = match &avatars_path {
-        Some(p) => Some(open(p)? as Arc<dyn hxd_core::AvatarStore>),
-        None => None,
-    };
+    let news = news_path.as_ref().map(&mut open).transpose()?;
+    let devices = push_path.as_ref().map(&mut open).transpose()?;
+    let avatars = avatars_path.as_ref().map(&mut open).transpose()?;
     // Public chat gets a connection of its own, on a shared file too:
     // every line is committed under the log's lock, and on the shared
     // connection it waited behind whatever else the file was doing — a
@@ -3946,6 +3954,19 @@ fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
         }
         None => None,
     };
+    let files: Vec<(Store, Arc<SqliteStore>)> = [
+        (Store::History, &history),
+        (Store::News, &news),
+        (Store::Push, &devices),
+        (Store::Avatars, &avatars),
+    ]
+    .into_iter()
+    .filter_map(|(s, f)| Some((s, f.clone()?)))
+    .collect();
+    store::prepare(&layout, &core, &files, stamp)?;
+    let news = news.map(|s| s as Arc<dyn hxd_core::NewsStore>);
+    let devices = devices.map(|s| s as Arc<dyn hxd_core::PushStore>);
+    let avatars = avatars.map(|s| s as Arc<dyn hxd_core::AvatarStore>);
     let inbox = config.inbox.as_ref().map(|_| core.clone());
     Ok(RuntimeStores {
         layout,
@@ -4068,6 +4089,7 @@ pub fn inbox_purge(
         Some(text) => Some(parse_fingerprint(text)?),
         None => None,
     };
+    store::check_command(config)?;
     let mailbox = match fingerprint {
         Some(fp) => hxd_core::inbox::Mailbox::identified(login.to_ascii_lowercase(), fp),
         None => {
@@ -5893,6 +5915,8 @@ sync = "full"
         assert_eq!(log.synchronous().unwrap(), Synchronous::Normal);
         drop(log);
 
+        // Another server's, since this file was the first's store.
+        let history = dir.path().join("own.sqlite");
         let cfg = parse(&format!(
             "[history]\ndb = {:?}\n[news]\ndb = {:?}\n",
             history.to_string_lossy(),

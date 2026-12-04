@@ -86,7 +86,7 @@ pub use registrar::SqliteRegistrarStore;
 
 /// The schema this build writes. Bumping it means adding an arm to
 /// [`migrate`].
-const SCHEMA_VERSION: i64 = 47;
+const SCHEMA_VERSION: i64 = 48;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE message (
@@ -1222,6 +1222,18 @@ CREATE TABLE owed_job (
 CREATE INDEX owed_job_pending ON owed_job (store, id) WHERE done_at IS NULL;
 ";
 
+/// Every run id a start stamped, or began to stamp, on a separate store
+/// (`docs/proposals/account-store.md` §4.4, the lineage check), in hex as
+/// `store_meta` holds it. Never pruned: a store stamped long ago can
+/// still be current.
+const SCHEMA_V48: &str = "
+CREATE TABLE run_log (
+  store   TEXT NOT NULL,
+  run_id  TEXT NOT NULL,
+  PRIMARY KEY (store, run_id)
+);
+";
+
 /// The bans this server asked linked servers for (`docs/server-link.md`
 /// §7.5), which its operator lists and lifts: a ban of another server's
 /// user is that server's row, and this is only the record of asking.
@@ -1591,19 +1603,34 @@ const REWIND_BACKOFF: Duration = Duration::from_secs(10);
 impl SqliteStore {
     /// Open (creating if absent) the store database at `path`.
     pub fn open(path: impl AsRef<Path>, sync: Synchronous) -> Result<Self, StoreError> {
-        Self::open_inner(path, sync, false, Checkpoints::Own(WAL_REWIND_PAGES), &[])
+        Self::open_inner(
+            path,
+            sync,
+            false,
+            Checkpoints::Own(WAL_REWIND_PAGES),
+            &[],
+            &[],
+        )
     }
 
-    /// [`Self::open`], with `meta` written to `store_meta` in the
-    /// transaction that creates the schema when there was none yet, so a
-    /// file is never left with a schema and without what its creator
-    /// knew about it.
+    /// [`Self::open`], with `meta` written to `store_meta`, and each of
+    /// `sequences` set as its table's, in the transaction that creates
+    /// the schema when there was none yet, so a file is never left with
+    /// a schema and without what its creator knew about it.
     pub fn open_new(
         path: impl AsRef<Path>,
         sync: Synchronous,
         meta: &[(String, String)],
+        sequences: &[(&str, i64)],
     ) -> Result<Self, StoreError> {
-        Self::open_inner(path, sync, false, Checkpoints::Own(WAL_REWIND_PAGES), meta)
+        Self::open_inner(
+            path,
+            sync,
+            false,
+            Checkpoints::Own(WAL_REWIND_PAGES),
+            meta,
+            sequences,
+        )
     }
 
     /// Open a second store on the file `beside` already has open, in this
@@ -1634,7 +1661,7 @@ impl SqliteStore {
             .unwrap()
             .busy_timeout(SHARED_WRITE_WAIT)
             .map_err(StoreError::new)?;
-        Self::open_inner(path, sync, false, Checkpoints::Others, &[])
+        Self::open_inner(path, sync, false, Checkpoints::Others, &[], &[])
     }
 
     /// Open an existing database without changing it: no migration, no
@@ -1656,7 +1683,14 @@ impl SqliteStore {
     /// afford them takes the path that needs neither — see
     /// `can_use_immutable`.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Self::open_inner(path, Synchronous::Normal, true, Checkpoints::Others, &[])
+        Self::open_inner(
+            path,
+            Synchronous::Normal,
+            true,
+            Checkpoints::Others,
+            &[],
+            &[],
+        )
     }
 
     fn open_inner(
@@ -1665,6 +1699,7 @@ impl SqliteStore {
         read_only: bool,
         checkpoints: Checkpoints,
         meta: &[(String, String)],
+        sequences: &[(&str, i64)],
     ) -> Result<Self, StoreError> {
         if read_only {
             let conn = read_only_connection(path.as_ref())?;
@@ -1722,7 +1757,7 @@ impl SqliteStore {
         // until the log, rewound by the checkpointer, is written over it.
         conn.pragma_update(None, "secure_delete", "FAST")
             .map_err(StoreError::new)?;
-        migrate(&conn, meta)?;
+        migrate(&conn, meta, sequences)?;
         // The checkpoints move off this connection (`Checkpointer`), and
         // off every connection but one checkpointer's on the file.
         let checkpointer = if mode.eq_ignore_ascii_case("wal") {
@@ -1887,7 +1922,11 @@ fn immutable_uri(path: &Path) -> Result<String, StoreError> {
     Ok(uri)
 }
 
-fn migrate(conn: &Connection, meta: &[(String, String)]) -> Result<(), StoreError> {
+fn migrate(
+    conn: &Connection,
+    meta: &[(String, String)],
+    sequences: &[(&str, i64)],
+) -> Result<(), StoreError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(StoreError::new)?;
@@ -1909,7 +1948,7 @@ fn migrate(conn: &Connection, meta: &[(String, String)]) -> Result<(), StoreErro
         steps.push_str(SCHEMA_V1);
     }
     let quote = |t: &str| format!("'{}'", t.replace('\'', "''"));
-    let first: String = meta
+    let mut first: String = meta
         .iter()
         .filter(|_| version == 0)
         .map(|(k, v)| {
@@ -1920,6 +1959,12 @@ fn migrate(conn: &Connection, meta: &[(String, String)]) -> Result<(), StoreErro
             )
         })
         .collect();
+    for (table, seq) in sequences.iter().filter(|_| version == 0) {
+        first += &format!(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ({}, {seq});\n",
+            quote(table)
+        );
+    }
     if version < 2 {
         steps.push_str(SCHEMA_V2);
     }
@@ -2057,6 +2102,9 @@ fn migrate(conn: &Connection, meta: &[(String, String)]) -> Result<(), StoreErro
     }
     if version < 47 {
         steps.push_str(SCHEMA_V47);
+    }
+    if version < 48 {
+        steps.push_str(SCHEMA_V48);
     }
     steps.push_str(&first);
     steps.push_str(&format!(
@@ -4530,6 +4578,7 @@ mod tests {
             false,
             Checkpoints::Own(rewind),
             &[],
+            &[],
         )
         .unwrap();
         let text = "x".repeat(64);
@@ -4594,9 +4643,15 @@ mod tests {
         use hxd_core::history::{ChatLog, NewLine};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.db");
-        let store =
-            SqliteStore::open_inner(&path, Synchronous::Normal, false, Checkpoints::Own(32), &[])
-                .unwrap();
+        let store = SqliteStore::open_inner(
+            &path,
+            Synchronous::Normal,
+            false,
+            Checkpoints::Own(32),
+            &[],
+            &[],
+        )
+        .unwrap();
         let line = || NewLine {
             from_proved: None,
             home_key: None,
@@ -5678,6 +5733,7 @@ mod tests {
                  ALTER TABLE chat_line DROP COLUMN proved_fp;
                  DROP TABLE store_meta;
                  DROP TABLE owed_job;
+                 DROP TABLE run_log;
                  PRAGMA user_version = 42;",
             )
             .unwrap();
@@ -5713,6 +5769,7 @@ mod tests {
                  ALTER TABLE chat_line DROP COLUMN proved_fp;
                  DROP TABLE store_meta;
                  DROP TABLE owed_job;
+                 DROP TABLE run_log;
                  PRAGMA user_version = 43;",
             )
             .unwrap();

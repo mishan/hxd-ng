@@ -48,11 +48,16 @@ fn free_port() -> SocketAddr {
 #[tokio::test]
 async fn a_server_naming_no_database_keeps_its_core_file_beside_the_accounts() {
     let dir = tempfile::tempdir().unwrap();
-    let ng = free_port();
-    let mut server = Server(spawn(dir.path(), ng, "", Stdio::null()));
+    let _server = serve(dir.path(), "").unwrap();
+    let text = std::fs::read_to_string(dir.path().join("hxd-ng.toml")).unwrap();
+    let ng: SocketAddr = (text.lines())
+        .find_map(|l| l.strip_prefix("bind = \""))
+        .and_then(|l| l.strip_suffix('"'))
+        .unwrap()
+        .parse()
+        .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while TcpStream::connect(ng).await.is_err() {
-        assert!(server.0.try_wait().unwrap().is_none(), "hxd exited");
         assert!(tokio::time::Instant::now() < deadline, "hxd never listened");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -96,4 +101,770 @@ async fn a_start_is_refused_while_core_data_is_in_another_file() {
         "{said}"
     );
     assert!(!dir.path().join("mail.db").exists(), "nothing made");
+}
+
+// --- A store that is not what it was (§4.4) ------------------------------
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use hxd::store::Stamp;
+
+const CORE: &str = "hxd-ng.db";
+const HISTORY: &str = "hxd-ng-history.db";
+const H: &str = "[history]\n";
+
+/// A config for a server in `dir` whose files are named absolutely, so a
+/// start run in this process finds what the binary would.
+fn write_config(dir: &Path, sections: &str) {
+    let d = dir.display();
+    std::fs::write(
+        dir.join("hxd-ng.toml"),
+        format!(
+            "[server]\nclassic = false\n[ng]\nbind = \"{}\"\n[paths]\naccounts = \"{d}/accounts\"\n\
+             {}",
+            free_port(),
+            sections.replace('@', &d.to_string())
+        ),
+    )
+    .unwrap();
+}
+
+/// Start `hxd` with `sections`: `Ok` once it says it serves, which it
+/// says after its stores are open, killed then; the refusal it exited
+/// with otherwise.
+fn start(dir: &Path, sections: &str) -> Result<(), String> {
+    serve(dir, sections).map(drop)
+}
+
+/// [`start`], the server left running until it is dropped.
+fn serve(dir: &Path, sections: &str) -> Result<Server, String> {
+    // The port is free when chosen and may be taken before it is bound.
+    for _ in 0..4 {
+        match serve_once(dir, sections) {
+            Err(e) if e.contains("Address already in use") => continue,
+            got => return got,
+        }
+    }
+    panic!("no free port held long enough to bind");
+}
+
+fn serve_once(dir: &Path, sections: &str) -> Result<Server, String> {
+    use std::io::BufRead;
+    write_config(dir, sections);
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_hxd"))
+            .args(["--config", "hxd-ng.toml"])
+            .current_dir(dir)
+            .env_remove("RUST_LOG")
+            .env_remove("HXD_DEBUG")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let err = std::io::BufReader::new(server.0.stderr.take().unwrap());
+    std::thread::spawn(move || {
+        for line in err.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let mut said = String::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(line) if line.contains("serving ng clients only") => return Ok(server),
+            Ok(line) => said += &(line + "\n"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(said),
+            Err(_) => panic!("hxd neither served nor exited: {said}"),
+        }
+    }
+}
+
+/// A start with `sections` that stops after `stamp`, as a crash there
+/// would leave it.
+fn crash(dir: &Path, sections: &str, stamp: Stamp) {
+    write_config(dir, sections);
+    let config = hxd::Config::load(&dir.join("hxd-ng.toml")).unwrap();
+    hxd::start_stores(&config, stamp).unwrap();
+}
+
+/// `hxd` run as an operator command in `dir`.
+fn hxd(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_hxd"))
+        .args(["--config", "hxd-ng.toml"])
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let said =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        Ok(said)
+    } else {
+        Err(said)
+    }
+}
+
+fn exec(dir: &Path, file: &str, sql: &str) {
+    rusqlite::Connection::open(dir.join(file))
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+}
+
+fn meta(dir: &Path, file: &str) -> BTreeMap<String, String> {
+    hxd_store_sqlite::peek(&dir.join(file)).unwrap().meta
+}
+
+fn sequence(dir: &Path, file: &str, table: &str) -> i64 {
+    hxd_store_sqlite::peek(&dir.join(file))
+        .unwrap()
+        .sequences
+        .get(table)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn count(dir: &Path, file: &str, sql: &str) -> i64 {
+    rusqlite::Connection::open(dir.join(file))
+        .unwrap()
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap()
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(suffix);
+    PathBuf::from(p)
+}
+
+/// A copy of a database file as a backup takes it, its log included.
+#[derive(Clone)]
+struct Backup(Vec<u8>, Option<Vec<u8>>);
+
+fn save(dir: &Path, file: &str) -> Backup {
+    let path = dir.join(file);
+    Backup(
+        std::fs::read(&path).unwrap(),
+        std::fs::read(sidecar(&path, "-wal")).ok(),
+    )
+}
+
+fn restore(dir: &Path, file: &str, copy: &Backup) {
+    let path = dir.join(file);
+    std::fs::write(&path, &copy.0).unwrap();
+    let _ = std::fs::remove_file(sidecar(&path, "-shm"));
+    match &copy.1 {
+        Some(wal) => std::fs::write(sidecar(&path, "-wal"), wal).unwrap(),
+        None => {
+            let _ = std::fs::remove_file(sidecar(&path, "-wal"));
+        }
+    }
+}
+
+fn remove(dir: &Path, file: &str) {
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(sidecar(&dir.join(file), suffix));
+    }
+}
+
+fn refused(got: Result<(), String>, why: &[&str]) {
+    let said = got.expect_err("started");
+    for w in why {
+        assert!(said.contains(w), "{w:?} not in {said}");
+    }
+}
+
+const RESTORE: &str = "copied at one moment";
+
+/// Each history the lineage check is given, as a run of starts, crashes,
+/// copies and restores: whether each start is accepted is the case.
+#[test]
+fn the_lineage_check_accepts_one_history_and_refuses_two() {
+    #[derive(Clone, Copy)]
+    enum Step {
+        Start(&'static str),
+        Refuse(&'static str),
+        Crash(&'static str, Stamp),
+        /// Copies of the core, the history store, or both.
+        Save(&'static str, &'static [&'static str]),
+        Restore(&'static str),
+        Hxd(&'static [&'static str]),
+    }
+    use Step::*;
+    const BOTH: &[&str] = &[CORE, HISTORY];
+    let cases: &[(&str, &[Step])] = &[
+        (
+            "a core and its store from one moment",
+            &[Start(H), Save("b", BOTH), Start(H), Restore("b"), Start(H)],
+        ),
+        (
+            "a core from before a start that stamped the store",
+            &[
+                Start(H),
+                Save("c", &[CORE]),
+                Start(H),
+                Restore("c"),
+                Refuse(H),
+            ],
+        ),
+        (
+            "matching copies restored and run, then the first history's store",
+            &[
+                Start(H),
+                Save("b", BOTH),
+                Start(H),
+                Save("first", &[HISTORY]),
+                Restore("b"),
+                Start(H),
+                Restore("first"),
+                Refuse(H),
+            ],
+        ),
+        (
+            "a crash after the log",
+            &[Start(H), Crash(H, Stamp::Logged), Start(H)],
+        ),
+        (
+            "a crash after the stamps",
+            &[Start(H), Crash(H, Stamp::Stores), Start(H)],
+        ),
+        (
+            "a first start crashing after the stamps",
+            &[Crash(H, Stamp::Stores), Start(H)],
+        ),
+        (
+            "two interrupted starts, one with the section off",
+            &[
+                Start(H),
+                Crash(H, Stamp::Stores),
+                Crash("", Stamp::Logged),
+                Crash(H, Stamp::Logged),
+                Start(H),
+            ],
+        ),
+        (
+            "a store placed by a start that crashed before stamping it",
+            &[Crash(H, Stamp::None), Start(H)],
+        ),
+        (
+            "a section off and on again",
+            &[Start(H), Start(""), Start(H)],
+        ),
+        (
+            "a section off and on again with the core from before its stamp",
+            &[
+                Start(H),
+                Save("c", &[CORE]),
+                Start(H),
+                Start(""),
+                Restore("c"),
+                Refuse(H),
+            ],
+        ),
+        (
+            "a store with no id once stamped, then kept",
+            &[
+                Crash(H, Stamp::None),
+                Save("unstamped", &[HISTORY]),
+                Start(H),
+                Restore("unstamped"),
+                Refuse(H),
+                Hxd(&["store", "recreate", "history", "--keep"]),
+                Start(H),
+            ],
+        ),
+        (
+            "a core restored alone, its store recreated",
+            &[
+                Start(H),
+                Save("c", &[CORE]),
+                Start(H),
+                Restore("c"),
+                Refuse(H),
+                Hxd(&["store", "recreate", "history", "--yes"]),
+                Start(H),
+                Start(H),
+            ],
+        ),
+    ];
+    for (case, steps) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let mut copies: BTreeMap<&str, Vec<(&str, Backup)>> = BTreeMap::new();
+        for (i, step) in steps.iter().enumerate() {
+            let at = format!("{case}, step {i}");
+            match *step {
+                Start(s) => start(dir, s).unwrap_or_else(|e| panic!("{at}: {e}")),
+                Refuse(s) => {
+                    let said = start(dir, s).expect_err(&at);
+                    for w in ["history store's run id", HISTORY, RESTORE] {
+                        assert!(said.contains(w), "{at}: {w:?} not in {said}");
+                    }
+                }
+                Crash(s, stamp) => crash(dir, s, stamp),
+                Save(name, files) => {
+                    let saved = files.iter().map(|f| (*f, save(dir, f))).collect();
+                    copies.insert(name, saved);
+                }
+                Restore(name) => {
+                    for (f, c) in &copies[name] {
+                        restore(dir, f, c);
+                    }
+                }
+                Hxd(args) => {
+                    hxd(dir, args).unwrap_or_else(|e| panic!("{at}: {e}"));
+                }
+            }
+        }
+    }
+}
+
+/// A store moved to a file of its own keeps its run id, so it is the
+/// store it was; without it, once stamped, it is not.
+#[test]
+fn a_store_moved_out_with_its_run_id_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    // A server from before, its chat in its one file.
+    hxd_store_sqlite::SqliteStore::open(dir.join("hx.db"), hxd_store_sqlite::Synchronous::Normal)
+        .unwrap();
+    exec(
+        dir,
+        "hx.db",
+        "INSERT INTO chat_line (nick, body, at) VALUES ('a', 'hi', 0);",
+    );
+    let shared = "[store]\npath = \"@/hx.db\"\n[history]\n";
+    start(dir, shared).unwrap();
+    exec(
+        dir,
+        "hx.db",
+        &format!(
+            "VACUUM INTO '{}';
+             UPDATE store_meta SET value = 'h.db' WHERE key = 'placed:history';",
+            dir.join("h.db").display()
+        ),
+    );
+    exec(
+        dir,
+        "h.db",
+        "DELETE FROM run_log; DELETE FROM store_meta WHERE key LIKE 'placed:%';",
+    );
+    let own = "[store]\npath = \"@/hx.db\"\n[history]\ndb = \"@/h.db\"\n";
+    start(dir, own).unwrap();
+    exec(
+        dir,
+        "h.db",
+        "DELETE FROM store_meta WHERE key = 'run_id:history';",
+    );
+    refused(start(dir, own), &["history store's run id is none"]);
+}
+
+/// An operator command against a store from another history refuses as
+/// a start would, and stamps nothing.
+#[test]
+fn a_direct_command_refuses_a_mismatch_and_writes_no_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    let redact = ["history", "redact", "1", "--reason", "spam"];
+    let said = hxd(dir, &redact).unwrap_err();
+    assert!(
+        !said.contains("run id"),
+        "one history goes on to its answer: {said}"
+    );
+    let old = save(dir, CORE);
+    start(dir, H).unwrap();
+    restore(dir, CORE, &old);
+    let (id, logged) = (
+        meta(dir, HISTORY)["run_id:history"].clone(),
+        count(dir, CORE, "SELECT count(*) FROM run_log"),
+    );
+    let said = hxd(dir, &redact).unwrap_err();
+    assert!(said.contains("history store's run id"), "{said}");
+    assert_eq!(meta(dir, HISTORY)["run_id:history"], id);
+    assert_eq!(count(dir, CORE, "SELECT count(*) FROM run_log"), logged);
+}
+
+/// A store's file gone is a refusal naming it, never a new file, until
+/// the operator recreates it, owing nothing and above the core's ids.
+#[test]
+fn a_missing_store_refuses_until_recreated_above_the_cores_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    exec(
+        dir,
+        CORE,
+        "INSERT INTO report (kind, target_line, reason, at) VALUES (0, 50, 'spam', 0);
+         INSERT INTO owed_job (store, kind, login, created_at) VALUES ('history', 0, 'a', 0);",
+    );
+    remove(dir, HISTORY);
+    refused(
+        start(dir, H),
+        &["history", HISTORY, "missing", "store recreate history"],
+    );
+    assert!(!dir.join(HISTORY).exists(), "nothing made");
+    hxd(dir, &["store", "recreate", "history"]).unwrap();
+    let made = meta(dir, HISTORY);
+    assert_eq!(made["core_id"], meta(dir, CORE)["core_id"]);
+    assert_eq!(made["applied_through:history"], "1");
+    assert_eq!(sequence(dir, HISTORY, "chat_line"), 50);
+    start(dir, H).unwrap();
+}
+
+/// A history file from before a line the core reports refuses, and is
+/// kept on the operator's word with its ids raised above it.
+#[test]
+fn a_store_issuing_ids_the_core_names_refuses_until_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    let before = save(dir, HISTORY);
+    exec(
+        dir,
+        HISTORY,
+        "INSERT INTO chat_line (nick, body, at) VALUES ('a', '1', 0), ('a', '2', 0), ('a', '3', 0);",
+    );
+    exec(
+        dir,
+        CORE,
+        "INSERT INTO report (kind, target_line, reason, at) VALUES (0, 3, 'spam', 0);",
+    );
+    restore(dir, HISTORY, &before);
+    refused(
+        start(dir, H),
+        &[HISTORY, "chat_line ids from 1", "up to 3", "--keep"],
+    );
+    hxd(dir, &["store", "recreate", "history", "--keep"]).unwrap();
+    assert_eq!(sequence(dir, HISTORY, "chat_line"), 3);
+    start(dir, H).unwrap();
+}
+
+/// The marker and core id checks, each from a file set by hand as a
+/// restore would leave it.
+#[test]
+fn a_store_ahead_of_the_core_or_behind_its_floor_or_another_cores_refuses() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            HISTORY,
+            "INSERT OR REPLACE INTO store_meta VALUES ('applied_through:history', '7');",
+            "issued jobs only up to 0",
+        ),
+        (
+            CORE,
+            "INSERT INTO store_meta VALUES ('compacted_through:history', '5');",
+            "jobs up to 5 were compacted away",
+        ),
+        (
+            HISTORY,
+            "UPDATE store_meta SET value = '00' WHERE key = 'core_id';",
+            "belongs to another server's core file",
+        ),
+    ];
+    for (file, sql, why) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        start(dir, H).unwrap();
+        exec(dir, file, sql);
+        refused(start(dir, H), &[HISTORY, why]);
+    }
+    // A store file from before core ids is this core's.
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    exec(
+        dir,
+        HISTORY,
+        "DELETE FROM store_meta WHERE key = 'core_id';",
+    );
+    start(dir, H).unwrap();
+    assert_eq!(meta(dir, HISTORY)["core_id"], meta(dir, CORE)["core_id"]);
+}
+
+const LINE_AND_REACTION: &str = "
+    INSERT INTO chat_line (nick, body, at) VALUES ('alice', 'hi', 0);
+    INSERT INTO chat_reaction (line, key, reactor, nick, at)
+      VALUES (last_insert_rowid(), x'01', 'l:alice', 'alice', 0);";
+const PURGE_ALICE: &str =
+    "INSERT INTO owed_job (store, kind, login, created_at) VALUES ('history', 0, 'alice', 0);";
+const REACTIONS: &str = "SELECT count(*) FROM chat_reaction";
+
+/// A store restored from an older copy of this history is accepted and
+/// brought forward by the jobs since.
+#[test]
+fn a_store_from_an_older_copy_is_replayed_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    exec(dir, HISTORY, LINE_AND_REACTION);
+    let older = save(dir, HISTORY);
+    start(dir, H).unwrap();
+    exec(dir, CORE, PURGE_ALICE);
+    start(dir, H).unwrap();
+    assert_eq!(count(dir, HISTORY, REACTIONS), 0);
+    restore(dir, HISTORY, &older);
+    assert_eq!(count(dir, HISTORY, REACTIONS), 1);
+    start(dir, H).unwrap();
+    assert_eq!(count(dir, HISTORY, REACTIONS), 0);
+    assert_eq!(meta(dir, HISTORY)["applied_through:history"], "1");
+}
+
+/// A section absent marks its jobs done; added later, a file of its own
+/// owes none of them, and the shared file it went to before owes them
+/// all.
+#[test]
+fn a_section_added_later_owes_what_its_file_missed() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, "").unwrap();
+    exec(dir, CORE, &PURGE_ALICE.repeat(2));
+    start(dir, "").unwrap();
+    let pending = "SELECT count(*) FROM owed_job WHERE done_at IS NULL";
+    assert_eq!(
+        count(dir, CORE, pending),
+        0,
+        "done with nothing to apply them to"
+    );
+    // What a file of its own starts above: a line the core names, and a
+    // job compacted away.
+    exec(
+        dir,
+        CORE,
+        "INSERT INTO report (kind, target_line, reason, at) VALUES (0, 9, 'spam', 0);
+         INSERT INTO store_meta VALUES ('compacted_through:history', '1');",
+    );
+    start(dir, H).unwrap();
+    assert_eq!(meta(dir, HISTORY)["applied_through:history"], "2");
+    assert_eq!(sequence(dir, HISTORY, "chat_line"), 9);
+
+    // A server from before, whose chat is in its one file.
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    hxd_store_sqlite::SqliteStore::open(dir.join("hx.db"), hxd_store_sqlite::Synchronous::Normal)
+        .unwrap();
+    exec(dir, "hx.db", LINE_AND_REACTION);
+    let inbox = "[inbox]\ndb = \"@/hx.db\"\n";
+    start(dir, inbox).unwrap();
+    exec(dir, "hx.db", PURGE_ALICE);
+    start(dir, inbox).unwrap();
+    assert_eq!(count(dir, "hx.db", REACTIONS), 1);
+    start(dir, &format!("{inbox}{H}")).unwrap();
+    assert_eq!(count(dir, "hx.db", REACTIONS), 0);
+    assert_eq!(meta(dir, "hx.db")["applied_through:history"], "1");
+}
+
+/// `recreate` is refused beside a running server, and asks, saying what
+/// is lost, before it replaces a file.
+#[test]
+fn recreate_asks_first_and_never_beside_a_running_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = serve(dir, H).unwrap();
+    let recreate = ["store", "recreate", "history", "--yes"];
+    let said = hxd(dir, &recreate).unwrap_err();
+    assert!(said.contains("stop it first"), "{said}");
+    drop(server);
+    let id = meta(dir, HISTORY)["run_id:history"].clone();
+    let said = hxd(dir, &recreate[..3]).unwrap_err();
+    for w in [
+        "is replaced by an empty file",
+        "signing marks",
+        "nothing changed",
+    ] {
+        assert!(said.contains(w), "{w:?} not in {said}");
+    }
+    assert_eq!(meta(dir, HISTORY)["run_id:history"], id, "unchanged");
+    hxd(dir, &recreate).unwrap();
+    start(dir, H).unwrap();
+}
+
+/// What a start leaves that a later start reads: each database file in
+/// the directory, its `store_meta`, its sequences and its schema version.
+type State = BTreeMap<String, (BTreeMap<String, String>, BTreeMap<String, i64>, i64)>;
+
+fn state(dir: &Path) -> State {
+    let mut out = State::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.ends_with(".db") {
+            continue;
+        }
+        let peek = hxd_store_sqlite::peek(&path).unwrap();
+        let version = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+        out.insert(name, (peek.meta, peek.sequences, version));
+    }
+    out
+}
+
+/// Whatever refuses or fails a start, the start leaves every file as it
+/// found it, so the start after the cause is put right goes on as if it
+/// had never run: a new store's file is made and placed then, not before.
+#[test]
+fn a_start_that_fails_changes_nothing_a_later_start_reads() {
+    type Act = fn(&Path);
+    let ro = |dir: &Path, mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        let ro = dir.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let cases: &[(&str, &str, Act, &str)] = &[
+        ("missing", HISTORY, |d| remove(d, HISTORY), "missing"),
+        (
+            "another core's",
+            HISTORY,
+            |d| {
+                exec(
+                    d,
+                    HISTORY,
+                    "UPDATE store_meta SET value = '00' WHERE key = 'core_id';",
+                )
+            },
+            "another server's core",
+        ),
+        (
+            "ids the core names",
+            CORE,
+            |d| {
+                exec(
+                    d,
+                    CORE,
+                    "INSERT INTO report (kind, target_line, reason, at) VALUES (0, 5, 'x', 0);",
+                )
+            },
+            "names ids up to 5",
+        ),
+        (
+            "jobs the core never issued",
+            HISTORY,
+            |d| {
+                exec(
+                    d,
+                    HISTORY,
+                    "INSERT OR REPLACE INTO store_meta VALUES ('applied_through:history', '7');",
+                )
+            },
+            "issued jobs only up to",
+        ),
+        (
+            "below the compacted floor",
+            CORE,
+            |d| {
+                exec(
+                    d,
+                    CORE,
+                    "INSERT INTO store_meta VALUES ('compacted_through:history', '5');",
+                )
+            },
+            "compacted away",
+        ),
+        (
+            "another history",
+            HISTORY,
+            |d| {
+                exec(
+                    d,
+                    HISTORY,
+                    "UPDATE store_meta SET value = 'ff' WHERE key = 'run_id:history';",
+                )
+            },
+            "never logged",
+        ),
+    ];
+    // Each with a new store beside it, which a refused start must not make.
+    let both = "[history]\n[news]\n";
+    for (case, file, broken, why) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        start(dir, H).unwrap();
+        let good = save(dir, file);
+        broken(dir);
+        let before = state(dir);
+        refused(start(dir, both), &[why]);
+        assert_eq!(state(dir), before, "{case}");
+        restore(dir, file, &good);
+        start(dir, both).unwrap();
+        assert_eq!(meta(dir, CORE)["placed:news"], "hxd-ng-news.db", "{case}");
+    }
+
+    // A new store's file that cannot be made.
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    ro(dir, 0o555);
+    let before = state(dir);
+    // `[store] path` named, or `[news] db` would be the core.
+    let unwritable = "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[news]\ndb = \"@/ro/n.db\"\n";
+    refused(start(dir, unwritable), &["n.db"]);
+    assert_eq!(state(dir), before, "an open that fails");
+    ro(dir, 0o755);
+    start(dir, unwritable).unwrap();
+    assert_eq!(meta(dir, CORE)["placed:news"], "ro/n.db");
+}
+
+/// The operator commands that open the separate stores refuse a store
+/// whose file is missing, as a start would, rather than report that they
+/// took nothing from it.
+#[test]
+fn a_direct_command_refuses_a_missing_store() {
+    let commands: &[&[&str]] = &[
+        &["purge", "alice", "--reason", "spam"],
+        &["purge", "alice", "--reason", "spam", "--dry-run"],
+        &["inbox", "purge", "alice"],
+    ];
+    for args in commands {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        start(dir, H).unwrap();
+        remove(dir, HISTORY);
+        let said = hxd(dir, args).unwrap_err();
+        assert!(said.contains("missing"), "{args:?}: {said}");
+    }
+}
+
+/// `--keep` on a core with no id yet leaves the file's as it is.
+#[test]
+fn keeping_a_store_never_takes_its_core_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    let id = meta(dir, HISTORY)["core_id"].clone();
+    exec(dir, CORE, "DELETE FROM store_meta WHERE key = 'core_id';");
+    hxd(dir, &["store", "recreate", "history", "--keep"]).unwrap();
+    assert_eq!(meta(dir, HISTORY)["core_id"], id);
+}
+
+/// What `recreate` says it replaces includes the rows a store never
+/// placed left in the file.
+#[test]
+fn recreate_names_the_rows_of_a_store_never_placed() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    hxd_store_sqlite::SqliteStore::open(dir.join("h.db"), hxd_store_sqlite::Synchronous::Normal)
+        .unwrap();
+    exec(
+        dir,
+        "h.db",
+        "INSERT INTO chat_line (nick, body, at) VALUES ('a', 'hi', 0);",
+    );
+    start(
+        dir,
+        "[store]\npath = \"@/s.db\"\n[history]\ndb = \"@/h.db\"\n",
+    )
+    .unwrap();
+    let said = hxd(dir, &["store", "recreate", "history"]).unwrap_err();
+    assert!(
+        said.contains("the rows an earlier run of the news and avatars and push store"),
+        "{said}"
+    );
 }

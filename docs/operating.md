@@ -828,7 +828,42 @@ directory they are in rather than the database alone.
 Copy the stores' files before the core file, or stop the server first.
 Restore the core file together with the stores' files copied with it:
 they hold rows keyed by an account's login that a core restored alone
-could hand to a new account of that name.
+could hand to a new account of that name. Restore a store's file alone
+only from a copy taken since the core file was last restored.
+
+Each start checks every configured store's file against the core file
+before it serves, and refuses, naming the store and its file, when:
+
+- the file is missing: a volume that did not mount looks the same, so
+  no empty one is made in its place;
+- it belongs to another server's core file;
+- it would issue chat line or article ids the core file already names,
+  in a report, the moderation trail or a reply: it is older than the
+  core;
+- it has applied account jobs the core file has not issued yet: the
+  core is older than it;
+- it is from a history the core file does not know: each start logs a
+  run id in the core file and then stamps it on each store, so a core
+  restored from before a start refuses the stores that start stamped,
+  and a store from copies that were restored and run apart refuses
+  too. A store restored from an older copy of the same history is
+  accepted, and brought forward by the account jobs since.
+
+A valid restore is the core file and its stores copied at one moment,
+or the core file alone with `hxd store recreate <store>` for each other
+store. `hxd store recreate <store>`, with the server stopped, replaces
+the store's file with an empty one that owes nothing and issues ids
+above every one the core names; it asks first, saying what is lost
+(for the history store, the rooms' signing marks, taken from the rooms
+file again at the next start), unless `--yes`. `--keep` keeps the file
+instead, raising its ids above the core's and making it this history's
+again: for a copy the checks cannot place, such as one taken before its
+store was first stamped. The operator commands that open a store, the
+moderation commands such as `hxd history redact` and `hxd purge`, `hxd
+inbox purge` and `hxd push rekey`, make the same checks, a store whose
+file is missing included, and change nothing when they refuse. A start
+that refuses changes nothing either: a store first configured at it is
+neither made nor placed until a start passes.
 
 ## What SIGHUP reloads
 
@@ -1118,6 +1153,12 @@ config names exists yet, each goes in a file of its own beside the core
 chat and news never wait on the core file's writes. On a server that was
 running before this version, each stays in the file it was already
 sharing.
+
+A running server holds a lock on `<core file>.lock`; a second server on
+the same core file waits a while for it and then refuses to start, and
+`hxd store recreate` and `hxd push rekey` refuse while a server holds
+it. The lock needs a
+filesystem whose `flock` works, as SQLite's own locking does.
 
 ### `[roles]`
 

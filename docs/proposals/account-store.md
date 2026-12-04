@@ -367,7 +367,7 @@ CREATE TABLE store_meta (
 
 CREATE TABLE run_log (      -- every run id a start stamped, or began to, on a store
   store   TEXT NOT NULL,
-  run_id  BLOB NOT NULL,
+  run_id  TEXT NOT NULL,    -- hex, as store_meta holds it
   PRIMARY KEY (store, run_id)
 );
 ```
@@ -2108,9 +2108,26 @@ waits for the last.
      against real acts lands in slice 6, when they write jobs. While an
      install is abandoned the outbox is stale and refuses live writes
      and mailbox-keyed reads as busy until the view is rebuilt.
-   - **2c**: the start-time checks of §4.4 "A store that is not what it
+   - **2c** (done): the start-time checks of §4.4 "A store that is not what it
      was", the lineage check's run ids and `run_log`, the placement
-     marker of "A section added later", and `hxd store recreate`.
+     marker of "A section added later", and `hxd store recreate`. Built
+     beside them, ahead of slice 5: §12's lock on `<core>.lock`, which
+     the server holds and `recreate` takes, so `recreate` is refused
+     while a server runs. Where the build is narrower or says more: a start
+     that refuses or fails writes nothing a later start reads
+     differently, so every store is read and checked before anything of
+     the stores is written (the core alone may be migrated and given its
+     origin and `core_id` first, which a later start reads the same); a
+     file a start makes is made whole in its schema's transaction,
+     `core_id`, marker and id sequences raised above the core's, as
+     `recreate`'s is, and its store placed only after; `recreate` of a
+     file several stores share replaces it for each, naming the rows a
+     store never placed left there, and `--keep` refuses a file of
+     another core; and the operator commands that make the comparison
+     read-only, refusing a placed store whose file is missing as a start
+     does, are the moderation commands, `inbox purge` and `push rekey`,
+     which also takes the lock. The rest move to it as they move to the
+     socket.
 
    Moved out of slice 2: the reaction desk as the history store's
    writer (§4.4 "The desk becomes a job's writer") goes to slice 6,
