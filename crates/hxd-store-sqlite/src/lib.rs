@@ -81,12 +81,12 @@ mod registrar;
 mod relationships;
 
 pub use blobs::FileBlobStore;
-pub use meta::{peek, Peek};
+pub use meta::{fold_log, peek, Peek};
 pub use registrar::SqliteRegistrarStore;
 
 /// The schema this build writes. Bumping it means adding an arm to
 /// [`migrate`].
-const SCHEMA_VERSION: i64 = 48;
+pub const SCHEMA_VERSION: i64 = 48;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE message (

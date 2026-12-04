@@ -36,7 +36,9 @@ as AGENTS.md's "Releasing" describes it.
 
 - A start now checks each separate store's file (`[history]`, `[news]`,
   `[avatars]`, `[push]`) against the core file before serving, and
-  refuses, naming the store and its file, when the file is missing,
+  refuses, naming the store and its file, when the file of a store
+  placed at an earlier start is missing (a store configured for the
+  first time has its file made), the file is a newer hxd's,
   belongs to another core file, would issue chat line or article ids
   the core already names, has applied account jobs the core has not
   issued, or comes from another history than the core's (each start
@@ -48,7 +50,10 @@ as AGENTS.md's "Releasing" describes it.
   start, and `hxd store recreate` and `hxd push rekey` refuse while one
   runs. `hxd purge`, `hxd history redact`, `hxd inbox purge` and the
   other commands that open a separate store make the same checks, and
-  refuse a store whose file is missing rather than purge nothing.
+  refuse a placed store whose file is missing rather than purge
+  nothing; a store no start has placed yet they pass over. Back up the
+  core file and its stores with the server stopped or in one filesystem
+  snapshot (docs/operating.md, Backups).
 
 - A code written by hand into the invites file (`[registrar] invites`)
   must now be 16 characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, as

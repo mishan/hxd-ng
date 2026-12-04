@@ -682,26 +682,53 @@ fn recreate_asks_first_and_never_beside_a_running_server() {
 }
 
 /// What a start leaves that a later start reads: each database file in
-/// the directory, its `store_meta`, its sequences and its schema version.
-type State = BTreeMap<String, (BTreeMap<String, String>, BTreeMap<String, i64>, i64)>;
+/// the directory, its `store_meta`, its sequences, its schema version,
+/// and the run ids and jobs it holds and which of those are done.
+type State = BTreeMap<
+    String,
+    (
+        BTreeMap<String, String>,
+        BTreeMap<String, i64>,
+        i64,
+        Vec<String>,
+    ),
+>;
+
+/// Each row of `sql`'s answer as text, none where the table is not there.
+fn rows(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
 
 fn state(dir: &Path) -> State {
     let mut out = State::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if !name.ends_with(".db") {
+        // A link to nowhere is no file.
+        if !name.ends_with(".db") || !path.exists() {
             continue;
         }
         let peek = hxd_store_sqlite::peek(&path).unwrap();
-        let version = rusqlite::Connection::open_with_flags(
+        let conn = rusqlite::Connection::open_with_flags(
             &path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
-        .unwrap()
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-        out.insert(name, (peek.meta, peek.sequences, version));
+        let mut logged = rows(
+            &conn,
+            "SELECT store || ' ' || run_id FROM run_log ORDER BY rowid",
+        );
+        logged.extend(rows(
+            &conn,
+            "SELECT id || ' ' || (done_at IS NOT NULL) FROM owed_job ORDER BY id",
+        ));
+        out.insert(name, (peek.meta, peek.sequences, peek.version, logged));
     }
     out
 }
@@ -712,12 +739,6 @@ fn state(dir: &Path) -> State {
 #[test]
 fn a_start_that_fails_changes_nothing_a_later_start_reads() {
     type Act = fn(&Path);
-    let ro = |dir: &Path, mode: u32| {
-        use std::os::unix::fs::PermissionsExt;
-        let ro = dir.join("ro");
-        std::fs::create_dir_all(&ro).unwrap();
-        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
     let cases: &[(&str, &str, Act, &str)] = &[
         ("missing", HISTORY, |d| remove(d, HISTORY), "missing"),
         (
@@ -780,6 +801,12 @@ fn a_start_that_fails_changes_nothing_a_later_start_reads() {
             },
             "never logged",
         ),
+        (
+            "a newer hxd's",
+            HISTORY,
+            |d| exec(d, HISTORY, "PRAGMA user_version = 49;"),
+            "newer hxd",
+        ),
     ];
     // Each with a new store beside it, which a refused start must not make.
     let both = "[history]\n[news]\n";
@@ -797,19 +824,39 @@ fn a_start_that_fails_changes_nothing_a_later_start_reads() {
         assert_eq!(meta(dir, CORE)["placed:news"], "hxd-ng-news.db", "{case}");
     }
 
-    // A new store's file that cannot be made.
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    start(dir, H).unwrap();
-    ro(dir, 0o555);
-    let before = state(dir);
-    // `[store] path` named, or `[news] db` would be the core.
-    let unwritable = "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[news]\ndb = \"@/ro/n.db\"\n";
-    refused(start(dir, unwritable), &["n.db"]);
-    assert_eq!(state(dir), before, "an open that fails");
-    ro(dir, 0o755);
-    start(dir, unwritable).unwrap();
-    assert_eq!(meta(dir, CORE)["placed:news"], "ro/n.db");
+    // A new store's file that cannot be made: a link to nowhere, which
+    // no create may follow, whoever runs it.
+    #[cfg(unix)]
+    for history_new in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        start(dir, if history_new { "" } else { H }).unwrap();
+        exec(dir, CORE, PURGE_ALICE);
+        std::os::unix::fs::symlink(dir.join("nowhere/n.db"), dir.join("n.db")).unwrap();
+        let before = state(dir);
+        // `[store] path` named, or `[news] db` would be the core.
+        let unmakeable = "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[news]\ndb = \"@/n.db\"\n";
+        refused(start(dir, unmakeable), &["n.db"]);
+        let after = state(dir);
+        if history_new {
+            // A file made before the one that failed stays, whole and
+            // unplaced, and the next start takes it as found.
+            let made = &after[HISTORY].0;
+            assert_eq!(made["core_id"], meta(dir, CORE)["core_id"]);
+            assert_eq!(made["applied_through:history"], "1");
+            assert!(!meta(dir, CORE).contains_key("placed:history"));
+            let mut without = after.clone();
+            without.remove(HISTORY);
+            assert_eq!(without, before, "an open that fails, beside a file made");
+        } else {
+            assert_eq!(after, before, "an open that fails");
+        }
+        std::fs::remove_file(dir.join("n.db")).unwrap();
+        start(dir, unmakeable).unwrap();
+        assert_eq!(meta(dir, CORE)["placed:news"], "n.db");
+        assert_eq!(meta(dir, CORE)["placed:history"], HISTORY);
+        assert_eq!(meta(dir, HISTORY)["applied_through:history"], "1");
+    }
 }
 
 /// The operator commands that open the separate stores refuse a store
@@ -867,4 +914,95 @@ fn recreate_names_the_rows_of_a_store_never_placed() {
         said.contains("the rows an earlier run of the news and avatars and push store"),
         "{said}"
     );
+}
+
+/// `--dry-run` is no flag of `store`: refused, not dropped.
+#[test]
+fn a_dry_run_of_recreate_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    let id = meta(dir, HISTORY)["run_id:history"].clone();
+    let said = hxd(dir, &["--dry-run", "store", "recreate", "history", "--yes"]).unwrap_err();
+    assert!(said.contains("--dry-run"), "{said}");
+    assert_eq!(meta(dir, HISTORY)["run_id:history"], id);
+}
+
+/// `--keep` takes a file whose jobs the core cannot bring forward for
+/// nothing: it refuses, and leaves the file as it was.
+#[test]
+fn keeping_a_store_the_jobs_cannot_bring_forward_is_refused() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            HISTORY,
+            "INSERT OR REPLACE INTO store_meta VALUES ('applied_through:history', '7');",
+            "issued jobs only up to",
+        ),
+        (
+            CORE,
+            "INSERT INTO store_meta VALUES ('compacted_through:history', '5');",
+            "compacted away",
+        ),
+    ];
+    for (file, sql, why) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        start(dir, H).unwrap();
+        exec(dir, file, sql);
+        let before = state(dir);
+        let said = hxd(dir, &["store", "recreate", "history", "--keep"]).unwrap_err();
+        assert!(said.contains(why), "{said}");
+        assert_eq!(state(dir), before, "{why}");
+    }
+}
+
+/// A replacement that cannot be built leaves the file it was to replace;
+/// one that can takes the file's place, mode and all.
+#[test]
+fn recreate_keeps_the_file_until_its_replacement_is_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    start(dir, H).unwrap();
+    let id = meta(dir, HISTORY)["run_id:history"].clone();
+    std::fs::create_dir(dir.join(format!("{HISTORY}.new"))).unwrap();
+    hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap_err();
+    assert_eq!(meta(dir, HISTORY)["run_id:history"], id);
+    std::fs::remove_dir(dir.join(format!("{HISTORY}.new"))).unwrap();
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    std::fs::set_permissions(dir.join(HISTORY), std::fs::Permissions::from_mode(0o640)).unwrap();
+    hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::metadata(dir.join(HISTORY))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o640,
+        "the replacement keeps the file's mode"
+    );
+    let left: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".new") || n.contains(".old"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    start(dir, H).unwrap();
+}
+
+/// A core named by a link to it is held by one lock, whichever name.
+#[cfg(unix)]
+#[test]
+fn a_core_named_by_a_link_shares_its_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let real = "[store]\npath = \"@/core.db\"\n[history]\n";
+    start(dir, real).unwrap();
+    std::os::unix::fs::symlink(dir.join("core.db"), dir.join("alias.db")).unwrap();
+    let _server = serve(dir, "[store]\npath = \"@/alias.db\"\n[history]\n").unwrap();
+    write_config(dir, real);
+    let said = hxd(dir, &["store", "recreate", "history", "--yes"]).unwrap_err();
+    assert!(said.contains("stop it first"), "{said}");
 }

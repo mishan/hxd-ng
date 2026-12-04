@@ -812,6 +812,7 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
                     | &"link"
                     | &"room"
                     | &"emoji"
+                    | &"store"
             )
         )
     {

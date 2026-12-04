@@ -428,6 +428,31 @@ impl CoreSays {
             .collect()
     }
 
+    /// Whether the core's jobs can bring `store`'s file forward: none it
+    /// has applied is one the core has yet to issue, and none it lacks is
+    /// compacted away.
+    fn jobs(&self, store: Store, path: &Path, file: &Peek) -> Result<(), String> {
+        let (at, name) = (path.display(), store.name());
+        let applied = number(&file.meta, &applied_key(store))?;
+        if applied > self.last_job {
+            return Err(format!(
+                "{at}: the {name} store has applied jobs up to {applied}, but the core file has \
+                 issued jobs only up to {}: the core is from a copy older than the store, and \
+                 would issue those job ids again. {RESTORE}",
+                self.last_job
+            ));
+        }
+        let compacted = number(&self.meta, &format!("compacted_through:{name}"))?;
+        if compacted > applied {
+            return Err(format!(
+                "{at}: the {name} store has applied jobs up to {applied}, but jobs up to \
+                 {compacted} were compacted away: it needs jobs that are gone. Restore a newer \
+                 copy of it, or run `hxd store recreate {name}`"
+            ));
+        }
+        Ok(())
+    }
+
     /// Whether `store`'s file, as read, is the one this core's history
     /// left: each check of "A store that is not what it was" but the
     /// file's presence, the first failing refusing.
@@ -459,23 +484,7 @@ impl CoreSays {
                 ));
             }
         }
-        let applied = number(&file.meta, &applied_key(store))?;
-        if applied > self.last_job {
-            return Err(format!(
-                "{at}: the {name} store has applied jobs up to {applied}, but the core file has \
-                 issued jobs only up to {}: the core is from a copy older than the store, and \
-                 would issue those job ids again. {RESTORE}",
-                self.last_job
-            ));
-        }
-        let compacted = number(&self.meta, &format!("compacted_through:{name}"))?;
-        if compacted > applied {
-            return Err(format!(
-                "{at}: the {name} store has applied jobs up to {applied}, but jobs up to \
-                 {compacted} were compacted away: it needs jobs that are gone. Restore a newer \
-                 copy of it, or run `hxd store recreate {name}`"
-            ));
-        }
+        self.jobs(store, path, file)?;
         let logged = core.run_log(name).map_err(store_err(&self.path))?;
         let ok = match file.meta.get(&run_key(store)) {
             Some(id) => logged.contains(id),
@@ -522,6 +531,17 @@ fn survey(
             true => Some(peek_at(path)?).filter(|p| p.schema),
             false => None,
         };
+        if let Some(v) = peek.as_ref().map(|p| p.version) {
+            if v > hxd_store_sqlite::SCHEMA_VERSION {
+                return Err(format!(
+                    "{}: the {} store is at schema {v}, written by a newer hxd than this one, \
+                     which reads {}",
+                    path.display(),
+                    store.name(),
+                    hxd_store_sqlite::SCHEMA_VERSION
+                ));
+            }
+        }
         if peek.is_none() && !(start && placing) {
             return Err(format!(
                 "the {} store's file {} is missing. A volume that did not mount looks the same, \
@@ -711,27 +731,34 @@ pub fn check_command(config: &Config) -> Result<(), String> {
 /// The lock a running server holds on its core file, and an offline
 /// command takes to know none is running: `None` while another holds
 /// it. Held until the file is dropped.
+#[cfg(unix)]
 pub fn lock(core: &Path) -> Result<Option<std::fs::File>, String> {
-    let mut path = core.as_os_str().to_owned();
+    use rustix::fs::{flock, FlockOperation};
+    // The resolved path, so every name for one core takes one lock.
+    let mut path = database_path(core)?.into_os_string();
     path.push(".lock");
     let path = PathBuf::from(path);
     let mut open = std::fs::OpenOptions::new();
     open.create(true).truncate(false).write(true);
-    #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
     let f = open
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use rustix::fs::{flock, FlockOperation};
-        match flock(&f, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {}
-            Err(e) if e == rustix::io::Errno::WOULDBLOCK => return Ok(None),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        }
+    match flock(&f, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(f)),
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
-    Ok(Some(f))
+}
+
+/// Without `flock` nothing would keep two servers, or a server and an
+/// offline command, off one core file, so nothing runs.
+#[cfg(not(unix))]
+pub fn lock(core: &Path) -> Result<Option<std::fs::File>, String> {
+    Err(format!(
+        "{}: no flock on this platform to hold the core file with",
+        core.display()
+    ))
 }
 
 /// The server's hold on its core file for as long as it runs, waited
@@ -794,16 +821,17 @@ pub fn recreate(
 ) -> Result<String, String> {
     let store = Store::parse(name)
         .ok_or_else(|| format!("no store {name:?}: history, news, avatars or push"))?;
+    // Locked before the layout is read, so it is the one a server left.
+    let held = core_path(config);
+    if !held.exists() {
+        return Err(format!("{}: no core file yet", held.display()));
+    }
+    let _lock = lock(&held)?
+        .ok_or_else(|| format!("a server is running on {}: stop it first", held.display()))?;
     let layout = Layout::resolve(config)?;
     if !layout.core.exists() || !peek_at(&layout.core)?.schema {
         return Err(format!("{}: no core file yet", layout.core.display()));
     }
-    let _lock = lock(&layout.core)?.ok_or_else(|| {
-        format!(
-            "a server is running on {}: stop it first",
-            layout.core.display()
-        )
-    })?;
     let core = layout.open_core(false)?;
     let says = CoreSays::read(&layout, &core)?;
     let placed = |s: Store| says.meta.contains_key(&s.key());
@@ -833,7 +861,9 @@ pub fn recreate(
         if !path.exists() {
             return Err(format!("{}: no file to keep", path.display()));
         }
-        let theirs = peek_at(&path)?.meta.get(CORE_ID).cloned();
+        let file = peek_at(&path)?;
+        says.jobs(store, &path, &file)?;
+        let theirs = file.meta.get(CORE_ID).cloned();
         if theirs.is_some() && core_id.is_some() && theirs != core_id {
             return Err(format!(
                 "{}: this {name} store belongs to another server's core file; only a store of \
@@ -892,22 +922,74 @@ pub fn recreate(
         if !confirm(&lost) {
             return Err("nothing changed".into());
         }
-        for suffix in ["", "-wal", "-shm"] {
-            let mut p = path.as_os_str().to_owned();
-            p.push(suffix);
-            match std::fs::remove_file(PathBuf::from(&p)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("{}: {e}", PathBuf::from(p).display())),
-            }
+    }
+    // Made whole beside it and renamed over it, so the path always holds
+    // the old file or the new one. The old one's log is folded in first,
+    // so none of its rows lives only in a `-wal` that could outlast it
+    // beside the new file.
+    let beside = |suffix: &str| {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        PathBuf::from(p)
+    };
+    let gone = |p: PathBuf| match std::fs::remove_file(&p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", p.display())),
+        _ => Ok(()),
+    };
+    for suffix in [".new", ".new-wal", ".new-shm"] {
+        gone(beside(suffix))?;
+    }
+    let new = beside(".new");
+    new_file(&new, &says, &sharing, newest)?;
+    let old = std::fs::metadata(&path).ok();
+    if old.is_some() {
+        checkpoint(&path)?;
+    }
+    #[cfg(unix)]
+    if let Some(old) = &old {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = std::fs::Permissions::from_mode(old.mode() & 0o7777);
+        std::fs::set_permissions(&new, mode).map_err(|e| format!("{}: {e}", new.display()))?;
+        // Only root may give a file away; anyone else already owns it.
+        if (old.uid(), old.gid())
+            != std::fs::metadata(&new)
+                .map(|m| (m.uid(), m.gid()))
+                .unwrap_or_default()
+        {
+            std::os::unix::fs::chown(&new, Some(old.uid()), Some(old.gid())).map_err(|e| {
+                format!(
+                    "{}: giving it {}'s owner: {e}",
+                    new.display(),
+                    path.display()
+                )
+            })?;
         }
     }
-    new_file(&path, &says, &sharing, newest)?;
+    std::fs::rename(&new, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for suffix in ["-wal", "-shm"] {
+        gone(beside(suffix))?;
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
     let mut said = format!("made {} empty for the {name} store", path.display());
     if sharing.contains(&Store::History) {
         said += &room_marks(config, None);
     }
     Ok(said)
+}
+
+/// Fold `path`'s log into it before it is replaced.
+fn checkpoint(path: &Path) -> Result<(), String> {
+    hxd_store_sqlite::fold_log(path).map_err(|e| {
+        format!(
+            "{}: its log could not be folded in before it is replaced ({e}); move it and its \
+             -wal aside by hand and run this again",
+            path.display()
+        )
+    })
 }
 
 /// What a history store's loss takes of the rooms: the signing mark each
@@ -927,14 +1009,15 @@ fn room_marks(config: &Config, old: Option<&Path>) -> String {
     );
     match file {
         Ok(file) => {
+            let said = |signed: bool| if signed { "signed" } else { "unsigned" };
             for room in file.rooms.iter().filter(|r| !r.deleted && r.id != 0) {
-                let mark = kept.get(&room.id).copied().unwrap_or(room.signed);
-                out += &format!(
-                    "\n  {} (#{}): {}",
-                    room.name,
-                    room.id,
-                    if mark { "signed" } else { "unsigned" }
-                );
+                out += &format!("\n  {} (#{}): {}", room.name, room.id, said(room.signed));
+                match kept.get(&room.id) {
+                    Some(&mark) if mark != room.signed => {
+                        out += &format!(", kept as {} until now", said(mark));
+                    }
+                    _ => {}
+                }
             }
         }
         Err(e) => out += &format!("\n  (the rooms file cannot be read: {e})"),

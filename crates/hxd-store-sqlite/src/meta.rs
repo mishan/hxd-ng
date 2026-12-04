@@ -52,6 +52,8 @@ const CORE_TABLES: &[&str] = &[
 pub struct Peek {
     /// Any table at all: a file without one is as good as absent.
     pub schema: bool,
+    /// `user_version`: the schema version the file was left at.
+    pub version: i64,
     /// A row in any core table.
     pub core_rows: bool,
     /// `store_meta`, empty in a file from before it.
@@ -77,6 +79,9 @@ pub fn peek(path: &Path) -> Result<Peek, StoreError> {
         .map_err(StoreError::new)
     };
     let mut peek = Peek {
+        version: conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(StoreError::new)?,
         schema: conn
             .query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_| Ok(()))
             .optional()
@@ -158,6 +163,19 @@ impl SqliteStore {
     }
 }
 
+/// Fold `path`'s WAL into the file and empty it, so whatever was
+/// committed is in the file itself, without migrating anything.
+pub fn fold_log(path: &Path) -> Result<(), StoreError> {
+    let conn = Connection::open(path).map_err(StoreError::new)?;
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+        .map_err(StoreError::new)?;
+    match busy {
+        0 => Ok(()),
+        _ => Err(StoreError::new("its log is in use")),
+    }
+}
+
 fn sql<T>(r: rusqlite::Result<T>) -> Result<T, StoreError> {
     r.map_err(StoreError::new)
 }
@@ -224,7 +242,11 @@ impl SqliteStore {
         let res = sql(stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)))?;
         for re in res {
             if let Some(Reply::Line { id, .. }) = Reply::unpack(&sql(re)?) {
-                line = line.max(i64::try_from(id).unwrap_or(i64::MAX));
+                // An id past i64 is one no sequence issues, so no new
+                // line can take it.
+                if let Ok(id) = i64::try_from(id) {
+                    line = line.max(id);
+                }
             }
         }
         let article = max(
@@ -273,5 +295,33 @@ impl SqliteStore {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hxd_core::reply::Reply;
+    use rusqlite::params;
+
+    use crate::SqliteStore;
+
+    /// A reply naming a line id no sequence could issue raises no floor,
+    /// which would leave the log nothing to issue; one it could, does.
+    #[test]
+    fn named_ids_counts_the_reply_ids_a_sequence_can_issue() {
+        let s = SqliteStore::in_memory().unwrap();
+        for id in [7, u64::MAX] {
+            let re = Reply::Line { room: 0, id }.pack();
+            s.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO message (recipient, sender_nick, body, sent_at, re)
+                     VALUES ('a', 'b', 'hi', 0, ?1)",
+                    params![re],
+                )
+                .unwrap();
+        }
+        assert_eq!(s.named_ids().unwrap()[0], ("chat_line", 7));
     }
 }

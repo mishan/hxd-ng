@@ -469,9 +469,10 @@ docker start hxd-ng
 From a bind-mounted directory, the same with
 `tar -C /srv/hxd-ng/data -czf hxd-ng-backup.tar.gz .` on the host.
 
-Or, to keep it running, point a `sqlite3` on the host at the database
-(`docker volume inspect hxd-ng` gives a named volume's path) and use
-`.backup`, then copy everything else beside it.
+Or, to keep it running, take one snapshot of the filesystem the volume
+is on (`docker volume inspect hxd-ng` gives a named volume's path):
+database files copied one after another from a running server can
+disagree, and a start refuses such a set (operating.md, Backups).
 
 **Other users, read-only root.** The generated config goes in
 `/run/hxd-ng`, the one place outside the volume the entry point writes.
