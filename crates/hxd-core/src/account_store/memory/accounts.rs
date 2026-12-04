@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::account::resolve::Role;
-use crate::account_store::rows::{authenticates, row_refusal, secs};
+use crate::account_store::rows::{authenticates, role_refusal, row_refusal, secs};
 use crate::account_store::{
     AnchorRow, Answer, ReadRows, RotationChange, RotationRow, RotationState, Snapshot,
     StoredAccount, Touched, TxPart,
@@ -113,7 +113,8 @@ impl AccountRows {
             TxPart::UpdateAccount(row) => (|| {
                 self.roles_exist(&row.roles)?;
                 let a = self.existing(&row.login)?;
-                if authenticates(&a.row) != authenticates(row) {
+                let password = a.password.is_some();
+                if authenticates(&a.row, password) != authenticates(row, password) {
                     a.cred_gen = g;
                 }
                 a.row = row.clone();
@@ -136,8 +137,8 @@ impl AccountRows {
                 self.checked(l.login())
             })(),
             TxPart::PutRole(role) => {
-                if role.color.is_some_and(|c| c > 0xff_ffff) {
-                    Err(refused(format!("{}: color out of range", role.name)))
+                if let Some(why) = role_refusal(role) {
+                    Err(refused(why))
                 } else {
                     self.roles.insert(role.name.clone(), role.clone());
                     Ok(())

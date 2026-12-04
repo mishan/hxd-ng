@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use hxd_core::access::AccessBits;
 use hxd_core::account::resolve::{extra_slot, AccountRow, Role};
 use hxd_core::account_store::password::{PasswordHash, SealedSecret};
-use hxd_core::account_store::rows::{secs, GENERATION};
+use hxd_core::account_store::rows::{
+    login_refusal, role_refusal, rotation_refusal, secs, GENERATION,
+};
 use hxd_core::account_store::{
     AnchorRow, ReadRows, RotationChange, RotationRow, RotationState, Snapshot, StoredAccount,
     Touched, TxPart,
@@ -331,6 +333,9 @@ pub(crate) fn part_in(
     let no_account = |login: &str| format!("no account {login}");
     Some(match part {
         TxPart::CreateAccount(row, at) => (|| {
+            if let Some(why) = login_refusal(&row.login) {
+                return Err(refused(why));
+            }
             sql(c.execute(
                 "INSERT INTO account (login, name, bot, identity_login, allow_self_link,
                      reserve_name, pronouns, generation, cred_gen, created_at)
@@ -354,7 +359,9 @@ pub(crate) fn part_in(
                 "UPDATE account SET name = ?2, bot = ?3, identity_login = ?4,
                      allow_self_link = ?5, reserve_name = ?6, pronouns = ?7,
                      cred_gen = CASE WHEN bot IS ?3
-                                 AND COALESCE(identity_login, 1) IS COALESCE(?4, 1)
+                                 AND (NOT bot AND (password_hash IS NULL
+                                                   OR COALESCE(identity_login, 1)))
+                                  IS (NOT ?3 AND (password_hash IS NULL OR COALESCE(?4, 1)))
                                 THEN cred_gen ELSE ?8 END,
                      generation = ?8
                  WHERE login = ?1",
@@ -415,6 +422,9 @@ pub(crate) fn part_in(
             one(n, || no_account(l.login()))
         })(),
         TxPart::PutRole(role) => (|| {
+            if let Some(why) = role_refusal(role) {
+                return Err(refused(why));
+            }
             sql(c.execute(
                 "INSERT INTO role (name, title, color, position, mentionable)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -499,6 +509,10 @@ pub(crate) fn part_in(
 }
 
 fn rotate(c: &Connection, change: &RotationChange) -> Result<(), StoreError> {
+    let kept = crate::relationships::kept_successor_in(c, &change.from())?;
+    if let Some(why) = rotation_refusal(change, &Read(c), kept)? {
+        return Err(refused(why));
+    }
     let (from, to, at, state) = match change {
         RotationChange::Accept {
             from,

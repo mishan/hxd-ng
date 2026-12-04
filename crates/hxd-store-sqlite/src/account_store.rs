@@ -70,8 +70,13 @@ impl AccountStore for SqliteStore {
         Ok(committed)
     }
 
+    /// In one read transaction: a commit on the file's other connections
+    /// lands wholly before it or wholly after.
     fn load(&self) -> Result<Snapshot, StoreError> {
-        accounts::load(&self.conn.lock().unwrap())
+        let mut conn = self.conn.lock().unwrap();
+        let read = (conn.transaction_with_behavior(TransactionBehavior::Deferred))
+            .map_err(StoreError::new)?;
+        accounts::load(&read)
     }
 
     fn jobs(&self, store: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {

@@ -1256,7 +1256,7 @@ anything. Jobs (§4.4) are written in that commit and applied after it;
 | Unlink (ng identity unlink) | linked, password (a claim job into the key still queued is applied first, the unlink's own jobs, none, coming after it in commit order; what the claim moved under the key stays the account's to claim again if it links the key once more) | `Link(unlink)`, `inbox_unlinked`'s store half, `Relationships([Owe(DropOffersNaming, Unlinked), Owe(DropPresentationsOf, Unlinked), Orphan])` | - | unlinked, orphaned | sessions that proved it keep their session and lose friendships (`unlinked_held`; #511 refuses their friend acts); the drops run after |
 | Rotation accepted | `Expect::NoRotationFrom`, the anchor rules of §4.3 | `Rotation(accept)`, `Anchor(to, next, via_next)`, the record into `identity_rotation` | - | pending | predecessor's sessions refused and ended |
 | Rotation held | as accepted, trusted registrar, successor refused | `Rotation(hold)` | - | held | predecessor's sessions ended |
-| Rotation record shown later | the rotation stands here and is not a held one, no record kept | `Rotation(record)` | - | | - |
+| Rotation record shown later | the rotation stands here and is not a held one, no record kept | `Rotation(record)`; where the acceptance is only in the unwritten set, the record is folded into the upserted `Rotation(accept)` with `Expect::NoRotationFrom`, as for a move, since the store refuses a record of a rotation it does not hold | - | | - |
 | Rotation moved | pending and on file (an acceptance only in the unwritten set is upserted by this commit, `Rotation(accept)` with `Expect::NoRotationFrom`, so a move never stands on an acceptance that is not durable), not waiting; under `rotations`, which alone guards pending to moved; jobs of an earlier act still queued in a store do not stop it, since its own jobs queue after them | `Link(move)` where the successor is unlinked, `RotateRows` (inbox, message reactions, `rotate_reporting`, `restamp`, bans copied, and the bans index updated before `ban_writes` is released), `Rotation(moved)` | rotate in history, news, avatars, push | moved | as `rotate_identity_linking` tells today |
 | Anchor | a card with a successor, standing; not a rotation's successor; under the ceiling; under `anchor_writes` | `Anchor`, `Expect::AnchorIs(None)` | - | anchored | - |
 | Role create/modify | manages roles, `role_may` | `PutRole`, `Expect::RoleIs` | - | | holders reapplied from the view; `roles_changed` |
@@ -2167,10 +2167,20 @@ waits for the last.
      renderer for the spelling and comments of a save, and a test holds
      each of its editor fixtures to `own_access`; a bit 56 granted by
      number now counts as named, as a row cannot say how it was named
-     (what an account may do is unchanged).
+     (what an account may do is unchanged); `cred_gen` moves with
+     `bot` and `identity_login` as they resolve for the account's
+     password, so a flag a password-less account reads as true does not
+     move it; and both stores refuse a login holding a NUL, a role
+     granting an `[extra]` key no role may, a record of a rotation not on
+     file or held, a hold beside any kept record, and an acceptance or
+     a record beside a kept record naming another successor.
    - **3b**: the import mapping (§11), the successors file read by
      rules shared with `Anchors::load`, its fuzz target, and the
-     differential check against `FileAuth`.
+     differential check against `FileAuth`. The store refuses a
+     rotation step beside a kept record naming another successor, which
+     a degraded install can leave in `identity_rotation`: the import
+     reports such a predecessor, leaving that rotation out, rather than
+     failing whole.
 4. **Passwords.** argon2id, the dummy, the verify bound; HOPE secrets and
    their key, `secure_delete` and the checkpoints, `hxd hope clear`;
    parameters measured with hxd-load.

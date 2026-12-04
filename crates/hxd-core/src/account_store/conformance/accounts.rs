@@ -19,6 +19,9 @@ const L: [u8; 32] = [10; 32];
 const P: [u8; 32] = [20; 32];
 const Q: [u8; 32] = [21; 32];
 const R: [u8; 32] = [22; 32];
+const M: [u8; 32] = [11; 32];
+const S: [u8; 32] = [23; 32];
+const T: [u8; 32] = [24; 32];
 
 pub(super) fn run(new: &dyn Fn() -> CoreFile) {
     each_account_part_writes_its_rows_and_answers_them(new);
@@ -115,6 +118,18 @@ pub(super) fn seed(c: &CoreFile) {
         }),
     ];
     commit(c, vec![], parts).unwrap();
+    // Records kept by the server before the rotations moved here: one with
+    // no rotation on file, and one naming another successor than its
+    // rotation's, as a degraded install can leave.
+    c.relationships.keep_rotation(&M, &P, b"older").unwrap();
+    let accept = TxPart::Rotation(RotationChange::Accept {
+        from: S,
+        to: T,
+        at: t(104),
+        record: None,
+    });
+    commit(c, vec![], vec![accept]).unwrap();
+    c.relationships.keep_rotation(&S, &M, b"astray").unwrap();
 }
 
 /// One of each account part, all of which a seeded file takes in one
@@ -220,6 +235,18 @@ fn each_account_part_writes_its_rows_and_answers_them(new: &dyn Fn() -> CoreFile
                 let (was, now) = (&before.accounts["bob"], &after.accounts["bob"]);
                 assert_eq!(now.row.identity_login, Some(true));
                 assert!(now.generation > was.generation);
+                assert_eq!(now.cred_gen, was.cred_gen);
+            },
+        ),
+        (
+            "update of a flag that a password-less account reads as true",
+            TxPart::UpdateAccount(AccountRow {
+                identity_login: Some(false),
+                ..row("bob")
+            }),
+            |before, after| {
+                let (was, now) = (&before.accounts["bob"], &after.accounts["bob"]);
+                assert_eq!(now.row.identity_login, Some(false));
                 assert_eq!(now.cred_gen, was.cred_gen);
             },
         ),
@@ -354,6 +381,15 @@ fn each_account_part_writes_its_rows_and_answers_them(new: &dyn Fn() -> CoreFile
     commit(&c, vec![], vec![record(P, Q, b"second")]).unwrap();
     let kept = c.relationships.rotation_from(&P).unwrap();
     assert_eq!(kept, Some((Q, b"first".to_vec())));
+    let accept = TxPart::Rotation(RotationChange::Accept {
+        from: K,
+        to: L,
+        at: t(300),
+        record: Some(b"record".to_vec()),
+    });
+    commit(&c, vec![], vec![accept]).unwrap();
+    let kept = c.relationships.rotation_from(&K).unwrap();
+    assert_eq!(kept, Some((L, b"record".to_vec())));
 }
 
 fn every_expectation_is_checked_and_one_unmet_changes_nothing(new: &dyn Fn() -> CoreFile) {
@@ -549,6 +585,85 @@ fn a_constraint_refuses_the_whole_commit(new: &dyn Fn() -> CoreFile) {
                 to: Q,
                 at: t(1),
                 record: None,
+            })],
+        ),
+        (
+            "a login with a NUL",
+            vec![TxPart::CreateAccount(row("a\0b"), t(1))],
+        ),
+        (
+            "a role granting what says one person",
+            vec![TxPart::PutRole(Role {
+                extra: Extras {
+                    inbox: true,
+                    ..Extras::default()
+                },
+                ..role("ops")
+            })],
+        ),
+        (
+            "a record before its rotation",
+            vec![
+                TxPart::Rotation(RotationChange::Record {
+                    from: K,
+                    to: L,
+                    record: b"r".to_vec(),
+                }),
+                TxPart::Rotation(RotationChange::Accept {
+                    from: K,
+                    to: L,
+                    at: t(1),
+                    record: None,
+                }),
+            ],
+        ),
+        (
+            "a record naming another successor",
+            vec![TxPart::Rotation(RotationChange::Record {
+                from: P,
+                to: R,
+                record: b"r".to_vec(),
+            })],
+        ),
+        (
+            "a record of a held rotation",
+            vec![TxPart::Rotation(RotationChange::Record {
+                from: R,
+                to: Q,
+                record: b"r".to_vec(),
+            })],
+        ),
+        (
+            "an acceptance a kept record names another successor of",
+            vec![TxPart::Rotation(RotationChange::Accept {
+                from: M,
+                to: L,
+                at: t(1),
+                record: None,
+            })],
+        ),
+        (
+            "a record beside a kept one naming another successor",
+            vec![TxPart::Rotation(RotationChange::Record {
+                from: S,
+                to: T,
+                record: b"r".to_vec(),
+            })],
+        ),
+        (
+            "a hold beside a kept record",
+            vec![TxPart::Rotation(RotationChange::Hold {
+                from: M,
+                to: L,
+                at: t(1),
+            })],
+        ),
+        (
+            "a hold beside a kept record of the same successor",
+            vec![TxPart::Rotation(RotationChange::Hold {
+                from: M,
+                to: P,
+                at: t(1),
             })],
         ),
         (

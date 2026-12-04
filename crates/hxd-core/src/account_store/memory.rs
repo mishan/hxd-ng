@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::rows::GENERATION;
+use super::rows::{rotation_refusal, GENERATION};
 use super::{AccountStore, Answer, Committed, Moved, RotationChange, Snapshot, StoreTx, TxPart};
 use crate::ban::{Ban, BanTarget};
 use crate::inbox::{Mailbox, MemoryStore, StoreError};
@@ -144,6 +144,14 @@ impl AccountStore for MemoryDb {
             false => 0,
         };
         let (mut committed, touched) = tx.apply(|part, touched| {
+            if let TxPart::Rotation(change) = part {
+                let records = r.as_ref().unwrap_or(&*relationships);
+                let kept = records.kept_successor(&change.from());
+                let rows = &d.as_ref().unwrap_or(&*own).accounts;
+                if let Some(why) = rotation_refusal(change, rows, kept)? {
+                    return Err(StoreError(why));
+                }
+            }
             if let TxPart::Rotation(
                 RotationChange::Accept {
                     from,

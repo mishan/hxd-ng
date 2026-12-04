@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::password::{PasswordHash, SealedSecret};
-use crate::account::resolve::{AccountRow, Role, ACCOUNT_EXTRA_KEYS};
+use crate::account::resolve::{extra_slot, AccountRow, Role, ACCOUNT_EXTRA_KEYS};
+use crate::account::Extras;
 use crate::inbox::StoreError;
 
 /// The `store_meta` key of the counter every generation is taken from.
@@ -104,6 +105,18 @@ pub enum RotationChange {
     Moved([u8; 32]),
 }
 
+impl RotationChange {
+    /// The predecessor the step is of.
+    pub fn from(&self) -> [u8; 32] {
+        match self {
+            RotationChange::Accept { from, .. }
+            | RotationChange::Hold { from, .. }
+            | RotationChange::Record { from, .. }
+            | RotationChange::Moved(from) => *from,
+        }
+    }
+}
+
 /// A fact a commit was decided on, checked inside its transaction before
 /// any part is applied: one unmet refuses the whole commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,12 +211,7 @@ impl Touched {
                 self.anchors.insert(*identity);
             }
             P::Rotation(change) => {
-                self.rotations.insert(match change {
-                    RotationChange::Accept { from, .. }
-                    | RotationChange::Hold { from, .. }
-                    | RotationChange::Record { from, .. }
-                    | RotationChange::Moved(from) => *from,
-                });
+                self.rotations.insert(change.from());
             }
             _ => {}
         }
@@ -227,10 +235,12 @@ impl Touched {
     }
 }
 
-/// What of a row says how its account authenticates: whether it is a
-/// bot, and whether its identity may log in, `None` resolving to true.
-pub fn authenticates(row: &AccountRow) -> (bool, bool) {
-    (row.bot, row.identity_login.unwrap_or(true))
+/// What of a row says how its account authenticates, with a password or
+/// not: whether it is a bot, and whether its identity may log in, as
+/// `resolve` reads the flag.
+pub fn authenticates(row: &AccountRow, has_password: bool) -> (bool, bool) {
+    let identity = !row.bot && (!has_password || row.identity_login.unwrap_or(true));
+    (row.bot, identity)
 }
 
 /// Whole seconds since the epoch, as both stores keep a time.
@@ -238,15 +248,66 @@ pub fn secs(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// Why a new login is refused, by both stores alike: SQLite's `lower` and
+/// `length` read ASCII case and characters, and `length` stops at a NUL,
+/// so a NUL is refused before either store can read it its own way.
+pub fn login_refusal(login: &str) -> Option<String> {
+    let fits = (1..=31).contains(&login.chars().count());
+    (*login != login.to_ascii_lowercase() || !fits || login.contains('\0'))
+        .then(|| format!("login {login:?} is not lowercase, 1 to 31 characters and free of NUL"))
+}
+
+/// Why a role is refused, by both stores alike: a color past 0xRRGGBB,
+/// or an `[extra]` grant no role may give, which a role's row has no key
+/// to keep.
+pub fn role_refusal(role: &Role) -> Option<String> {
+    if role.color.is_some_and(|c| c > 0xff_ffff) {
+        return Some(format!("{}: color out of range", role.name));
+    }
+    let mut kept = Extras::<bool>::default();
+    for key in role.extra_names() {
+        *extra_slot(&mut kept, key).expect("a role's key") = true;
+    }
+    (kept != role.extra).then(|| format!("{}: grants an [extra] key no role may", role.name))
+}
+
+/// Why a rotation's step is refused, by both stores alike, given the
+/// successor of the record kept from its predecessor, if any: a record
+/// is of a rotation on file and never one held, a held rotation takes no
+/// record, and no step stands beside a record naming another successor,
+/// which `keep_rotation`, keeping the first, would otherwise pass over.
+pub fn rotation_refusal(
+    change: &RotationChange,
+    rows: &dyn ReadRows,
+    kept: Option<[u8; 32]>,
+) -> Result<Option<String>, StoreError> {
+    let astray = |to: &[u8; 32]| kept.is_some_and(|k| k != *to);
+    Ok(match change {
+        RotationChange::Record { from, to, .. } => {
+            let on_file = rows.rotation(from)?;
+            let ok = on_file.is_some_and(|r| r.successor == *to && r.state != RotationState::Held);
+            if !ok {
+                Some("a record is of a rotation on file to its successor".into())
+            } else {
+                astray(to).then(|| "a record kept names another successor".into())
+            }
+        }
+        RotationChange::Accept { to, .. } => {
+            astray(to).then(|| "a record kept names another successor".into())
+        }
+        RotationChange::Hold { .. } => kept
+            .is_some()
+            .then(|| "a held rotation takes no record, and one is kept".into()),
+        RotationChange::Moved(_) => None,
+    })
+}
+
 /// The account checks the schema makes per statement, made by a store
 /// that has no schema to make them.
 pub fn row_refusal(a: &StoredAccount) -> Option<String> {
     let login = &a.row.login;
-    // SQLite's `lower` and `length`: ASCII case, and characters.
-    if *login != login.to_ascii_lowercase() || !(1..=31).contains(&login.chars().count()) {
-        return Some(format!(
-            "login {login:?} is not lowercase or not 1 to 31 characters"
-        ));
+    if let Some(why) = login_refusal(login) {
+        return Some(why);
     }
     if a.row.bot && (a.password.is_some() || a.fingerprint.is_some() || login == "guest") {
         return Some(format!(

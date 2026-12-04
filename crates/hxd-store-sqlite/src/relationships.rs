@@ -2927,3 +2927,18 @@ pub(crate) fn keep_rotation_in(
     ))?;
     Ok(())
 }
+
+/// The successor of the record kept from `from`.
+pub(crate) fn kept_successor_in(
+    c: &rusqlite::Connection,
+    from: &[u8; 32],
+) -> Result<Option<[u8; 32]>, StoreError> {
+    let to: Option<String> = sql(c
+        .query_row(
+            "SELECT successor FROM identity_rotation WHERE predecessor = ?1",
+            params![fp_hex(from)],
+            |r| r.get(0),
+        )
+        .optional())?;
+    to.map(|t| fp_from_hex(&t)).transpose()
+}
