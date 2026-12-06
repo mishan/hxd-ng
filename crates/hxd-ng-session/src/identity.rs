@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hl_identity::{caps, Attestation, Fingerprint, LoginContext, PublicKey, Record, ServerKey};
+use hxd_auth_file::successors::{self, Moves};
 use hxd_core::{
     AccessBits, Account, AuthBackend, AuthError, IdentityTag, LinkOutcome, Proof, UnlinkOutcome,
 };
@@ -2796,16 +2797,6 @@ struct Anchors {
     writable: bool,
 }
 
-/// What a rotation on file has moved.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Moves {
-    Pending,
-    Done,
-    /// Nothing, ever: the predecessor is refused, and its successor
-    /// takes nothing of it, not even an anchor.
-    Held,
-}
-
 /// Ceiling on anchored identities. Standing (an account here, or an
 /// accepted attestation) is the real bound; this is the backstop that
 /// doesn't depend on the operator's policy being restrictive.
@@ -2826,168 +2817,13 @@ const ANCHORS_HEADER: &str = "\
 
 impl Anchors {
     /// Load, tolerating a missing file. A malformed line is skipped with
-    /// a warning rather than refusing to start: losing one anchor is bad,
-    /// but a server that won't boot is worse, and the operator sees it.
-    /// Any other read failure leaves the table read-only for the run.
+    /// a warning ([`successors::read`]). Any other read failure leaves the
+    /// table read-only for the run.
     fn load(path: std::path::PathBuf) -> Anchors {
-        use std::collections::hash_map::Entry;
-        let mut map: HashMap<Fingerprint, [u8; 32]> = HashMap::new();
-        let mut nexts: HashMap<Fingerprint, [u8; 32]> = HashMap::new();
-        let mut rotated: HashMap<Fingerprint, (Fingerprint, Moves)> = HashMap::new();
-        // Keyed by both ends: a record whose rotation line never landed
-        // must not stand in for the record of the rotation that did.
-        let mut records: HashMap<(Fingerprint, Fingerprint), Vec<u8>> = HashMap::new();
-        let mut kept: HashSet<(Fingerprint, Fingerprint)> = HashSet::new();
         let mut writable = true;
-        let mut compact = false;
-        // Bytes a write cut short left mid-character spoil their own line,
-        // which is skipped as malformed, and not the whole file; but a file
-        // that is not UTF-8 is never compacted, which would drop every
-        // line of one in another encoding.
-        let mut lossy = false;
-        let read = std::fs::read(&path).map(|b| match String::from_utf8(b) {
-            Ok(text) => text,
-            Err(e) => {
-                lossy = true;
-                String::from_utf8_lossy(e.as_bytes()).into_owned()
-            }
-        });
-        match read {
-            Ok(text) => {
-                for (n, line) in text.lines().enumerate() {
-                    let line = line.trim();
-                    if line.is_empty() || line.starts_with('#') {
-                        continue;
-                    }
-                    if let Some((from, to)) = line.split_once("=>") {
-                        let to = to.trim();
-                        // Never `<from> => <to> ...`, whose cut-short prefix
-                        // would read as the rotation without its record.
-                        let record = to.strip_prefix("record ").and_then(|r| r.split_once(' '));
-                        if let Some((to, "kept")) = record {
-                            match (Fingerprint::parse(from.trim()), Fingerprint::parse(to)) {
-                                (Some(from), Some(to)) => drop(kept.insert((from, to))),
-                                _ => compact = true,
-                            }
-                            continue;
-                        }
-                        if let Some((to, record)) = record {
-                            // A line cut short can still decode: one that is
-                            // not the rotation it names is no record of it.
-                            let rotation = |r: &[u8]| {
-                                hl_identity::Rotation::parse(r).ok().map(|r| {
-                                    (Fingerprint::of(&r.identity), Fingerprint::of(&r.successor))
-                                })
-                            };
-                            match (
-                                Fingerprint::parse(from.trim()),
-                                Fingerprint::parse(to.trim()),
-                                unb64(record.trim()),
-                            ) {
-                                (Some(from), Some(to), Some(record))
-                                    if rotation(&record) == Some((from, to)) =>
-                                {
-                                    records.entry((from, to)).or_insert(record);
-                                }
-                                _ => {
-                                    compact = true;
-                                    tracing::warn!(
-                                        "{}:{}: malformed rotation record, skipped",
-                                        path.display(),
-                                        n + 1
-                                    );
-                                }
-                            }
-                            continue;
-                        }
-                        let (to, moves) = match (to.strip_suffix("moved"), to.strip_suffix("held"))
-                        {
-                            (Some(to), _) => (to, Moves::Done),
-                            (_, Some(to)) => (to, Moves::Held),
-                            _ => (to, Moves::Pending),
-                        };
-                        match (
-                            Fingerprint::parse(from.trim()),
-                            Fingerprint::parse(to.trim()),
-                        ) {
-                            // The first rotation on file stands, as
-                            // `rotate` keeps it; a later line can only
-                            // say it has moved.
-                            (Some(from), Some(to)) => match rotated.entry(from) {
-                                Entry::Occupied(mut e) => {
-                                    compact = true;
-                                    if *e.get() == (to, Moves::Pending) && moves == Moves::Done {
-                                        e.get_mut().1 = Moves::Done;
-                                    }
-                                }
-                                Entry::Vacant(v) => {
-                                    v.insert((to, moves));
-                                }
-                            },
-                            _ => {
-                                compact = true;
-                                tracing::warn!(
-                                    "{}:{}: malformed rotation, skipped",
-                                    path.display(),
-                                    n + 1
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    let parsed = line.split_once('=').and_then(|(fp, s)| {
-                        let fp = Fingerprint::parse(fp.trim())?;
-                        let (s, next) = match s.trim().strip_prefix("next ") {
-                            Some(s) => (s, true),
-                            None => (s, false),
-                        };
-                        let s: [u8; 32] = unb64(s.trim())?.try_into().ok()?;
-                        Some((fp, s, next))
-                    });
-                    let parsed = match parsed {
-                        Some((fp, s, true)) => {
-                            match nexts.entry(fp) {
-                                Entry::Occupied(_) => compact = true,
-                                Entry::Vacant(v) => {
-                                    v.insert(s);
-                                }
-                            }
-                            continue;
-                        }
-                        p => p.map(|(fp, s, _)| (fp, s)),
-                    };
-                    match parsed {
-                        // The first line for an identity wins: the
-                        // commitment is immutable, so a later line is
-                        // not a change to honour. Compacted away below.
-                        Some((fp, s)) => match map.entry(fp) {
-                            Entry::Occupied(e) => {
-                                compact = true;
-                                if *e.get() != s {
-                                    tracing::warn!(
-                                        "{}:{}: second successor for {}, keeping the first",
-                                        path.display(),
-                                        n + 1,
-                                        fp.short()
-                                    );
-                                }
-                            }
-                            Entry::Vacant(v) => {
-                                v.insert(s);
-                            }
-                        },
-                        None => {
-                            compact = true;
-                            tracing::warn!(
-                                "{}:{}: malformed successor anchor, skipped",
-                                path.display(),
-                                n + 1
-                            );
-                        }
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let read = match std::fs::read(&path) {
+            Ok(bytes) => successors::read(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => {
                 tracing::error!(
                     "{}: {e}; successor anchors not loaded, and none will be written until \
@@ -2995,51 +2831,28 @@ impl Anchors {
                     path.display()
                 );
                 writable = false;
+                Default::default()
+            }
+        };
+        let successors::Successors {
+            anchors: map,
+            successors,
+            rotated,
+            records,
+            compact,
+            lossy,
+            warnings,
+            ..
+        } = read;
+        for (line, what) in warnings {
+            match line {
+                Some(n) => tracing::warn!("{}:{n}: {what}", path.display()),
+                None => tracing::warn!("{}: {what}", path.display()),
             }
         }
-        // A rotation's successor is anchored by its rotation's `next`
-        // alone. An older build anchored the first card the successor
-        // key showed, which whoever holds that key alone could have shown.
-        // A held rotation gave its successor no anchor, so it takes none
-        // away either.
-        let mut into: HashMap<Fingerprint, usize> = HashMap::new();
-        for (to, _) in rotated.values().filter(|(_, m)| *m != Moves::Held) {
-            *into.entry(*to).or_default() += 1;
-        }
-        let successors: HashSet<Fingerprint> = into.keys().copied().collect();
-        for to in &successors {
-            // Two rotations into one key, from an older build, leave no
-            // telling which brought the `next`; `rotate` takes no second.
-            let next = nexts.get(to).copied().filter(|_| into[to] == 1);
-            if map.get(to).is_some_and(|a| Some(*a) != next)
-                || (next.is_none() && nexts.contains_key(to))
-            {
-                compact = true;
-                tracing::warn!(
-                    "{}: {} is a rotation's successor; its anchor is not that rotation's next, \
-                     and is dropped",
-                    path.display(),
-                    to.short()
-                );
-            }
-            match next {
-                Some(n) => map.insert(*to, n),
-                None => map.remove(to),
-            };
-        }
-        // Whatever became of its rotation, until the store holds it; a
-        // held rotation takes none.
-        let records: HashMap<Fingerprint, Vec<u8>> = records
-            .into_iter()
-            .filter(|((from, to), _)| {
-                !kept.contains(&(*from, *to))
-                    && rotated
-                        .get(from)
-                        .is_some_and(|(t, m)| t == to && *m != Moves::Held)
-            })
-            .map(|((from, _), record)| (from, record))
-            .collect();
         info!(anchors = map.len(), path = %path.display(), "successor commitments loaded");
+        // A file that is not UTF-8 is never compacted, which would drop
+        // every line of one in another encoding.
         if lossy {
             tracing::warn!(
                 "{}: not UTF-8 throughout; lines that are not are skipped, and it is not compacted",

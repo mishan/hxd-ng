@@ -11,7 +11,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 hxd-core = { path = "../crates/hxd-core" }
-hxd-auth-file = { path = "../crates/hxd-auth-file" }
+hxd-auth-file = { path = "../crates/hxd-auth-file", features = ["test-support"] }
 hxd-session = { path = "../crates/hxd-session" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "io-util"] }
@@ -30,6 +30,13 @@ bench = false
 [[bin]]
 name = "session"
 path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "account_import"
+path = "fuzz_targets/account_import.rs"
 test = false
 doc = false
 bench = false

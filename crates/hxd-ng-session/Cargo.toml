@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 hxd-core = { workspace = true }
+# The successors file's reader, shared with the account import.
+hxd-auth-file = { workspace = true }
 hxd-files = { workspace = true }
 hl-identity = { workspace = true }
 hl-private-file = { workspace = true }
@@ -36,5 +38,4 @@ base64 = "0.22"
 
 [dev-dependencies]
 hxd-core = { workspace = true, features = ["test-support"] }
-hxd-auth-file = { workspace = true }
 tempfile = "3"

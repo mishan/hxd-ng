@@ -1534,9 +1534,12 @@ dependencies = [
 name = "hxd-auth-file"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "hl-identity",
  "hl-private-file",
  "hxd-core",
+ "hxd-store-sqlite",
+ "proptest",
  "serde",
  "tempfile",
  "toml",

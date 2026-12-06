@@ -17,6 +17,15 @@ toml_edit = "0.22"
 hl-identity = { workspace = true }
 hl-private-file = { workspace = true }
 tracing = { workspace = true }
+# The successors file's base64url.
+base64 = "0.22"
+
+[features]
+# The import's differential check, for the fuzz target.
+test-support = ["hxd-core/test-support"]
 
 [dev-dependencies]
+hxd-core = { workspace = true, features = ["test-support"] }
+hxd-store-sqlite = { workspace = true }
+proptest = "1"
 tempfile = "3"
