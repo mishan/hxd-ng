@@ -1207,3 +1207,30 @@ fn a_hope_key_naming_a_dropped_sections_file_is_refused_while_it_is_gone() {
     .unwrap_err();
     assert!(e.contains("would write over"), "{e}");
 }
+
+/// A HOPE key that only an alias makes a dropped section's file, while
+/// that file's directory is gone, is refused by `hxd hope clear` if the
+/// directory comes back before the clear writes: it checks again once
+/// confirmed.
+#[cfg(unix)]
+#[test]
+fn hope_clear_checks_the_key_again_once_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let with = "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[news]\ndb = \"@/real/gone/n.db\"\n";
+    std::fs::create_dir_all(dir.join("real/gone")).unwrap();
+    start(dir, with).unwrap();
+    std::fs::remove_dir_all(dir.join("real/gone")).unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("alias")).unwrap();
+    write_config(
+        dir,
+        "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[hope]\nsecret_key = \"@/alias/gone/n.db\"\n",
+    );
+    let config = hxd::Config::load(&dir.join("hxd-ng.toml")).unwrap();
+    let e = hxd::hope::clear(&config, |_| {
+        std::fs::create_dir(dir.join("real/gone")).unwrap();
+        true
+    })
+    .unwrap_err();
+    assert!(e.contains("would write over"), "{e}");
+}

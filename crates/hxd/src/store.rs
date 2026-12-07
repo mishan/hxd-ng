@@ -283,20 +283,39 @@ impl Layout {
             };
         }
 
-        // A clear writes over [hope] secret_key and stages the next key
-        // beside it: neither may be one of the database files.
-        let key = &config.hope.secret_key;
-        // Where a path's directory is gone (a dropped section's placement,
-        // say), it is compared as written, made absolute: the directory
-        // could come back before a clear writes the key.
+        let sync = match config
+            .store
+            .sync
+            .or(config.inbox.as_ref().map(|i| i.sync))
+            .unwrap_or_default()
+        {
+            InboxSync::Normal => Synchronous::Normal,
+            InboxSync::Full => Synchronous::Full,
+        };
+        let layout = Layout {
+            core,
+            sync,
+            paths,
+            due,
+        };
+        layout.key_clear_of(&config.hope.secret_key)?;
+        Ok(layout)
+    }
+
+    /// Refuse a HOPE key, or the next one staged beside it, naming a
+    /// database file: a clear writes over both. Where a path's directory
+    /// is gone (a dropped section's placement, say) it is compared as
+    /// written, made absolute; `hxd hope clear` asks again once confirmed,
+    /// as a directory that came back meanwhile resolves through its links.
+    pub fn key_clear_of(&self, key: &Path) -> Result<(), String> {
         let named = |p: &Path| {
             database_path(p)
                 .or_else(|_| std::path::absolute(p))
                 .unwrap_or_else(|_| p.to_path_buf())
                 .into_os_string()
         };
-        let keys = [key.clone(), crate::hope::next_of(key)].map(|k| named(&k));
-        for db in std::iter::once(&core).chain(paths.iter().flatten()) {
+        let keys = [key.to_path_buf(), crate::hope::next_of(key)].map(|k| named(&k));
+        for db in std::iter::once(&self.core).chain(self.paths.iter().flatten()) {
             let db = named(db);
             for suffix in ["", "-wal", "-shm"] {
                 let mut file = db.clone();
@@ -310,22 +329,7 @@ impl Layout {
                 }
             }
         }
-
-        let sync = match config
-            .store
-            .sync
-            .or(config.inbox.as_ref().map(|i| i.sync))
-            .unwrap_or_default()
-        {
-            InboxSync::Normal => Synchronous::Normal,
-            InboxSync::Full => Synchronous::Full,
-        };
-        Ok(Layout {
-            core,
-            sync,
-            paths,
-            due,
-        })
+        Ok(())
     }
 
     /// Whether this start is the one placing `store`, so its file may be

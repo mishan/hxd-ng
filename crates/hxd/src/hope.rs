@@ -259,6 +259,7 @@ pub fn clear_until(
     if !confirm(&lost) {
         return Err("nothing changed".into());
     }
+    layout.key_clear_of(path)?;
     let (_, cleared) = rotate(path, &*core, halt)?;
     // Its checkpointer joined, so the rewind below is the file's only one.
     drop(core);
