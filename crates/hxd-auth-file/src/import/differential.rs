@@ -8,7 +8,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use hxd_core::access::AccessBits;
 use hxd_core::account::resolve::{resolve, Roles};
-use hxd_core::account_store::{password, AccountStore, RotationState, Snapshot, TxPart};
+use hxd_core::account_store::password::Hasher;
+use hxd_core::account_store::{AccountStore, RotationState, Snapshot};
 use hxd_core::inbox::Mailbox;
 use hxd_core::relationships::RelationshipStore;
 use hxd_core::{Account, AccountAdmin, AccountDirectory, AuthBackend, AuthError, Proof};
@@ -16,12 +17,6 @@ use hxd_core::{Account, AccountAdmin, AccountDirectory, AuthBackend, AuthError, 
 use super::{import, Import, Refused, Sources};
 use crate::successors::{self, Moves};
 use crate::FileAuth;
-
-/// A password's part as the tests store it: no hasher yet, so the text
-/// marked, which the check below reads back.
-pub fn password_part(login: &str, password: &str) -> TxPart {
-    password::set_for_test(login, &format!("test:{password}"), None)
-}
 
 /// Import `src` into `store`, whose relationships are `core`, and hold
 /// every answer to [`FileAuth`]'s; the snapshot the store loads back.
@@ -49,7 +44,8 @@ pub fn check(
         }
     };
     let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    if let Err(e) = store.commit(&import.tx(at, password_part)) {
+    let hasher = Hasher::cheap();
+    if let Err(e) = store.commit(&import.tx(at, &hasher).unwrap()) {
         panic!("the store refused an import: {e}");
     }
     let snap = store.load().unwrap();
@@ -60,7 +56,7 @@ pub fn check(
     if let Some(reserved) = src.reserved {
         file = file.reserving(reserved);
     }
-    let view = View::new(&snap);
+    let view = View::new(&snap, &import, &hasher);
     accounts(&file, &view, &import);
     successors(src, &snap, &import, core);
     Ok((import, snap))
@@ -70,13 +66,22 @@ pub fn check(
 struct View<'a> {
     snap: &'a Snapshot,
     roles: Roles,
+    hasher: &'a Hasher,
+    /// What a keyed proof is checked against, which the store will hold
+    /// sealed for HOPE (§6.2) but does not yet: the passwords as imported.
+    keyed: BTreeMap<&'a str, &'a str>,
 }
 
 impl<'a> View<'a> {
-    fn new(snap: &'a Snapshot) -> Self {
+    fn new(snap: &'a Snapshot, import: &'a Import, hasher: &'a Hasher) -> Self {
+        let keyed = (import.accounts.iter())
+            .filter_map(|a| Some((a.row.login.as_str(), a.password.as_deref()?)))
+            .collect();
         View {
             snap,
             roles: snap.roles.values().cloned().collect(),
+            hasher,
+            keyed,
         }
     }
 
@@ -99,14 +104,15 @@ impl<'a> View<'a> {
     fn authenticate(&self, login: &str, proof: Proof<'_>) -> Result<Account, AuthError> {
         let account = self.lookup(login)?;
         let a = &self.snap.accounts[&account.login];
-        let stored = a.password.as_ref().map(|h| &h.phc()["test:".len()..]);
-        if stored.is_none() && a.fingerprint.is_some() || a.row.bot {
+        if a.password.is_none() && a.fingerprint.is_some() || a.row.bot {
             return Err(AuthError::BadProof);
         }
-        let stored = stored.unwrap_or("");
-        let ok = match proof {
-            Proof::Plain(given) => stored.as_bytes() == given,
-            Proof::Keyed(check) => check(stored),
+        let ok = match (proof, &a.password) {
+            (Proof::Plain(given), None) => given.is_empty(),
+            (Proof::Plain(given), stored) => self.hasher.check(stored.as_ref(), given).unwrap(),
+            (Proof::Keyed(check), _) => {
+                check(self.keyed.get(account.login.as_str()).unwrap_or(&""))
+            }
         };
         ok.then_some(account).ok_or(AuthError::BadProof)
     }

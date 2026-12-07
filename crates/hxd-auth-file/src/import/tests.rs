@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use hl_identity::Fingerprint;
+use hxd_core::account_store::password::{Hasher, PasswordHash};
 use hxd_core::account_store::{AccountStore, MemoryDb, Snapshot};
 use hxd_core::inbox::Mailbox;
 use hxd_core::outbox::{JobSpec, StoreName};
@@ -81,7 +82,14 @@ fn both(tree: &Tree, kept: &[([u8; 32], [u8; 32])]) -> Result<Import, Refused> {
         results.push(check(&src, store, core));
     }
     let rows = |s: &Snapshot| {
-        let s = s.clone();
+        let mut s = s.clone();
+        // Each store's import salted its hashes afresh.
+        for a in s.accounts.values_mut() {
+            a.password = a
+                .password
+                .take()
+                .map(|_| PasswordHash::from_stored(String::new()));
+        }
         (s.accounts, s.roles, s.anchors, s.rotations)
     };
     match (results.pop().unwrap(), results.pop().unwrap()) {
@@ -301,6 +309,31 @@ fn folds() -> bool {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("A"), b"").unwrap();
     dir.path().join("a").exists()
+}
+
+#[test]
+fn an_imported_password_is_kept_hashed_and_verifies_as_it_was_written() {
+    let tree = Tree::new(&[(
+        "accounts/alice.toml",
+        format!("password = \"{SECRET}\"\n").as_bytes(),
+    )]);
+    let accounts = tree.path("accounts");
+    let src = Sources {
+        accounts: &accounts,
+        roles: None,
+        successors: None,
+        reserved: None,
+    };
+    let store = MemoryDb::new();
+    let import = super::import(&src, &*store.relationships).unwrap();
+    let hasher = Hasher::cheap();
+    store
+        .commit(&import.tx(UNIX_EPOCH, &hasher).unwrap())
+        .unwrap();
+    let stored = store.load().unwrap().accounts["alice"].password.clone();
+    assert!(!stored.as_ref().unwrap().phc().contains(SECRET));
+    assert_eq!(hasher.check(stored.as_ref(), SECRET.as_bytes()), Ok(true));
+    assert_eq!(hasher.check(stored.as_ref(), b"hunter3"), Ok(false));
 }
 
 #[test]

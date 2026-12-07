@@ -12,6 +12,7 @@ use std::time::SystemTime;
 
 use hl_identity::Fingerprint;
 use hxd_core::account::resolve::{AccountRow, Roles};
+use hxd_core::account_store::password::{self, HashError, Hasher};
 use hxd_core::account_store::{link, AnchorRow, RotationChange, StoreTx, TxPart};
 use hxd_core::inbox::Mailbox;
 use hxd_core::outbox::{JobSpec, StoreName};
@@ -119,15 +120,15 @@ pub struct Import {
 }
 
 impl Import {
-    /// The one commit that writes it, made at `at`. `password` makes the
-    /// part that sets a login's password from its text: the hasher's, for
-    /// the store keeps no password as written.
-    pub fn tx(&self, at: SystemTime, mut password: impl FnMut(&str, &str) -> TxPart) -> StoreTx {
+    /// The one commit that writes it, made at `at`, each password hashed
+    /// by `hasher`: the store keeps none as written. Blocks for an argon2
+    /// run per password.
+    pub fn tx(&self, at: SystemTime, hasher: &Hasher) -> Result<StoreTx, HashError> {
         let mut parts: Vec<TxPart> = self.roles.iter().cloned().map(TxPart::PutRole).collect();
         for a in &self.accounts {
             parts.push(TxPart::CreateAccount(a.row.clone(), at));
             if let Some(p) = &a.password {
-                parts.push(password(&a.row.login, p));
+                parts.push(password::set(&a.row.login, p, hasher)?);
             }
             if let Some(fp) = a.fingerprint {
                 parts.push(link::link(&a.row.login, fp));
@@ -164,10 +165,10 @@ impl Import {
                 parts.push(TxPart::Job(JobSpec::purge(store, &d.mailbox)));
             }
         }
-        StoreTx {
+        Ok(StoreTx {
             expect: Vec::new(),
             parts,
-        }
+        })
     }
 }
 
