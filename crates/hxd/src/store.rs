@@ -288,7 +288,10 @@ impl Layout {
         let key = &config.hope.secret_key;
         let keys = [key.clone(), crate::hope::next_of(key)].map(|k| database_path(&k).ok());
         for db in std::iter::once(&core).chain(paths.iter().flatten()) {
-            let db = database_path(db)?.into_os_string();
+            // A placement left by a dropped section may name a directory
+            // that is gone; nothing there can be the key's clash.
+            let Ok(db) = database_path(db) else { continue };
+            let db = db.into_os_string();
             for suffix in ["", "-wal", "-shm"] {
                 let mut file = db.clone();
                 file.push(suffix);

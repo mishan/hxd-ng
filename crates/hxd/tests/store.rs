@@ -1175,3 +1175,16 @@ fn recreate_replaces_the_file_a_link_names() {
     assert_eq!(count(dir, "disk/h.db", "SELECT count(*) FROM chat_line"), 0);
     start(dir, H).unwrap();
 }
+
+/// A store no longer configured, whose placement's directory is gone, does
+/// not stop a start: only a file that exists can be a HOPE key's clash.
+#[test]
+fn a_dropped_section_whose_directory_is_gone_does_not_stop_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let with = "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[news]\ndb = \"@/gone/n.db\"\n";
+    std::fs::create_dir(dir.join("gone")).unwrap();
+    start(dir, with).unwrap();
+    std::fs::remove_dir_all(dir.join("gone")).unwrap();
+    start(dir, "[store]\npath = \"@/hxd-ng.db\"\n[history]\n").unwrap();
+}
