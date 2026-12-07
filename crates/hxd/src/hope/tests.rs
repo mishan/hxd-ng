@@ -205,6 +205,10 @@ fn nothing_logged_or_said_holds_a_key_or_a_password() {
         .with_ansi(false)
         .finish();
     let (keys, said) = tracing::subscriber::with_default(subscriber, || {
+        // Another test's subscriber, set on its own thread meanwhile, can
+        // leave a callsite cached as wanted by nobody; this one's events
+        // are asked about again.
+        tracing::callsite::rebuild_interest_cache();
         seed(&config);
         let old = std::fs::read_to_string(path).unwrap();
         let mut said = String::new();
