@@ -260,7 +260,9 @@ fn accounts(
     let dir = src.accounts;
     // A listing cut short could miss an account, or a delete whose login
     // or key would then go to someone else.
-    let names = match std::fs::read_dir(dir).and_then(|rd| {
+    // Sorted, so what a refusal names doesn't hang on the order the
+    // filesystem lists the directory in.
+    let mut names = match std::fs::read_dir(dir).and_then(|rd| {
         rd.map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
             .collect::<Result<Vec<_>, _>>()
     }) {
@@ -271,6 +273,7 @@ fn accounts(
             return Default::default();
         }
     };
+    names.sort();
     let mut live: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut tombstones = Vec::new();
     for name in names {
