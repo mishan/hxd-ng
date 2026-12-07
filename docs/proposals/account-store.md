@@ -1000,7 +1000,7 @@ roster lock) and reconciles the sessions against it as a restart would.
 
 | Fact | Writer | Reader | Enforced by |
 |---|---|---|---|
-| Password hash | `password::set` (makes `PasswordChange`, always with its HOPE half), and `password::import`, in the same module, for an imported `password_hash` and `hope_sealed`: it opens the sealed secret and argon2-verifies it against the hash, dropping it with a warning when they disagree, so an import cannot pair a new hash with an old secret | `password::verify` | `PasswordChange` and `PasswordHash` have private fields and constructors in `hxd-core::accounts::password`; `AccountRow` has no hash field |
+| Password hash | `password::set` (makes `PasswordChange`, always with its HOPE half), and `password::import`, in the same module, for an imported `password_hash` and `hope_sealed`: it opens the sealed secret and argon2-verifies it against the hash, dropping it with a warning when they disagree, so an import cannot pair a new hash with an old secret | `password::Verifier::verify` | `PasswordChange` and `PasswordHash` have private fields and constructors in `hxd-core::account_store::password`; `AccountRow` has no hash field |
 | HOPE secret | `password::set`, `password::import`, and `HopeSecrets::clear_all` (makes `ClearHopeSecrets`) | `HopeSecrets::check` | `Sealed` constructible only in `hope_secret`; `TxPart::ClearHopeSecrets` carries a token type with a private constructor in that module, so no other module can build the part |
 | Identity link | `Core::link_change` (link, unlink, rotate, create-linked) | the view's `by_fp` | `LinkChange` private constructors; `AccountRow` has no fingerprint field; `UpdateAccount` cannot touch `identity_fp` (the SQL names its columns) |
 
@@ -1043,7 +1043,12 @@ A PHC string is accepted only for argon2id with parameters between the
 floor this build writes and a ceiling (memory, time and lanes), checked
 where a hash enters the store from outside: import, `put_toml`, and a
 rehash. A hash out of bounds is a refusal of the import, so a crafted
-export cannot make each login allocate gigabytes.
+export cannot make each login allocate gigabytes. The verify holds to
+the ceiling too (64 MiB, 8 passes, 4 lanes), whatever the row: a hash
+past it, or not argon2id at version 0x13, is not run; the dummy is run
+in its place and the answer is `Unreadable`, for the log. The floor is
+not checked there, so an account on older parameters still verifies and
+can be rehashed.
 
 Two residual risks, stated rather than solved. After the parameters are
 raised, an account still on the old ones verifies faster than the dummy
@@ -1051,19 +1056,35 @@ until its next login rehashes it (question 2), which says it exists and
 is old. And dummy verifies share the verify bound with real ones: a
 spray of unknown logins from many addresses, each under its own
 throttle, can queue real logins behind it. `logins_in_flight` already
-refuses past capacity rather than queuing; the passwords slice measures
-a spray beside a storm and reports whether a bound of its own is
+refuses past capacity rather than queuing; slice 5 measures a spray
+beside a storm and reports whether a bound of its own is
 needed.
 
-Parameters start at m = 19 MiB, t = 2, p = 1 and are chosen at the
-passwords slice by running hxd-load's login storm against password
-accounts with `logins_in_flight` at its default, reading p50/p99 login
-time and busy refusals against today's baseline. Verifies run on the
-blocking pool and are bounded by a semaphore sized to the available
-parallelism, separate from `logins_in_flight`, so the memory a storm
-costs is the parameter times the cores, not times the logins in flight.
-The PHC string carries its parameters, so raising them later rehashes on
-the next successful plain login (open question 2).
+The parameters are m = 19 MiB, t = 2, p = 1, a 16-byte random salt and
+a 32-byte output. Measured with `hxd-core`'s `password_cost` example (a
+release build, on a 12-core, 24-thread desktop CPU with other work
+running beside it): a hash or a verify alone takes 11 ms and 19 MiB;
+verifies many at a time saturate at about 210 to 250 a second, which 6
+running at once already reach, while 24 running at once (the available
+parallelism there) reach no more, take 110 ms each and hold about 460
+MiB; 96 asked for at once under a bound of 24 hold no more than 24 do.
+The bound is therefore memory and latency, not throughput, and slice 5
+sizes it from these numbers and the login storm, likely well below the
+available parallelism. hxd-load's login storm against password accounts
+with `logins_in_flight` at its default, p50/p99 login time and busy
+refusals against today's baseline, and a spray of unknown logins beside
+it, are measured when slice 5 wires the store.
+
+Verifies run on the blocking pool (`password::Verifier`), at most
+`running` at once, separate from `logins_in_flight`, so the memory a
+storm costs is the parameter times that bound, not times the logins in
+flight. A verify past the bound waits its turn in a waiting room of a
+size the caller gives (`logins_in_flight` bounds it already); one past
+that is refused busy at once, never queued. A verify a login gives up
+on keeps its place until its argon2 ends, so the memory bound holds
+whatever the logins do. The PHC string carries its parameters, so
+raising them later rehashes on the next successful plain login (open
+question 2); `Hasher::is_current` says when.
 
 What argon2 buys is stated plainly in the docs: a copy of the database
 alone yields no password where HOPE is off, or where the HOPE key file
@@ -1153,8 +1174,8 @@ the key as well.
 `resolve` computes one MAC for each login per HOPE attempt, before any
 throttle can tell a guess from a probe; it walks only accounts with a
 secret or with no password (which log in over HOPE by the empty-password
-check), and its cost per attempt grows with them, which the passwords
-slice measures at the account counts §8 allows. An account with a
+check), and its cost per attempt grows with them, which slice 4b
+measures at the account counts §8 allows. An account with a
 password and no secret is therefore not found by `resolve`, and its HOPE
 login reads exactly as an unknown login's: a dummy open, refused, charged
 as an unknown login's guess. Which accounts are in that state is logged
@@ -2044,8 +2065,9 @@ test.
   new cases for upgrade from an accounts directory and for the round
   trip through a real binary.
 - **hxd-load**: `hxd-load accounts` keeps writing a TOML directory, which
-  a run imports; the login storm against password accounts sets argon2's
-  parameters (§6.1), and its report is kept with the passwords slice.
+  a run imports; the login storm against password accounts checks
+  argon2's parameters and sizes the verify bound (§6.1), and its report
+  is kept with slice 5, which wires the store it needs.
 - **Docker**: the smoke test on a fresh volume with `HXD_ADMIN_LOGIN`
   (the admin logs in), and on a volume with an old accounts directory
   (imported, renamed).
@@ -2205,9 +2227,25 @@ waits for the last.
      is not listed after. Until slice 5 the store's side of those reads
      is a model in the check, resolving the loaded rows as the view
      will; slice 5 swaps the model for the real `Accounts`.
-4. **Passwords.** argon2id, the dummy, the verify bound; HOPE secrets and
-   their key, `secure_delete` and the checkpoints, `hxd hope clear`;
-   parameters measured with hxd-load.
+4. **Passwords**, in two parts.
+   - **4a, hashes.** `password::Hasher` (argon2id at §6.1's parameters,
+     the dummy, `is_current` for the rehash) and `password::set`, the one
+     writer, refusing an empty password; `password::Verifier`, the
+     verify bound on the blocking pool with its waiting room; the
+     import's passwords hashed through it, and its differential check
+     verifying them. The parameters were measured with a benchmark
+     (`hxd-core`'s `password_cost` example, §6.1), not hxd-load: the
+     login storm, and the spray of unknown logins beside it, cannot
+     reach the store until it is wired, and land with slice 5. Slice 5
+     also needs a part for the rehash: a `Password` part moves
+     `cred_gen`, which §8 says a rehash must not. And the login path
+     answers `VerifyError::Unreadable` exactly as a wrong password,
+     logging the difference only; a row at other than the current
+     parameters verifies at its own cost, so its timing shows the login
+     exists until the rehash at login brings it to the current ones.
+   - **4b, HOPE secrets.** Their key, the seal in `password::set` and
+     `password::import`, `secure_delete` and the checkpoints, `hxd hope
+     clear`, and `resolve`'s cost at §8's account counts.
 5. **Wired, with the socket.** Import at start, rename, meta; `Accounts`
    and the view serving the three traits; the admin socket and the lock;
    the CLI over them and direct; fixtures, the e2e harness, hxd-load and

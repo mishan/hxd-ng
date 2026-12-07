@@ -20,13 +20,15 @@ coalesce-default = []
 test-support = []
 
 [dependencies]
-# tokio::sync only — the domain layer schedules nothing itself.
-tokio = { version = "1", default-features = false, features = ["sync"] }
+# tokio::sync, and the blocking pool a password's verify runs on: the
+# domain layer schedules nothing else itself.
+tokio = { version = "1", default-features = false, features = ["sync", "rt"] }
 # Store failures are an operator's problem, so the domain says so.
 tracing = "0.1"
 # The OS CSPRNG, for chat ids (which are also voice-room addresses) and
 # for media handles.
 getrandom = "0.2"
+zeroize = "1"
 # A device label, normalized as a name is before it is shown.
 unicode-normalization = "0.1.26"
 # Canonical media hashes, which is what a moderator's re-upload block is
@@ -40,6 +42,7 @@ metrics = { version = "0.24", optional = true }
 # hl-identity's, run where the store that holds what it is checked
 # against is.
 hl-identity = { workspace = true }
+argon2 = { workspace = true }
 
 [dev-dependencies]
 # Sequences of friendship acts drawn and shrunk (`messaging::sequence`).
