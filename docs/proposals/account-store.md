@@ -2283,6 +2283,63 @@ waits for the last.
    registrar's readers of the old files moved to the store. The CLI and
    the socket land here because without them an operator's change would
    need a reload that §10 removes.
+   - **5a** (done): the read path, built and tested, not yet the
+     server's. `hxd_core::accounts::Accounts` loads the view and serves
+     `AuthBackend`'s reads, `AccountAdmin`'s reads and
+     `AccountDirectory` from it; its writes answer that the store does
+     not take them yet. A plain login verifies through the `Verifier`
+     (`verify_blocking`, since `authenticate` is called on the blocking
+     pool already), at most half the available parallelism and never
+     more than six at once, with `logins_in_flight` waiting, and no
+     config key; a HOPE login opens the account's secret, and
+     `logins()` lists only the accounts with a secret or no password.
+     `Unreadable` and `Unopened` answer as a wrong password, counted
+     and logged. A login on a hash at older parameters commits
+     `TxPart::Rehash` (`password::rehash`), which replaces the hash
+     only while the account still holds the one verified, moves the
+     generation and never `cred_gen` or the secret, on both stores
+     with conformance. The import at start is `hxd::import`: run once
+     the core is placed and before the stores' jobs are replayed, so a
+     tombstone's purge jobs are applied at the start that wrote them;
+     its own commit, not the schema's transaction of §4.1, so a crash
+     between them leaves nothing latched and the next start imports;
+     each source is digested before the import reads it and again
+     after, a difference refusing the import whole; `imported` records
+     each source's absolute path, byte for byte, and digest, and a later
+     start renames one that still has it and ignores, with a warning,
+     one that does not, and any source that turns up after;
+     `bootstrapped` latches a new install, which, as today, makes the
+     guest whenever the accounts directory is absent, importing a roles
+     file beside it, but only on a core this build created: an adopted
+     core with no accounts directory is refused, never latched as
+     fresh. `[store] path` is required (D16) before anything is
+     imported or renamed, not after the import as §4.1 has it, so a
+     start refused for it leaves an older build its accounts directory;
+     and a core holding no accounts beside `<accounts>.imported` is
+     refused. A rehash is of the hash the login verified, made under
+     the verify bound, the commit alone under the hold. Where the view
+     answers otherwise than the files by design: `logins()` leaves out
+     the reserved login and any password without a secret (§6.2), and
+     `own_keys` names the row's bits in bit order by their canonical
+     names, then `raw_bits`, `raw_deny` and `[extra]`, not the file's
+     own spelling and order. The successors file is neither read nor renamed: the
+     server reads it until slice 7, which imports it. The import hashes
+     serially. The differential check now asks `Accounts` itself.
+     `build_ctx_on_store` builds a server this way for the tests;
+     `build_ctx` stays on `FileAuth` until 5a-2.
+   - **5a-2**: the account writes through `Accounts::commit` and the
+     install of §5.3, and the switch. A delete cannot keep today's
+     tombstone in the store without its jobs (slice 6) or a row of its
+     own for the unfinished part. The switch waits for 5b and 5c as
+     well: once the import has renamed the accounts directory, `hxd
+     account`, `hxd role` and SIGHUP's reload, the Node e2e harness's
+     `server.account()` (which writes into a running server's
+     directory), the Docker entrypoint and its smoke test all write or
+     read files the server no longer reads. 5b moves the registrar's
+     reserved names (`FileAuth::new(paths.accounts).logins()` in
+     `hxd/src/registrar.rs`, and `hxd/src/roles.rs`'s read of the
+     accounts) to the store before the switch, or the registrar
+     reserves nothing once the directory is renamed.
 6. **Transactions for the account acts.** Delete, link, unlink,
    create-linked and the login's claim as single core commits with their
    jobs, the separate stores resolving mailboxes from the view

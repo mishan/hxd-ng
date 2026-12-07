@@ -30,6 +30,30 @@ pub(super) fn run(new: &dyn Fn() -> CoreFile) {
     a_constraint_refuses_the_whole_commit(new);
     account_parts_apply_in_the_stores_order(new);
     every_secret_is_sealed_under_the_recorded_key(new);
+    a_rehash_of_a_hash_since_replaced_changes_nothing(new);
+}
+
+/// `login`'s hash `from` made again, at the cheapest parameters.
+fn rehash(login: &str, from: &str) -> TxPart {
+    let from = password::PasswordHash::from_stored(from.into());
+    password::rehash(login, b"pw", &from, &password::Hasher::cheap()).unwrap()
+}
+
+/// A rehash is of the hash a login verified: one the account no longer
+/// holds, by a password change or another rehash meanwhile, or of an
+/// account that is gone, is refused whole.
+fn a_rehash_of_a_hash_since_replaced_changes_nothing(new: &dyn Fn() -> CoreFile) {
+    let c = seeded(new);
+    commit(&c, vec![], vec![rehash("alice", "$argon2id$alice")]).unwrap();
+    for part in [
+        rehash("alice", "$argon2id$alice"),
+        rehash("bob", "$argon2id$alice"),
+        rehash("nobody", "$argon2id$alice"),
+    ] {
+        let before = state(&c);
+        assert!(commit(&c, vec![], vec![part]).is_err());
+        assert_eq!(state(&c), before);
+    }
 }
 
 pub(super) fn row(login: &str) -> AccountRow {
@@ -278,6 +302,17 @@ fn each_account_part_writes_its_rows_and_answers_them(new: &dyn Fn() -> CoreFile
                     Some("$argon2id$bob")
                 );
                 assert!(now.cred_gen > was.cred_gen);
+            },
+        ),
+        (
+            "rehash a password",
+            rehash("alice", "$argon2id$alice"),
+            |before, after| {
+                let (was, now) = (&before.accounts["alice"], &after.accounts["alice"]);
+                assert_ne!(now.password, was.password);
+                assert_eq!((&now.hope, now.cred_gen), (&was.hope, was.cred_gen));
+                assert_eq!((&now.row, now.fingerprint), (&was.row, was.fingerprint));
+                assert!(now.generation > was.generation);
             },
         ),
         ("clear a password", password::clear("alice"), |_, after| {

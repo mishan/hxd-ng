@@ -1,16 +1,17 @@
 //! The import keeps who can log in (`docs/proposals/account-store.md`
 //! §14.9): every read [`FileAuth`] answers from the sources, the same
-//! read answered from the imported rows as a store loads them back,
-//! resolved. Shared by the tests and the `account_import` fuzz target.
+//! read answered by [`Accounts`] from the imported rows as a store loads
+//! them back. Shared by the tests and the `account_import` fuzz target.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use hxd_core::access::AccessBits;
-use hxd_core::account::resolve::{resolve, Roles};
 use hxd_core::account_store::password::{Hasher, HopeKey, HopeSecrets};
-use hxd_core::account_store::{AccountStore, RotationState, Snapshot};
-use hxd_core::inbox::Mailbox;
+use hxd_core::account_store::{AccountStore, Committed, RotationState, Snapshot, StoreTx};
+use hxd_core::accounts::Accounts;
+use hxd_core::inbox::{Mailbox, StoreError};
+use hxd_core::outbox::{JobRow, StoreName};
 use hxd_core::relationships::RelationshipStore;
 use hxd_core::{Account, AccountAdmin, AccountDirectory, AuthBackend, AuthError, Proof};
 
@@ -44,7 +45,7 @@ pub fn check(
         }
     };
     let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    let hasher = Hasher::cheap();
+    let hasher = Arc::new(Hasher::cheap());
     let hope = HopeSecrets::new(HopeKey::generate().unwrap()).unwrap();
     if let Err(e) = store.commit(&import.tx(at, &hasher, Some(&hope)).unwrap()) {
         panic!("the store refused an import: {e}");
@@ -57,81 +58,26 @@ pub fn check(
     if let Some(reserved) = src.reserved {
         file = file.reserving(reserved);
     }
-    let view = View {
-        snap: &snap,
-        roles: snap.roles.values().cloned().collect(),
-        hasher: &hasher,
-        hope: &hope,
-    };
-    accounts(&file, &view, &import);
+    let loaded = Arc::new(Loaded(snap.clone()));
+    let view = Accounts::open(loaded, hasher, 1, 0, Some(hope), src.reserved).unwrap();
+    accounts(&file, &view, &snap, &import);
     successors(src, &snap, &import, core);
     Ok((import, snap))
 }
 
-/// The imported rows, resolved, as the view will answer from them.
-struct View<'a> {
-    snap: &'a Snapshot,
-    roles: Roles,
-    hasher: &'a Hasher,
-    hope: &'a HopeSecrets,
-}
+/// The rows a store loaded, served as that store would serve them.
+struct Loaded(Snapshot);
 
-impl View<'_> {
-    /// As a login names an account: empty, the guest.
-    fn lookup(&self, login: &str) -> Result<Account, AuthError> {
-        let login = if login.is_empty() { "guest" } else { login };
-        self.account(login).ok_or(AuthError::NoSuchAccount)
+impl AccountStore for Loaded {
+    fn load(&self) -> Result<Snapshot, StoreError> {
+        Ok(self.0.clone())
     }
-
-    fn account(&self, login: &str) -> Option<Account> {
-        let a = self.snap.accounts.get(&login.to_ascii_lowercase())?;
-        Some(resolve(
-            &a.row,
-            a.password.is_some(),
-            a.fingerprint,
-            &self.roles,
-        ))
+    fn commit_then(&self, _: &StoreTx, _: &mut dyn FnMut()) -> Result<Committed, StoreError> {
+        Err(StoreError("the import's check writes nothing".into()))
     }
-
-    fn authenticate(&self, login: &str, proof: Proof<'_>) -> Result<Account, AuthError> {
-        let account = self.lookup(login)?;
-        let a = &self.snap.accounts[&account.login];
-        if a.password.is_none() && a.fingerprint.is_some() || a.row.bot {
-            return Err(AuthError::BadProof);
-        }
-        let ok = match (proof, &a.password) {
-            (Proof::Plain(given), None) => given.is_empty(),
-            (Proof::Plain(given), stored) => self.hasher.check(stored.as_ref(), given).unwrap(),
-            (Proof::Keyed(check), None) => check(""),
-            (Proof::Keyed(check), Some(_)) => {
-                (self.hope.check(&account.login, a.hope.as_ref(), check)).unwrap()
-            }
-        };
-        ok.then_some(account).ok_or(AuthError::BadProof)
+    fn jobs(&self, _: StoreName, _: i64) -> Result<Vec<JobRow>, StoreError> {
+        Ok(Vec::new())
     }
-
-    fn by_key(&self, fp: &[u8; 32]) -> Option<Account> {
-        let (login, _) = (self.snap.accounts.iter()).find(|(_, a)| a.fingerprint == Some(*fp))?;
-        self.lookup(login).ok()
-    }
-
-    fn mailbox_access(&self, who: &Mailbox) -> Option<AccessBits> {
-        let account = match who.fingerprint {
-            Some(fp) => self.by_key(&fp)?,
-            None => self
-                .account(&who.login)
-                .filter(|a| a.identity.fingerprint.is_none())?,
-        };
-        account.has_inbox.then_some(account.access)
-    }
-}
-
-fn keyed(a: Account) -> (Mailbox, AccessBits) {
-    let mailbox = match a.identity.fingerprint {
-        Some(fp) => Mailbox::identified(a.login, fp),
-        None => Mailbox::login(a.login),
-    };
-    (mailbox, a.access)
 }
 
 /// An answer, its backend's failure text aside.
@@ -142,7 +88,7 @@ fn answer(r: Result<Account, AuthError>) -> Result<Account, AuthError> {
     })
 }
 
-fn accounts(file: &FileAuth, view: &View, import: &Import) {
+fn accounts(file: &FileAuth, view: &Accounts, snap: &Snapshot, import: &Import) {
     // What a file says that a lookup cannot reach (a name not lowercase on
     // a filesystem that keeps case, the reserved login) is listed by
     // `FileAuth` and not imported.
@@ -151,7 +97,7 @@ fn accounts(file: &FileAuth, view: &View, import: &Import) {
         .filter(|l| file.lookup(l).is_ok())
         .cloned()
         .collect();
-    let imported: BTreeSet<String> = view.snap.accounts.keys().cloned().collect();
+    let imported: BTreeSet<String> = snap.accounts.keys().cloned().collect();
     assert_eq!(imported, reached, "logins");
     let mut logins = listed.clone();
     logins.extend(["", "guest", "nobody"].map(String::from));
@@ -172,22 +118,16 @@ fn accounts(file: &FileAuth, view: &View, import: &Import) {
             assert_eq!(got, want.map(|a| normalized(file, a)), "keyed {login:?}");
         }
         // Addressed, an empty login is nobody, not the guest.
-        let found = view.account(login);
+        let reserved = view.reserved_by(login).unwrap();
         assert_eq!(
-            found
-                .clone()
-                .filter(|a| a.identity.reserve_name)
-                .map(|a| a.login),
+            reserved,
             file.reserved_by(login).unwrap(),
             "reserved_by {login:?}"
         );
+        let inbox = view.inbox_account(login);
+        assert_eq!(inbox, file.inbox_account(login), "inbox_account {login:?}");
         assert_eq!(
-            found.clone().filter(|a| a.has_inbox).map(|a| keyed(a).0),
-            file.inbox_account(login),
-            "inbox_account {login:?}"
-        );
-        assert_eq!(
-            found.map(keyed),
+            view.account_by_login(login).unwrap(),
             file.account_by_login(login).unwrap(),
             "account_by_login {login:?}"
         );
@@ -206,12 +146,12 @@ fn accounts(file: &FileAuth, view: &View, import: &Import) {
     for fp in &keys {
         let want = file.find_by_fingerprint(fp).unwrap();
         assert_eq!(
-            view.by_key(fp),
+            view.find_by_fingerprint(fp).unwrap(),
             want.map(|a| normalized(file, a)),
             "find_by_fingerprint {fp:?}"
         );
         assert_eq!(
-            view.by_key(fp).map(keyed),
+            view.account_by_key(fp).unwrap(),
             file.account_by_key(fp).unwrap(),
             "account_by_key {fp:?}"
         );
@@ -221,13 +161,15 @@ fn accounts(file: &FileAuth, view: &View, import: &Import) {
     let listed: BTreeMap<String, Account> = (file.list_accounts().unwrap().into_iter())
         .map(|a| (a.login.clone(), normalized(file, a)))
         .collect();
-    let resolved: BTreeMap<String, Account> = (view.snap.accounts.keys())
-        .map(|l| (l.clone(), view.lookup(l).unwrap()))
+    let resolved: BTreeMap<String, Account> = (view.list_accounts().unwrap().into_iter())
+        .map(|a| (a.login.clone(), a))
         .collect();
     assert_eq!(resolved, listed, "list_accounts");
-    let mut roles: Vec<_> = view.roles.iter().map(|r| r.view()).collect();
-    roles.sort_by(|a, b| b.position.cmp(&a.position).then(a.name.cmp(&b.name)));
-    assert_eq!(roles, AccountAdmin::roles(file), "roles");
+    assert_eq!(
+        AccountAdmin::roles(view),
+        AccountAdmin::roles(file),
+        "roles"
+    );
 }
 
 /// An account `FileAuth` answers, as the import is to keep it: the roles

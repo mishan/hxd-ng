@@ -101,13 +101,13 @@ impl Store {
     }
 }
 
-const ORIGIN: &str = "core_origin";
+pub(crate) const ORIGIN: &str = "core_origin";
 /// The core file's random id, which each separate store's file carries,
 /// so no store is brought forward from another server's core.
 const CORE_ID: &str = "core_id";
 /// The core was made by a build that places stores: a section added later
 /// with no file of its own gets one beside the core.
-const CREATED: &str = "created";
+pub(crate) const CREATED: &str = "created";
 /// The core was there before: such a section goes where it went before,
 /// where an earlier run of it may have left its rows.
 const ADOPTED: &str = "adopted";

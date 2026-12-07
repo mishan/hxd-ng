@@ -1,0 +1,276 @@
+//! The accounts at a start (`docs/proposals/account-store.md` §11.1):
+//! the first start of a core file imports the accounts directory and the
+//! roles file in one commit and renames them aside, or, with no accounts
+//! directory, makes the guest; every start serves the accounts from the
+//! core file.
+//!
+//! The identity successors file stays the server's until the anchors and
+//! rotations move into the store (§17, slice 7), so it is neither read
+//! nor renamed here.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use hxd_auth_file::codec::{self, AccountFile};
+use hxd_auth_file::import::{self, Sources};
+use hxd_core::account_store::password::{Hasher, HopeSecrets};
+use hxd_core::account_store::{AccountStore, MetaKey, StoreTx, TxPart};
+use hxd_core::accounts::{self, Accounts};
+use hxd_store_sqlite::SqliteStore;
+use sha2::{Digest, Sha256};
+
+use crate::Config;
+
+/// Where a test stops a start, as a crash there would.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    Never,
+    /// The import committed, its sources not yet renamed.
+    BeforeRenames,
+}
+
+/// The accounts `core` holds, imported or made first if it holds none.
+pub(crate) fn open(
+    config: &Config,
+    core: Arc<SqliteStore>,
+    stop: Stop,
+) -> Result<Accounts, String> {
+    let path = crate::store::core_path(config);
+    let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    // Before anything is imported or renamed, so a refusal leaves an
+    // older build its accounts directory.
+    if config.store.path.is_none() {
+        return Err(format!(
+            "the accounts are kept in the core file, so it must be named, or a config that              moved it would start a server without them: add\n\n[store]\npath = {:?}\n\nto \
+             the config and start again",
+            path,
+        ));
+    }
+    let hasher = Arc::new(Hasher::new().map_err(|e| e.to_string())?);
+    let hope = match config.hope.enabled && config.server.classic {
+        true => match crate::hope::open(&config.hope.secret_key, &*core)? {
+            crate::hope::Key::Ready(secrets) => Some(secrets),
+            crate::hope::Key::Lost => None,
+        },
+        false => None,
+    };
+    let meta = core.load().map_err(|e| failed(&e))?.meta;
+    let mut record = meta.get(MetaKey::Imported.as_str()).cloned();
+    if record.is_none() && !meta.contains_key(MetaKey::Bootstrapped.as_str()) {
+        let origin = meta.get(crate::store::ORIGIN).map(Vec::as_slice);
+        let created = origin == Some(crate::store::CREATED.as_bytes());
+        let tx = first(config, &core, created, &hasher, hope.as_ref())?;
+        record = tx.parts.iter().find_map(|p| match p {
+            TxPart::Meta(MetaKey::Imported, r) => Some(r.clone()),
+            _ => None,
+        });
+        core.commit(&tx).map_err(|e| failed(&e))?;
+        if stop == Stop::BeforeRenames {
+            return Err("stopped before the renames".into());
+        }
+    }
+    finish(config, record.as_deref().unwrap_or_default());
+    let reserved = config.system.as_ref().map(|s| s.login.as_str());
+    let running = accounts::verify_running();
+    let waiting = config.server.logins_in_flight;
+    Accounts::open(core, hasher, running, waiting, hope, reserved).map_err(|e| failed(&e))
+}
+
+/// The commit of a core file's first start: the sources imported, or
+/// the guest made where there is no accounts directory.
+fn first(
+    config: &Config,
+    core: &SqliteStore,
+    created: bool,
+    hasher: &Hasher,
+    hope: Option<&HopeSecrets>,
+) -> Result<StoreTx, String> {
+    let dir = &config.paths.accounts;
+    let roles = &config.roles.file;
+    let core_path = crate::store::core_path(config);
+    if aside(dir).exists() {
+        return Err(format!(
+            "{} holds no accounts, but {} does: the accounts were imported into another \
+             core file, which [store] path should name",
+            core_path.display(),
+            aside(dir).display()
+        ));
+    }
+    // Each source as found before it is read, and held to it after, so
+    // what is recorded, and renamed aside, is what was imported.
+    let sources: Vec<(String, PathBuf)> = [dir, roles]
+        .into_iter()
+        .filter(|p| p.exists())
+        .map(|p| Ok((digest(p)?, absolute(p)?)))
+        .collect::<Result<_, String>>()?;
+    let mut tx = if dir.exists() {
+        let src = Sources {
+            accounts: dir,
+            roles: Some(roles),
+            successors: None,
+            reserved: config.system.as_ref().map(|s| s.login.as_str()),
+        };
+        let found = import::import(&src, core).map_err(|refused| {
+            format!("the accounts were not imported, and nothing was changed:\n{refused}")
+        })?;
+        for f in &found.report {
+            tracing::warn!("import: {f}");
+        }
+        tracing::info!(
+            "importing {} accounts from {}",
+            found.accounts.len(),
+            dir.display()
+        );
+        let at = SystemTime::now();
+        found.tx(at, hasher, hope).map_err(|e| e.to_string())?
+    } else if created {
+        // A new install: the guest, as a first run has always made it.
+        let guest: AccountFile = toml::from_str(hxd_auth_file::GUEST).map_err(|e| e.to_string())?;
+        let mut parts = Vec::new();
+        if roles.exists() {
+            let defined = codec::load_roles(roles)?;
+            parts.extend(defined.iter().cloned().map(TxPart::PutRole));
+        }
+        parts.push(TxPart::CreateAccount(guest.row("guest"), SystemTime::now()));
+        parts.push(TxPart::Meta(MetaKey::Bootstrapped, b"1".to_vec()));
+        StoreTx {
+            expect: Vec::new(),
+            parts,
+        }
+    } else {
+        return Err(format!(
+            "there is no accounts directory at {} to import, and {} was there before this \
+             build: it is not made a new server's. Restore the directory, or point [paths] \
+             accounts at it",
+            dir.display(),
+            core_path.display()
+        ));
+    };
+    if !sources.is_empty() {
+        let mut record = String::new();
+        for (want, path) in &sources {
+            if digest(path)? != *want {
+                return Err(format!(
+                    "{} changed while it was imported, and nothing was changed: start again",
+                    path.display()
+                ));
+            }
+            record.push_str(&format!("{want}\t{}\n", hex(&path_bytes(path))));
+        }
+        tx.parts
+            .push(TxPart::Meta(MetaKey::Imported, record.into_bytes()));
+    }
+    Ok(tx)
+}
+
+/// Where an imported source is put aside.
+fn aside(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".imported");
+    PathBuf::from(name)
+}
+
+/// The sources the import recorded renamed aside, where they are still
+/// as it read them; any other source found is ignored, and said so.
+fn finish(config: &Config, record: &[u8]) {
+    let record = String::from_utf8_lossy(record);
+    let recorded: Vec<(&str, PathBuf)> = (record.lines())
+        .filter_map(|l| l.split_once('\t'))
+        .filter_map(|(d, p)| Some((d, path_from(unhex(p)?))))
+        .collect();
+    for (want, path) in &recorded {
+        if !path.exists() {
+            continue;
+        }
+        match digest(path) {
+            Ok(d) if d == *want => match std::fs::rename(path, aside(path)) {
+                Ok(()) => tracing::info!("imported, and renamed to {}", aside(path).display()),
+                Err(e) => tracing::error!(
+                    "{}: imported, and not renamed: {e}; the store is what the server reads",
+                    path.display()
+                ),
+            },
+            _ => ignored(path),
+        }
+    }
+    for path in [&config.paths.accounts, &config.roles.file] {
+        let at = absolute(path).ok();
+        if path.exists() && !recorded.iter().any(|(_, p)| Some(p) == at.as_ref()) {
+            ignored(path);
+        }
+    }
+}
+
+fn absolute(path: &Path) -> Result<PathBuf, String> {
+    std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec()
+}
+
+#[cfg(unix)]
+fn path_from(bytes: Vec<u8>) -> PathBuf {
+    <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes).into()
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Vec<u8> {
+    path.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(not(unix))]
+fn path_from(bytes: Vec<u8>) -> PathBuf {
+    String::from_utf8_lossy(&bytes).into_owned().into()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |c: u8| (c as char).to_digit(16);
+    (text.len() % 2 == 0).then_some(())?;
+    (text.as_bytes().chunks(2))
+        .map(|p| Some((digit(p[0])? * 16 + digit(p[1])?) as u8))
+        .collect()
+}
+
+fn ignored(path: &Path) {
+    tracing::warn!(
+        "{}: ignored, as the accounts are kept in the core file; `hxd account import` \
+         is how to load it",
+        path.display()
+    );
+}
+
+/// A source's contents as a hash: a file's bytes, or a directory's
+/// entries by name, with each file's bytes.
+fn digest(path: &Path) -> Result<String, String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut hash = Sha256::new();
+    if path.is_dir() {
+        let mut entries = (std::fs::read_dir(path).map_err(failed)?)
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(failed)?;
+        entries.sort();
+        for e in entries {
+            let name = e.file_name().unwrap_or_default().as_encoded_bytes();
+            hash.update((name.len() as u64).to_be_bytes());
+            hash.update(name);
+            let bytes = match e.is_file() {
+                true => std::fs::read(&e).map_err(failed)?,
+                false => Vec::new(),
+            };
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
+    } else {
+        hash.update(std::fs::read(path).map_err(failed)?);
+    }
+    Ok(hex(&hash.finalize()))
+}

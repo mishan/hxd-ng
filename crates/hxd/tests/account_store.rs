@@ -1,0 +1,506 @@
+//! The accounts in the core file (`docs/proposals/account-store.md`
+//! §11.1, §8): an install's accounts directory and roles file, written as
+//! the file backend writes them, imported at the first start and renamed
+//! aside, then every login and lookup that worked on the files answered
+//! alike from the store, on both wires; and a start that refuses, one
+//! stopped between its commit and its renames, a fresh install, and the
+//! sources that turn up after.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+use hxd::import::Stop;
+use hxd_auth_file::FileAuth;
+use hxd_core::access::{bit, AccessBits};
+use hxd_core::accounts::Accounts;
+use hxd_core::inbox::Mailbox;
+use hxd_core::{
+    Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, AuthBackend, AuthError,
+    Proof, RoleChange,
+};
+use hxd_testclient::legacy::{Client, Login};
+use hxd_testclient::{ng, Error};
+use hxhope::client::Offer;
+
+const CAROL: [u8; 32] = [3; 32];
+const DAVE: [u8; 32] = [4; 32];
+
+/// Every account and its password, `""` for none.
+const LOGINS: &[(&str, &str)] = &[
+    ("alice", "alice-pw"),
+    ("carol", "carol-pw"),
+    ("dave", ""),
+    ("helper", ""),
+    ("frank", "frank-pw"),
+    ("gina", "gina-pw"),
+    ("guest", ""),
+    ("kiosk", ""),
+    ("empty", ""),
+    ("server", "sys"),
+    ("rita", "rita-pw"),
+];
+
+/// Accounts an operator wrote by hand: one with no password and no link
+/// that is not the guest, one whose password is empty, the reserved
+/// system login, and one that reserves its name and denies what its
+/// role grants, with policy of its own and a bit with no name.
+const BY_HAND: &[(&str, &str)] = &[
+    ("kiosk", "name = \"Kiosk\"\n[access]\nread_chat = true\n"),
+    ("empty", "password = \"\"\n[access]\nsend_chat = true\n"),
+    ("server", "password = \"sys\"\n"),
+    (
+        "rita",
+        "password = \"rita-pw\"\nroles = [\"mods\"]\n\
+         [access]\ndisconnect_users = false\nraw_bits = [62]\n\
+         [extra]\ncan_detach = false\ninbox = true\n\
+         [identity]\nreserve_name = true\n",
+    ),
+];
+
+/// An install as the file backend leaves one: the guest a first run
+/// makes, a roles file, accounts with passwords and roles, one linked
+/// with its password, one an identity made, and a bot.
+fn install(dir: &Path) {
+    let accounts = dir.join("accounts");
+    FileAuth::bootstrap(&accounts).unwrap();
+    std::fs::write(
+        dir.join("roles.toml"),
+        "[role.mods]\ntitle = \"Mods\"\nposition = 2\naccess = { disconnect_users = true }\n",
+    )
+    .unwrap();
+    let files = FileAuth::new(&accounts)
+        .with_roles(dir.join("roles.toml"))
+        .unwrap();
+    let ok = |_: Option<&Account>, _: &Account| Ok(());
+    for (login, password) in LOGINS[..6].iter().filter(|(_, p)| !p.is_empty()) {
+        let edit = AccountEdit {
+            login: (*login).into(),
+            password: Some((*password).into()),
+            access: Some(
+                AccessBits::empty()
+                    .with(bit::SEND_CHAT)
+                    .with(bit::READ_CHAT),
+            ),
+            roles: match *login {
+                "alice" => vec![RoleChange::Set(vec!["mods".into()])],
+                _ => vec![],
+            },
+            ..AccountEdit::default()
+        };
+        files.write_account(&edit, &ok).unwrap();
+    }
+    files.link_identity("carol", &CAROL, &|| Ok(())).unwrap();
+    let made = files.find_or_create_linked("dave", "Dave", &DAVE, AccessBits::empty(), &|| Ok(()));
+    assert_eq!(made.unwrap().0.login, "dave");
+    let bot = AccountEdit {
+        login: "helper".into(),
+        bot: Some(true),
+        ..AccountEdit::default()
+    };
+    files.write_account(&bot, &ok).unwrap();
+    for (login, text) in BY_HAND {
+        std::fs::write(accounts.join(format!("{login}.toml")), text).unwrap();
+    }
+}
+
+fn files(dir: &Path) -> FileAuth {
+    FileAuth::new(dir.join("accounts"))
+        .with_roles(dir.join("roles.toml"))
+        .unwrap()
+        .reserving("server")
+}
+
+/// The config of a server on `dir`, with `sections`.
+fn config(dir: &Path, sections: &str) -> hxd::Config {
+    let d = dir.display();
+    let text = format!(
+        "[paths]\naccounts = \"{d}/accounts\"\n\
+         [roles]\nfile = \"{d}/roles.toml\"\n\
+         [hope]\nsecret_key = \"{d}/hope.key\"\n\
+         [ng]\nbind = \"127.0.0.1:0\"\n\
+         [system]\n\
+         {sections}\n"
+    );
+    let path = dir.join("hxd-ng.toml");
+    std::fs::write(&path, text).unwrap();
+    let config = hxd::Config::load(&path).unwrap();
+    hxd::check_config(&config).unwrap();
+    config
+}
+
+/// The core file named, and the inbox in it.
+fn pinned(dir: &Path) -> hxd::Config {
+    let d = dir.display();
+    config(
+        dir,
+        &format!("[store]\npath = \"{d}/core.db\"\n[inbox]\ndb = \"{d}/core.db\""),
+    )
+}
+
+/// What a login answers, its backend's text aside.
+fn answer(r: Result<Account, AuthError>) -> Result<Account, AuthError> {
+    r.map_err(|e| match e {
+        AuthError::Backend(_) => AuthError::Backend(String::new()),
+        e => e,
+    })
+}
+
+/// Every read the file backend answered, the store answers alike.
+fn same_answers(files: &FileAuth, store: &Accounts) {
+    let mut logins: Vec<String> = LOGINS.iter().map(|(l, _)| l.to_string()).collect();
+    logins.extend(["", "nobody", "ALICE"].map(String::from));
+    for login in &logins {
+        assert_eq!(
+            answer(store.lookup(login)),
+            answer(files.lookup(login)),
+            "{login}"
+        );
+        let password = LOGINS.iter().find(|(l, _)| l == login).map(|(_, p)| *p);
+        for given in ["", "wrong"].into_iter().chain(password) {
+            let proof = || Proof::Plain(given.as_bytes());
+            let (got, want) = (
+                store.authenticate(login, proof()),
+                files.authenticate(login, proof()),
+            );
+            assert_eq!(answer(got), answer(want), "{login} {given:?}");
+            let check = |p: &str| p == given;
+            let got = store.authenticate(login, Proof::Keyed(&check));
+            let want = files.authenticate(login, Proof::Keyed(&check));
+            assert_eq!(answer(got), answer(want), "{login} {given:?} keyed");
+        }
+        assert_eq!(
+            store.reserved_by(login).unwrap(),
+            files.reserved_by(login).unwrap()
+        );
+        assert_eq!(
+            store.inbox_account(login),
+            files.inbox_account(login),
+            "{login}"
+        );
+        assert_eq!(
+            store.account_by_login(login).unwrap(),
+            files.account_by_login(login).unwrap()
+        );
+        let who = Mailbox::login(login.clone());
+        assert_eq!(
+            store.mailbox_access(&who),
+            files.mailbox_access(&who),
+            "{login}"
+        );
+        let read = |a: Result<Account, AdminError>| a.map_err(admin);
+        assert_eq!(
+            read(store.read_account(login)),
+            read(files.read_account(login)),
+            "{login}"
+        );
+        let sorted = |k: Result<Vec<String>, AdminError>| {
+            k.map(|mut k| {
+                k.sort();
+                k
+            })
+            .map_err(admin)
+        };
+        assert_eq!(
+            sorted(store.own_keys(login)),
+            sorted(files.own_keys(login)),
+            "{login}"
+        );
+    }
+    // HOPE asks of the logins a secret or no password answers for, and
+    // the import sealed every password: all of them, but the reserved.
+    let mut want = AuthBackend::logins(files).unwrap();
+    want.retain(|l| l != "server");
+    want.sort();
+    assert_eq!(store.logins().unwrap(), want);
+    for fp in [CAROL, DAVE, [9; 32]] {
+        let (got, want) = (
+            store.find_by_fingerprint(&fp),
+            files.find_by_fingerprint(&fp),
+        );
+        assert_eq!(got.unwrap(), want.unwrap(), "{fp:?}");
+        assert_eq!(
+            store.account_by_key(&fp).unwrap(),
+            files.account_by_key(&fp).unwrap()
+        );
+        let who = Mailbox::identified("anyone", fp);
+        assert_eq!(store.mailbox_access(&who), files.mailbox_access(&who));
+    }
+    let mut want = files.list_accounts().unwrap();
+    want.sort_by(|a, b| a.login.cmp(&b.login));
+    assert_eq!(store.list_accounts().unwrap(), want);
+    assert_eq!(AccountAdmin::roles(store), AccountAdmin::roles(files));
+}
+
+/// An administrator's answer, its backend's text aside.
+fn admin(e: AdminError) -> AdminError {
+    match e {
+        AdminError::Backend(_) => AdminError::Backend(String::new()),
+        e => e,
+    }
+}
+
+/// A copy of the sources as the import found them, for the file backend
+/// to answer from once they are renamed.
+fn keep(dir: &Path) -> tempfile::TempDir {
+    let kept = tempfile::tempdir().unwrap();
+    std::fs::create_dir(kept.path().join("accounts")).unwrap();
+    for e in std::fs::read_dir(dir.join("accounts")).unwrap() {
+        let e = e.unwrap().path();
+        std::fs::copy(
+            &e,
+            kept.path().join("accounts").join(e.file_name().unwrap()),
+        )
+        .unwrap();
+    }
+    std::fs::copy(dir.join("roles.toml"), kept.path().join("roles.toml")).unwrap();
+    kept
+}
+
+struct Server {
+    legacy: SocketAddr,
+    ng: SocketAddr,
+}
+
+/// A server built the way `hxd` builds one, its accounts from the store.
+async fn serve(config: &hxd::Config) -> Server {
+    let ctx = hxd::build_ctx_on_store(config, None, None, None, None).unwrap();
+    let ng_ctx = hxd::build_ng_ctx(config, &ctx, None, None, None)
+        .unwrap()
+        .unwrap();
+    let legacy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ngl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = Server {
+        legacy: legacy.local_addr().unwrap(),
+        ng: ngl.local_addr().unwrap(),
+    };
+    tokio::spawn(hxd_session::serve(legacy, ctx));
+    tokio::spawn(hxd_ng_session::serve(ngl, ng_ctx));
+    server
+}
+
+fn sql(dir: &Path, statement: &str) {
+    let c = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    assert_eq!(c.execute(statement, []).unwrap(), 1, "{statement}");
+}
+
+/// What a classic login is told when it is refused, plain or by HOPE.
+async fn classic_refusal(addr: SocketAddr, login: &str, password: &str, hope: bool) -> String {
+    let who = Login::account(login, login, password);
+    let mut c = Client::connect(addr).await.unwrap();
+    let r = match hope {
+        true => c.login_hope(&Offer::new(*b"TEST"), &who).await.map(drop),
+        false => c.login(&who).await.map(drop),
+    };
+    match r {
+        Err(Error::Refused { text, .. }) => text,
+        r => panic!("{login}: {r:?}"),
+    }
+}
+
+async fn ng_refusal(addr: SocketAddr, login: &str, password: &str) -> (String, String) {
+    match ng::Client::account(addr, login, password, login).await {
+        Err(Error::Refused { code, text }) => (code, text),
+        r => panic!("{login}: {:?}", r.map(|(_, hello)| hello)),
+    }
+}
+
+/// An install upgraded: every account, role and link imported in one
+/// commit and the sources renamed aside; every read answered as the files
+/// answered it; a restart serving the same without importing again; and
+/// on both wires every account logging in as before, by HOPE too, and
+/// every refusal (no such account, a wrong password, a hash this build
+/// does not verify, a secret that does not open) told alike.
+#[tokio::test]
+async fn an_upgraded_install_logs_in_and_looks_up_as_it_did() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let kept = keep(dir);
+    let config = pinned(dir);
+    let store = hxd::start_accounts(&config, Stop::Never).unwrap();
+    assert!(!dir.join("accounts").exists() && !dir.join("roles.toml").exists());
+    assert!(dir.join("accounts.imported").join("alice.toml").exists());
+    assert!(dir.join("roles.toml.imported").exists());
+    same_answers(&files(kept.path()), &store);
+    drop(store);
+    let again = hxd::start_accounts(&config, Stop::Never).unwrap();
+    same_answers(&files(kept.path()), &again);
+    drop(again);
+
+    sql(dir, "UPDATE account SET password_hash = '$argon2i$v=19$m=16,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNo' WHERE login = 'frank'");
+    sql(
+        dir,
+        "UPDATE hope_secret SET sealed = zeroblob(40) WHERE login = 'gina'",
+    );
+    let server = serve(&config).await;
+    for (login, password) in [
+        ("alice", "alice-pw"),
+        ("carol", "carol-pw"),
+        ("gina", "gina-pw"),
+    ] {
+        Client::login_at(server.legacy, &Login::account(login, login, password))
+            .await
+            .unwrap();
+        ng::Client::account(server.ng, login, password, login)
+            .await
+            .unwrap();
+    }
+    Client::login_at(server.legacy, &Login::guest("visitor"))
+        .await
+        .unwrap();
+    let mut kiosk = Client::connect(server.legacy).await.unwrap();
+    (kiosk.login_hope(&Offer::new(*b"TEST"), &Login::account("kiosk", "kiosk", "")))
+        .await
+        .unwrap();
+    let mut c = Client::connect(server.legacy).await.unwrap();
+    c.login_hope(
+        &Offer::new(*b"TEST"),
+        &Login::account("alice", "alice", "alice-pw"),
+    )
+    .await
+    .unwrap();
+
+    let wrong = classic_refusal(server.legacy, "alice", "wrong", false).await;
+    for (login, password) in [
+        ("nobody", "x"),
+        ("frank", "frank-pw"),
+        ("dave", "x"),
+        ("helper", "x"),
+    ] {
+        let refusal = classic_refusal(server.legacy, login, password, false).await;
+        assert_eq!(refusal, wrong, "{login}");
+    }
+    for (login, password) in [("alice", "wrong"), ("nobody", "x"), ("gina", "gina-pw")] {
+        let refusal = classic_refusal(server.legacy, login, password, true).await;
+        assert_eq!(refusal, wrong, "{login} by HOPE");
+    }
+    let wrong = ng_refusal(server.ng, "alice", "wrong").await;
+    for (login, password) in [("nobody", "x"), ("frank", "frank-pw"), ("dave", "x")] {
+        assert_eq!(
+            ng_refusal(server.ng, login, password).await,
+            wrong,
+            "{login}"
+        );
+    }
+}
+
+/// An import that would change who can log in starts nothing, writes
+/// nothing and renames nothing; fixed, the next start imports.
+#[test]
+fn a_refused_import_starts_nothing_and_renames_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let broken = dir.join("accounts").join("erin.toml");
+    std::fs::write(&broken, "password = [\"not a string\"]\n").unwrap();
+    let config = pinned(dir);
+    let refused = hxd::start_accounts(&config, Stop::Never).unwrap_err();
+    assert!(refused.contains("erin.toml"), "{refused}");
+    assert!(hxd::build_ctx_on_store(&config, None, None, None, None).is_err());
+    assert!(dir.join("accounts").join("alice.toml").exists());
+    assert!(!dir.join("accounts.imported").exists() && !dir.join("roles.toml.imported").exists());
+    std::fs::remove_file(&broken).unwrap();
+    let store = hxd::start_accounts(&config, Stop::Never).unwrap();
+    assert!(store.lookup("alice").is_ok());
+    assert!(dir.join("accounts.imported").exists());
+}
+
+/// A start stopped once its import committed, before it renamed the
+/// sources, is finished by the next: the renames made, nothing imported
+/// twice. A source changed meanwhile is not the one imported, and stays.
+#[test]
+fn a_start_stopped_before_its_renames_is_finished_without_importing_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let config = pinned(dir);
+    hxd::start_accounts(&config, Stop::BeforeRenames).unwrap_err();
+    assert!(dir.join("accounts").exists() && dir.join("roles.toml").exists());
+    std::fs::write(dir.join("roles.toml"), "[role.late]\ntitle = \"Late\"\n").unwrap();
+    let store = hxd::start_accounts(&config, Stop::Never).unwrap();
+    assert!(store
+        .lookup("alice")
+        .unwrap()
+        .roles
+        .contains(&"mods".to_string()));
+    assert!(dir.join("accounts.imported").exists() && !dir.join("accounts").exists());
+    assert!(dir.join("roles.toml").exists() && !dir.join("roles.toml.imported").exists());
+    assert!(AccountAdmin::roles(&*store)
+        .iter()
+        .all(|r| r.name != "late"));
+    drop(store);
+    // A directory written after the import is no source either.
+    std::fs::create_dir(dir.join("accounts")).unwrap();
+    std::fs::write(dir.join("accounts").join("zed.toml"), "password = \"z\"\n").unwrap();
+    let store = hxd::start_accounts(&config, Stop::Never).unwrap();
+    assert!(store.lookup("zed").is_err());
+    assert!(dir.join("accounts").join("zed.toml").exists());
+}
+
+/// A new install makes the guest, once: a restart keeps it and makes no
+/// other, and imports nothing that turns up.
+#[test]
+fn a_new_install_makes_the_guest_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = pinned(dir);
+    let store = hxd::start_accounts(&config, Stop::Never).unwrap();
+    assert!(store.authenticate("", Proof::Plain(b"")).is_ok());
+    assert_eq!(store.list_accounts().unwrap().len(), 1);
+    assert!(!dir.join("accounts").exists() && !dir.join("accounts.imported").exists());
+    drop(store);
+    std::fs::create_dir(dir.join("accounts")).unwrap();
+    std::fs::write(
+        dir.join("accounts").join("alice.toml"),
+        "password = \"a\"\n",
+    )
+    .unwrap();
+    let store = hxd::start_accounts(&config, Stop::Never).unwrap();
+    assert_eq!(store.list_accounts().unwrap().len(), 1);
+    assert!(store.lookup("alice").is_err());
+}
+
+/// The accounts are served from the core file only where the config
+/// names it: refused otherwise, naming the line to add, before anything
+/// is imported or renamed, so an older build still finds its accounts;
+/// and a core with nothing in it beside accounts imported into another
+/// is refused too.
+#[test]
+fn the_core_file_holding_the_accounts_is_named_in_the_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let unpinned = config(dir, &format!("[inbox]\ndb = \"{}/core.db\"", dir.display()));
+    let refused = hxd::start_accounts(&unpinned, Stop::Never).unwrap_err();
+    assert!(refused.contains("[store]\npath = "), "{refused}");
+    assert!(dir.join("accounts").join("alice.toml").exists());
+    assert!(!dir.join("accounts.imported").exists() && !dir.join("roles.toml.imported").exists());
+    assert!(files(dir).lookup("alice").is_ok());
+    hxd::start_accounts(&pinned(dir), Stop::Never).unwrap();
+    assert!(dir.join("accounts.imported").exists());
+    let elsewhere = config(
+        dir,
+        &format!("[store]\npath = \"{}/other.db\"", dir.display()),
+    );
+    let refused = hxd::start_accounts(&elsewhere, Stop::Never).unwrap_err();
+    assert!(refused.contains("accounts.imported"), "{refused}");
+}
+
+/// The identity a password-less account was made for still reaches it
+/// alone: no password, the empty one included, logs in to it.
+#[test]
+fn an_identity_made_account_is_still_its_identity_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let store: Arc<Accounts> = hxd::start_accounts(&pinned(dir), Stop::Never).unwrap();
+    assert_eq!(
+        store.find_by_fingerprint(&DAVE).unwrap().unwrap().login,
+        "dave"
+    );
+    for given in ["", "x"] {
+        let r = store.authenticate("dave", Proof::Plain(given.as_bytes()));
+        assert_eq!(r.unwrap_err(), AuthError::BadProof);
+    }
+}

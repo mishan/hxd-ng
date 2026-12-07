@@ -130,6 +130,46 @@ pub fn set(
     }))
 }
 
+/// A password's hash made again at this build's parameters: the same
+/// password, so its HOPE secret stands and the account's credential has
+/// not changed (§8). Applied only while the account still holds `from`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rehash {
+    login: String,
+    from: PasswordHash,
+    to: PasswordHash,
+}
+
+impl Rehash {
+    pub fn login(&self) -> &str {
+        &self.login
+    }
+    pub fn from(&self) -> &PasswordHash {
+        &self.from
+    }
+    pub fn to(&self) -> &PasswordHash {
+        &self.to
+    }
+}
+
+/// `login`'s hash `from`, which `password` has just verified against,
+/// replaced by one at this build's parameters. Blocks for an argon2 run.
+pub fn rehash(
+    login: &str,
+    password: &[u8],
+    from: &PasswordHash,
+    hasher: &Hasher,
+) -> Result<TxPart, HashError> {
+    if password.is_empty() {
+        return Err(HashError::Empty);
+    }
+    Ok(TxPart::Rehash(Rehash {
+        login: login.to_owned(),
+        from: from.clone(),
+        to: hasher.hash(password)?,
+    }))
+}
+
 /// `login`'s password set to a hash made elsewhere, for the conformance
 /// suite, which checks what a store keeps rather than what a hash says.
 #[cfg(any(test, feature = "test-support"))]
@@ -395,6 +435,54 @@ impl Verifier {
             Ok(Err(Unreadable)) => Err(VerifyError::Unreadable),
             Err(_) => Err(VerifyError::Failed),
         }
+    }
+
+    /// [`Self::verify`] for a caller already on the blocking pool, as a
+    /// login is: the argon2 runs on the caller's thread, under the same
+    /// bound, which it waits for parked.
+    pub fn verify_blocking(
+        &self,
+        stored: Option<&PasswordHash>,
+        given: &[u8],
+    ) -> Result<bool, VerifyError> {
+        if given.is_empty() {
+            return Ok(false);
+        }
+        let _admitted = (self.admitted.try_acquire()).map_err(|_| VerifyError::Busy)?;
+        let _running = park_on(self.running.acquire()).map_err(|_| VerifyError::Failed)?;
+        (self.hasher.check(stored, given)).map_err(|Unreadable| VerifyError::Unreadable)
+    }
+
+    /// [`rehash`] of `from`, which `given` has just verified against,
+    /// run under the same bound as a verify, for it costs one.
+    pub fn rehash_blocking(
+        &self,
+        login: &str,
+        given: &[u8],
+        from: &PasswordHash,
+    ) -> Result<TxPart, HashError> {
+        let _running = park_on(self.running.acquire())
+            .map_err(|_| HashError::Failed("the verifier is closed".into()))?;
+        rehash(login, given, from, &self.hasher)
+    }
+}
+
+/// `f` run to its end on this thread, parked while it waits.
+fn park_on<F: std::future::Future>(f: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Arc::new(Unpark(std::thread::current())).into();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut f = std::pin::pin!(f);
+    loop {
+        if let std::task::Poll::Ready(out) = f.as_mut().poll(&mut cx) {
+            return out;
+        }
+        std::thread::park();
     }
 }
 

@@ -13,6 +13,7 @@ use std::pin::Pin;
 
 use hl_identity::ServerKey;
 use hxd_auth_file::FileAuth;
+use hxd_core::accounts::Accounts;
 use hxd_core::{Core, LinkAuthority, Transport};
 use hxd_ng_session::{
     ForwardedHeader, IdentityConfig, IdentityState, NewAccounts, NgConfig, NgCtx, Registry,
@@ -30,6 +31,7 @@ pub mod feeds;
 pub mod files;
 pub mod handover;
 pub mod hope;
+pub mod import;
 pub mod link;
 pub mod metrics;
 pub mod moderation;
@@ -3860,6 +3862,8 @@ fn open_sqlite_with(
 
 struct RuntimeStores {
     layout: store::Layout,
+    /// The accounts, where they are served from the core file.
+    accounts: Option<Arc<Accounts>>,
     inbox: Option<Arc<dyn hxd_core::MessageStore>>,
     /// In the inbox's file, where its block list was.
     relationships: Option<Arc<dyn hxd_core::RelationshipStore>>,
@@ -3877,6 +3881,28 @@ struct RuntimeStores {
     history_sqlite: Option<Arc<hxd_store_sqlite::SqliteStore>>,
 }
 
+/// [`open_runtime_stores_to`] the whole way, the accounts left to files.
+#[cfg(test)]
+fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
+    open_runtime_stores_to(config, store::Stamp::All, None)
+}
+
+/// A start's opening of its stores, its checks, replay and stamping, run
+/// no further than `stamp`, as a crash would leave it: what the tests'
+/// interrupted starts are.
+#[doc(hidden)]
+pub fn start_stores(config: &Config, stamp: store::Stamp) -> Result<(), String> {
+    open_runtime_stores_to(config, stamp, None).map(drop)
+}
+
+/// A start's stores opened with the accounts served from the core file,
+/// as far as `stop`: what the tests of the import at start drive.
+#[doc(hidden)]
+pub fn start_accounts(config: &Config, stop: import::Stop) -> Result<Arc<Accounts>, String> {
+    let stores = open_runtime_stores_to(config, store::Stamp::All, Some(stop))?;
+    Ok(stores.accounts.expect("asked for"))
+}
+
 /// Open the core file and the databases the config places beside it,
 /// **one store object per file** however many sections name it, public
 /// chat's excepted. Two objects opened alike on one file would be two
@@ -3886,19 +3912,15 @@ struct RuntimeStores {
 /// path twice. Public chat's second store on a file is opened for its own
 /// sake, and as the second: `SqliteStore::open_beside`, which leaves the
 /// checkpoints to the first and waits for its writes.
-fn open_runtime_stores(config: &Config) -> Result<RuntimeStores, String> {
-    open_runtime_stores_to(config, store::Stamp::All)
-}
-
-/// A start's opening of its stores, its checks, replay and stamping, run
-/// no further than `stamp`, as a crash would leave it: what the tests'
-/// interrupted starts are.
-#[doc(hidden)]
-pub fn start_stores(config: &Config, stamp: store::Stamp) -> Result<(), String> {
-    open_runtime_stores_to(config, stamp).map(drop)
-}
-
-fn open_runtime_stores_to(config: &Config, stamp: store::Stamp) -> Result<RuntimeStores, String> {
+///
+/// `accounts`, where given, serves the accounts from the core file, its
+/// import or first guest made before the stores' jobs are replayed, so a
+/// job the import writes is applied at the start that wrote it.
+fn open_runtime_stores_to(
+    config: &Config,
+    stamp: store::Stamp,
+    accounts: Option<import::Stop>,
+) -> Result<RuntimeStores, String> {
     use hxd_store_sqlite::{SqliteStore, Synchronous};
     use store::Store;
     let layout = store::Layout::resolve(config)?;
@@ -3922,6 +3944,9 @@ fn open_runtime_stores_to(config: &Config, stamp: store::Stamp) -> Result<Runtim
     let made = store::check(&layout, config, &core)?;
     store::make(&layout, &core, &made)?;
     layout.place(&core)?;
+    let accounts = (accounts.map(|stop| import::open(config, core.clone(), stop)))
+        .transpose()?
+        .map(Arc::new);
     let mut opened: Vec<(PathBuf, Arc<SqliteStore>)> = vec![(core_key.clone(), core.clone())];
     let mut open = |(key, path): &(PathBuf, PathBuf)| -> Result<Arc<SqliteStore>, String> {
         if let Some((_, store)) = opened.iter().find(|(k, _)| k == key) {
@@ -3980,6 +4005,7 @@ fn open_runtime_stores_to(config: &Config, stamp: store::Stamp) -> Result<Runtim
     let inbox = config.inbox.as_ref().map(|_| core.clone());
     Ok(RuntimeStores {
         layout,
+        accounts,
         inbox: inbox.clone().map(|s| s as Arc<dyn hxd_core::MessageStore>),
         relationships: inbox.map(|s| s as Arc<dyn hxd_core::RelationshipStore>),
         #[cfg(test)]
@@ -4695,8 +4721,49 @@ pub fn build_ctx(
     push: Option<&Push>,
     banner: Option<Arc<hxd_session::Banner>>,
 ) -> Result<ServerCtx, String> {
-    FileAuth::bootstrap(&config.paths.accounts)
-        .map_err(|e| format!("{}: {e}", config.paths.accounts.display()))?;
+    build_ctx_with(config, voice, files, push, banner, false)
+}
+
+/// [`build_ctx`], the accounts served from the core file and imported
+/// into it at its first start: what the server is built as once the
+/// account writes and the operator's commands are served from it too.
+#[doc(hidden)]
+pub fn build_ctx_on_store(
+    config: &Config,
+    voice: Option<&Voice>,
+    files: Option<&Files>,
+    push: Option<&Push>,
+    banner: Option<Arc<hxd_session::Banner>>,
+) -> Result<ServerCtx, String> {
+    build_ctx_with(config, voice, files, push, banner, true)
+}
+
+/// One backend as the three account traits.
+type Backends = (
+    Arc<dyn hxd_core::AuthBackend>,
+    Arc<dyn hxd_core::AccountAdmin>,
+    Arc<dyn hxd_core::AccountDirectory>,
+);
+
+fn backends<T>(b: Arc<T>) -> Backends
+where
+    T: hxd_core::AuthBackend + hxd_core::AccountAdmin + hxd_core::AccountDirectory,
+{
+    (b.clone(), b.clone(), b)
+}
+
+fn build_ctx_with(
+    config: &Config,
+    voice: Option<&Voice>,
+    files: Option<&Files>,
+    push: Option<&Push>,
+    banner: Option<Arc<hxd_session::Banner>>,
+    on_store: bool,
+) -> Result<ServerCtx, String> {
+    if !on_store {
+        FileAuth::bootstrap(&config.paths.accounts)
+            .map_err(|e| format!("{}: {e}", config.paths.accounts.display()))?;
+    }
 
     let agreement = match &config.paths.agreement {
         Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?),
@@ -4763,19 +4830,32 @@ pub fn build_ctx(
 
     // The reserved login is refused at the one place every frontend's
     // login goes through, so none of them can miss it.
-    let auth = Arc::new(accounts::backend(config)?);
+    let files_auth = (!on_store)
+        .then(|| accounts::backend(config).map(Arc::new))
+        .transpose()?;
     // Say at startup what an operator would otherwise learn from a user:
     // an account file that does not parse, or one nothing can log in to.
-    auth.audit();
-    let core = core.with_admin(auth.clone());
-    let stores = open_runtime_stores(config)?;
+    if let Some(files_auth) = &files_auth {
+        files_auth.audit();
+    }
+    let stores = open_runtime_stores_to(
+        config,
+        store::Stamp::All,
+        on_store.then_some(import::Stop::Never),
+    )?;
+    let (auth, admin, directory) = match (files_auth, stores.accounts.clone()) {
+        (Some(files_auth), _) => backends(files_auth),
+        (None, Some(accounts)) => backends(accounts),
+        (None, None) => unreachable!("the accounts were asked for"),
+    };
+    let core = core.with_admin(admin);
     let core = match stores.inbox {
-        // The same FileAuth answers both "is this person who they say
+        // The same backend answers both "is this person who they say
         // they are" and "is there someone by that name to leave a message
         // for" — two traits, one backend.
         Some(store) => core.with_inbox(
             store,
-            auth.clone(),
+            directory.clone(),
             config
                 .inbox
                 .as_ref()
@@ -4835,7 +4915,7 @@ pub fn build_ctx(
                 &news.guest_secret_path(&stores.layout),
                 "news guest secret",
             )?))
-            .with_accounts(auth.clone()),
+            .with_accounts(directory),
         (None, None) => core,
         _ => return Err("[news] store was not opened".into()),
     };
