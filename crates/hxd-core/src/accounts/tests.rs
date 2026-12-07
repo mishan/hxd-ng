@@ -186,7 +186,9 @@ fn a_rehash_leaves_a_password_set_since_its_verify() {
         expect: Vec::new(),
         parts: vec![set],
     };
-    a.install(&store.commit(&tx).unwrap().rows);
+    let writing = a.writes.lock().unwrap();
+    a.install(&writing, &store.commit(&tx).unwrap().rows);
+    drop(writing);
     let was = store.load().unwrap().accounts["alice"].clone();
     a.rehash("alice", PW.as_bytes(), &verified);
     assert_eq!(store.load().unwrap().accounts["alice"], was);

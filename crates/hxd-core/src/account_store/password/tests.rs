@@ -209,3 +209,18 @@ fn without_output(hash: &PasswordHash) -> PasswordHash {
 fn a_verifier_that_runs_none_is_refused() {
     Verifier::new(Arc::new(Hasher::cheap()), 0, 4);
 }
+
+/// A rehash takes a place among the verifies running only where one is
+/// free at once, so a login never waits on it.
+#[test]
+fn a_rehash_with_no_free_place_is_left_for_a_later_login() {
+    let hasher = Arc::new(Hasher::cheap());
+    let verifier = Verifier::new(hasher.clone(), 1, 1);
+    let stored = hash_of(set("alice", PASSWORD, &hasher, None).unwrap());
+    let runner = verifier.running.try_acquire().unwrap();
+    let skipped = verifier.rehash_blocking("alice", PASSWORD.as_bytes(), &stored);
+    assert!(matches!(skipped, Ok(None)), "{skipped:?}");
+    drop(runner);
+    let made = verifier.rehash_blocking("alice", PASSWORD.as_bytes(), &stored);
+    assert!(matches!(made, Ok(Some(TxPart::Rehash(_)))), "{made:?}");
+}

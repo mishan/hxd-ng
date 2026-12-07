@@ -173,9 +173,11 @@ impl Accounts {
         self.view().accounts.get(&login).cloned()
     }
 
-    fn install(&self, rows: &Rows) {
-        let mut view = self.view.write().unwrap_or_else(|e| e.into_inner());
-        *view = Arc::new(view.with(rows));
+    /// The view replaced by one with what a commit made under `_writing`
+    /// read back.
+    fn install(&self, _writing: &std::sync::MutexGuard<'_, ()>, rows: &Rows) {
+        let next = Arc::new(self.view().with(rows));
+        *self.view.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     /// `login`'s hash `from` made again at this build's parameters, from
@@ -185,15 +187,16 @@ impl Accounts {
     /// of it.
     fn rehash(&self, login: &str, given: &[u8], from: &PasswordHash) {
         let parts = match self.verifier.rehash_blocking(login, given, from) {
-            Ok(part) => vec![part],
+            Ok(Some(part)) => vec![part],
+            Ok(None) => return,
             Err(e) => return tracing::warn!(login, "rehash: {e}"),
         };
-        let _writing = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        let writing = self.writes.lock().unwrap_or_else(|e| e.into_inner());
         match self.store.commit(&StoreTx {
             expect: Vec::new(),
             parts,
         }) {
-            Ok(committed) => self.install(&committed.rows),
+            Ok(committed) => self.install(&writing, &committed.rows),
             Err(e) => tracing::info!(login, "rehash not made: {e}"),
         }
     }

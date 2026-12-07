@@ -49,16 +49,26 @@ pub(crate) fn open(
         ));
     }
     let hasher = Arc::new(Hasher::new().map_err(|e| e.to_string())?);
-    let hope = match config.hope.enabled && config.server.classic {
+    let (hope, lost) = match config.hope.enabled && config.server.classic {
         true => match crate::hope::open(&config.hope.secret_key, &*core)? {
-            crate::hope::Key::Ready(secrets) => Some(secrets),
-            crate::hope::Key::Lost => None,
+            crate::hope::Key::Ready(secrets) => (Some(secrets), false),
+            crate::hope::Key::Lost => (None, true),
         },
-        false => None,
+        false => (None, false),
     };
     let meta = core.load().map_err(|e| failed(&e))?.meta;
     let mut record = meta.get(MetaKey::Imported.as_str()).cloned();
     if record.is_none() && !meta.contains_key(MetaKey::Bootstrapped.as_str()) {
+        // Imported without their secrets, the passwords would log in
+        // over HOPE no more, and nothing seals one but a new password.
+        if lost {
+            return Err(format!(
+                "{}: the HOPE secret key is not usable (the log says why), so the accounts \
+                 were not imported and nothing was changed: make it a key readable by this \
+                 user alone, or remove it to have one made, and start again",
+                config.hope.secret_key.display()
+            ));
+        }
         let origin = meta.get(crate::store::ORIGIN).map(Vec::as_slice);
         let created = origin == Some(crate::store::CREATED.as_bytes());
         let tx = first(config, &core, created, &hasher, hope.as_ref())?;

@@ -454,16 +454,19 @@ impl Verifier {
     }
 
     /// [`rehash`] of `from`, which `given` has just verified against,
-    /// run under the same bound as a verify, for it costs one.
+    /// run in a place among the verifies running, for it costs one.
+    /// `None` when none is free at once: a login never waits on its
+    /// rehash, and the account keeps its hash for a later login to make.
     pub fn rehash_blocking(
         &self,
         login: &str,
         given: &[u8],
         from: &PasswordHash,
-    ) -> Result<TxPart, HashError> {
-        let _running = park_on(self.running.acquire())
-            .map_err(|_| HashError::Failed("the verifier is closed".into()))?;
-        rehash(login, given, from, &self.hasher)
+    ) -> Result<Option<TxPart>, HashError> {
+        let Ok(_running) = self.running.try_acquire() else {
+            return Ok(None);
+        };
+        rehash(login, given, from, &self.hasher).map(Some)
     }
 }
 

@@ -504,3 +504,27 @@ fn an_identity_made_account_is_still_its_identity_alone() {
         assert_eq!(r.unwrap_err(), AuthError::BadProof);
     }
 }
+
+/// While HOPE is on, a first start whose HOPE key is not usable imports
+/// nothing, since every password would lose its HOPE login; the key
+/// made private, the next start imports.
+#[cfg(unix)]
+#[test]
+fn an_import_waits_for_a_usable_hope_key() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let key = dir.join("hope.key");
+    std::fs::write(&key, "ab".repeat(32)).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let config = pinned(dir);
+    let refused = hxd::start_accounts(&config, Stop::Never).unwrap_err();
+    assert!(refused.contains("hope.key"), "{refused}");
+    assert!(dir.join("accounts").join("alice.toml").exists());
+    assert!(!dir.join("accounts.imported").exists());
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let store = hxd::start_accounts(&config, Stop::Never).unwrap();
+    let check = |p: &str| p == "alice-pw";
+    assert!(store.authenticate("alice", Proof::Keyed(&check)).is_ok());
+}
