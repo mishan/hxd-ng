@@ -239,15 +239,15 @@ fn finding(file: &Path, line: Option<usize>, reason: impl Into<String>) -> Findi
 fn parse(path: &Path) -> Result<AccountFile, (Option<usize>, String)> {
     let text = std::fs::read_to_string(path).map_err(|e| (None, e.to_string()))?;
     toml::from_str(&text).map_err(|e| {
-        let at = e.span().map_or(0, |s| s.start);
-        let n = text[..at].matches('\n').count();
-        // A message about a value may quote it, and this one is a secret.
-        let line = text.lines().nth(n).unwrap_or_default();
-        let why = match line.trim_start().starts_with("password") {
-            true => "password is not a string".to_owned(),
-            false => e.message().to_owned(),
-        };
-        (e.span().map(|_| n + 1), why)
+        let line = e.span().map(|s| text[..s.start].matches('\n').count() + 1);
+        // A message about a value may quote it, and this one is a secret:
+        // read as a table, however its key is spelled.
+        let table = toml::from_str::<toml::Table>(&text);
+        let secret = table.is_ok_and(|t| t.get("password").is_some_and(|p| !p.is_str()));
+        match secret {
+            true => (line, "password is not a string".to_owned()),
+            false => (line, e.message().to_owned()),
+        }
     })
 }
 
@@ -276,14 +276,22 @@ fn accounts(
     names.sort();
     let mut live: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut tombstones = Vec::new();
+    let mut folded = Vec::new();
     for name in names {
         if let Some(login) = name.strip_suffix(".toml.deleting") {
             if valid_login(login) {
-                tombstones.push(name.clone());
+                tombstones.push((name.clone(), login.to_ascii_lowercase()));
             }
             continue;
         }
         let Some(login) = name.strip_suffix(".toml").filter(|l| valid_login(l)) else {
+            // A lookup by login opens `<login>.toml`, which a filesystem
+            // that folds case answers with this file too.
+            let cut = name.len().saturating_sub(5);
+            let (stem, ext) = name.split_at_checked(cut).unwrap_or_default();
+            if ext.eq_ignore_ascii_case(".toml") && valid_login(stem) {
+                folded.push((name.clone(), stem.to_ascii_lowercase()));
+            }
             continue;
         };
         // Through a symlink, as a lookup reads it.
@@ -296,6 +304,23 @@ fn accounts(
         live.entry(login.to_ascii_lowercase())
             .or_default()
             .push(name.clone());
+    }
+    // Listed by no lookup, by key or of every login; reached by its login
+    // alone, where it is reached at all.
+    for (name, login) in folded {
+        let path = dir.join(&name);
+        let lookup = std::fs::metadata(dir.join(format!("{login}.toml")));
+        if !live.contains_key(&login) && lookup.is_ok_and(|m| m.is_file()) {
+            let why =
+                format!("its login reaches it, but no listing does; rename it to {login}.toml");
+            f.refuse(&path, None, why);
+        } else if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            f.report(
+                &path,
+                None,
+                "its extension not lowercase, no login reaches it; skipped",
+            );
+        }
     }
     let mut accounts = Vec::new();
     let mut linked: HashMap<[u8; 32], PathBuf> = HashMap::new();
@@ -333,7 +358,7 @@ fn accounts(
                 continue;
             }
         }
-        if src.reserved == Some(login.as_str()) {
+        if src.reserved.map(str::to_ascii_lowercase).as_deref() == Some(login.as_str()) {
             f.report(&path, None, "the reserved system login; skipped");
             continue;
         }
@@ -359,9 +384,8 @@ fn accounts(
         accounts.push(a);
     }
     let mut deletes = Vec::new();
-    for name in tombstones {
+    for (name, login) in tombstones {
         let path = dir.join(&name);
-        let login = name.trim_end_matches(".toml.deleting").to_ascii_lowercase();
         if live.contains_key(&login) {
             f.refuse(
                 &path,
@@ -389,8 +413,9 @@ fn accounts(
             also.push(Mailbox::login(login.clone()));
             // And where a rotation moved its rows, but for a key an
             // account links, whose rows are its own.
+            let owned = |k: &[u8; 32]| accounts.iter().any(|a| a.fingerprint == Some(*k));
             match core.moved(&fp) {
-                Ok(moved) if moved != fp && !linked.contains_key(&moved) => {
+                Ok(moved) if moved != fp && !owned(&moved) => {
                     also.push(Mailbox::identified(login.clone(), moved));
                 }
                 Ok(_) => {}
@@ -564,6 +589,15 @@ fn successors(
                  then start again. If {first} also has a record kept, no edit of the file \
                  imports both: the store holds one live rotation into a key and no hold \
                  beside a record, and the install needs support"
+            );
+            f.refuse(path, None, what);
+            continue;
+        }
+        if kept == Some(to.0) && moves == Moves::Held {
+            let what = format!(
+                "the rotation from {from} to {to} is held, but the store keeps its record, \
+                 which a held rotation never has; neither a hold nor a live rotation keeps \
+                 what the server holds now, and the install needs support"
             );
             f.refuse(path, None, what);
             continue;

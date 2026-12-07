@@ -2838,11 +2838,11 @@ impl Anchors {
             anchors: map,
             successors,
             rotated,
+            order,
             records,
             compact,
             lossy,
             warnings,
-            ..
         } = read;
         for (line, what) in warnings {
             match line {
@@ -2869,9 +2869,8 @@ impl Anchors {
                     text.push_str(&format!("{fp} = next {}\n", b64(s)));
                 }
             }
-            let mut lines: Vec<_> = rotated.iter().collect();
-            lines.sort_by_key(|(fp, _)| fp.to_string());
-            for (from, (to, moves)) in lines {
+            // In file order: the import takes the first into a key.
+            for (from, (to, moves)) in order.iter().map(|from| (from, &rotated[from])) {
                 let moves = match moves {
                     Moves::Pending => "",
                     Moves::Done => " moved",
@@ -3776,6 +3775,23 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&stray).unwrap(), "half");
+    }
+
+    /// The import takes the first rotation on file into a key as the live
+    /// one, so a compaction keeps them in the order they came.
+    #[test]
+    fn a_compaction_keeps_the_rotations_in_file_order() {
+        let mut keys = [1u8, 2].map(|n| Fingerprint([n; 32]));
+        keys.sort_by_key(|k| std::cmp::Reverse(k.to_string()));
+        let to = Fingerprint([3; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("successors");
+        let text = format!("{} => {to}\n{} => {to}\njunk\n", keys[0], keys[1]);
+        std::fs::write(&path, text).unwrap();
+        Anchors::load(path.clone());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let at = |k: &Fingerprint| text.find(&format!("{k} =>")).unwrap();
+        assert!(at(&keys[0]) < at(&keys[1]), "{text}");
     }
 
     #[test]

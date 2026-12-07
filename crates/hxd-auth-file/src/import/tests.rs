@@ -120,6 +120,7 @@ enum Then {
 #[test]
 fn every_row_of_section_11_2_refuses_drops_or_skips_and_says_where_and_why() {
     let (k1, k2, k3) = (fp(1), fp(2), fp(3));
+    let folds = folds();
     // A spelling of the zero key that only parses.
     let crockford = format!("o{}", &fp(0)[1..]);
     let dir = &b"\0dir"[..];
@@ -147,7 +148,8 @@ fn every_row_of_section_11_2_refuses_drops_or_skips_and_says_where_and_why() {
             Then::Refused("accounts", "")),
         ("two files whose logins lowercase alike",
             vec![("accounts/alice.toml", pw.clone().into()), ("accounts/Alice.toml", pw.clone().into())], &[],
-            Then::Refused("accounts/Alice.toml", "names the same login")),
+            // One file where the filesystem folds case.
+            if folds { Then::Clean } else { Then::Refused("accounts/Alice.toml", "names the same login") }),
         ("two accounts naming one key",
             vec![("accounts/alice.toml", linked(&k1).into()), ("accounts/bob.toml", linked(&k1).into())], &[],
             Then::Refused("accounts/bob.toml", "alice.toml links")),
@@ -184,6 +186,18 @@ fn every_row_of_section_11_2_refuses_drops_or_skips_and_says_where_and_why() {
         ("a key spelled other than canonically, with a password",
             vec![("accounts/alice.toml", linked(&crockford).into())], &[],
             Then::Refused("accounts/alice.toml", "rewrite it as")),
+        ("a password under a quoted key that is no string",
+            vec![("accounts/alice.toml", format!("\"password\" = {NUMBER}\n").into())], &[],
+            Then::Refused("accounts/alice.toml", "password is not a string")),
+        ("an extension not lowercase",
+            vec![("accounts/alice.TOML", pw.clone().into())], &[],
+            if folds { Then::Refused("accounts/alice.TOML", "rename") } else { Then::Reported("accounts/alice.TOML", "skipped") }),
+        ("a delete of a login that ends like a delete",
+            vec![("accounts/x.toml.deleting.toml.deleting", bare(&k1).into()), ("accounts/x.toml", pw.clone().into())], &[],
+            Then::Clean),
+        ("a held rotation beside its own kept record",
+            vec![("successors", format!("{k1} => {k2} held\n").into())], &[([1; 32], [2; 32])],
+            Then::Refused("successors", "a held rotation never has")),
         ("a password that is no string",
             vec![("accounts/alice.toml", format!("password = {NUMBER}\n").into())], &[],
             Then::Refused("accounts/alice.toml", "password")),
@@ -237,8 +251,8 @@ fn every_row_of_section_11_2_refuses_drops_or_skips_and_says_where_and_why() {
         ("a rotation whose kept record names another successor",
             vec![("successors", rotation.clone().into())], &[([1; 32], [7; 32])],
             Then::Refused("successors", "fix the successors file")),
-        ("a held rotation beside a kept record",
-            vec![("successors", format!("{k1} => {k2} held\n").into())], &[([1; 32], [2; 32])],
+        ("a held rotation beside a kept record naming another successor",
+            vec![("successors", format!("{k1} => {k2} held\n").into())], &[([1; 32], [7; 32])],
             Then::Refused("successors", "fix the successors file")),
         ("a second rotation into one key beside its own kept record",
             vec![("successors", two_into_one.clone().into())], &[([2; 32], [3; 32])],
@@ -280,6 +294,89 @@ fn every_row_of_section_11_2_refuses_drops_or_skips_and_says_where_and_why() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Whether the filesystem the tests write to folds case.
+fn folds() -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("A"), b"").unwrap();
+    dir.path().join("a").exists()
+}
+
+#[test]
+fn the_reserved_login_is_skipped_however_it_is_configured() {
+    let tree = Tree::new(&[(
+        "accounts/system.toml",
+        format!("password = \"{SECRET}\"\n").as_bytes(),
+    )]);
+    let accounts = tree.path("accounts");
+    let src = Sources {
+        accounts: &accounts,
+        roles: None,
+        successors: None,
+        reserved: Some("System"),
+    };
+    let store = MemoryDb::new();
+    let (import, _) = check(&src, &store, &*store.relationships).unwrap();
+    assert!(import.accounts.is_empty(), "{import:?}");
+}
+
+#[test]
+fn a_purge_follows_a_rotation_past_a_key_only_an_unreachable_file_names() {
+    let tree = Tree::new(&[
+        (
+            "accounts/erin.toml.deleting",
+            format!("[identity]\nfingerprint = \"{}\"\n", fp(1)).as_bytes(),
+        ),
+        (
+            "accounts/Carol.toml",
+            format!(
+                "password = \"{SECRET}\"\n[identity]\nfingerprint = \"{}\"\n",
+                fp(2)
+            )
+            .as_bytes(),
+        ),
+    ]);
+    if folds() {
+        return;
+    }
+    let accounts = tree.path("accounts");
+    let src = Sources {
+        accounts: &accounts,
+        roles: None,
+        successors: None,
+        reserved: None,
+    };
+    let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let moved = Mailbox::identified("erin", [2; 32]);
+    let store = MemoryDb::new();
+    let rotate = hxd_core::account_store::TxPart::RotateRows {
+        from: [1; 32],
+        to: [2; 32],
+        now: at,
+        report: Report::none(),
+        owe: Vec::new(),
+    };
+    store
+        .commit(&hxd_core::account_store::StoreTx {
+            expect: Vec::new(),
+            parts: vec![rotate],
+        })
+        .unwrap();
+    let core = &*store.relationships;
+    core.write(
+        &[Part::SetBlocked(
+            moved.clone(),
+            Mailbox::login("bob"),
+            true,
+            at,
+        )],
+        &Report::none(),
+    )
+    .unwrap();
+    assert_eq!(core.moved(&[1; 32]).unwrap(), [2; 32]);
+    check(&src, &store, core).unwrap();
+    assert!(core.relationships(&moved, at).unwrap().is_empty());
 }
 
 #[test]

@@ -1609,7 +1609,8 @@ mailbox is keyed as before. A differential test checks it (§14).
 | A tombstone that does not read | its delete waits, its login and key kept from reuse | refuse |
 | A tombstone beside a live file of its login | cannot happen through the server | refuse |
 | A tombstone whose key a live file links | cannot happen through the server; its finish would purge the live account's rows | refuse |
-| A `password` that is not a string | the file does not parse | refuse, saying so without the value, which the parser's message would quote |
+| A `password` that is not a string, under any spelling of its key | the file does not parse | refuse, saying so without the value, which the parser's message would quote |
+| An extension not lowercase (`alice.TOML`) | no listing or lookup by key finds it; a lookup by login reaches it on a filesystem that folds case | refuse where its login reaches it, to rename it `<login>.toml`; skip with a warning where nothing does |
 | Invalid fingerprint with a password | ignored | drop the fingerprint, warn |
 | Unknown access key name | ignored, warned | drop, warn |
 | Pronouns the rule rejects | kept, not shown | drop, warn |
@@ -1633,7 +1634,7 @@ mailbox is keyed as before. A differential test checks it (§14).
 | `raw_bits` or `raw_deny` of 64 or more | ignored | dropped with a warning |
 | Successors: anchors and rotations | `Anchors::load` reconciles `next` anchors, two rotations into one key and held rotations | the same reconciliation, by the reader `Anchors::load` reads with (`hxd_auth_file::successors`) |
 | Successors: a second rotation into one key, from an older build | both kept, each predecessor refused, the key anchored by neither's `next` | the store holds one live rotation into a key: the first on file imports as it is and each later one held, still refused and moving nothing more, with a warning |
-| Successors: a rotation beside a record `identity_rotation` keeps naming another successor, or a held one beside any kept record (a degraded install) | the file's rotation stands | refuse, naming the predecessor and both successors: the store refuses the step (§17, 3a), and leaving it out would let in a predecessor refused today; the operator fixes the successors file by hand to agree with the record |
+| Successors: a rotation beside a record `identity_rotation` keeps naming another successor, or a held one beside any kept record (a degraded install) | the file's rotation stands | refuse, naming the predecessor and both successors: the store refuses the step (§17, 3a), and leaving it out would let in a predecessor refused today; the operator fixes the successors file by hand to agree with the record; a held rotation whose kept record names its own successor, which neither a hold nor a live rotation can import, is said to need support |
 
 ### 11.3 Export, import, edit
 

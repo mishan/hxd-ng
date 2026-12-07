@@ -258,27 +258,23 @@ fn successors(src: &Sources, snap: &Snapshot, import: &Import, core: &dyn Relati
         .map(|(id, a)| (*id, (a.successor, a.via_next)))
         .collect();
     assert_eq!(stored, anchors, "anchors");
-    let mut live = BTreeMap::new();
-    for (from, (to, moves)) in &read.rotated {
+    // The first rotation on file into a key imports as it is; each later
+    // one into that key, held.
+    let mut live = std::collections::HashSet::new();
+    for from in &read.order {
+        let (to, moves) = read.rotated[from];
         let row = (snap.rotations.get(&from.0)).unwrap_or_else(|| panic!("{from:?} left out"));
         assert_eq!(row.successor, to.0, "rotation from {from:?}");
         let state = match moves {
+            Moves::Held => RotationState::Held,
+            _ if !live.insert(to) => RotationState::Held,
             Moves::Pending => RotationState::Pending,
             Moves::Done => RotationState::Moved,
-            Moves::Held => RotationState::Held,
         };
-        // A second into one key held, as the report says.
-        assert!(
-            row.state == state || row.state == RotationState::Held,
-            "rotation from {from:?}: {:?}",
-            row.state
-        );
-        if row.state != RotationState::Held {
-            assert!(live.insert(to.0, from.0).is_none(), "two live into one key");
-            if read.records.contains_key(from) {
-                let kept = core.rotation_from(&from.0).unwrap();
-                assert_eq!(kept.map(|(s, _)| s), Some(to.0), "record of {from:?}");
-            }
+        assert_eq!(row.state, state, "rotation from {from:?}");
+        if state != RotationState::Held && read.records.contains_key(from) {
+            let kept = core.rotation_from(&from.0).unwrap();
+            assert_eq!(kept.map(|(s, _)| s), Some(to.0), "record of {from:?}");
         }
     }
     assert_eq!(snap.rotations.len(), import.rotations.len());
