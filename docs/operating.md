@@ -2176,9 +2176,14 @@ answer, so while HOPE is on the account store keeps each password
 sealed under `secret_key` (not yet: accounts are in `accounts/` until
 the store is wired). Turning HOPE off keeps the secrets and seals no
 new one. `hxd hope clear`, with the server stopped, deletes every
-secret and replaces the key, then folds the database's log so neither
-file holds them; each account logs in over HOPE again once its password
-is next set, and a plain login still works. It asks first, unless
+secret and replaces the key, then folds the database's log; each
+account logs in over HOPE again once its password is next set, and a
+plain login still works. Once the log is folded neither the database
+nor its log holds an old secret. If something else holds the database
+open for reading (a backup, an `sqlite3` shell) for as long as the
+clear retries, it says so, and old secrets may stay in the log until a
+later checkpoint rewinds it: close the reader and run `hxd hope clear`
+again, which deletes nothing more and folds the log. `secret_key` may not name a database file or its log. It asks first, unless
 `--yes`. It reaches only the server's own files: a backup taken before
 it, holding the old key and the database, still opens every password
 it held, and the old key's bytes may survive in blocks the filesystem

@@ -27,7 +27,7 @@ pub enum Key {
 }
 
 /// Where a clear writes its new key before it is the key.
-fn next_of(path: &Path) -> PathBuf {
+pub(crate) fn next_of(path: &Path) -> PathBuf {
     let mut next = path.as_os_str().to_owned();
     next.push(".next");
     PathBuf::from(next)
@@ -37,7 +37,7 @@ fn next_of(path: &Path) -> PathBuf {
 enum Found {
     Key(HopeKey),
     Missing,
-    /// There, but not a key: why, naming the file.
+    /// There, but not a key, or not to be read: why, naming the file.
     Unreadable(String),
     /// Readable beyond its owner: why, naming the file and its mode.
     Loose(String),
@@ -46,7 +46,7 @@ enum Found {
 fn read(path: &Path) -> Result<Found, String> {
     let meta = match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Found::Missing),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Err(e) => return Ok(Found::Unreadable(format!("{}: {e}", path.display()))),
         Ok(meta) => meta,
     };
     #[cfg(unix)]
@@ -62,9 +62,10 @@ fn read(path: &Path) -> Result<Found, String> {
     }
     #[cfg(not(unix))]
     let _ = meta;
-    let bytes = zeroize::Zeroizing::new(
-        std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?,
-    );
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => zeroize::Zeroizing::new(bytes),
+        Err(e) => return Ok(Found::Unreadable(format!("{}: {e}", path.display()))),
+    };
     let key = std::str::from_utf8(&bytes)
         .ok()
         .and_then(|text| HopeKey::from_hex(text.trim()));

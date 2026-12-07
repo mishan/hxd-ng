@@ -207,7 +207,7 @@ fn nothing_logged_or_said_holds_a_key_or_a_password() {
     let (keys, said) = tracing::subscriber::with_default(subscriber, || {
         // Another test's subscriber, set on its own thread meanwhile, can
         // leave a callsite cached as wanted by nobody; this one's events
-        // are asked about again.
+        // are asked about again, so the scan below has them to read.
         tracing::callsite::rebuild_interest_cache();
         seed(&config);
         let old = std::fs::read_to_string(path).unwrap();
@@ -220,7 +220,7 @@ fn nothing_logged_or_said_holds_a_key_or_a_password() {
         (vec![old, std::fs::read_to_string(path).unwrap()], said)
     });
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    assert!(logged.contains("deleted 2 HOPE secrets"), "{logged}");
+    assert!(said.contains("deleted 2 HOPE secrets"), "{said}");
     for text in [logged, said] {
         for secret in keys
             .iter()
@@ -281,4 +281,23 @@ fn a_key_file_that_cannot_be_trusted_is_never_used() {
             }
         }
     }
+}
+
+/// A key file the server cannot read at all is lost while secrets need
+/// it, as one that is not a key is, rather than stopping the start.
+#[test]
+fn a_key_file_that_cannot_be_read_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let path = &config.hope.secret_key;
+    seed(&config);
+    std::fs::remove_file(path).unwrap();
+    std::fs::create_dir(path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert!(matches!(open(path, &*core(&config)).unwrap(), Key::Lost));
+    assert!(path.is_dir(), "left as it was");
 }

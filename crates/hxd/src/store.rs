@@ -283,6 +283,25 @@ impl Layout {
             };
         }
 
+        // A clear writes over [hope] secret_key and stages the next key
+        // beside it: neither may be one of the database files.
+        let key = &config.hope.secret_key;
+        let keys = [key.clone(), crate::hope::next_of(key)].map(|k| database_path(&k).ok());
+        for db in std::iter::once(&core).chain(paths.iter().flatten()) {
+            let db = database_path(db)?.into_os_string();
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = db.clone();
+                file.push(suffix);
+                if keys.iter().flatten().any(|k| *k.as_os_str() == file) {
+                    return Err(format!(
+                        "[hope] secret_key {} would write over {}: name a file of its own",
+                        key.display(),
+                        PathBuf::from(file).display()
+                    ));
+                }
+            }
+        }
+
         let sync = match config
             .store
             .sync
@@ -1197,6 +1216,28 @@ mod tests {
         let layout = Layout::resolve(config)?;
         layout.place(&*layout.open_core(true)?)?;
         Ok(layout)
+    }
+
+    /// `[hope] secret_key`, and the file beside it a clear stages the
+    /// next key in, are written over, so neither may be a database file.
+    #[test]
+    fn a_hope_key_naming_a_database_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for (what, core, key) in [
+            ("the core file", "core.db", "core.db"),
+            ("the core's log", "core.db", "core.db-wal"),
+            ("the core, by its staging name", "core.next", "core"),
+            ("a store's file", "core.db", "hist.db"),
+        ] {
+            let text = format!(
+                "[store]\npath = \"@/{core}\"\n[history]\ndb = \"@/hist.db\"\n\
+                 [hope]\nsecret_key = \"@/{key}\"\n"
+            );
+            let e = Layout::resolve(&config(dir.path(), &text)).err();
+            assert!(e.is_some_and(|e| e.contains("[hope] secret_key")), "{what}");
+        }
+        let fine = "[store]\npath = \"@/core.db\"\n[hope]\nsecret_key = \"@/hope.key\"\n";
+        Layout::resolve(&config(dir.path(), fine)).unwrap();
     }
 
     fn name(p: Option<&Path>) -> Option<String> {
