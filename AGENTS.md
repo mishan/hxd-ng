@@ -915,10 +915,12 @@ Three layers, all `cargo test --workspace`:
   CI's `uniqush` job, which starts uniqush beside a Valkey service
   container.
 - **Fuzzing**, in `fuzz/`, a workspace of its own on nightly: `frame`
-  (the classic framer and the field decoders) and `session` (a whole
+  (the classic framer and the field decoders), `session` (a whole
   classic connection, hello to dispatch, against a core keeping a log
   and its reactions, its account linked to an identity and another of
-  its devices already on, so the connection is one device of a person).
+  its devices already on, so the connection is one device of a person)
+  and `account_import` (account files, a roles and a successors file imported
+  and every read held to `FileAuth`'s answers).
   `cargo run --example seeds`
   there writes a corpus of real frames, then `cargo +nightly fuzz run
   <target>`.

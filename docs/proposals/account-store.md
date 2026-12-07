@@ -1603,16 +1603,20 @@ mailbox is keyed as before. A differential test checks it (§14).
 | Roles file that does not parse | server does not start | refuse |
 | Accounts directory unreadable | every login fails | refuse |
 | Two files whose logins lowercase alike | only the lowercase one is reachable | refuse |
-| Two accounts naming one fingerprint | the first by login wins | refuse |
+| Two accounts naming one fingerprint, a file not lowercase that no login reaches among them | the first by filename wins, so such a file leaves the key reaching nothing | refuse |
 | Bot with a fingerprint; `guest` as a bot | nothing logs in to it | refuse |
 | No password and an invalid fingerprint | unreachable (the text blocks the password path) | refuse: dropping the fingerprint would open it to the empty password |
 | A tombstone that does not read | its delete waits, its login and key kept from reuse | refuse |
 | A tombstone beside a live file of its login | cannot happen through the server | refuse |
+| A tombstone whose key a live file links | cannot happen through the server; its finish would purge the live account's rows | refuse |
+| A `password` that is not a string, under any spelling of its key | the file does not parse | refuse, saying so without the value, which the parser's message would quote |
+| An extension not lowercase (`alice.TOML`) | no listing or lookup by key finds it; a lookup by login reaches it on a filesystem that folds case | refuse where its login reaches it, to rename it `<login>.toml`; skip with a warning where nothing does |
 | Invalid fingerprint with a password | ignored | drop the fingerprint, warn |
 | Unknown access key name | ignored, warned | drop, warn |
 | Pronouns the rule rejects | kept, not shown | drop, warn |
 | Bot with a password | the password is never checked | drop it, warn |
 | A listed role with no role behind it | grants nothing | drop the name, warn (D7) |
+| A role listed twice | held once | drop the repeat, warn |
 | `extra.personal` where it is ignored | ignored | keep (resolution ignores it) |
 | `identity.login = false` with no password | read as true | keep as written (resolution reads it true) |
 | A filename not lowercase, with no lowercase twin | unreachable on a case-sensitive filesystem; reached by the lowercase lookup on a case-insensitive one (macOS by default) | the import probes the directory's case sensitivity: skip with a warning where it is unreachable (it stays in `accounts.imported`), import under the lowercase login where it is reached |
@@ -1620,14 +1624,17 @@ mailbox is keyed as before. A differential test checks it (§14).
 | An `@`-login | logs in, no editor touches it | import; editors still refuse `@`-logins |
 | Not `*.toml`, not a regular file, invalid login | not an account | ignore |
 | Successors: malformed line, non-UTF-8 bytes | skipped with a warning | the same |
+| Successors file unreadable (absent aside) | no anchor is loaded, and none written, for the run | refuse: imported empty, every anchor would be forgotten for good |
 | `find_or_create_linked`'s login choice | skips tombstoned logins | needs no skip: a login whose delete's jobs are queued may be taken, the new account queuing behind them |
 | Successors: a record whose rotation is not on file | dropped | the same |
 | Successors: a rotation pending | finished by the next tick | imported pending; finished by the first owed tick |
 | Successors: a record not yet kept | kept by a later finish | written to `identity_rotation` in the import |
 | Tombstone that reads | finished by the tick | its core purge in the import's transaction, and jobs for its separate-store purges, replayed before the stores serve (§4.4) |
-| A fingerprint spelled other than canonically (Crockford's `o`, `i`, `l`) | parses, but the lookup compares text, so the identity does not reach the account | as an invalid fingerprint: dropped with a warning where there is a password, refused where there is none |
+| A fingerprint spelled other than canonically (Crockford's `o`, `i`, `l`) | parses, but the lookup compares text, so the identity does not reach the account, while the account's mailbox is keyed by the key | refuse, giving the canonical spelling to rewrite it as: linked, the identity would reach an account it does not; unlinked, its mail and relationships would be keyed by nobody |
 | `raw_bits` or `raw_deny` of 64 or more | ignored | dropped with a warning |
-| Successors: anchors and rotations | `Anchors::load` reconciles `next` anchors, two rotations into one key and held rotations | the same reconciliation, the codec reusing `Anchors::load`'s rules; a second rotation into one key keeps the first, as load does |
+| Successors: anchors and rotations | `Anchors::load` reconciles `next` anchors, two rotations into one key and held rotations | the same reconciliation, by the reader `Anchors::load` reads with (`hxd_auth_file::successors`) |
+| Successors: a second rotation into one key, from an older build | both kept, each predecessor refused, the key anchored by neither's `next` | the store holds one live rotation into a key: the first on file imports as it is and each later one held, still refused and moving nothing more, with a warning |
+| Successors: a rotation beside a record `identity_rotation` keeps naming another successor, or a held one beside any kept record (a degraded install) | the file's rotation stands | refuse, naming the predecessor and both successors: the store refuses the step (§17, 3a), and leaving it out would let in a predecessor refused today; the operator fixes the successors file by hand to agree with the record; a held rotation whose kept record names its own successor, which neither a hold nor a live rotation can import, is said to need support |
 
 ### 11.3 Export, import, edit
 
@@ -2043,9 +2050,9 @@ test.
   (the admin logs in), and on a volume with an old accounts directory
   (imported, renamed).
 - **Fuzzing**: a `fuzz/` target `account_import` taking arbitrary bytes as
-  an account file, a roles file and a successors file; whatever imports
-  is exported, imported again and must equal itself, and the
-  differential check of §14.9 must hold. A second target for the admin
+  an account file, a roles file and a successors file; the differential
+  check of §14.9 must hold, and, once export lands (slice 8), whatever
+  imports is exported, imported again and must equal itself. A second target for the admin
   socket's request parser.
 - **Hardening (stage 7)**: mutation testing (`cargo mutants`) on
   `hxd-core::accounts` (resolution, the editor arithmetic, the attach
@@ -2174,13 +2181,30 @@ waits for the last.
      granting an `[extra]` key no role may, a record of a rotation not on
      file or held, a hold beside any kept record, and an acceptance or
      a record beside a kept record naming another successor.
-   - **3b**: the import mapping (§11), the successors file read by
+   - **3b** (done): the import mapping (§11), the successors file read by
      rules shared with `Anchors::load`, its fuzz target, and the
      differential check against `FileAuth`. The store refuses a
      rotation step beside a kept record naming another successor, which
-     a degraded install can leave in `identity_rotation`: the import
-     reports such a predecessor, leaving that rotation out, rather than
-     failing whole.
+     a degraded install can leave in `identity_rotation`, and a hold
+     beside any kept record: the import refuses whole on either, naming
+     the predecessor and both successors, for the operator to fix the
+     successors file by hand (§11.2). Where the build says more: the mapping
+     (`hxd_auth_file::import`) reads the sources and the core's
+     relationships (the records kept, and where a rotation moved an
+     unfinished delete's rows) and answers the rows of one commit or
+     every refusal at once; the passwords are carried as written, and
+     the commit's caller makes each one's part, the hasher's from
+     slice 4; `Meta(imported)` and its digests are written by the wiring
+     of slice 5, and the linked accounts' claim jobs by slice 6. The
+     differential check (`import::differential`) resolves the rows each
+     store loads back against `FileAuth`'s answers, the reads of the
+     three traits, but `own_keys`, which shows a file's text and comes
+     with export; and over the corpus of the §11.2 rows and drawn
+     directories it holds as stated but for one difference, the
+     import's by design: a role listed with no role behind it, or twice,
+     is not listed after. Until slice 5 the store's side of those reads
+     is a model in the check, resolving the loaded rows as the view
+     will; slice 5 swaps the model for the real `Accounts`.
 4. **Passwords.** argon2id, the dummy, the verify bound; HOPE secrets and
    their key, `secure_delete` and the checkpoints, `hxd hope clear`;
    parameters measured with hxd-load.
@@ -2313,3 +2337,6 @@ Answered by Misha:
     compacted floor (§4.4).
 13. Authorship of a deleted login's articles: out of scope.
 14. HOPE secrets: never deleted automatically; `hxd hope clear` (§6.2).
+15. A rotation the kept records contradict (§11.2): refuse the import,
+    naming it, for the operator to fix the successors file, so that who
+    can log in stays the same with no exception.

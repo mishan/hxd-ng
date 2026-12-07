@@ -1,0 +1,566 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use hl_identity::Fingerprint;
+use hxd_core::account_store::{AccountStore, MemoryDb, Snapshot};
+use hxd_core::inbox::Mailbox;
+use hxd_core::outbox::{JobSpec, StoreName};
+use hxd_core::relationships::{Part, RelationshipStore, Report};
+use hxd_store_sqlite::SqliteStore;
+use proptest::prelude::*;
+
+use super::differential::check;
+use super::{Import, Refused, Sources};
+
+const SECRET: &str = "hunter2";
+/// A password as a number, which a parser's message would quote.
+const NUMBER: &str = "123456";
+
+fn fp(n: u8) -> String {
+    Fingerprint([n; 32]).to_string()
+}
+
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// A server's sources: `accounts/`, `roles.toml` and `successors` under
+/// one directory.
+struct Tree(tempfile::TempDir);
+
+impl Tree {
+    fn new(files: &[(&str, &[u8])]) -> Tree {
+        let tree = Tree(tempfile::tempdir().unwrap());
+        if !files.iter().any(|(name, _)| *name == "accounts") {
+            std::fs::create_dir(tree.path("accounts")).unwrap();
+        }
+        for (name, body) in files {
+            let path = tree.path(name);
+            match body.strip_prefix(b"\0dir") {
+                Some(_) => std::fs::create_dir_all(&path).unwrap(),
+                None => {
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(&path, body).unwrap();
+                }
+            }
+        }
+        tree
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+}
+
+/// The same import into a memory store and an SQLite one, each held to
+/// `FileAuth`'s answers and to the other's rows; the store's rotation
+/// records seeded first with `kept`.
+fn both(tree: &Tree, kept: &[([u8; 32], [u8; 32])]) -> Result<Import, Refused> {
+    let (accounts, roles, successors) = (
+        tree.path("accounts"),
+        tree.path("roles.toml"),
+        tree.path("successors"),
+    );
+    let src = Sources {
+        accounts: &accounts,
+        roles: Some(&roles),
+        successors: Some(&successors),
+        reserved: Some("system"),
+    };
+    let memory = MemoryDb::new();
+    let sqlite = Arc::new(SqliteStore::in_memory().unwrap());
+    let cores: [(&dyn AccountStore, &dyn RelationshipStore); 2] =
+        [(&memory, &*memory.relationships), (&*sqlite, &*sqlite)];
+    let mut results = Vec::new();
+    for (store, core) in cores {
+        for (from, to) in kept {
+            core.keep_rotation(from, to, b"kept").unwrap();
+        }
+        results.push(check(&src, store, core));
+    }
+    let rows = |s: &Snapshot| {
+        let s = s.clone();
+        (s.accounts, s.roles, s.anchors, s.rotations)
+    };
+    match (results.pop().unwrap(), results.pop().unwrap()) {
+        (Ok((_, sqlite)), Ok((import, memory))) => {
+            assert_eq!(rows(&memory), rows(&sqlite), "the two stores' rows");
+            Ok(import)
+        }
+        (Err(a), Err(b)) => {
+            assert_eq!(a, b);
+            Err(b)
+        }
+        (a, b) => panic!("the stores parted: {:?} and {:?}", a.is_ok(), b.is_ok()),
+    }
+}
+
+/// A §11.2 row: what it is, the files, the rotation records the store
+/// keeps already, and what it leads to.
+type Case = (
+    &'static str,
+    Vec<(&'static str, Vec<u8>)>,
+    &'static [([u8; 32], [u8; 32])],
+    Then,
+);
+
+/// What a §11.2 row leads to.
+#[derive(Debug)]
+enum Then {
+    /// Refused, naming the file that ends so, and why.
+    Refused(&'static str, &'static str),
+    /// Imported, reported for the file that ends so, and why.
+    Reported(&'static str, &'static str),
+    /// Imported with nothing to say.
+    Clean,
+}
+
+#[test]
+fn every_row_of_section_11_2_refuses_drops_or_skips_and_says_where_and_why() {
+    let (k1, k2, k3) = (fp(1), fp(2), fp(3));
+    let folds = folds();
+    // A spelling of the zero key that only parses.
+    let crockford = format!("o{}", &fp(0)[1..]);
+    let dir = &b"\0dir"[..];
+    let anchor = format!("{k1} = {}\n", b64(&[9; 32]));
+    let two_into_one = format!("{k1} => {k3}\n{k2} => {k3} moved\n");
+    let rotation = format!("{k1} => {k2}\n");
+    let pw = format!("password = \"{SECRET}\"\n");
+    let linked = |k: &str| format!("{pw}[identity]\nfingerprint = \"{k}\"\n");
+    let bare = |k: &str| format!("[identity]\nfingerprint = \"{k}\"\n");
+    let roles = "[role.mods]\naccess = { send_chat = true }\n";
+    #[rustfmt::skip]
+    let cases: Vec<Case> = vec![
+        ("a file that does not parse",
+            vec![("accounts/alice.toml", format!("{pw}name = \n").into())], &[],
+            Then::Refused("accounts/alice.toml", "")),
+        ("a file that is not text",
+            vec![("accounts/alice.toml", vec![0xff, 0xfe])], &[],
+            Then::Refused("accounts/alice.toml", "UTF-8")),
+
+        ("a roles file that does not parse",
+            vec![("roles.toml", b"[role.mods]\nnope = 1\n".to_vec())], &[],
+            Then::Refused("roles.toml", "nope")),
+        ("an accounts directory that does not read",
+            vec![("accounts", b"not a directory".to_vec())], &[],
+            Then::Refused("accounts", "")),
+        ("two files whose logins lowercase alike",
+            vec![("accounts/alice.toml", pw.clone().into()), ("accounts/Alice.toml", pw.clone().into())], &[],
+            // One file where the filesystem folds case.
+            if folds { Then::Clean } else { Then::Refused("accounts/Alice.toml", "names the same login") }),
+        ("two accounts naming one key",
+            vec![("accounts/alice.toml", linked(&k1).into()), ("accounts/bob.toml", linked(&k1).into())], &[],
+            Then::Refused("accounts/bob.toml", "alice.toml links")),
+        ("an account's key named by a file no login reaches",
+            vec![("accounts/alice.toml", linked(&k1).into()), ("accounts/Carol.toml", bare(&k1).into())], &[],
+            Then::Refused("accounts/Carol.toml", "alice.toml links")),
+        ("a bot with a key",
+            vec![("accounts/robot.toml", format!("bot = true\n{}", bare(&k1)).into())], &[],
+            Then::Refused("accounts/robot.toml", "no linked identity")),
+        ("the guest as a bot",
+            vec![("accounts/guest.toml", b"bot = true\n".to_vec())], &[],
+            Then::Refused("accounts/guest.toml", "cannot be a bot")),
+        ("no password and a key that is no key",
+            vec![("accounts/alice.toml", bare("zzz").into())], &[],
+            Then::Refused("accounts/alice.toml", "no password")),
+        ("no password and an empty key",
+            vec![("accounts/alice.toml", bare("").into())], &[],
+            Then::Refused("accounts/alice.toml", "no password")),
+        ("no password and a key spelled other than canonically",
+            vec![("accounts/alice.toml", bare(&crockford).into())], &[],
+            Then::Refused("accounts/alice.toml", "rewrite it as")),
+        ("a delete that does not read",
+            vec![("accounts/erin.toml.deleting", b"name = \n".to_vec())], &[],
+            Then::Refused("accounts/erin.toml.deleting", "")),
+        ("a delete beside a live file of its login",
+            vec![("accounts/erin.toml.deleting", b"".to_vec()), ("accounts/erin.toml", pw.clone().into())], &[],
+            Then::Refused("accounts/erin.toml.deleting", "beside a live file")),
+        ("a successors file that cannot be read",
+            vec![("successors", dir.to_vec())], &[],
+            Then::Refused("successors", "")),
+        ("a key that is no key, with a password",
+            vec![("accounts/alice.toml", linked("zzz").into())], &[],
+            Then::Reported("accounts/alice.toml", "identity.fingerprint")),
+        ("a key spelled other than canonically, with a password",
+            vec![("accounts/alice.toml", linked(&crockford).into())], &[],
+            Then::Refused("accounts/alice.toml", "rewrite it as")),
+        ("a password under a quoted key that is no string",
+            vec![("accounts/alice.toml", format!("\"password\" = {NUMBER}\n").into())], &[],
+            Then::Refused("accounts/alice.toml", "password is not a string")),
+        ("an extension not lowercase",
+            vec![("accounts/alice.TOML", pw.clone().into())], &[],
+            if folds { Then::Refused("accounts/alice.TOML", "rename") } else { Then::Reported("accounts/alice.TOML", "skipped") }),
+        ("a delete of a login that ends like a delete",
+            vec![("accounts/x.toml.deleting.toml.deleting", bare(&k1).into()), ("accounts/x.toml", pw.clone().into())], &[],
+            Then::Clean),
+        ("a held rotation beside its own kept record",
+            vec![("successors", format!("{k1} => {k2} held\n").into())], &[([1; 32], [2; 32])],
+            Then::Refused("successors", "a held rotation never has")),
+        ("a password that is no string",
+            vec![("accounts/alice.toml", format!("password = {NUMBER}\n").into())], &[],
+            Then::Refused("accounts/alice.toml", "password")),
+        ("a delete whose key a live account links",
+            vec![("accounts/erin.toml.deleting", bare(&k1).into()), ("accounts/alice.toml", linked(&k1).into())], &[],
+            Then::Refused("accounts/erin.toml.deleting", "alice.toml links")),
+        ("a key in capitals, which is the key",
+            vec![("accounts/alice.toml", linked(&k1.to_ascii_uppercase()).into())], &[],
+            Then::Clean),
+        ("an unknown access key",
+            vec![("accounts/alice.toml", format!("{pw}[access]\nsend_chatt = true\n").into())], &[],
+            Then::Reported("accounts/alice.toml", "send_chatt")),
+        ("pronouns the rule rejects",
+            vec![("accounts/alice.toml", format!("{pw}[profile]\npronouns = \" she \"\n").into())], &[],
+            Then::Reported("accounts/alice.toml", "pronouns")),
+        ("a bot with a password",
+            vec![("accounts/robot.toml", format!("bot = true\n{pw}").into())], &[],
+            Then::Reported("accounts/robot.toml", "a bot's password")),
+        ("a listed role with no role behind it",
+            vec![("accounts/alice.toml", format!("roles = [\"ghosts\"]\n{pw}").into())], &[],
+            Then::Reported("accounts/alice.toml", "no role \"ghosts\"")),
+        ("a role listed twice",
+            vec![("roles.toml", roles.into()), ("accounts/alice.toml", format!("roles = [\"mods\", \"mods\"]\n{pw}").into())], &[],
+            Then::Reported("accounts/alice.toml", "listed again")),
+        ("raw bits past 63",
+            vec![("accounts/alice.toml", format!("{pw}[access]\nraw_bits = [64]\nraw_deny = [70]\n").into())], &[],
+            Then::Reported("accounts/alice.toml", "bit 64")),
+        ("the reserved system login's file",
+            vec![("accounts/system.toml", pw.clone().into())], &[],
+            Then::Reported("accounts/system.toml", "reserved")),
+        ("personal where it is ignored, and identity.login = false with no password",
+            vec![("accounts/guest.toml", b"[extra]\npersonal = true\n".to_vec()),
+                 ("accounts/alice.toml", format!("{}login = false\n", bare(&k1)).into())], &[],
+            Then::Clean),
+        ("an @-login, and what is no account",
+            vec![("accounts/@ops.toml", pw.clone().into()), ("accounts/notes.txt", b"x".to_vec()),
+                 ("accounts/a b.toml", pw.clone().into()), ("accounts/dir.toml/x", b"".to_vec())], &[],
+            Then::Clean),
+        ("a delete that reads",
+            vec![("accounts/erin.toml.deleting", bare(&k1).into())], &[],
+            Then::Clean),
+        ("a malformed successors line",
+            vec![("successors", format!("{anchor}garbage\n").into())], &[],
+            Then::Reported("successors", "malformed")),
+        ("a successors file not UTF-8",
+            vec![("successors", [anchor.as_bytes(), &[0xff, b'\n']].concat())], &[],
+            Then::Reported("successors", "UTF-8")),
+        ("two rotations into one key",
+            vec![("successors", two_into_one.clone().into())], &[],
+            Then::Reported("successors", "a second rotation")),
+        ("a rotation whose kept record names another successor",
+            vec![("successors", rotation.clone().into())], &[([1; 32], [7; 32])],
+            Then::Refused("successors", "fix the successors file")),
+        ("a held rotation beside a kept record naming another successor",
+            vec![("successors", format!("{k1} => {k2} held\n").into())], &[([1; 32], [7; 32])],
+            Then::Refused("successors", "fix the successors file")),
+        ("a second rotation into one key beside its own kept record",
+            vec![("successors", two_into_one.clone().into())], &[([2; 32], [3; 32])],
+            Then::Refused("successors", "move its line")),
+        ("a rotation beside its own kept record",
+            vec![("successors", rotation.into())], &[([1; 32], [2; 32])],
+            Then::Clean),
+    ];
+    let mut failed = Vec::new();
+    for (what, files, kept, then) in cases {
+        let run = std::panic::AssertUnwindSafe(|| {
+            let files: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, &b[..])).collect();
+            let tree = Tree::new(&files);
+            let result = both(&tree, kept);
+            let said: Vec<String> = match &result {
+                Ok(i) => i.report.iter().map(ToString::to_string).collect(),
+                Err(r) => r.0.iter().map(ToString::to_string).collect(),
+            };
+            let secret = |s: &String| s.contains(SECRET) || s.contains(NUMBER);
+            assert!(!said.iter().any(secret), "{what}: {said:?}");
+            let found = |findings: &[super::Finding], file: &str, why: &str| {
+                findings
+                    .iter()
+                    .any(|f| f.file.to_string_lossy().ends_with(file) && f.reason.contains(why))
+            };
+            match (&then, &result) {
+                (Then::Refused(file, why), Err(r)) => {
+                    assert!(found(&r.0, file, why), "{what}: {said:?}")
+                }
+                (Then::Reported(file, why), Ok(i)) => {
+                    assert!(found(&i.report, file, why), "{what}: {said:?}")
+                }
+                (Then::Clean, Ok(i)) => assert!(i.report.is_empty(), "{what}: {said:?}"),
+                _ => panic!("{what}: {then:?}, but {said:?}"),
+            }
+        });
+        if std::panic::catch_unwind(run).is_err() {
+            failed.push(what);
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Whether the filesystem the tests write to folds case.
+fn folds() -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("A"), b"").unwrap();
+    dir.path().join("a").exists()
+}
+
+#[test]
+fn the_reserved_login_is_skipped_however_it_is_configured() {
+    let tree = Tree::new(&[(
+        "accounts/system.toml",
+        format!("password = \"{SECRET}\"\n").as_bytes(),
+    )]);
+    let accounts = tree.path("accounts");
+    let src = Sources {
+        accounts: &accounts,
+        roles: None,
+        successors: None,
+        reserved: Some("System"),
+    };
+    let store = MemoryDb::new();
+    let (import, _) = check(&src, &store, &*store.relationships).unwrap();
+    assert!(import.accounts.is_empty(), "{import:?}");
+}
+
+#[test]
+fn a_purge_follows_a_rotation_past_a_key_only_an_unreachable_file_names() {
+    let tree = Tree::new(&[
+        (
+            "accounts/erin.toml.deleting",
+            format!("[identity]\nfingerprint = \"{}\"\n", fp(1)).as_bytes(),
+        ),
+        (
+            "accounts/Carol.toml",
+            format!(
+                "password = \"{SECRET}\"\n[identity]\nfingerprint = \"{}\"\n",
+                fp(2)
+            )
+            .as_bytes(),
+        ),
+    ]);
+    if folds() {
+        return;
+    }
+    let accounts = tree.path("accounts");
+    let src = Sources {
+        accounts: &accounts,
+        roles: None,
+        successors: None,
+        reserved: None,
+    };
+    let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let moved = Mailbox::identified("erin", [2; 32]);
+    let store = MemoryDb::new();
+    let rotate = hxd_core::account_store::TxPart::RotateRows {
+        from: [1; 32],
+        to: [2; 32],
+        now: at,
+        report: Report::none(),
+        owe: Vec::new(),
+    };
+    store
+        .commit(&hxd_core::account_store::StoreTx {
+            expect: Vec::new(),
+            parts: vec![rotate],
+        })
+        .unwrap();
+    let core = &*store.relationships;
+    core.write(
+        &[Part::SetBlocked(
+            moved.clone(),
+            Mailbox::login("bob"),
+            true,
+            at,
+        )],
+        &Report::none(),
+    )
+    .unwrap();
+    assert_eq!(core.moved(&[1; 32]).unwrap(), [2; 32]);
+    check(&src, &store, core).unwrap();
+    assert!(core.relationships(&moved, at).unwrap().is_empty());
+}
+
+#[test]
+fn every_refusal_is_listed_at_once_with_its_line() {
+    let tree = Tree::new(&[
+        (
+            "accounts/alice.toml",
+            format!("password = \"{SECRET}\"\nname = \n").as_bytes(),
+        ),
+        ("accounts/guest.toml", b"bot = true\n"),
+    ]);
+    let refused = both(&tree, &[]).unwrap_err().0;
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert_eq!(refused[0].line, Some(2));
+}
+
+#[test]
+fn a_name_not_lowercase_is_imported_where_a_lookup_reaches_it_and_skipped_where_none_does() {
+    let tree = Tree::new(&[(
+        "accounts/Alice.toml",
+        format!("password = \"{SECRET}\"\n").as_bytes(),
+    )]);
+    let folds = tree.path("accounts/alice.toml").exists();
+    let import = both(&tree, &[]).unwrap();
+    let logins: Vec<_> = import
+        .accounts
+        .iter()
+        .map(|a| a.row.login.as_str())
+        .collect();
+    match folds {
+        true => assert_eq!(logins, ["alice"]),
+        false => assert!(logins.is_empty() && import.report[0].reason.contains("skipped")),
+    }
+}
+
+#[test]
+fn an_unfinished_delete_purges_its_mailboxes_in_the_core_and_owes_each_separate_store() {
+    let k1 = fp(1);
+    let tree = Tree::new(&[(
+        "accounts/erin.toml.deleting",
+        format!("[identity]\nfingerprint = \"{k1}\"\n").as_bytes(),
+    )]);
+    let (accounts, successors) = (tree.path("accounts"), tree.path("successors"));
+    let src = Sources {
+        accounts: &accounts,
+        roles: None,
+        successors: Some(&successors),
+        reserved: None,
+    };
+    let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let erin = Mailbox::identified("erin", [1; 32]);
+    let other = Mailbox::login("bob");
+    let memory = MemoryDb::new();
+    let sqlite = Arc::new(SqliteStore::in_memory().unwrap());
+    let cores: [(&dyn AccountStore, &dyn RelationshipStore); 2] =
+        [(&memory, &*memory.relationships), (&*sqlite, &*sqlite)];
+    for (store, core) in cores {
+        let blocks = [erin.clone(), Mailbox::login("erin")]
+            .map(|m| Part::SetBlocked(m, other.clone(), true, at));
+        core.write(&blocks, &Report::none()).unwrap();
+        check(&src, store, core).unwrap();
+        for m in [&erin, &Mailbox::login("erin")] {
+            assert!(core.relationships(m, at).unwrap().is_empty(), "{m:?}");
+        }
+        for s in StoreName::ALL {
+            let jobs: Vec<_> = store.jobs(s, 0).unwrap();
+            let specs: Vec<_> = jobs.into_iter().map(|j| j.job.spec).collect();
+            assert_eq!(specs, [JobSpec::purge(s, &erin)]);
+        }
+    }
+}
+
+/// Account files drawn from a few logins, keys and values, each field
+/// either way, so the rules meet each other.
+fn account_file() -> impl Strategy<Value = String> {
+    let key = prop::sample::select(vec![
+        fp(1),
+        fp(2),
+        fp(1).to_ascii_uppercase(),
+        format!("o{}", &fp(0)[1..]),
+        "zzz".into(),
+    ]);
+    (
+        prop::option::of(prop::sample::select(vec!["Alice", "", "B"])),
+        prop::option::of(prop::sample::select(vec![SECRET, "", "pw2"])),
+        prop::bool::weighted(0.15),
+        prop::collection::vec(prop::sample::select(vec!["mods", "ghosts", "everyone"]), 0..3),
+        prop::collection::btree_map(
+            prop::sample::select(vec!["send_chat", "read_chat", "chat_history", "bogus", "disconnect_users"]),
+            any::<bool>(),
+            0..3,
+        ),
+        prop::collection::vec(prop::sample::select(vec![3u8, 55, 64]), 0..2),
+        prop::collection::btree_map(
+            prop::sample::select(vec!["can_detach", "inbox", "personal", "moderate"]),
+            any::<bool>(),
+            0..2,
+        ),
+        prop::option::of(key),
+        prop::option::of(any::<bool>()),
+        prop::option::of(any::<bool>()),
+        prop::option::of(prop::sample::select(vec!["\"she/her\"", "\" x \"", "7"])),
+    )
+        .prop_map(|(name, pw, bot, roles, access, raw, extra, key, login, reserve, pronouns)| {
+            let mut t = String::new();
+            if let Some(n) = name {
+                t += &format!("name = \"{n}\"\n");
+            }
+            if let Some(p) = pw {
+                t += &format!("password = \"{p}\"\n");
+            }
+            t += &format!("bot = {bot}\nroles = {roles:?}\n[access]\nraw_deny = [9]\nraw_bits = {raw:?}\n");
+            for (k, v) in access {
+                t += &format!("{k} = {v}\n");
+            }
+            t += "[extra]\n";
+            for (k, v) in extra {
+                t += &format!("{k} = {v}\n");
+            }
+            t += "[identity]\n";
+            if let Some(k) = key {
+                t += &format!("fingerprint = \"{k}\"\n");
+            }
+            if let Some(l) = login {
+                t += &format!("login = {l}\n");
+            }
+            if let Some(r) = reserve {
+                t += &format!("reserve_name = {r}\n");
+            }
+            if let Some(p) = pronouns {
+                t += &format!("[profile]\npronouns = {p}\n");
+            }
+            t
+        })
+}
+
+/// Successors lines over a few keys: anchors, `next` anchors and
+/// rotations in each state, and a line that is none of them.
+fn successors_file() -> impl Strategy<Value = String> {
+    let line = (1u8..5, 1u8..5, 0u8..6).prop_map(|(a, b, kind)| match kind {
+        0 => format!("{} = {}\n", fp(a), b64(&[b; 32])),
+        1 => format!("{} = next {}\n", fp(a), b64(&[b; 32])),
+        2 => format!("{} => {}\n", fp(a), fp(b)),
+        3 => format!("{} => {} moved\n", fp(a), fp(b)),
+        4 => format!("{} => {} held\n", fp(a), fp(b)),
+        _ => "nonsense\n".into(),
+    });
+    prop::collection::vec(line, 0..6).prop_map(|l| l.concat())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    /// Whatever the sources, both stores agree with each other and with
+    /// `FileAuth`, or the import refuses and names where.
+    #[test]
+    fn an_import_answers_every_read_as_the_files_did(
+        files in prop::collection::btree_map(
+            prop::sample::select(vec!["alice", "bob", "carol", "Carol", "guest", "@ops", "system"]),
+            account_file(),
+            0..5,
+        ),
+        tombstone in prop::option::of(account_file()),
+        roles in prop::sample::select(vec![
+            "",
+            "[role.mods]\naccess = { send_chat = true }\nextra = { moderate = true }\n",
+            "[role.mods]\nposition = 2\ncolor = 255\n[role.admins]\naccess = { raw_bits = [55] }\n",
+        ]),
+        successors in successors_file(),
+    ) {
+        let mut owned: Vec<(String, Vec<u8>)> = (files.into_iter())
+            .map(|(login, body)| (format!("accounts/{login}.toml"), body.into_bytes()))
+            .collect();
+        owned.extend(tombstone.map(|t| ("accounts/erin.toml.deleting".into(), t.into_bytes())));
+        owned.push(("roles.toml".into(), roles.into()));
+        owned.push(("successors".into(), successors.into_bytes()));
+        let files: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (n.as_str(), &b[..])).collect();
+        let _ = both(&Tree::new(&files), &[]);
+    }
+}
+
+#[test]
+fn the_fuzz_targets_body_holds_over_its_seeds() {
+    for seed in super::differential::seeds() {
+        super::differential::fuzz_one(tempfile::tempdir().unwrap().path(), &seed);
+    }
+}

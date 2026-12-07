@@ -232,7 +232,7 @@ fn main() {
         pack_frame(0x70, 8, 0, &[(0x67, vec![0, 1])]),
         pack_frame(0x69, 9, 0, &[(0x65, b"both".to_vec())]),
     ];
-    for dir in ["corpus/frame", "corpus/session"] {
+    for dir in ["corpus/frame", "corpus/session", "corpus/account_import"] {
         std::fs::create_dir_all(dir).unwrap();
     }
     let mut session = b"TRTPHOTL\x00\x01\x00\x02".to_vec();
@@ -274,4 +274,10 @@ fn main() {
         session.extend_from_slice(r);
     }
     std::fs::write("corpus/session/person", &session).unwrap();
+    for (n, seed) in hxd_auth_file::import::differential::seeds()
+        .iter()
+        .enumerate()
+    {
+        std::fs::write(format!("corpus/account_import/{n}"), seed).unwrap();
+    }
 }

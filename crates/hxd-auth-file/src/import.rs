@@ -1,0 +1,631 @@
+//! The import (`docs/proposals/account-store.md` §11): the accounts
+//! directory, the roles file and the successors file read into the rows
+//! one commit writes, by §11.2's rule that who can log in, and how, what
+//! each identity reaches and what each mailbox is keyed by is the same
+//! after as before. A finding that would change that refuses the whole
+//! import; one that would not is dropped or skipped and reported.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use hl_identity::Fingerprint;
+use hxd_core::account::resolve::{AccountRow, Roles};
+use hxd_core::account_store::{link, AnchorRow, RotationChange, StoreTx, TxPart};
+use hxd_core::inbox::Mailbox;
+use hxd_core::outbox::{JobSpec, StoreName};
+use hxd_core::relationships::{self, RelationshipStore, Report};
+
+use crate::codec::{self, named_bit, AccountFile};
+use crate::successors::{self, Moves};
+use crate::valid_login;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod differential;
+#[cfg(test)]
+mod tests;
+
+/// Where the import reads from.
+pub struct Sources<'a> {
+    pub accounts: &'a Path,
+    pub roles: Option<&'a Path>,
+    pub successors: Option<&'a Path>,
+    /// The reserved system login, which no file makes an account.
+    pub reserved: Option<&'a str>,
+}
+
+/// What the import found in one file: never a line's text, which may
+/// hold a password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub file: PathBuf,
+    pub line: Option<usize>,
+    pub reason: String,
+}
+
+impl fmt::Display for Finding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.line {
+            Some(n) => write!(f, "{}:{n}: {}", self.file.display(), self.reason),
+            None => write!(f, "{}: {}", self.file.display(), self.reason),
+        }
+    }
+}
+
+/// Every refusal the sources hold, at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused(pub Vec<Finding>);
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, r) in self.0.iter().enumerate() {
+            write!(f, "{}{r}", if i == 0 { "" } else { "\n" })?;
+        }
+        Ok(())
+    }
+}
+
+/// An account as it imports.
+#[derive(Clone)]
+pub struct Imported {
+    pub row: AccountRow,
+    password: Option<String>,
+    pub fingerprint: Option<[u8; 32]>,
+}
+
+impl Imported {
+    pub fn has_password(&self) -> bool {
+        self.password.is_some()
+    }
+}
+
+impl fmt::Debug for Imported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (f.debug_struct("Imported").field("row", &self.row))
+            .field("has_password", &self.has_password())
+            .field("fingerprint", &self.fingerprint)
+            .finish()
+    }
+}
+
+/// A delete a stop left unfinished: its mailbox, and the relationships'
+/// other mailboxes it purges, as the delete purges them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delete {
+    pub mailbox: Mailbox,
+    pub also: Vec<Mailbox>,
+}
+
+/// A rotation as it imports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rotation {
+    pub from: [u8; 32],
+    pub to: [u8; 32],
+    pub moves: Moves,
+    /// Its record, where the store does not hold it yet.
+    pub record: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Import {
+    pub roles: Roles,
+    pub accounts: Vec<Imported>,
+    pub deletes: Vec<Delete>,
+    pub anchors: Vec<([u8; 32], AnchorRow)>,
+    pub rotations: Vec<Rotation>,
+    /// What was dropped or skipped.
+    pub report: Vec<Finding>,
+}
+
+impl Import {
+    /// The one commit that writes it, made at `at`. `password` makes the
+    /// part that sets a login's password from its text: the hasher's, for
+    /// the store keeps no password as written.
+    pub fn tx(&self, at: SystemTime, mut password: impl FnMut(&str, &str) -> TxPart) -> StoreTx {
+        let mut parts: Vec<TxPart> = self.roles.iter().cloned().map(TxPart::PutRole).collect();
+        for a in &self.accounts {
+            parts.push(TxPart::CreateAccount(a.row.clone(), at));
+            if let Some(p) = &a.password {
+                parts.push(password(&a.row.login, p));
+            }
+            if let Some(fp) = a.fingerprint {
+                parts.push(link::link(&a.row.login, fp));
+            }
+        }
+        for (identity, a) in &self.anchors {
+            parts.push(TxPart::Anchor {
+                identity: *identity,
+                successor: a.successor,
+                via_next: a.via_next,
+            });
+        }
+        for r in &self.rotations {
+            let (from, to) = (r.from, r.to);
+            parts.push(TxPart::Rotation(match r.moves {
+                Moves::Held => RotationChange::Hold { from, to, at },
+                _ => RotationChange::Accept {
+                    from,
+                    to,
+                    at,
+                    record: r.record.clone(),
+                },
+            }));
+            if r.moves == Moves::Done {
+                parts.push(TxPart::Rotation(RotationChange::Moved(from)));
+            }
+        }
+        for d in &self.deletes {
+            parts.push(TxPart::Purge(d.mailbox.clone()));
+            let purged = std::iter::once(&d.mailbox).chain(&d.also);
+            let purged = purged.cloned().map(relationships::Part::Purge).collect();
+            parts.push(TxPart::Relationships(purged, Report::none()));
+            for store in StoreName::ALL {
+                parts.push(TxPart::Job(JobSpec::purge(store, &d.mailbox)));
+            }
+        }
+        StoreTx {
+            expect: Vec::new(),
+            parts,
+        }
+    }
+}
+
+/// Read every source into what one commit writes, or refuse with every
+/// refusal at once. `core` is the relationships of the core file the
+/// import will commit to: the rotation records it keeps, and where a
+/// rotation moved a deleted account's rows.
+pub fn import(src: &Sources, core: &dyn RelationshipStore) -> Result<Import, Refused> {
+    let mut f = Findings::default();
+    let roles = match src.roles.map(|p| (p, std::fs::read_to_string(p))) {
+        None => Roles::default(),
+        Some((_, Err(e))) if e.kind() == std::io::ErrorKind::NotFound => Roles::default(),
+        Some((p, read)) => {
+            match read
+                .map_err(|e| e.to_string())
+                .and_then(|t| codec::parse_roles(&t))
+            {
+                Ok(roles) => roles,
+                Err(e) => {
+                    f.refuse(p, None, e);
+                    Roles::default()
+                }
+            }
+        }
+    };
+    let (accounts, deletes) = accounts(src, &roles, core, &mut f);
+    let (anchors, rotations) = match src.successors {
+        Some(p) => successors(p, core, &mut f),
+        None => Default::default(),
+    };
+    if !f.refused.is_empty() {
+        return Err(Refused(f.refused));
+    }
+    Ok(Import {
+        roles,
+        accounts,
+        deletes,
+        anchors,
+        rotations,
+        report: f.report,
+    })
+}
+
+#[derive(Default)]
+struct Findings {
+    refused: Vec<Finding>,
+    report: Vec<Finding>,
+}
+
+impl Findings {
+    fn refuse(&mut self, file: &Path, line: Option<usize>, reason: impl Into<String>) {
+        self.refused.push(finding(file, line, reason));
+    }
+    fn report(&mut self, file: &Path, line: Option<usize>, reason: impl Into<String>) {
+        self.report.push(finding(file, line, reason));
+    }
+}
+
+fn finding(file: &Path, line: Option<usize>, reason: impl Into<String>) -> Finding {
+    Finding {
+        file: file.to_owned(),
+        line,
+        reason: reason.into(),
+    }
+}
+
+/// The file's text parsed, or why not, by line and the parser's message
+/// alone, never the text it stopped at.
+fn parse(path: &Path) -> Result<AccountFile, (Option<usize>, String)> {
+    let text = std::fs::read_to_string(path).map_err(|e| (None, e.to_string()))?;
+    toml::from_str(&text).map_err(|e| {
+        let line = e.span().map(|s| text[..s.start].matches('\n').count() + 1);
+        // A message about a value may quote it, and this one is a secret:
+        // read as a table, however its key is spelled.
+        let table = toml::from_str::<toml::Table>(&text);
+        let secret = table.is_ok_and(|t| t.get("password").is_some_and(|p| !p.is_str()));
+        match secret {
+            true => (line, "password is not a string".to_owned()),
+            false => (line, e.message().to_owned()),
+        }
+    })
+}
+
+fn accounts(
+    src: &Sources,
+    roles: &Roles,
+    core: &dyn RelationshipStore,
+    f: &mut Findings,
+) -> (Vec<Imported>, Vec<Delete>) {
+    let dir = src.accounts;
+    // A listing cut short could miss an account, or a delete whose login
+    // or key would then go to someone else.
+    // Sorted, so what a refusal names doesn't hang on the order the
+    // filesystem lists the directory in.
+    let mut names = match std::fs::read_dir(dir).and_then(|rd| {
+        rd.map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>, _>>()
+    }) {
+        Ok(names) => names,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Default::default(),
+        Err(e) => {
+            f.refuse(dir, None, e.to_string());
+            return Default::default();
+        }
+    };
+    names.sort();
+    let mut live: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut tombstones = Vec::new();
+    let mut folded = Vec::new();
+    for name in names {
+        if let Some(login) = name.strip_suffix(".toml.deleting") {
+            if valid_login(login) {
+                tombstones.push((name.clone(), login.to_ascii_lowercase()));
+            }
+            continue;
+        }
+        let Some(login) = name.strip_suffix(".toml").filter(|l| valid_login(l)) else {
+            // A lookup by login opens `<login>.toml`, which a filesystem
+            // that folds case answers with this file too.
+            let cut = name.len().saturating_sub(5);
+            let (stem, ext) = name.split_at_checked(cut).unwrap_or_default();
+            if ext.eq_ignore_ascii_case(".toml") && valid_login(stem) {
+                folded.push((name.clone(), stem.to_ascii_lowercase()));
+            }
+            continue;
+        };
+        // Through a symlink, as a lookup reads it.
+        match std::fs::metadata(dir.join(&name)) {
+            Ok(m) if !m.is_file() => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => f.refuse(&dir.join(&name), None, e.to_string()),
+            Ok(_) => {}
+        }
+        live.entry(login.to_ascii_lowercase())
+            .or_default()
+            .push(name.clone());
+    }
+    // Listed by no lookup, by key or of every login; reached by its login
+    // alone, where it is reached at all.
+    for (name, login) in folded {
+        let path = dir.join(&name);
+        let lookup = std::fs::metadata(dir.join(format!("{login}.toml")));
+        if !live.contains_key(&login) && lookup.is_ok_and(|m| m.is_file()) {
+            let why =
+                format!("its login reaches it, but no listing does; rename it to {login}.toml");
+            f.refuse(&path, None, why);
+        } else if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            f.report(
+                &path,
+                None,
+                "its extension not lowercase, no login reaches it; skipped",
+            );
+        }
+    }
+    let mut accounts = Vec::new();
+    let mut linked: HashMap<[u8; 32], PathBuf> = HashMap::new();
+    for (login, names) in &live {
+        if names.len() > 1 {
+            let path = dir.join(&names[0]);
+            f.refuse(
+                &path,
+                None,
+                format!("{} names the same login", names[1..].join(", ")),
+            );
+            continue;
+        }
+        let path = dir.join(&names[0]);
+        if names[0] != format!("{login}.toml") {
+            // A lookup opens `<login>.toml`: on a filesystem that folds case
+            // that is this file, and on one that does not, nothing.
+            let folded = std::fs::metadata(dir.join(format!("{login}.toml")));
+            if !folded.is_ok_and(|m| m.is_file()) {
+                // Its key still stands in a lookup by key, which finds it
+                // and then no account: no other account may take the key.
+                let key = parse(&path).ok().and_then(|file| canonical(&file));
+                if let Some(other) = key.and_then(|fp| linked.insert(fp, path.clone())) {
+                    f.refuse(
+                        &path,
+                        None,
+                        format!("links the key {} links", other.display()),
+                    );
+                }
+                f.report(
+                    &path,
+                    None,
+                    "not lowercase, so no login reaches it; skipped",
+                );
+                continue;
+            }
+        }
+        if src.reserved.map(str::to_ascii_lowercase).as_deref() == Some(login.as_str()) {
+            f.report(&path, None, "the reserved system login; skipped");
+            continue;
+        }
+        let file = match parse(&path) {
+            Ok(file) => file,
+            Err((line, why)) => {
+                f.refuse(&path, line, why);
+                continue;
+            }
+        };
+        let Some(a) = account(login, &path, file, roles, f) else {
+            continue;
+        };
+        if let Some(fp) = a.fingerprint {
+            if let Some(other) = linked.insert(fp, path.clone()) {
+                f.refuse(
+                    &path,
+                    None,
+                    format!("links the key {} links", other.display()),
+                );
+            }
+        }
+        accounts.push(a);
+    }
+    let mut deletes = Vec::new();
+    for (name, login) in tombstones {
+        let path = dir.join(&name);
+        if live.contains_key(&login) {
+            f.refuse(
+                &path,
+                None,
+                "a delete unfinished beside a live file of its login",
+            );
+            continue;
+        }
+        let file = match parse(&path) {
+            Ok(file) => file,
+            Err((line, why)) => {
+                f.refuse(&path, line, why);
+                continue;
+            }
+        };
+        let mut also = Vec::new();
+        let fingerprint = file.fingerprint();
+        // Its purge would take the live account's rows.
+        if let Some(other) = fingerprint.and_then(|fp| linked.get(&fp)) {
+            let why = format!("a delete unfinished whose key {} links", other.display());
+            f.refuse(&path, None, why);
+            continue;
+        }
+        if let Some(fp) = fingerprint {
+            also.push(Mailbox::login(login.clone()));
+            // And where a rotation moved its rows, but for a key an
+            // account links, whose rows are its own.
+            let owned = |k: &[u8; 32]| accounts.iter().any(|a| a.fingerprint == Some(*k));
+            match core.moved(&fp) {
+                Ok(moved) if moved != fp && !owned(&moved) => {
+                    also.push(Mailbox::identified(login.clone(), moved));
+                }
+                Ok(_) => {}
+                Err(e) => f.refuse(&path, None, format!("reading the store: {e}")),
+            }
+        }
+        let mailbox = Mailbox { login, fingerprint };
+        deletes.push(Delete { mailbox, also });
+    }
+    (accounts, deletes)
+}
+
+/// The key a file links, where a lookup by key finds it: one spelled so
+/// that only a parse reads it reaches nothing.
+fn canonical(file: &AccountFile) -> Option<[u8; 32]> {
+    let text = file.identity.fingerprint.as_deref()?;
+    let fp = hl_identity::Fingerprint::parse(text)?;
+    fp.to_string().eq_ignore_ascii_case(text).then_some(fp.0)
+}
+
+/// One account file's account, `None` where it is refused.
+fn account(
+    login: &str,
+    path: &Path,
+    mut file: AccountFile,
+    roles: &Roles,
+    f: &mut Findings,
+) -> Option<Imported> {
+    let refused = f.refused.len();
+    if file.bot {
+        if file.identity.fingerprint.is_some() {
+            f.refuse(path, None, "a bot account has no linked identity");
+        }
+        if login == "guest" {
+            f.refuse(path, None, "the guest account cannot be a bot");
+        }
+        if file.password().is_some() {
+            f.report(
+                path,
+                None,
+                "a bot's password, which nothing checks, dropped",
+            );
+        }
+        file.password = None;
+    }
+    let fingerprint = canonical(&file);
+    let parsed = file.fingerprint();
+    // A bot's key is refused above.
+    if let (Some(fp), None, false) = (parsed, fingerprint, file.bot) {
+        // Its mailbox is keyed by the key, though no lookup by key finds it:
+        // neither linked nor unlinked keeps both.
+        let why = format!(
+            "identity.fingerprint is spelled other than canonically; rewrite it as {}",
+            Fingerprint(fp)
+        );
+        f.refuse(path, None, why);
+    } else if file.identity.fingerprint.is_some() && fingerprint.is_none() && !file.bot {
+        if file.password().is_some() {
+            f.report(
+                path,
+                None,
+                "identity.fingerprint, which reaches no identity, dropped",
+            );
+        } else {
+            f.refuse(
+                path,
+                None,
+                "identity.fingerprint reaches no identity and there is no password: \
+                 nothing logs in to it, and dropping the key would open it to the empty password",
+            );
+        }
+    }
+    if f.refused.len() > refused {
+        return None;
+    }
+    for key in file.access.named.keys().filter(|k| named_bit(k).is_none()) {
+        f.report(path, None, format!("unknown access key {key:?} dropped"));
+    }
+    let raw = file.access.raw_bits.iter().chain(&file.access.raw_deny);
+    for b in raw.filter(|b| **b > 63) {
+        f.report(path, None, format!("bit {b}, past 63, dropped"));
+    }
+    if let Some((_, false)) = file.profile.pronouns() {
+        f.report(path, None, "pronouns the rule rejects dropped");
+    }
+    let mut row = file.row(login);
+    let mut seen = HashSet::new();
+    row.roles.retain(|name| {
+        let why = match (roles.get(name), seen.insert(name.clone())) {
+            (None, _) => "no role",
+            (_, false) => "a role listed again",
+            _ => return true,
+        };
+        f.report(path, None, format!("{why} {name:?} dropped"));
+        false
+    });
+    Some(Imported {
+        row,
+        password: file.password().map(str::to_owned),
+        fingerprint,
+    })
+}
+
+fn successors(
+    path: &Path,
+    core: &dyn RelationshipStore,
+    f: &mut Findings,
+) -> (Vec<([u8; 32], AnchorRow)>, Vec<Rotation>) {
+    let read = match std::fs::read(path) {
+        Ok(bytes) => successors::read(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Default::default(),
+        // Imported empty, every anchor would be forgotten for good.
+        Err(e) => {
+            f.refuse(path, None, e.to_string());
+            return Default::default();
+        }
+    };
+    for (line, what) in &read.warnings {
+        f.report(path, *line, what.clone());
+    }
+    if read.lossy {
+        f.report(
+            path,
+            None,
+            "not UTF-8 throughout; lines that are not skipped",
+        );
+    }
+    let mut anchors: Vec<_> = (read.anchors.iter())
+        .map(|(id, s)| {
+            let via_next = read.successors.contains(id);
+            let row = AnchorRow {
+                successor: *s,
+                via_next,
+            };
+            (id.0, row)
+        })
+        .collect();
+    anchors.sort_by_key(|(id, _)| *id);
+    let mut rotations = Vec::new();
+    let mut into: HashMap<Fingerprint, Fingerprint> = HashMap::new();
+    for from in &read.order {
+        let (to, mut moves) = read.rotated[from];
+        let kept = match core.rotation_from(&from.0) {
+            Ok(kept) => kept.map(|(s, _)| s),
+            Err(e) => {
+                f.refuse(path, None, format!("reading the store: {e}"));
+                continue;
+            }
+        };
+        // The store holds one live rotation into a key; a second, from an
+        // older build, stays refused and moves nothing more.
+        let first = (moves != Moves::Held)
+            .then(|| into.get(&to).copied())
+            .flatten();
+        if first.is_some() {
+            moves = Moves::Held;
+            let what = format!(
+                "a second rotation into {}, from {}, held",
+                to.short(),
+                from.short()
+            );
+            f.report(path, None, what);
+        }
+        // Imported or left out, the store would take neither: the step it
+        // refuses, or a predecessor refused today let in.
+        if let (Some(_), Some(first)) = (kept.filter(|k| *k == to.0), first) {
+            let what = format!(
+                "the rotation from {from} to {to} would be held, as the second into {to} \
+                 after the one from {first}, but the store keeps its record; move its line \
+                 before {first}'s in the successors file so it is the one imported live, \
+                 then start again. If {first} also has a record kept, no edit of the file \
+                 imports both: the store holds one live rotation into a key and no hold \
+                 beside a record, and the install needs support"
+            );
+            f.refuse(path, None, what);
+            continue;
+        }
+        if kept == Some(to.0) && moves == Moves::Held {
+            let what = format!(
+                "the rotation from {from} to {to} is held, but the store keeps its record, \
+                 which a held rotation never has; neither a hold nor a live rotation keeps \
+                 what the server holds now, and the install needs support"
+            );
+            f.refuse(path, None, what);
+            continue;
+        }
+        if let Some(k) = kept.filter(|k| moves == Moves::Held || *k != to.0) {
+            let what = format!(
+                "the rotation from {from} {} {to}, but the store keeps a record of a \
+                 rotation from it to {}; fix the successors file by hand to agree with \
+                 the record, then start again",
+                if moves == Moves::Held {
+                    "is held, into"
+                } else {
+                    "is to"
+                },
+                Fingerprint(k),
+            );
+            f.refuse(path, None, what);
+            continue;
+        }
+        if moves != Moves::Held {
+            into.insert(to, *from);
+        }
+        rotations.push(Rotation {
+            from: from.0,
+            to: to.0,
+            moves,
+            record: (read.records.get(from).cloned()).filter(|_| moves != Moves::Held),
+        });
+    }
+    (anchors, rotations)
+}

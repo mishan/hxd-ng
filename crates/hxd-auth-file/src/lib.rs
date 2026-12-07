@@ -52,7 +52,9 @@ use hxd_core::{
 };
 
 pub mod codec;
+pub mod import;
 pub mod roles;
+pub mod successors;
 pub use codec::named_bit;
 use codec::AccountFile;
 pub use roles::{Role, Roles, EVERYONE};
@@ -417,7 +419,7 @@ fn settled(stamp: &FileStamp, now: SystemTime) -> bool {
 
 /// A login is a filename component; keep it boring. Same character set the
 /// original servers accepted in practice.
-fn valid_login(login: &str) -> bool {
+pub(crate) fn valid_login(login: &str) -> bool {
     !login.is_empty()
         && login.len() <= 31
         && login
