@@ -66,6 +66,8 @@ pub enum TxPart {
     /// The account and every row of it.
     DeleteAccount(String),
     Password(password::PasswordChange),
+    /// A password's hash made again, its credential unchanged.
+    Rehash(password::Rehash),
     Link(link::LinkChange),
     /// Made or replaced.
     PutRole(Role),
@@ -145,7 +147,7 @@ impl TxPart {
             TxPart::Password(p) if p.hash().is_none() => 3,
             TxPart::ClearHopeSecrets(_) => 4,
             TxPart::CreateAccount(..) | TxPart::UpdateAccount(_) => 5,
-            TxPart::Link(_) | TxPart::Password(_) => 6,
+            TxPart::Link(_) | TxPart::Password(_) | TxPart::Rehash(_) => 6,
             TxPart::Anchor { .. } | TxPart::Rotation(_) => 7,
             TxPart::Purge(_) => 8,
             TxPart::Claim { .. } => 9,

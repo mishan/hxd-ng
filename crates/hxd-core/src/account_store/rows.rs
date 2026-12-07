@@ -203,6 +203,9 @@ impl Touched {
             P::Password(p) => {
                 self.logins.insert(p.login().to_owned());
             }
+            P::Rehash(r) => {
+                self.logins.insert(r.login().to_owned());
+            }
             P::Link(l) => {
                 self.logins.insert(l.login().to_owned());
             }

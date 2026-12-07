@@ -130,6 +130,15 @@ impl AccountRows {
                 (a.generation, a.cred_gen) = (g, g);
                 self.checked(p.login())
             })(),
+            TxPart::Rehash(r) => (|| {
+                let a = self.existing(r.login())?;
+                if a.password.as_ref() != Some(r.from()) {
+                    return Err(refused(format!("{}: its hash has changed", r.login())));
+                }
+                a.password = Some(r.to().clone());
+                a.generation = g;
+                Ok(())
+            })(),
             TxPart::Link(l) => (|| {
                 let a = self.existing(l.login())?;
                 a.fingerprint = l.fingerprint().copied();

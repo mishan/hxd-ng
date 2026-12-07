@@ -433,6 +433,14 @@ pub(crate) fn part_in(
             }
             Ok(())
         })(),
+        TxPart::Rehash(r) => (|| {
+            let n = sql(c.execute(
+                "UPDATE account SET password_hash = ?3, generation = ?4
+                 WHERE login = ?1 AND password_hash = ?2",
+                params![r.login(), r.from().phc(), r.to().phc(), g],
+            ))?;
+            one(n, || format!("{}: no account holding that hash", r.login()))
+        })(),
         TxPart::Link(l) => (|| {
             let n = sql(c.execute(
                 "UPDATE account SET identity_fp = ?2, generation = ?3 WHERE login = ?1",

@@ -59,6 +59,23 @@ pub use codec::named_bit;
 use codec::AccountFile;
 pub use roles::{Role, Roles, EVERYONE};
 
+/// The guest account a first run makes.
+pub const GUEST: &str = "# Default guest account, created on first run. Delete this file\n\
+     # to disable guest logins.\n\
+     name = \"guest\"\n\n\
+     [access]\n\
+     read_chat = true\n\
+     read_chat_history = true\n\
+     send_chat = true\n\
+     create_pchats = true\n\
+     send_msgs = true\n\
+     get_user_info = true\n\
+     use_any_name = true\n\
+     # Guests may not post images. Uncomment to let them, and\n\
+     # read docs/inline-media.md first — this is the one bit\n\
+     # that lets a stranger put a picture on everyone's screen.\n\
+     # send_media = true\n";
+
 /// The flat-file backend.
 pub struct FileAuth {
     dir: PathBuf,
@@ -351,24 +368,7 @@ impl FileAuth {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
-        write_new(
-            &dir.join("guest.toml"),
-            "# Default guest account, created on first run. Delete this file\n\
-             # to disable guest logins.\n\
-             name = \"guest\"\n\n\
-             [access]\n\
-             read_chat = true\n\
-             read_chat_history = true\n\
-             send_chat = true\n\
-             create_pchats = true\n\
-             send_msgs = true\n\
-             get_user_info = true\n\
-             use_any_name = true\n\
-             # Guests may not post images. Uncomment to let them, and\n\
-             # read docs/inline-media.md first — this is the one bit\n\
-             # that lets a stranger put a picture on everyone's screen.\n\
-             # send_media = true\n",
-        )?;
+        write_new(&dir.join("guest.toml"), GUEST)?;
         Ok(())
     }
 

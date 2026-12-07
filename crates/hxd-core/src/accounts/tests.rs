@@ -1,0 +1,250 @@
+use std::collections::BTreeMap;
+use std::time::UNIX_EPOCH;
+
+use super::*;
+use crate::account::resolve::AccountRow;
+use crate::account_store::password::{HopeKey, SealedSecret};
+use crate::account_store::{link, MemoryDb, TxPart};
+
+const PW: &str = "pw";
+
+fn row(login: &str) -> AccountRow {
+    AccountRow {
+        login: login.into(),
+        ..AccountRow::default()
+    }
+}
+
+/// alice has a password and its secret; carol a password with no secret;
+/// unread a hash this build does not verify; unopened a secret that does
+/// not open; kiosk no password; linked no password and a key; robot is
+/// a bot. alice's hash was made at `made_with`'s parameters.
+fn accounts(made_with: &Hasher, hasher: Hasher) -> (Arc<MemoryDb>, Accounts) {
+    let store = Arc::new(MemoryDb::new());
+    let key = HopeKey::from_bytes([7; 32]);
+    let hope = HopeSecrets::new(HopeKey::from_bytes([7; 32])).unwrap();
+    let at = UNIX_EPOCH;
+    let mut parts = Vec::new();
+    for login in ["alice", "carol", "unread", "unopened", "kiosk", "linked"] {
+        parts.push(TxPart::CreateAccount(row(login), at));
+    }
+    parts.push(TxPart::CreateAccount(
+        AccountRow {
+            bot: true,
+            ..row("robot")
+        },
+        at,
+    ));
+    parts.push(password::set("alice", PW, made_with, Some(&hope)).unwrap());
+    parts.push(password::set("carol", PW, made_with, None).unwrap());
+    // argon2i, which this build does not run.
+    let argon2i = "$argon2i$v=19$m=16,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNo";
+    parts.push(password::set_for_test("unread", argon2i, None));
+    let torn = SealedSecret::from_stored(key.id().to_vec(), vec![0; 12], vec![0; 40]);
+    let unopened = password::set("unopened", PW, made_with, None).unwrap();
+    let TxPart::Password(p) = &unopened else {
+        unreachable!()
+    };
+    parts.push(password::set_for_test(
+        "unopened",
+        p.hash().unwrap().phc(),
+        Some(torn),
+    ));
+    parts.push(link::link("linked", [1; 32]));
+    store
+        .commit(&StoreTx {
+            expect: Vec::new(),
+            parts,
+        })
+        .unwrap();
+    let accounts = Accounts::open(store.clone(), Arc::new(hasher), 2, 8, Some(hope), None).unwrap();
+    (store, accounts)
+}
+
+/// What a login answers, as a frontend tells it apart.
+fn answer(r: &Result<Account, AuthError>) -> &'static str {
+    match r {
+        Ok(_) => "admitted",
+        Err(AuthError::NoSuchAccount) => "no such account",
+        Err(AuthError::BadProof) => "wrong password",
+        Err(AuthError::Backend(_)) => "backend",
+    }
+}
+
+/// Every refusal of a non-empty password answers as a wrong password or
+/// an unknown login, which the login path tells alike, and costs one
+/// verify, or one secret opened, whatever it met; and changes nothing.
+#[test]
+fn a_refused_login_answers_costs_and_changes_alike_whatever_it_met() {
+    let (store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let plain = [
+        ("nobody", "no such account"),
+        ("alice", "wrong password"),
+        ("unread", "wrong password"),
+        ("kiosk", "wrong password"),
+        ("linked", "wrong password"),
+        ("robot", "wrong password"),
+    ];
+    let keyed = [
+        ("nobody", "no such account"),
+        ("alice", "wrong password"),
+        ("carol", "wrong password"),
+        ("unopened", "wrong password"),
+        ("robot", "wrong password"),
+    ];
+    let before = store.load().unwrap();
+    let shown: BTreeMap<_, _> = (a.list_accounts().unwrap().into_iter())
+        .map(|a| (a.login.clone(), a))
+        .collect();
+    for (login, want) in plain {
+        let runs = a.hasher.runs();
+        let got = a.authenticate(login, Proof::Plain(b"wrong"));
+        assert_eq!(answer(&got), want, "plain {login}");
+        assert_eq!(a.hasher.runs() - runs, 1, "plain {login}: one verify");
+    }
+    let hope = a.hope.as_ref().unwrap();
+    for (login, want) in keyed {
+        let opens = hope.opens();
+        let got = a.authenticate(login, Proof::Keyed(&|p| p == "wrong"));
+        assert_eq!(answer(&got), want, "keyed {login}");
+        assert_eq!(hope.opens() - opens, 1, "keyed {login}: one open");
+    }
+    // An empty password is no guess: refused at once, but where no
+    // password stands in its way.
+    for login in ["nobody", "alice", "unread", "linked", "robot"] {
+        let runs = a.hasher.runs();
+        assert!(a.authenticate(login, Proof::Plain(b"")).is_err(), "{login}");
+        assert_eq!(a.hasher.runs(), runs, "{login}: no verify");
+    }
+    assert_eq!(store.load().unwrap(), before, "the store as it was");
+    let after: BTreeMap<_, _> = (a.list_accounts().unwrap().into_iter())
+        .map(|a| (a.login.clone(), a))
+        .collect();
+    assert_eq!(after, shown, "the view as it was");
+}
+
+/// The right proofs admit, each the way it is meant to.
+#[test]
+fn each_account_is_reached_as_it_should_be() {
+    let (_, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let admitted = |login: &str, proof| answer(&a.authenticate(login, proof));
+    assert_eq!(admitted("ALICE", Proof::Plain(PW.as_bytes())), "admitted");
+    assert_eq!(admitted("alice", Proof::Keyed(&|p| p == PW)), "admitted");
+    assert_eq!(admitted("carol", Proof::Plain(PW.as_bytes())), "admitted");
+    assert_eq!(admitted("kiosk", Proof::Plain(b"")), "admitted");
+    assert_eq!(
+        admitted("kiosk", Proof::Keyed(&|p| p.is_empty())),
+        "admitted"
+    );
+    assert_eq!(a.lookup("linked").unwrap().login, "linked");
+    assert_eq!(
+        a.find_by_fingerprint(&[1; 32]).unwrap().map(|a| a.login),
+        Some("linked".into())
+    );
+    // HOPE names a login only by MAC, over those a secret or no password
+    // can answer for.
+    assert_eq!(
+        a.logins().unwrap(),
+        ["alice", "kiosk", "linked", "robot", "unopened"]
+    );
+}
+
+/// A login on a hash made at older parameters has it made again at this
+/// build's, and is the same credential: its generation moves, its
+/// `cred_gen` and secret stay. A refused login rehashes nothing.
+#[test]
+fn a_login_on_an_old_hash_rehashes_it_and_its_credential_stands() {
+    let (store, a) = accounts(&Hasher::cheap(), Hasher::new().unwrap());
+    let was = store.load().unwrap().accounts["alice"].clone();
+    assert!(!a.hasher.is_current(was.password.as_ref().unwrap()));
+    assert!(a.authenticate("alice", Proof::Plain(b"wrong")).is_err());
+    assert_eq!(store.load().unwrap().accounts["alice"], was);
+
+    a.authenticate("alice", Proof::Plain(PW.as_bytes()))
+        .unwrap();
+    let now = store.load().unwrap().accounts["alice"].clone();
+    assert!(a.hasher.is_current(now.password.as_ref().unwrap()));
+    assert!(now.generation > was.generation);
+    assert_eq!((now.cred_gen, &now.hope), (was.cred_gen, &was.hope));
+    // The view took it, and the new hash verifies.
+    let viewed = a.entry("alice").unwrap().stored.clone();
+    assert_eq!(viewed, now);
+    a.authenticate("alice", Proof::Plain(PW.as_bytes()))
+        .unwrap();
+    assert_eq!(store.load().unwrap().accounts["alice"], now);
+}
+
+/// A password set between a login's verify and its rehash stands: the
+/// rehash is of the hash verified, and the store keeps the newer one,
+/// with its secret.
+#[test]
+fn a_rehash_leaves_a_password_set_since_its_verify() {
+    let (store, a) = accounts(&Hasher::cheap(), Hasher::new().unwrap());
+    let verified = (store.load().unwrap().accounts["alice"].password.clone()).unwrap();
+    let set = password::set("alice", "other", &Hasher::cheap(), None).unwrap();
+    let tx = StoreTx {
+        expect: Vec::new(),
+        parts: vec![set],
+    };
+    let writing = a.writes.lock().unwrap();
+    a.install(&writing, &store.commit(&tx).unwrap().rows);
+    drop(writing);
+    let was = store.load().unwrap().accounts["alice"].clone();
+    a.rehash("alice", PW.as_bytes(), &verified);
+    assert_eq!(store.load().unwrap().accounts["alice"], was);
+    assert_eq!(a.entry("alice").unwrap().stored, was);
+}
+
+/// Rows a store loaded, served as they are, writing nothing.
+struct Fixed(Snapshot);
+
+impl AccountStore for Fixed {
+    fn load(&self) -> Result<Snapshot, StoreError> {
+        Ok(self.0.clone())
+    }
+    fn commit_then(
+        &self,
+        _: &StoreTx,
+        _: &mut dyn FnMut(),
+    ) -> Result<crate::account_store::Committed, StoreError> {
+        Err(StoreError("fixed".into()))
+    }
+    fn jobs(
+        &self,
+        _: crate::outbox::StoreName,
+        _: i64,
+    ) -> Result<Vec<crate::outbox::JobRow>, StoreError> {
+        Ok(Vec::new())
+    }
+}
+
+/// A bot is reached by neither proof, even where its row holds a
+/// password and a secret that would answer, as no store writes it.
+#[test]
+fn no_password_or_secret_reaches_a_bot() {
+    let hope = HopeSecrets::new(HopeKey::from_bytes([7; 32])).unwrap();
+    let mut snap = Snapshot::default();
+    let TxPart::Password(p) = password::set("robot", PW, &Hasher::cheap(), Some(&hope)).unwrap()
+    else {
+        unreachable!()
+    };
+    let robot = StoredAccount {
+        row: AccountRow {
+            bot: true,
+            ..row("robot")
+        },
+        password: p.hash().cloned(),
+        hope: p.hope().cloned(),
+        fingerprint: None,
+        generation: 1,
+        cred_gen: 1,
+        created_at: 0,
+    };
+    snap.accounts.insert("robot".into(), robot);
+    let store = Arc::new(Fixed(snap));
+    let a = Accounts::open(store, Arc::new(Hasher::cheap()), 1, 1, Some(hope), None).unwrap();
+    let keyed = a.authenticate("robot", Proof::Keyed(&|p| p == PW));
+    assert_eq!(answer(&keyed), "wrong password");
+    let plain = a.authenticate("robot", Proof::Plain(PW.as_bytes()));
+    assert_eq!(answer(&plain), "wrong password");
+}
