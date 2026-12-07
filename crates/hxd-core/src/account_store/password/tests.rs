@@ -123,6 +123,17 @@ fn a_failure_changes_nothing_and_shows_no_secret() {
                 PasswordHash(format!("{PASSWORD}$argon2id")),
             ),
             ("a hash past the ceiling", asking(CEILING.0 + 1024)),
+            // Parsed whole, yet nothing to verify against: argon2 would
+            // refuse it without running, which would time it apart.
+            (
+                "a hash with no salt or output",
+                PasswordHash("$argon2id$v=19$m=19456,t=2,p=1".into()),
+            ),
+            ("a hash with no output", without_output(&stored)),
+            (
+                "a hash with a salt too short",
+                PasswordHash("$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaGhhc2hoYXNoaGFzaA".into()),
+            ),
         ] {
             let e = verifier
                 .verify(Some(bad), PASSWORD.into())
@@ -184,4 +195,17 @@ fn verifies_past_the_bound_wait_and_past_the_waiting_are_busy() {
         assert_eq!(waiting.await.unwrap(), Ok(true));
         assert_eq!(hasher.runs(), 1);
     });
+}
+
+/// `hash` with its output cut off.
+fn without_output(hash: &PasswordHash) -> PasswordHash {
+    let s = &hash.0;
+    PasswordHash(s[..s.rfind('$').unwrap()].to_string())
+}
+
+/// A verifier that could run none would leave every verify waiting.
+#[test]
+#[should_panic(expected = "wait forever")]
+fn a_verifier_that_runs_none_is_refused() {
+    Verifier::new(Arc::new(Hasher::cheap()), 0, 4);
 }

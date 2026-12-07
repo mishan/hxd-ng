@@ -34,6 +34,7 @@ fn quantile(times: &mut [Duration], q: f64) -> f64 {
 fn main() {
     let running = (std::env::args().nth(1).and_then(|a| a.parse().ok()))
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    assert!(running > 0, "running at once must be at least 1");
     let hasher = Arc::new(Hasher::new().unwrap());
     println!("{hasher:?}, running {running}");
     let rss = peak_rss_mib();

@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use argon2::password_hash::{self, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{self, PasswordHasher, PasswordVerifier, Salt, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use tokio::sync::Semaphore;
 
@@ -277,7 +277,15 @@ fn within_ceiling(phc: &str) -> Option<(password_hash::PasswordHash<'_>, Params)
     let argon2id = Algorithm::try_from(hash.algorithm).ok() == Some(Algorithm::Argon2id);
     let params = Params::try_from(&hash).ok()?;
     let (m, t, p) = CEILING;
+    // A salt argon2 accepts and an output to compare, so the verify runs
+    // rather than failing at once.
+    let mut salt = [0u8; Salt::MAX_LENGTH];
+    let salted = (hash.salt)
+        .and_then(|s| s.decode_b64(&mut salt).ok())
+        .is_some_and(|s| s.len() >= argon2::MIN_SALT_LEN);
     (argon2id
+        && salted
+        && hash.hash.is_some()
         && hash.version == Some(Version::V0x13.into())
         && params.m_cost() <= m
         && params.t_cost() <= t
@@ -327,6 +335,7 @@ pub struct Verifier {
 
 impl Verifier {
     pub fn new(hasher: Arc<Hasher>, running: usize, waiting: usize) -> Verifier {
+        assert!(running > 0, "a verifier that runs none would wait forever");
         Verifier {
             hasher,
             running: Arc::new(Semaphore::new(running)),
@@ -343,6 +352,8 @@ impl Verifier {
         stored: Option<PasswordHash>,
         given: Vec<u8>,
     ) -> Result<bool, VerifyError> {
+        // Wiped however this returns: busy, given up or answered.
+        let given = zeroize::Zeroizing::new(given);
         if given.is_empty() {
             return Ok(false);
         }
@@ -355,7 +366,6 @@ impl Verifier {
         // does not free a place while its argon2 still runs.
         let work = crate::instrument::blocking("password", move || {
             let _held = (admitted, running);
-            let given = zeroize::Zeroizing::new(given);
             hasher.check(stored.as_ref(), &given)
         });
         match tokio::task::spawn_blocking(work).await {
