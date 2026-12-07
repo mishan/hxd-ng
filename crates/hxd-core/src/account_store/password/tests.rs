@@ -32,8 +32,8 @@ fn asking(m: u32) -> PasswordHash {
 fn a_set_password_verifies_and_no_other_does() {
     let hasher = Arc::new(Hasher::cheap());
     let verifier = Verifier::new(hasher.clone(), 2, 0);
-    let stored = hash_of(set("alice", PASSWORD, &hasher).unwrap());
-    let again = hash_of(set("alice", PASSWORD, &hasher).unwrap());
+    let stored = hash_of(set("alice", PASSWORD, &hasher, None).unwrap());
+    let again = hash_of(set("alice", PASSWORD, &hasher, None).unwrap());
     assert_ne!(stored, again, "each hash is salted afresh");
     block_on(async {
         for (given, want) in [(PASSWORD, true), ("correct horse", false), ("", false)] {
@@ -46,11 +46,11 @@ fn a_set_password_verifies_and_no_other_does() {
 #[test]
 fn a_hash_says_whether_it_was_made_at_the_parameters_in_use() {
     let cheap = Hasher::cheap();
-    let made = hash_of(set("alice", PASSWORD, &cheap).unwrap());
+    let made = hash_of(set("alice", PASSWORD, &cheap, None).unwrap());
     assert!(cheap.is_current(&made));
     let real = Hasher::new().unwrap();
     assert!(!real.is_current(&made));
-    assert!(real.is_current(&hash_of(set("alice", PASSWORD, &real).unwrap())));
+    assert!(real.is_current(&hash_of(set("alice", PASSWORD, &real, None).unwrap())));
     assert!(!real.is_current(&PasswordHash("not a hash".into())));
 }
 
@@ -63,7 +63,7 @@ fn a_hash_says_whether_it_was_made_at_the_parameters_in_use() {
 fn an_unknown_login_and_a_wrong_password_answer_alike() {
     let hasher = Arc::new(Hasher::new().unwrap());
     let verifier = Verifier::new(hasher.clone(), 1, 0);
-    let stored = hash_of(set("alice", PASSWORD, &hasher).unwrap());
+    let stored = hash_of(set("alice", PASSWORD, &hasher, None).unwrap());
     let cases: [(&str, Option<PasswordHash>); 3] = [
         ("a wrong password", Some(stored)),
         ("no account", None),
@@ -107,14 +107,14 @@ fn an_unknown_login_and_a_wrong_password_answer_alike() {
 fn a_failure_changes_nothing_and_shows_no_secret() {
     let hasher = Arc::new(Hasher::cheap());
     let verifier = Verifier::new(hasher.clone(), 2, 1);
-    let stored = hash_of(set("alice", PASSWORD, &hasher).unwrap());
+    let stored = hash_of(set("alice", PASSWORD, &hasher, None).unwrap());
     let shown = |text: String| {
         assert!(!text.contains(PASSWORD), "{text}");
         assert!(!text.contains("$argon2"), "{text}");
     };
     let failures: Vec<(&str, String)> = block_on(async {
         let mut failures = Vec::new();
-        let e = set("alice", "", &hasher).unwrap_err();
+        let e = set("alice", "", &hasher, None).unwrap_err();
         assert_eq!(e, HashError::Empty);
         failures.push(("an empty password", format!("{e} {e:?}")));
         for (what, bad) in [
@@ -161,7 +161,7 @@ fn a_failure_changes_nothing_and_shows_no_secret() {
     }
     let verified = block_on(verifier.verify(Some(stored.clone()), PASSWORD.into()));
     assert_eq!(verified, Ok(true));
-    let part = set("alice", PASSWORD, &hasher).unwrap();
+    let part = set("alice", PASSWORD, &hasher, None).unwrap();
     for debug in [
         format!("{hasher:?}"),
         format!("{verifier:?}"),
@@ -178,7 +178,7 @@ fn a_failure_changes_nothing_and_shows_no_secret() {
 fn verifies_past_the_bound_wait_and_past_the_waiting_are_busy() {
     let hasher = Arc::new(Hasher::cheap());
     let verifier = Arc::new(Verifier::new(hasher.clone(), 1, 1));
-    let stored = hash_of(set("alice", PASSWORD, &hasher).unwrap());
+    let stored = hash_of(set("alice", PASSWORD, &hasher, None).unwrap());
     block_on(async {
         let runner = verifier.running.clone().acquire_owned().await.unwrap();
         let held = verifier.admitted.clone().acquire_owned().await.unwrap();

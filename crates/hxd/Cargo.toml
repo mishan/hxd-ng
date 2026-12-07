@@ -57,6 +57,8 @@ path = "src/main.rs"
 
 [dependencies]
 hxd-core = { workspace = true }
+# The HOPE secret key's bytes, wiped once read (`hope.rs`).
+zeroize = "1"
 hxd-files = { workspace = true }
 hxd-auth-file = { workspace = true }
 hxd-session = { workspace = true }

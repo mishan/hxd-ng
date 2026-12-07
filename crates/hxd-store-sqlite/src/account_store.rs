@@ -43,6 +43,26 @@ impl SqliteStore {
     }
 }
 
+fn commit_in(
+    conn: &mut rusqlite::Connection,
+    tx: &StoreTx,
+    then: &mut dyn FnMut(),
+) -> Result<Committed, StoreError> {
+    let t = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(refused)?;
+    tx.check(&Read(&t))?;
+    let g = match tx.writes_accounts() {
+        true => accounts::next_generation(&t)?,
+        false => 0,
+    };
+    let (mut committed, touched) = tx.apply(|part, touched| part_in(&t, part, g, touched))?;
+    committed.rows = touched.read(&Read(&t))?;
+    t.commit().map_err(refused)?;
+    then();
+    Ok(committed)
+}
+
 fn refused(e: rusqlite::Error) -> StoreError {
     match e.sqlite_error_code() {
         Some(ErrorCode::DatabaseBusy) => {
@@ -55,19 +75,25 @@ fn refused(e: rusqlite::Error) -> StoreError {
 impl AccountStore for SqliteStore {
     fn commit_then(&self, tx: &StoreTx, then: &mut dyn FnMut()) -> Result<Committed, StoreError> {
         let mut conn = self.conn.lock().unwrap();
-        let t = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(refused)?;
-        tx.check(&Read(&t))?;
-        let g = match tx.writes_accounts() {
-            true => accounts::next_generation(&t)?,
-            false => 0,
-        };
-        let (mut committed, touched) = tx.apply(|part, touched| part_in(&t, part, g, touched))?;
-        committed.rows = touched.read(&Read(&t))?;
-        t.commit().map_err(refused)?;
-        then();
-        Ok(committed)
+        // FAST zeroes what a delete leaves only in a page written anyway,
+        // and a removed HOPE secret can sit in a page the delete frees
+        // (§6.2), so a commit that may remove one zeroes freed pages too.
+        let secret = (tx.parts.iter()).any(|p| {
+            matches!(
+                p,
+                TxPart::Password(_) | TxPart::ClearHopeSecrets(_) | TxPart::DeleteAccount(_)
+            )
+        });
+        if secret {
+            (conn.pragma_update(None, "secure_delete", "ON")).map_err(StoreError::new)?;
+        }
+        let committed = commit_in(&mut conn, tx, then);
+        if secret {
+            if let Err(e) = conn.pragma_update(None, "secure_delete", "FAST") {
+                tracing::warn!("sqlite: secure_delete left on after a commit: {e}");
+            }
+        }
+        committed
     }
 
     /// In one read transaction: a commit on the file's other connections
@@ -201,6 +227,52 @@ mod tests {
                 meta: Box::new(move || meta.store_meta_init(&[]).unwrap()),
             }
         });
+    }
+
+    /// §6.2: once the log is folded in, neither the file nor its log
+    /// holds a secret a clear or a password change took away, a secret
+    /// in a page the delete frees included.
+    #[test]
+    fn a_removed_secret_leaves_no_bytes_in_the_file() {
+        use hxd_core::account::resolve::AccountRow;
+        use hxd_core::account_store::password::{self, HopeKey, SealedSecret};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let store = SqliteStore::open(&path, Synchronous::Normal).unwrap();
+        let key = HopeKey::from_bytes([7; 32]);
+        let sealed = |i: usize| {
+            let marker = format!("SEALED{i:04}").repeat(8).into_bytes();
+            SealedSecret::from_stored(key.id().to_vec(), vec![0; 12], marker)
+        };
+        let mut parts = Vec::new();
+        for i in 0..300 {
+            let login = format!("u{i}");
+            let row = AccountRow {
+                login: login.clone(),
+                ..AccountRow::default()
+            };
+            parts.push(TxPart::CreateAccount(row, std::time::UNIX_EPOCH));
+            parts.push(password::set_for_test(&login, "$x", Some(sealed(i))));
+        }
+        let commit = |parts| {
+            store
+                .commit(&StoreTx {
+                    expect: vec![],
+                    parts,
+                })
+                .unwrap()
+        };
+        commit(parts);
+        let next = HopeKey::from_bytes([8; 32]);
+        commit(vec![password::set_for_test("u0", "$y", None)]);
+        commit(vec![password::clear_all(&next)]);
+        drop(store);
+        crate::fold_log(&path).unwrap();
+        for file in [path.clone(), dir.path().join("core.db-wal")] {
+            let bytes = std::fs::read(&file).unwrap_or_default();
+            let left = bytes.windows(6).filter(|w| w == b"SEALED").count();
+            assert_eq!(left, 0, "{} keeps {left} pieces", file.display());
+        }
     }
 
     /// A writer that holds the file past the deadline costs the commit a

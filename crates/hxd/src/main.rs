@@ -395,6 +395,7 @@ enum Command {
     Emoji(Vec<String>),
     /// `store …`: the words after `store`.
     Store(Vec<String>),
+    Hope(Vec<String>),
 }
 
 const USAGE: &str = "usage:\n  \
@@ -445,7 +446,8 @@ hxd [--config …] link reset-id\n  \
 hxd [--config …] room list|create|edit|archive|unarchive|delete …\n  \
 hxd [--config …] emoji list [--removed] | add <name> <file> | rename <name|'#id'> <new-name>\n    \
 | remove <name|'#id'>\n  \
-hxd [--config …] store recreate <history|news|avatars|push> [--keep] [--yes]\n\n\
+hxd [--config …] store recreate <history|news|avatars|push> [--keep] [--yes]\n  \
+hxd [--config …] hope clear [--yes]\n\n\
 `news-reindex` rebuilds the news search index from the articles: the\n\
 repair for an index that has drifted.\n\n\
 `news feeds` lists the feeds the news database remembers: their\n\
@@ -543,6 +545,9 @@ anew and empty, owing nothing and issuing ids above every one the core\n\
 file names: for a store whose file is lost, or one a start refuses as\n\
 not what it was. It asks before replacing a file, unless --yes. --keep\n\
 keeps the file there instead, its ids raised and made this core's again.\n\n\
+`hope clear`, with the server stopped, deletes every account's HOPE\n\
+secret and replaces [hope] secret_key: each logs in over HOPE again once\n\
+its password is next set. It asks first, unless --yes.\n\n\
 `link status` says how each [[link.peer]] stands, as the running server\n\
 last wrote it. `link suspend` pauses a peer's link: on SIGHUP it is\n\
 closed, what it showed goes, and every attempt to link is refused until\n\
@@ -736,7 +741,7 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
             other if other.starts_with('-') => return Err(format!("unknown argument {other:?}")),
             // Their flags are their own (`hxd::rooms::command`,
             // `hxd::emoji::command`).
-            verb @ ("room" | "emoji" | "store") if rest.is_empty() => {
+            verb @ ("room" | "emoji" | "store" | "hope") if rest.is_empty() => {
                 rest.push(verb.into());
                 rest.extend(args.by_ref());
             }
@@ -813,6 +818,7 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
                     | &"room"
                     | &"emoji"
                     | &"store"
+                    | &"hope"
             )
         )
     {
@@ -869,6 +875,7 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
         Some(("room", words)) => return Ok((config, Command::Room(words.to_vec()))),
         Some(("emoji", words)) => return Ok((config, Command::Emoji(words.to_vec()))),
         Some(("store", words)) => return Ok((config, Command::Store(words.to_vec()))),
+        Some(("hope", words)) => return Ok((config, Command::Hope(words.to_vec()))),
         _ => {}
     }
     // `purge` shares `--fingerprint` and `--dry-run` with `inbox purge`,
@@ -1449,6 +1456,10 @@ async fn main() {
             }
             Command::Store(args) => {
                 println!("{}", hxd::store::command(&config, args)?);
+                return Ok(());
+            }
+            Command::Hope(args) => {
+                println!("{}", hxd::hope::command(&config, args)?);
                 return Ok(());
             }
             _ => {}

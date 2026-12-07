@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use hl_identity::Fingerprint;
-use hxd_core::account_store::password::{Hasher, PasswordHash};
+use hxd_core::account_store::password::{Hasher, HopeKey, HopeSecrets, PasswordHash, SealedSecret};
 use hxd_core::account_store::{AccountStore, MemoryDb, Snapshot};
 use hxd_core::inbox::Mailbox;
 use hxd_core::outbox::{JobSpec, StoreName};
@@ -83,12 +83,14 @@ fn both(tree: &Tree, kept: &[([u8; 32], [u8; 32])]) -> Result<Import, Refused> {
     }
     let rows = |s: &Snapshot| {
         let mut s = s.clone();
-        // Each store's import salted its hashes afresh.
+        // Each store's import salted its hashes, and sealed its secrets
+        // under a key and nonces, afresh.
         for a in s.accounts.values_mut() {
             a.password = a
                 .password
                 .take()
                 .map(|_| PasswordHash::from_stored(String::new()));
+            a.hope = (a.hope.take()).map(|_| SealedSecret::from_stored(vec![], vec![], vec![]));
         }
         (s.accounts, s.roles, s.anchors, s.rotations)
     };
@@ -312,7 +314,7 @@ fn folds() -> bool {
 }
 
 #[test]
-fn an_imported_password_is_kept_hashed_and_verifies_as_it_was_written() {
+fn an_imported_password_is_kept_hashed_and_sealed_and_checks_as_it_was_written() {
     let tree = Tree::new(&[(
         "accounts/alice.toml",
         format!("password = \"{SECRET}\"\n").as_bytes(),
@@ -327,13 +329,18 @@ fn an_imported_password_is_kept_hashed_and_verifies_as_it_was_written() {
     let store = MemoryDb::new();
     let import = super::import(&src, &*store.relationships).unwrap();
     let hasher = Hasher::cheap();
+    let hope = HopeSecrets::new(HopeKey::generate().unwrap()).unwrap();
     store
-        .commit(&import.tx(UNIX_EPOCH, &hasher).unwrap())
+        .commit(&import.tx(UNIX_EPOCH, &hasher, Some(&hope)).unwrap())
         .unwrap();
-    let stored = store.load().unwrap().accounts["alice"].password.clone();
+    let alice = store.load().unwrap().accounts["alice"].clone();
+    let stored = alice.password;
     assert!(!stored.as_ref().unwrap().phc().contains(SECRET));
     assert_eq!(hasher.check(stored.as_ref(), SECRET.as_bytes()), Ok(true));
     assert_eq!(hasher.check(stored.as_ref(), b"hunter3"), Ok(false));
+    let sealed = alice.hope.expect("sealed while HOPE is on");
+    let holds = |p: &str| p == SECRET;
+    assert_eq!(hope.check("alice", Some(&sealed), &holds), Ok(true));
 }
 
 #[test]

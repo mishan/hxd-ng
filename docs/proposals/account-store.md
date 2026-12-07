@@ -1001,7 +1001,7 @@ roster lock) and reconciles the sessions against it as a restart would.
 | Fact | Writer | Reader | Enforced by |
 |---|---|---|---|
 | Password hash | `password::set` (makes `PasswordChange`, always with its HOPE half), and `password::import`, in the same module, for an imported `password_hash` and `hope_sealed`: it opens the sealed secret and argon2-verifies it against the hash, dropping it with a warning when they disagree, so an import cannot pair a new hash with an old secret | `password::Verifier::verify` | `PasswordChange` and `PasswordHash` have private fields and constructors in `hxd-core::account_store::password`; `AccountRow` has no hash field |
-| HOPE secret | `password::set`, `password::import`, and `HopeSecrets::clear_all` (makes `ClearHopeSecrets`) | `HopeSecrets::check` | `Sealed` constructible only in `hope_secret`; `TxPart::ClearHopeSecrets` carries a token type with a private constructor in that module, so no other module can build the part |
+| HOPE secret | `password::set`, `password::import`, and `password::clear_all` (makes `ClearHopeSecrets`) | `HopeSecrets::check` | Sealed only in `password::hope`, and written only inside a `PasswordChange`; `TxPart::ClearHopeSecrets` carries a token type with a private constructor in `password`, so no other module can build the part; both stores refuse a secret under another key than `store_meta`'s `hope_key_id` |
 | Identity link | `Core::link_change` (link, unlink, rotate, create-linked) | the view's `by_fp` | `LinkChange` private constructors; `AccountRow` has no fingerprint field; `UpdateAccount` cannot touch `identity_fp` (the SQL names its columns) |
 
 A password change that cannot seal a HOPE secret (no key, HOPE off) still
@@ -1101,10 +1101,16 @@ also seals a row in `hope_secret`:
 ChaCha20-Poly1305 (already a dependency through `hxhope`) under a 32-byte
 key in its own file, `[hope] secret_key` (default `hope-secret.key`),
 created on first use with `hl_private_file::create` (0600, never written
-over). Each seal has a random 96-bit nonce; the associated data is a
-fixed label and the login, so a sealed row moved to another login does
-not open. `key_id` is a hash of the key, kept in `store_meta` too, as
-`hope_key_id`.
+over; a file readable by group or others is refused, where the
+server's other keys are used with a warning: the HOPE key is taken as
+lost, with an error naming the file and its mode, so HOPE logins are
+refused while plain logins and the server go on; a file there but not a
+key is taken as missing). Each seal has a random 96-bit nonce; the
+associated data is a fixed label and the login, so a sealed row moved
+to another login does not open. `key_id` is a hash of the key, kept in
+`store_meta` too, as `hope_key_id`, which only the parts that seal and
+clear write: both stores record the first seal's id, refuse a seal
+under any other, and take a clear's next key id with its deletes.
 
 The reader is `HopeSecrets::check(login, &dyn Fn(&str) -> bool)`, which
 opens the secret and hands it to `Proof::Keyed`'s check, so the password
@@ -1127,21 +1133,17 @@ first; (2) commits the delete of every row of `hope_secret` and the new
 the old file's name, which removes the old key's directory entry; (4)
 asks for a WAL rewind (below). A start never adopts a key file whose id
 is not `store_meta`'s `hope_key_id`; before anything is sealed or opened
-it compares the two and tells the cases apart by what is on disk:
+it compares the two and tells the cases apart by what is on disk
+(`hxd::hope::open`):
 
 - no `hope_key_id` recorded: no secret was ever sealed (the first seal
   records the id in its own transaction), so the key file, if any, is
-  adopted and its id recorded before the first seal, and a `.next` is
-  deleted;
+  adopted, or made, and a `.next` is deleted;
 - the key file's id is `hope_key_id`: as normal, and a `.next` beside it
   (a crash between (1) and (2)) is deleted;
-- it is not, and `.next` holds `hope_key_id`'s key (a crash between (2)
-  and (3)): the rotation is finished, `.next` renamed over the key file,
-  so the old key is gone as the clear meant, and the rewind of (4) is
-  asked for as the clear would have;
-- it is not, no `.next` holds `hope_key_id`'s key, and no `hope_secret`
-  row exists (the key file lost or replaced after a clear, the only way
-  to reach this with no secret): a fresh key is made and installed by
+- it is not, and no `hope_secret` row exists (the key file lost or
+  replaced after a clear, or a crash between (2) and (3), whose `.next`
+  is replaced like any other key): a fresh key is made and installed by
   (1) to (3) as a clear does, before any secret is sealed, and the old
   file is never read again;
 - it is not, and a secret exists: the table's "key file missing" row:
@@ -1152,30 +1154,41 @@ seal and the clear write the two together; one found (a restored table)
 does not open, the "does not open" row below.
 
 HOPE then works again for each account as its password is next set. The old key's bytes may
-survive on a copy-on-write filesystem or an SSD; the design claims only
-that no file the server keeps names or holds it.
+survive on a copy-on-write filesystem or an SSD, or in blocks the
+filesystem freed; the design claims only that no file the server keeps
+names or holds it. A clear does not reach backups: one taken before it,
+with the old key and the database, still opens every password it held,
+so backups of the key file are kept as secret as the database's.
 
-**What a removed secret leaves.** Every connection already runs
-`secure_delete = FAST` (`hxd-store-sqlite`, chosen over `ON` because
-`ON` writes zeroes over every page a purge frees), which zeroes what a
-delete or update leaves inside a page it writes anyway; a `hope_secret`
-row's page is rewritten by the change that removes it, so the database
-file keeps no old secret. The WAL keeps the old page until the
-checkpointer rewinds the log, and that is the checkpointer's alone (one
-checkpointer to a file, AGENTS.md; it rewinds only after a full passive
-pass and backs off when a reader's snapshot holds the log). So a
-password change and a clear ask it for a rewind and record whether it
-happened; the claim is "after a successful rewind, neither file holds
-the old secret", and `hxd hope clear` reports whether the rewind it
-asked for succeeded, retrying while a reader holds it, up to a bound. An
-old sealed secret is useless without its key, and `hope clear` rotates
-the key as well.
+**What a removed secret leaves.** Every connection runs `secure_delete
+= FAST` (`hxd-store-sqlite`, chosen over `ON` because `ON` writes
+zeroes over every page a purge frees), which zeroes what a delete or
+update leaves inside a page it writes anyway, but not a page the delete
+frees: a clear of a few hundred secrets left most of them whole in the
+file's free pages. So a commit that may remove a secret (a password
+part, a clear, an account's delete) runs with `ON`, and the database
+file keeps no old secret. The WAL keeps the old page until the log is
+rewound, and that is the checkpointer's alone (one checkpointer to a
+file, AGENTS.md; it rewinds only after a full passive pass and backs
+off when a reader's snapshot holds the log). So a running server's
+password change asks it for a rewind and records whether it happened
+(slice 5, with the wiring); `hxd hope clear`, run with the server
+stopped, closes the store, so its checkpointer is gone, and folds the
+log itself, retrying while a reader holds it up to a bound, and reports
+whether it did. The claim is "after a successful rewind, neither file
+holds the old secret". An old sealed secret is useless without its key,
+and `hope clear` rotates the key as well.
 
 `resolve` computes one MAC for each login per HOPE attempt, before any
 throttle can tell a guess from a probe; it walks only accounts with a
 secret or with no password (which log in over HOPE by the empty-password
 check), and its cost per attempt grows with them, which slice 4b
-measures at the account counts §8 allows. An account with a
+measured at the account counts §8 allows (`hxd-session`'s
+`hope_resolve_cost` example, release build, one core): 0.2 microseconds an
+account with HMAC-SHA256 or HMAC-SHA1 and 0.5 with HMAC-MD5, so 2-5
+ms an attempt at ten thousand accounts and 21-49 ms at a hundred
+thousand, all of it on the connection's task before any throttle: at
+the larger counts a cost for slice 5 to keep off the executor threads. An account with a
 password and no secret is therefore not found by `resolve`, and its HOPE
 login reads exactly as an unknown login's: a dummy open, refused, charged
 as an unknown login's guess. Which accounts are in that state is logged
@@ -1282,7 +1295,7 @@ anything. Jobs (§4.4) are written in that commit and applied after it;
 | Anchor | a card with a successor, standing; not a rotation's successor; under the ceiling; under `anchor_writes` | `Anchor`, `Expect::AnchorIs(None)` | - | anchored | - |
 | Role create/modify | manages roles, `role_may` | `PutRole`, `Expect::RoleIs` | - | | holders reapplied from the view; `roles_changed` |
 | Role delete | not `everyone`, no gate names it | `DeleteRole` (cascade) | - | | holders reapplied; `roles_changed` |
-| `hxd hope clear` | the operator's | `ClearHopeSecrets`, `Meta(hope_key_id)` to the new key's, then the checkpoint and the key rotation | - | no secrets | log |
+| `hxd hope clear` | the operator's | the new key staged, `ClearHopeSecrets` carrying the new key's id for `hope_key_id`, the key renamed into place, then the rewind | - | no secrets | log |
 | A job applied | queued, at the head of its store's queue | the store's own transaction setting its marker (§4.4), then `JobDone` in the core, which may lag | - | applied, then done | its follow-up (the gateway, a room's reaction batch) |
 | Owed: unlinked drops, retire | as today | as today, the drop carrying `Expect::Unlinked` | - | | as today |
 | Replay at start | a store behind the job log | the store's transactions | - | the store caught up | log |
@@ -2018,7 +2031,7 @@ test.
 | A restored store's id sequence | start | E: a history file restored from before a reported line refused, and `recreate --keep` raising it |
 | The lineage check | start, direct CLI | E: a core and a store restored from one moment accepted; a core restored from before a start that stamped the store refused; matching backups from before an account, restored and run, then the first history's store, stamped by a start after the copies, refused; a store restored from an older backup of this lineage accepted and replayed; a crash after the log and after the stores' stamps each accepted at the next start, and two interrupted starts in a row, one of them with the section disabled, then accepted; a store placed by a start that crashed before stamping it accepted; a section disabled and re-enabled with neither file restored accepted, and with the core restored from before the store's stamp refused; a store with no id refused once `stamped:<store>` is set, and accepted after `recreate --keep`; a start after `recreate` and after `split` accepting; a direct CLI refusing a mismatch and writing no id |
 | `hxd store jobs` | CLI | E |
-| HOPE secrets kept with HOPE off and with `classic = false`; `hxd hope clear` | config, CLI | E `hope.rs` (off then on: HOPE works; a password set while off: refused over HOPE until set again; clear, and a crash after its commit finishing the rotation from `.next`, never adopting the old key) |
+| HOPE secrets kept with HOPE off and with `classic = false`; `hxd hope clear` | config, CLI | E `hope.rs` (off then on: HOPE works; a password set while off: refused over HOPE until set again; clear, and a crash after its commit leaving a new key, never adopting the old one) |
 | Chat-reaction forget and rekey | the desk, as the history store's writer | S (Delete then react, Rotate), E `reactions.rs` |
 | Export, import, edit | CLI | E round trip; N for the harness's fixtures |
 | Admin socket | CLI | E (peer credentials, a session told at once, hang-up, server stopping) |
@@ -2245,7 +2258,24 @@ waits for the last.
      exists until the rehash at login brings it to the current ones.
    - **4b, HOPE secrets.** Their key, the seal in `password::set` and
      `password::import`, `secure_delete` and the checkpoints, `hxd hope
-     clear`, and `resolve`'s cost at §8's account counts.
+     clear`, and `resolve`'s cost at §8's account counts. Where the
+     build says more: `HopeSecrets` (`password::hope`) seals and checks
+     but reads no view, so `check` is given the account's secret, and a
+     secret that does not open is `Unopened` after one open and one
+     check, as a known or unknown login's are; the seal in
+     `password::set` is made when the caller hands it the secrets, which
+     is while HOPE is on; the import seals with the hashing, and its
+     differential check answers keyed proofs from the sealed secrets;
+     `password::import`, of an exported `hope_sealed`, waits for export.
+     `hope_key_id` is written by the stores alone, from the parts that
+     seal and clear, so no `Meta` part names it. The key file and the
+     start's cases are `hxd::hope::open`, unwired, and `hxd hope clear`
+     runs direct only, as the socket is slice 5's. `secure_delete =
+     FAST` proved to leave secrets in freed pages, so a commit that may
+     remove one runs with `ON` (§6.2). The rewind a running server's
+     password change asks of the checkpointer is slice 5's, with the
+     wiring; and its login path answers `Unopened` exactly as a wrong
+     password, logging the difference only, as with `Unreadable`.
 5. **Wired, with the socket.** Import at start, rename, meta; `Accounts`
    and the view serving the three traits; the admin socket and the lock;
    the CLI over them and direct; fixtures, the e2e harness, hxd-load and

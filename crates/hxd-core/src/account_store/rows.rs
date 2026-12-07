@@ -13,6 +13,11 @@ use crate::inbox::StoreError;
 /// The `store_meta` key of the counter every generation is taken from.
 pub const GENERATION: &str = "next_generation";
 
+/// The `store_meta` key of the key every HOPE secret is sealed under:
+/// recorded by the first seal and replaced by a clear, and written by
+/// nothing else, so no secret is kept that the key in use cannot open.
+pub const HOPE_KEY_ID: &str = "hope_key_id";
+
 /// An account as the store holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredAccount {
@@ -300,6 +305,14 @@ pub fn rotation_refusal(
             .then(|| "a held rotation takes no record, and one is kept".into()),
         RotationChange::Moved(_) => None,
     })
+}
+
+/// Why a secret is refused, by both stores alike, given the key id
+/// `store_meta` records: one sealed under another key.
+pub fn hope_key_refusal(recorded: Option<&[u8]>, secret: &SealedSecret) -> Option<String> {
+    recorded
+        .is_some_and(|id| id != secret.key_id())
+        .then(|| "a HOPE secret sealed under another key than the one recorded".into())
 }
 
 /// The account checks the schema makes per statement, made by a store

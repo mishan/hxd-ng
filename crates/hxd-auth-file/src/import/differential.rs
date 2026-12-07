@@ -8,7 +8,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use hxd_core::access::AccessBits;
 use hxd_core::account::resolve::{resolve, Roles};
-use hxd_core::account_store::password::Hasher;
+use hxd_core::account_store::password::{Hasher, HopeKey, HopeSecrets};
 use hxd_core::account_store::{AccountStore, RotationState, Snapshot};
 use hxd_core::inbox::Mailbox;
 use hxd_core::relationships::RelationshipStore;
@@ -45,7 +45,8 @@ pub fn check(
     };
     let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let hasher = Hasher::cheap();
-    if let Err(e) = store.commit(&import.tx(at, &hasher).unwrap()) {
+    let hope = HopeSecrets::new(HopeKey::generate().unwrap()).unwrap();
+    if let Err(e) = store.commit(&import.tx(at, &hasher, Some(&hope)).unwrap()) {
         panic!("the store refused an import: {e}");
     }
     let snap = store.load().unwrap();
@@ -56,7 +57,12 @@ pub fn check(
     if let Some(reserved) = src.reserved {
         file = file.reserving(reserved);
     }
-    let view = View::new(&snap, &import, &hasher);
+    let view = View {
+        snap: &snap,
+        roles: snap.roles.values().cloned().collect(),
+        hasher: &hasher,
+        hope: &hope,
+    };
     accounts(&file, &view, &import);
     successors(src, &snap, &import, core);
     Ok((import, snap))
@@ -67,24 +73,10 @@ struct View<'a> {
     snap: &'a Snapshot,
     roles: Roles,
     hasher: &'a Hasher,
-    /// What a keyed proof is checked against, which the store will hold
-    /// sealed for HOPE (§6.2) but does not yet: the passwords as imported.
-    keyed: BTreeMap<&'a str, &'a str>,
+    hope: &'a HopeSecrets,
 }
 
-impl<'a> View<'a> {
-    fn new(snap: &'a Snapshot, import: &'a Import, hasher: &'a Hasher) -> Self {
-        let keyed = (import.accounts.iter())
-            .filter_map(|a| Some((a.row.login.as_str(), a.password.as_deref()?)))
-            .collect();
-        View {
-            snap,
-            roles: snap.roles.values().cloned().collect(),
-            hasher,
-            keyed,
-        }
-    }
-
+impl View<'_> {
     /// As a login names an account: empty, the guest.
     fn lookup(&self, login: &str) -> Result<Account, AuthError> {
         let login = if login.is_empty() { "guest" } else { login };
@@ -110,8 +102,9 @@ impl<'a> View<'a> {
         let ok = match (proof, &a.password) {
             (Proof::Plain(given), None) => given.is_empty(),
             (Proof::Plain(given), stored) => self.hasher.check(stored.as_ref(), given).unwrap(),
-            (Proof::Keyed(check), _) => {
-                check(self.keyed.get(account.login.as_str()).unwrap_or(&""))
+            (Proof::Keyed(check), None) => check(""),
+            (Proof::Keyed(check), Some(_)) => {
+                (self.hope.check(&account.login, a.hope.as_ref(), check)).unwrap()
             }
         };
         ok.then_some(account).ok_or(AuthError::BadProof)
