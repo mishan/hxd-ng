@@ -286,16 +286,22 @@ impl Layout {
         // A clear writes over [hope] secret_key and stages the next key
         // beside it: neither may be one of the database files.
         let key = &config.hope.secret_key;
-        let keys = [key.clone(), crate::hope::next_of(key)].map(|k| database_path(&k).ok());
+        // Where a path's directory is gone (a dropped section's placement,
+        // say), it is compared as written, made absolute: the directory
+        // could come back before a clear writes the key.
+        let named = |p: &Path| {
+            database_path(p)
+                .or_else(|_| std::path::absolute(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+                .into_os_string()
+        };
+        let keys = [key.clone(), crate::hope::next_of(key)].map(|k| named(&k));
         for db in std::iter::once(&core).chain(paths.iter().flatten()) {
-            // A placement left by a dropped section may name a directory
-            // that is gone; nothing there can be the key's clash.
-            let Ok(db) = database_path(db) else { continue };
-            let db = db.into_os_string();
+            let db = named(db);
             for suffix in ["", "-wal", "-shm"] {
                 let mut file = db.clone();
                 file.push(suffix);
-                if keys.iter().flatten().any(|k| *k.as_os_str() == file) {
+                if keys.contains(&file) {
                     return Err(format!(
                         "[hope] secret_key {} would write over {}: name a file of its own",
                         key.display(),

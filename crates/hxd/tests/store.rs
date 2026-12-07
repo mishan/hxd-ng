@@ -1188,3 +1188,22 @@ fn a_dropped_section_whose_directory_is_gone_does_not_stop_a_start() {
     std::fs::remove_dir_all(dir.join("gone")).unwrap();
     start(dir, "[store]\npath = \"@/hxd-ng.db\"\n[history]\n").unwrap();
 }
+
+/// A HOPE key naming where a dropped section's file was is refused even
+/// while that file's directory is gone: it could come back before a clear
+/// writes the key there.
+#[test]
+fn a_hope_key_naming_a_dropped_sections_file_is_refused_while_it_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let with = "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[news]\ndb = \"@/gone/n.db\"\n";
+    std::fs::create_dir(dir.join("gone")).unwrap();
+    start(dir, with).unwrap();
+    std::fs::remove_dir_all(dir.join("gone")).unwrap();
+    let e = start(
+        dir,
+        "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[hope]\nsecret_key = \"@/gone/n.db\"\n",
+    )
+    .unwrap_err();
+    assert!(e.contains("would write over"), "{e}");
+}
