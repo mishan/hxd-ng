@@ -43,7 +43,7 @@ fn main() {
     let mut stored = None;
     for _ in 0..ROUNDS {
         let started = Instant::now();
-        let part = password::set("alice", "correct horse battery staple", &hasher).unwrap();
+        let part = password::set("alice", "correct horse battery staple", &hasher, None).unwrap();
         hashes.push(started.elapsed());
         if let TxPart::Password(p) = part {
             stored = p.hash().cloned();

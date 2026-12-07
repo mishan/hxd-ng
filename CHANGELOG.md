@@ -462,6 +462,12 @@ as AGENTS.md's "Releasing" describes it.
 - `[store]`, with `path`, the core file, and `sync`, which takes over
   from `[inbox] sync` (docs/operating.md).
 
+- `[hope] secret_key` (default `hope-secret.key`), the key the account
+  store will seal each password under for HOPE, and `hxd hope clear`,
+  which deletes those secrets and replaces the key (docs/operating.md).
+  Neither is used yet: accounts stay in `accounts/` until the store is
+  wired.
+
 - `hxd_lock_wait_seconds` and `hxd_lock_hold_seconds` now report the
   lock friendships, blocks and requests are written under, as
   `lock="FriendWriting"` (docs/metrics.md).

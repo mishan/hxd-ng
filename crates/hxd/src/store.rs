@@ -292,12 +292,44 @@ impl Layout {
             InboxSync::Normal => Synchronous::Normal,
             InboxSync::Full => Synchronous::Full,
         };
-        Ok(Layout {
+        let layout = Layout {
             core,
             sync,
             paths,
             due,
-        })
+        };
+        layout.key_clear_of(&config.hope.secret_key)?;
+        Ok(layout)
+    }
+
+    /// Refuse a HOPE key, or the next one staged beside it, naming a
+    /// database file: a clear writes over both. Where a path's directory
+    /// is gone (a dropped section's placement, say) it is compared as
+    /// written, made absolute; `hxd hope clear` asks again once confirmed,
+    /// as a directory that came back meanwhile resolves through its links.
+    pub fn key_clear_of(&self, key: &Path) -> Result<(), String> {
+        let named = |p: &Path| {
+            database_path(p)
+                .or_else(|_| std::path::absolute(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+                .into_os_string()
+        };
+        let keys = [key.to_path_buf(), crate::hope::next_of(key)].map(|k| named(&k));
+        for db in std::iter::once(&self.core).chain(self.paths.iter().flatten()) {
+            let db = named(db);
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = db.clone();
+                file.push(suffix);
+                if keys.contains(&file) {
+                    return Err(format!(
+                        "[hope] secret_key {} would write over {}: name a file of its own",
+                        key.display(),
+                        PathBuf::from(file).display()
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether this start is the one placing `store`, so its file may be
@@ -1197,6 +1229,28 @@ mod tests {
         let layout = Layout::resolve(config)?;
         layout.place(&*layout.open_core(true)?)?;
         Ok(layout)
+    }
+
+    /// `[hope] secret_key`, and the file beside it a clear stages the
+    /// next key in, are written over, so neither may be a database file.
+    #[test]
+    fn a_hope_key_naming_a_database_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for (what, core, key) in [
+            ("the core file", "core.db", "core.db"),
+            ("the core's log", "core.db", "core.db-wal"),
+            ("the core, by its staging name", "core.next", "core"),
+            ("a store's file", "core.db", "hist.db"),
+        ] {
+            let text = format!(
+                "[store]\npath = \"@/{core}\"\n[history]\ndb = \"@/hist.db\"\n\
+                 [hope]\nsecret_key = \"@/{key}\"\n"
+            );
+            let e = Layout::resolve(&config(dir.path(), &text)).err();
+            assert!(e.is_some_and(|e| e.contains("[hope] secret_key")), "{what}");
+        }
+        let fine = "[store]\npath = \"@/core.db\"\n[hope]\nsecret_key = \"@/hope.key\"\n";
+        Layout::resolve(&config(dir.path(), fine)).unwrap();
     }
 
     fn name(p: Option<&Path>) -> Option<String> {

@@ -160,12 +160,12 @@ impl TxPart {
 }
 
 /// A `store_meta` key the core writes through a commit; the placements
-/// and the origin are written once at start and never here.
+/// and the origin are written once at start and never here, and
+/// [`rows::HOPE_KEY_ID`] only with the secrets it names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetaKey {
     Bootstrapped,
     Imported,
-    HopeKeyId,
 }
 
 impl MetaKey {
@@ -173,7 +173,6 @@ impl MetaKey {
         match self {
             MetaKey::Bootstrapped => "bootstrapped",
             MetaKey::Imported => "imported",
-            MetaKey::HopeKeyId => "hope_key_id",
         }
     }
 }

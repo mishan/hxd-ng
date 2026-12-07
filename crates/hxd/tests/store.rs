@@ -1175,3 +1175,62 @@ fn recreate_replaces_the_file_a_link_names() {
     assert_eq!(count(dir, "disk/h.db", "SELECT count(*) FROM chat_line"), 0);
     start(dir, H).unwrap();
 }
+
+/// A store no longer configured, whose placement's directory is gone, does
+/// not stop a start: only a file that exists can be a HOPE key's clash.
+#[test]
+fn a_dropped_section_whose_directory_is_gone_does_not_stop_a_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let with = "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[news]\ndb = \"@/gone/n.db\"\n";
+    std::fs::create_dir(dir.join("gone")).unwrap();
+    start(dir, with).unwrap();
+    std::fs::remove_dir_all(dir.join("gone")).unwrap();
+    start(dir, "[store]\npath = \"@/hxd-ng.db\"\n[history]\n").unwrap();
+}
+
+/// A HOPE key naming where a dropped section's file was is refused even
+/// while that file's directory is gone: it could come back before a clear
+/// writes the key there.
+#[test]
+fn a_hope_key_naming_a_dropped_sections_file_is_refused_while_it_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let with = "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[news]\ndb = \"@/gone/n.db\"\n";
+    std::fs::create_dir(dir.join("gone")).unwrap();
+    start(dir, with).unwrap();
+    std::fs::remove_dir_all(dir.join("gone")).unwrap();
+    let e = start(
+        dir,
+        "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[hope]\nsecret_key = \"@/gone/n.db\"\n",
+    )
+    .unwrap_err();
+    assert!(e.contains("would write over"), "{e}");
+}
+
+/// A HOPE key that only an alias makes a dropped section's file, while
+/// that file's directory is gone, is refused by `hxd hope clear` if the
+/// directory comes back before the clear writes: it checks again once
+/// confirmed.
+#[cfg(unix)]
+#[test]
+fn hope_clear_checks_the_key_again_once_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let with = "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[news]\ndb = \"@/real/gone/n.db\"\n";
+    std::fs::create_dir_all(dir.join("real/gone")).unwrap();
+    start(dir, with).unwrap();
+    std::fs::remove_dir_all(dir.join("real/gone")).unwrap();
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("alias")).unwrap();
+    write_config(
+        dir,
+        "[store]\npath = \"@/hxd-ng.db\"\n[history]\n[hope]\nsecret_key = \"@/alias/gone/n.db\"\n",
+    );
+    let config = hxd::Config::load(&dir.join("hxd-ng.toml")).unwrap();
+    let e = hxd::hope::clear(&config, |_| {
+        std::fs::create_dir(dir.join("real/gone")).unwrap();
+        true
+    })
+    .unwrap_err();
+    assert!(e.contains("would write over"), "{e}");
+}

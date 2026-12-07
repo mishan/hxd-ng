@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use super::{state, t, CoreFile};
 use crate::access::AccessBits;
 use crate::account::resolve::{AccountRow, Role};
-use crate::account_store::password::{self, SealedSecret};
+use crate::account_store::password::{self, HopeKey, SealedSecret};
+use crate::account_store::rows::HOPE_KEY_ID;
 use crate::account_store::{
     link, AnchorRow, Expect, RotationChange, RotationRow, RotationState, Rows, Snapshot, StoreTx,
     TxPart,
@@ -28,6 +29,7 @@ pub(super) fn run(new: &dyn Fn() -> CoreFile) {
     every_expectation_is_checked_and_one_unmet_changes_nothing(new);
     a_constraint_refuses_the_whole_commit(new);
     account_parts_apply_in_the_stores_order(new);
+    every_secret_is_sealed_under_the_recorded_key(new);
 }
 
 pub(super) fn row(login: &str) -> AccountRow {
@@ -50,8 +52,17 @@ pub(super) fn role(name: &str) -> Role {
     }
 }
 
+/// The key the seed's secrets are sealed under.
+fn key() -> HopeKey {
+    HopeKey::from_bytes([1; 32])
+}
+
 fn sealed() -> SealedSecret {
-    SealedSecret::from_stored(vec![1], vec![2; 12], vec![3; 40])
+    sealed_under(&key())
+}
+
+fn sealed_under(key: &HopeKey) -> SealedSecret {
+    SealedSecret::from_stored(key.id().to_vec(), vec![2; 12], vec![3; 40])
 }
 
 fn commit(c: &CoreFile, expect: Vec<Expect>, parts: Vec<TxPart>) -> Result<Rows, String> {
@@ -146,7 +157,7 @@ pub(super) fn parts() -> Vec<TxPart> {
         link::link("carol", K),
         TxPart::PutRole(role("ops")),
         TxPart::DeleteRole("mods".into()),
-        password::clear_all(),
+        password::clear_all(&key()),
         TxPart::Anchor {
             identity: K,
             successor: L,
@@ -306,7 +317,7 @@ fn each_account_part_writes_its_rows_and_answers_them(new: &dyn Fn() -> CoreFile
         ),
         (
             "clear every HOPE secret",
-            password::clear_all(),
+            password::clear_all(&key()),
             |_, after| {
                 let a = &after.accounts["alice"];
                 assert!(a.hope.is_none() && a.password.is_some());
@@ -730,4 +741,42 @@ fn account_parts_apply_in_the_stores_order(new: &dyn Fn() -> CoreFile) {
             }
         }
     }
+}
+
+/// The first seal records its key, a clear records the next, and a secret
+/// under any other is refused whole: no secret is kept that the key in
+/// use cannot open.
+fn every_secret_is_sealed_under_the_recorded_key(new: &dyn Fn() -> CoreFile) {
+    let c = new();
+    let (a, b) = (key(), HopeKey::from_bytes([2; 32]));
+    let recorded = |c: &CoreFile| c.store.load().unwrap().meta.get(HOPE_KEY_ID).cloned();
+    let seal =
+        |login: &str, key: &HopeKey| password::set_for_test(login, "$x", Some(sealed_under(key)));
+    let accounts = ["alice", "bob"].map(|l| TxPart::CreateAccount(row(l), t(1)));
+    commit(&c, vec![], accounts.to_vec()).unwrap();
+    assert_eq!(recorded(&c), None);
+    commit(&c, vec![], vec![seal("alice", &a)]).unwrap();
+    assert_eq!(recorded(&c).as_deref(), Some(a.id()));
+    let refused: Vec<(&str, Vec<TxPart>)> = vec![
+        ("a seal under another key", vec![seal("bob", &b)]),
+        (
+            "a seal under the old key beside a clear",
+            vec![password::clear_all(&b), seal("bob", &a)],
+        ),
+    ];
+    for (what, parts) in refused {
+        let before = c.store.load().unwrap();
+        assert!(commit(&c, vec![], parts).is_err(), "{what}");
+        assert_eq!(c.store.load().unwrap(), before, "{what}");
+    }
+    let rows = commit(&c, vec![], vec![password::clear_all(&b), seal("bob", &b)]).unwrap();
+    assert_eq!(recorded(&c).as_deref(), Some(b.id()));
+    let after = c.store.load().unwrap();
+    assert!(after.accounts["alice"].hope.is_none() && after.accounts["alice"].password.is_some());
+    assert_eq!(after.accounts["bob"].hope, Some(sealed_under(&b)));
+    assert!(
+        rows.accounts.contains_key("alice"),
+        "the cleared account is answered"
+    );
+    assert!(commit(&c, vec![], vec![seal("alice", &a)]).is_err());
 }

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::rows::{rotation_refusal, GENERATION};
+use super::rows::{hope_key_refusal, rotation_refusal, GENERATION, HOPE_KEY_ID};
 use super::{AccountStore, Answer, Committed, Moved, RotationChange, Snapshot, StoreTx, TxPart};
 use crate::ban::{Ban, BanTarget};
 use crate::inbox::{Mailbox, MemoryStore, StoreError};
@@ -47,6 +47,26 @@ impl Own {
         self.meta
             .insert(GENERATION, (last + 1).to_string().into_bytes());
         last + 1
+    }
+
+    /// [`HOPE_KEY_ID`] as a part sealing or clearing secrets leaves it.
+    fn hope_key(&mut self, part: &TxPart) -> Result<(), StoreError> {
+        match part {
+            TxPart::Password(p) => {
+                if let Some(s) = p.hope() {
+                    let recorded = self.meta.get(HOPE_KEY_ID).map(Vec::as_slice);
+                    if let Some(why) = hope_key_refusal(recorded, s) {
+                        return Err(StoreError(why));
+                    }
+                    (self.meta.entry(HOPE_KEY_ID)).or_insert_with(|| s.key_id().to_vec());
+                }
+            }
+            TxPart::ClearHopeSecrets(all) => {
+                (self.meta).insert(HOPE_KEY_ID, all.next_key_id().to_vec());
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn done(&mut self, id: i64) -> Result<(), StoreError> {
@@ -165,8 +185,12 @@ impl AccountStore for MemoryDb {
                 copy(&mut r, &*relationships).keep_rotation(from, to, record);
             }
             if part.is_account() {
-                let rows = &mut copy(&mut d, &*own).accounts;
-                return rows.apply(part, g, touched).expect("an account part");
+                let own = copy(&mut d, &*own);
+                own.hope_key(part)?;
+                return own
+                    .accounts
+                    .apply(part, g, touched)
+                    .expect("an account part");
             }
             Ok(match part {
                 TxPart::Purge(of) => Answer::Purged(copy(&mut i, &*inbox).purge(of)),

@@ -88,6 +88,8 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 # Account passwords (`docs/proposals/account-store.md` §6.1); the version
 # hl-identity's key backup already brings.
 argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+# HOPE secrets (§6.2); the version hl-identity and hxcrypto already bring.
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 
 # Argon2id at key backup's parameters (`docs/identity-registrar.md` §9.1)
 # is slow enough unoptimized to matter to the tests and a debug `hlid`.

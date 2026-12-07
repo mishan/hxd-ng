@@ -804,6 +804,7 @@ row says otherwise; each is whatever its key names.
 | `news-guest.key`, beside the news database | `[news] guest_secret` | The guests' articles already kept are counted against no address. |
 | `messaging-requests.key`, beside the inbox database | `[messaging] request_secret` | Every address's count of requests sent today starts again, no guest is held by its address any more, and approving a guest no longer releases what it had waiting. |
 | `news-blobs/` | `[news] blobs` | Every image attached to an article. |
+| `hope-secret.key` | `[hope] secret_key` | Every password kept for HOPE, which is sealed under it: HOPE logins are refused for every account until `hxd hope clear`, and each works again once its password is next set. Kept apart from the database, a copy of the database alone yields no password. |
 | `vapid.key` | `[push] vapid_key` | Every push subscription, which is bound to it: pushes are accepted by nobody and no client can tell why. The server refuses to start without it while devices are registered. |
 | `identity-server.key` | `[identity] key` | The server key discovery publishes and every login proof is bound to; a new one is made in its place. |
 | `identity-server.handovers` | `[identity] handovers` | The handovers that carry clients from earlier server keys to this one: a client pinned at an earlier key warns, and what was signed under it is signed for elsewhere. |
@@ -822,8 +823,11 @@ the same way. An edit writes an account file loosened by hand back
 owner-only. The roles file and a self-signed certificate are written
 owner-only too. The two secrets and the `[identity]`, `[registrar]`
 and `[link]` keys are still used when restored readable by group or
-others, with a warning naming the file and its mode. Back up the
-directory they are in rather than the database alone.
+others, with a warning naming the file and its mode. The `[hope]` key
+is not: HOPE logins are refused, with an error naming the file and its
+mode, until it is `chmod 600` again, while plain logins and the rest of
+the server go on. Back up the directory they are in rather than the
+database alone.
 
 Copy the core file and the stores' files with the server stopped, or
 in one snapshot of the filesystem that holds them all: copies of the
@@ -2164,7 +2168,26 @@ enabled = true          # false refuses step 1 with a reason
 require_cipher = false  # true refuses a client with no cipher in common
                         # rather than checking its password and going on
                         # in plaintext, as mhxd does
+secret_key = "hope-secret.key"  # created on first need, mode 0600
 ```
+
+HOPE checks a proof made from the password itself, which no hash can
+answer, so while HOPE is on the account store keeps each password
+sealed under `secret_key` (not yet: accounts are in `accounts/` until
+the store is wired). Turning HOPE off keeps the secrets and seals no
+new one. `hxd hope clear`, with the server stopped, deletes every
+secret and replaces the key, then folds the database's log; each
+account logs in over HOPE again once its password is next set, and a
+plain login still works. Once the log is folded neither the database
+nor its log holds an old secret. If something else holds the database
+open for reading (a backup, an `sqlite3` shell) for as long as the
+clear retries, it says so, and old secrets may stay in the log until a
+later checkpoint rewinds it: close the reader and run `hxd hope clear`
+again, which deletes nothing more and folds the log. `secret_key` may not name a database file or its log. It asks first, unless
+`--yes`. It reaches only the server's own files: a backup taken before
+it, holding the old key and the database, still opens every password
+it held, and the old key's bytes may survive in blocks the filesystem
+freed. Keep backups of the key file as secret as the database's.
 
 ### `[rooms]`
 

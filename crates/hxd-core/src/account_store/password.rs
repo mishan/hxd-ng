@@ -16,8 +16,11 @@ use tokio::sync::Semaphore;
 
 use super::TxPart;
 
+mod hope;
 #[cfg(test)]
 mod tests;
+
+pub use hope::{HopeKey, HopeSecrets, Unopened};
 
 /// A password as the store keeps it: a PHC string. Never shown.
 #[derive(Clone, PartialEq, Eq)]
@@ -106,17 +109,24 @@ pub fn clear(login: &str) -> TxPart {
     })
 }
 
-/// `login`'s password set to `password`, hashed, with no HOPE secret, so
-/// whatever secret the account had goes. Refuses an empty password: an
-/// account without one has none ([`clear`]). Blocks for an argon2 run.
-pub fn set(login: &str, password: &str, hasher: &Hasher) -> Result<TxPart, HashError> {
+/// `login`'s password set to `password`, hashed, and sealed for HOPE by
+/// `hope`, which is given while HOPE is on and only then: whatever secret
+/// the account had goes either way, so none outlives its password.
+/// Refuses an empty password: an account without one has none
+/// ([`clear`]). Blocks for an argon2 run.
+pub fn set(
+    login: &str,
+    password: &str,
+    hasher: &Hasher,
+    hope: Option<&HopeSecrets>,
+) -> Result<TxPart, HashError> {
     if password.is_empty() {
         return Err(HashError::Empty);
     }
     Ok(TxPart::Password(PasswordChange {
         login: login.to_owned(),
         hash: Some(hasher.hash(password.as_bytes())?),
-        hope: None,
+        hope: hope.map(|h| h.seal(login, password)).transpose()?,
     }))
 }
 
@@ -133,11 +143,23 @@ pub fn set_for_test(login: &str, phc: &str, hope: Option<SealedSecret>) -> TxPar
 
 /// What [`TxPart::ClearHopeSecrets`] carries: only [`clear_all`] makes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AllSecrets(());
+pub struct AllSecrets {
+    next: Vec<u8>,
+}
 
-/// Every account's HOPE secret taken away (`hxd hope clear`).
-pub fn clear_all() -> TxPart {
-    TxPart::ClearHopeSecrets(AllSecrets(()))
+impl AllSecrets {
+    /// The id of the key every secret is sealed under from this commit on.
+    pub fn next_key_id(&self) -> &[u8] {
+        &self.next
+    }
+}
+
+/// Every account's HOPE secret taken away, and `next` recorded as the key
+/// sealed under from then on (`hxd hope clear`).
+pub fn clear_all(next: &HopeKey) -> TxPart {
+    TxPart::ClearHopeSecrets(AllSecrets {
+        next: next.id().to_vec(),
+    })
 }
 
 /// The parameters this build hashes with: memory in KiB, passes, lanes.

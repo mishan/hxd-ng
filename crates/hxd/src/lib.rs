@@ -29,6 +29,7 @@ pub mod emoji;
 pub mod feeds;
 pub mod files;
 pub mod handover;
+pub mod hope;
 pub mod link;
 pub mod metrics;
 pub mod moderation;
@@ -189,6 +190,14 @@ pub struct HopeSection {
     /// password and go on in plaintext, as mhxd does by default.
     #[serde(default)]
     pub require_cipher: bool,
+    /// The key the HOPE secrets are sealed under (`hope.rs`), kept apart
+    /// from the database so a copy of one alone yields no password.
+    #[serde(default = "default_hope_secret_key")]
+    pub secret_key: PathBuf,
+}
+
+fn default_hope_secret_key() -> PathBuf {
+    PathBuf::from("hope-secret.key")
 }
 
 impl Default for HopeSection {
@@ -196,6 +205,7 @@ impl Default for HopeSection {
         HopeSection {
             enabled: true,
             require_cipher: false,
+            secret_key: default_hope_secret_key(),
         }
     }
 }

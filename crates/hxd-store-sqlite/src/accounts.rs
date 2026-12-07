@@ -11,7 +11,7 @@ use hxd_core::access::AccessBits;
 use hxd_core::account::resolve::{extra_slot, AccountRow, Role};
 use hxd_core::account_store::password::{PasswordHash, SealedSecret};
 use hxd_core::account_store::rows::{
-    login_refusal, role_refusal, rotation_refusal, secs, GENERATION,
+    hope_key_refusal, login_refusal, role_refusal, rotation_refusal, secs, GENERATION, HOPE_KEY_ID,
 };
 use hxd_core::account_store::{
     AnchorRow, ReadRows, RotationChange, RotationRow, RotationState, Snapshot, StoredAccount,
@@ -280,6 +280,17 @@ pub(crate) fn next_generation(c: &Connection) -> Result<u64, StoreError> {
     Ok(next)
 }
 
+/// The key id `store_meta` records for the HOPE secrets, if any.
+fn hope_key(c: &Connection) -> Result<Option<Vec<u8>>, StoreError> {
+    sql(c
+        .query_row(
+            "SELECT CAST(value AS BLOB) FROM store_meta WHERE key = ?1",
+            params![HOPE_KEY_ID],
+            |r| r.get(0),
+        )
+        .optional())
+}
+
 /// The row's own bits, extras and roles, as `row` has them.
 fn write_owned(c: &Connection, row: &AccountRow) -> Result<(), StoreError> {
     let login = &row.login;
@@ -407,6 +418,14 @@ pub(crate) fn part_in(
                 params![p.login()],
             ))?;
             if let Some(s) = p.hope() {
+                if let Some(why) = hope_key_refusal(hope_key(c)?.as_deref(), s) {
+                    return Err(StoreError(why));
+                }
+                sql(c.execute(
+                    "INSERT INTO store_meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT (key) DO NOTHING",
+                    params![HOPE_KEY_ID, s.key_id()],
+                ))?;
                 sql(c.execute(
                     "INSERT INTO hope_secret (login, key_id, nonce, sealed) VALUES (?1, ?2, ?3, ?4)",
                     params![p.login(), s.key_id(), s.nonce(), s.sealed()],
@@ -482,9 +501,14 @@ pub(crate) fn part_in(
             }
             Ok(())
         })(),
-        TxPart::ClearHopeSecrets(_) => (|| {
+        TxPart::ClearHopeSecrets(next) => (|| {
             let holders: Vec<String> = all(c, "SELECT login FROM hope_secret")?;
             sql(c.execute("DELETE FROM hope_secret", []))?;
+            sql(c.execute(
+                "INSERT INTO store_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![HOPE_KEY_ID, next.next_key_id()],
+            ))?;
             for login in holders {
                 sql(c.execute(
                     "UPDATE account SET generation = ?2 WHERE login = ?1",
