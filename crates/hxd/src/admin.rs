@@ -31,6 +31,10 @@ const WAIT: Duration = Duration::from_secs(10);
 /// What a request read as the socket closes is answered: nothing of it
 /// was done, so the command waits on, as for a server starting.
 const STOPPING: &str = "the server is stopping";
+/// The longest answer read: a role's every holder at the longest login,
+/// for far more accounts than a server holds, so a write made is never
+/// reported as unknown for the length of its answer.
+const MAX_ANSWER: usize = 256 << 20;
 /// How long the command waits for the answer to a request it sent.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
@@ -88,7 +92,7 @@ struct Request {
 /// answered with what the command prints.
 pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
     #[cfg(test)]
-    if tests::PANIC_IN_ACT.load(std::sync::atomic::Ordering::SeqCst) {
+    if *tests::PANIC_IN_ACT.lock().unwrap() == core as *const Core as usize {
         panic!("an act that panics");
     }
     let admin = core.account_admin().map_err(|e| e.to_string())?;
@@ -179,10 +183,22 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                         "a bot takes no part in messaging; `hxd account bot {login} off` first"
                     )));
                 }
-                let access = (changes.iter()).fold(a.access, |access, (b, on)| match on {
+                let mut access = (changes.iter()).fold(a.access, |access, (b, on)| match on {
                     true => access.with(*b),
                     false => access.without(*b),
                 });
+                // History not named anywhere follows read-chat, as the
+                // files leave it to; written apart from it, it would be
+                // named from now on.
+                let read_chat = changes.iter().rev().find(|(b, _)| *b == bit::READ_CHAT);
+                let named =
+                    a.config.history_named || changes.iter().any(|(b, _)| *b == bit::CHAT_HISTORY);
+                if let (false, Some((_, on))) = (named, read_chat) {
+                    access = match on {
+                        true => access.with(bit::CHAT_HISTORY),
+                        false => access.without(bit::CHAT_HISTORY),
+                    };
+                }
                 Ok(AccountEdit {
                     login: login.clone(),
                     access: Some(access),
@@ -215,9 +231,10 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
             let edit = |a: &hxd_core::Account| {
                 let mut listed = a.roles.clone();
                 for (add, name) in &edits {
-                    listed.retain(|n| n != name);
-                    if *add {
-                        listed.push(name.clone());
+                    match add {
+                        true if !listed.contains(name) => listed.push(name.clone()),
+                        true => {}
+                        false => listed.retain(|n| n != name),
                     }
                 }
                 Ok(AccountEdit {
@@ -317,14 +334,8 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
         Op::RoleRm { name } => {
             crate::roles::removable(config, name)?;
             role(name)?;
-            let held = (admin.list_accounts().map_err(|e| e.to_string())?)
-                .iter()
-                .filter(|a| a.roles.contains(name))
-                .count();
             core.operator_role_delete(name).map_err(|e| e.to_string())?;
-            Ok(format!(
-                "deleted role {name}; {held} accounts listed it and no longer do"
-            ))
+            Ok(format!("deleted role {name}; no account lists it any more"))
         }
     }
 }
@@ -347,6 +358,14 @@ fn socket_path(config: &Config) -> Option<PathBuf> {
             dir.push(".admin");
             Some(PathBuf::from(dir).join("sock"))
         }
+    }
+}
+
+/// The directory the socket is in: `.` for a bare file name.
+fn socket_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
     }
 }
 
@@ -471,7 +490,7 @@ pub fn listen(config: Arc<Config>, core: Arc<Core>, lock: std::fs::File) -> Admi
 /// a server that has gone is removed first; one that answers is not.
 fn bind(path: &Path) -> Result<UnixListener, String> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
-    let dir = path.parent().ok_or("no directory")?;
+    let dir = socket_dir(path);
     match std::fs::metadata(dir) {
         Ok(m) if !m.is_dir() || m.uid() != own_uid() => {
             return Err(format!(
@@ -649,7 +668,7 @@ enum Asked {
 /// server can keep the command waiting at connect.
 fn vouch_dir(path: &Path, trusted: &[u32]) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    let dir = path.parent().ok_or("no directory")?;
+    let dir = socket_dir(path);
     let Ok(m) = std::fs::metadata(dir) else {
         return Ok(());
     };
@@ -696,15 +715,17 @@ fn read_line_by(
 ) -> Result<Vec<u8>, Cut> {
     use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
     let mut line = Vec::new();
-    let mut byte = [0u8];
-    while line.last() != Some(&b'\n') && line.len() < max {
+    let mut chunk = [0u8; 8192];
+    // The server sends nothing past a line until it is answered, so a
+    // chunk takes nothing that belongs to the next.
+    while !line.contains(&b'\n') && line.len() < max {
         let left = deadline
             .checked_duration_since(Instant::now())
             .ok_or(Cut::Other)?;
         (stream.set_read_timeout(Some(left.max(Duration::from_millis(1)))))
             .map_err(|_| Cut::Other)?;
-        match stream.read(&mut byte) {
-            Ok(1) => line.push(byte[0]),
+        match stream.read(&mut chunk) {
+            Ok(n) if n > 0 => line.extend_from_slice(&chunk[..n]),
             Ok(_) if line.is_empty() => return Err(Cut::Closed),
             Err(e)
                 if line.is_empty() && matches!(e.kind(), ConnectionReset | ConnectionAborted) =>
@@ -714,9 +735,9 @@ fn read_line_by(
             _ => return Err(Cut::Other),
         }
     }
-    match line.ends_with(b"\n") {
-        true => Ok(line),
-        false => Err(Cut::Other),
+    match line.iter().position(|&b| b == b'\n') {
+        Some(end) => Ok(line[..=end].to_vec()),
+        None => Err(Cut::Other),
     }
 }
 
@@ -765,14 +786,30 @@ fn ask(path: &Path, op: &Op, trusted: &[u32], core_id: Option<&str>) -> Asked {
         Err(e) => return Asked::Answered(Err(e.to_string())),
     };
     request.push(b'\n');
-    let left = deadline.saturating_duration_since(Instant::now());
-    if let Err(e) = stream.set_write_timeout(Some(left.max(Duration::from_millis(1)))) {
-        return Asked::Untrusted(e.to_string());
+    // The deadline holds across every write: a socket's timeout is each
+    // write's.
+    let mut rest = &request[..];
+    while !rest.is_empty() {
+        let sent = rest.len() < request.len();
+        let set = (deadline.checked_duration_since(Instant::now()))
+            .ok_or_else(|| "no time left to send".to_string())
+            .and_then(|left| {
+                let left = Some(left.max(Duration::from_millis(1)));
+                stream.set_write_timeout(left).map_err(|e| e.to_string())
+            });
+        match (set, sent) {
+            (Err(e), false) => return Asked::Untrusted(e),
+            (Err(e), true) => return Asked::Lost(e),
+            _ => {}
+        }
+        match stream.write(rest) {
+            Ok(0) => return Asked::Lost("the server stopped reading".into()),
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Asked::Lost(e.to_string()),
+        }
     }
-    if let Err(e) = stream.write_all(&request) {
-        return Asked::Lost(e.to_string());
-    }
-    let answer = (read_line_by(&mut stream, deadline, 1 << 20).ok())
+    let answer = (read_line_by(&mut stream, deadline, MAX_ANSWER).ok())
         .and_then(|l| serde_json::from_slice::<serde_json::Value>(&l).ok());
     let Some(answer) = answer else {
         return Asked::Lost("sent, but no answer came".into());
@@ -880,8 +917,8 @@ mod tests {
 
     use super::{run, Op};
 
-    pub(super) static PANIC_IN_ACT: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    /// The core, by its address, whose acts panic: one test's alone.
+    pub(super) static PANIC_IN_ACT: Mutex<usize> = Mutex::new(0);
 
     type Hook = Box<dyn FnOnce() + Send>;
     static BEFORE_THE_WRITE: Mutex<Option<Hook>> = Mutex::new(None);
@@ -961,6 +998,14 @@ mod tests {
         run(&core, &config, &op).unwrap();
         let alice = core.account_admin().unwrap().read_account("alice").unwrap();
         assert_eq!(alice.roles, ["staff", "crew"]);
+        // A role listed already keeps its place.
+        let op = Op::AccountRoles {
+            login: "alice".into(),
+            changes: vec!["+staff".into()],
+        };
+        run(&core, &config, &op).unwrap();
+        let alice = core.account_admin().unwrap().read_account("alice").unwrap();
+        assert_eq!(alice.roles, ["staff", "crew"]);
 
         let other = core.clone();
         meanwhile(move || {
@@ -995,13 +1040,10 @@ mod tests {
         let layout = crate::store::Layout::resolve(&config).unwrap();
         drop(layout.open_core(true).unwrap());
         let lock = crate::store::lock(&core).unwrap().unwrap();
-        let socket = super::listen(
-            std::sync::Arc::new(config),
-            std::sync::Arc::new(hxd_core::Core::new()),
-            lock,
-        );
+        let panicking = Arc::new(Core::new());
+        *PANIC_IN_ACT.lock().unwrap() = Arc::as_ptr(&panicking) as usize;
+        let socket = super::listen(Arc::new(config), panicking, lock);
         assert!(socket.is_listening());
-        PANIC_IN_ACT.store(true, std::sync::atomic::Ordering::SeqCst);
         let path = dir.path().join("admin").join("sock");
         let answer = tokio::task::spawn_blocking(move || {
             let mut s = std::os::unix::net::UnixStream::connect(path).unwrap();
@@ -1013,7 +1055,7 @@ mod tests {
         })
         .await
         .unwrap();
-        PANIC_IN_ACT.store(false, std::sync::atomic::Ordering::SeqCst);
+        *PANIC_IN_ACT.lock().unwrap() = 0;
         assert!(answer.contains("the act failed"), "{answer}");
         // A thread of its own, which a stop that never ends leaves behind
         // rather than holding the runtime's shutdown.
@@ -1026,6 +1068,13 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the stop waits for an act that will never end");
         assert!(crate::store::lock(&core).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_bare_socket_name_is_in_the_working_directory() {
+        use std::path::Path;
+        assert_eq!(super::socket_dir(Path::new("sock")), Path::new("."));
+        assert_eq!(super::socket_dir(Path::new("a/sock")), Path::new("a"));
     }
 
     #[test]

@@ -1016,6 +1016,7 @@ fn written(config: &hxd::Config) -> Vec<String> {
 /// the core file saying the same; on either path a refused write changes
 /// no row, and over the socket tells a session nothing, while a made one
 /// is told it at once.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_operators_writes_answer_alike_over_the_socket_and_directly() {
     let (by_socket, by_hand) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1108,6 +1109,7 @@ async fn a_write_beside_a_server_without_a_socket_is_refused() {
 /// for. One stopping lets go of the core file only once the act it
 /// began has finished, so a write that finds its socket gone waits, then
 /// is made directly after it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_waits_for_a_server_starting_or_stopping() {
     use std::time::Duration;
@@ -1131,7 +1133,13 @@ async fn a_write_waits_for_a_server_starting_or_stopping() {
     let blocker = rusqlite::Connection::open(dir.join("core.db")).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     let held_act = write("send_chat=on");
+    let admitted_by = tokio::time::Instant::now() + Duration::from_secs(10);
     while held.socket.acts_under_way() == 0 {
+        assert!(
+            !held_act.is_finished(),
+            "the write ended before its act began"
+        );
+        assert!(tokio::time::Instant::now() < admitted_by, "no act began");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let stopping = tokio::task::spawn_blocking(move || drop(held));
@@ -1157,6 +1165,7 @@ async fn a_write_waits_for_a_server_starting_or_stopping() {
 /// server nor trusted by the command, which sends nothing to whatever
 /// answers there; and a server does not take over a socket another
 /// answers at.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_socket_is_used_only_where_no_one_else_may_enter() {
     use std::os::unix::fs::PermissionsExt;
@@ -1372,6 +1381,7 @@ async fn the_socket_replaces_a_dead_one_and_refuses_past_its_bound() {
 /// Two servers' configs naming one socket path: the command for the
 /// second core file sends nothing to the first's server, whose store is
 /// left as it was.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_command_sends_nothing_to_another_core_files_server() {
     let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1400,6 +1410,7 @@ async fn the_command_sends_nothing_to_another_core_files_server() {
 /// A connection closed before any greeting, as one still queued when its
 /// server stops is, sent nothing: the command waits it out as no server
 /// and, once the lock is free, makes the write directly.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_closed_before_its_greeting_is_waited_out() {
     use std::os::unix::fs::PermissionsExt;
@@ -1430,4 +1441,48 @@ async fn a_connection_closed_before_its_greeting_is_waited_out() {
     .unwrap();
     stopping.join().unwrap();
     assert!(made.is_ok(), "{made:?}");
+}
+
+/// Taking away read-chat from an account whose history follows it leaves
+/// history following it, as the files do, rather than naming history as
+/// the account's own.
+#[test]
+fn history_follows_read_chat_through_an_access_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = imported(dir, None);
+    let own = || {
+        let shown = hxd::accounts::show(&config, "kiosk").unwrap();
+        let own = shown.lines().find(|l| l.contains("own keys:")).unwrap();
+        own.to_string()
+    };
+    assert!(!own().contains("read_chat_history"), "{}", own());
+    hxd::accounts::set_access(&config, "kiosk", &["read_chat=off".into()]).unwrap();
+    assert!(!own().contains("read_chat_history"), "{}", own());
+    assert!(own().contains("read_chat=false"), "{}", own());
+}
+
+/// Where the server's credentials are not read, the command sends a
+/// running server nothing and says why.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_sends_nothing_where_it_cannot_read_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = Arc::new(imported(dir, None));
+    let _held = hold_and_serve(dir, &config).await;
+    let before = rows(dir);
+    let c = config.clone();
+    let refused = tokio::task::spawn_blocking(move || {
+        hxd::accounts::set_access(&c, "alice", &["send_chat=off".into()])
+    })
+    .await
+    .unwrap();
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("peer credentials")),
+        "{refused:?}"
+    );
+    assert_eq!(rows(dir), before);
 }

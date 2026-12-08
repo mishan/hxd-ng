@@ -2518,7 +2518,8 @@ waits for the last.
        already grants is not also written as the account's own, and
        `add --like` copies the template's access as it resolves, not
        its own keys; a bot's `messaging` is refused, as a bot's is
-       derived away.
+       derived away; read-chat history not named by the account or the
+       command goes on following read-chat, as on the files.
      - **5b-3**: `account.link` and `.unlink`, with their operator acts.
 6. **Transactions for the account acts.** Link, unlink, create-linked
    and the login's claim as single core commits with their jobs (the

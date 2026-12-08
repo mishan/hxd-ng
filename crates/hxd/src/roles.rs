@@ -63,6 +63,10 @@ fn describe_in(admin: &dyn AccountAdmin, name: &str) -> Result<String, String> {
     let role = (admin.roles().into_iter())
         .find(|r| r.name == name)
         .ok_or_else(|| format!("there is no role {name:?}"))?;
+    // A read, unlike a write's answer, fails whole when its holders do.
+    if role.name != EVERYONE {
+        admin.list_accounts().map_err(|e| e.to_string())?;
+    }
     Ok(describe_view(admin, &role))
 }
 
