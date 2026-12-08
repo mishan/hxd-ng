@@ -1509,3 +1509,46 @@ fn history_named_in_the_command_is_kept_through_read_chat() {
     let access = access.lines().find(|l| l.contains("  access:")).unwrap();
     assert!(access.contains("read_chat_history"), "{}", shown());
 }
+
+/// History an account names as its own outlasts a role that granted it
+/// too, through an edit that does not name it.
+#[test]
+fn an_own_key_a_role_also_grants_outlasts_the_role() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = imported(dir, None);
+    let history = |c: &hxd::Config| {
+        let shown = hxd::accounts::show(c, "kiosk").unwrap();
+        let access = shown.lines().find(|l| l.contains("  access:")).unwrap();
+        access.contains("read_chat_history")
+    };
+    let on = |k: &str| vec![format!("{k}=on")];
+    let off = |k: &str| vec![format!("{k}=off")];
+    hxd::roles::set_access(&config, "mods", &on("read_chat_history")).unwrap();
+    hxd::accounts::set_roles(&config, "kiosk", &["+mods".into()]).unwrap();
+    hxd::accounts::set_access(&config, "kiosk", &on("read_chat_history")).unwrap();
+    hxd::accounts::set_access(&config, "kiosk", &off("read_chat")).unwrap();
+    hxd::roles::set_access(&config, "mods", &off("read_chat_history")).unwrap();
+    assert!(
+        history(&config),
+        "{}",
+        hxd::accounts::show(&config, "kiosk").unwrap()
+    );
+}
+
+/// The operator's writes made directly with no server, on every Unix:
+/// each made or refused as listed, a refused one changing no row.
+#[test]
+fn the_operators_writes_made_directly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = imported(dir, None);
+    for (n, (made, write)) in operator_writes(dir).into_iter().enumerate() {
+        let before = rows(dir);
+        let answer = write(&config);
+        assert_eq!(answer.is_ok(), made, "{n}: {answer:?}");
+        if !made {
+            assert_eq!(rows(dir), before, "{n}: a refused write changed the store");
+        }
+    }
+}

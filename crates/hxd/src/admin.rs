@@ -183,40 +183,21 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                         "a bot takes no part in messaging; `hxd account bot {login} off` first"
                     )));
                 }
-                // History named here is the account's own from now on, as
-                // a key written in its file is, so this edit writes the
-                // account's own keys as they come out.
-                if changes.iter().any(|(b, _)| *b == bit::CHAT_HISTORY) {
-                    let own = (a.config.grant, a.config.deny);
-                    let (grant, deny) = (changes.iter()).fold(own, |(g, d), (b, on)| match on {
-                        true => (g.with(*b), d.without(*b)),
-                        false => (g.without(*b), d.with(*b)),
-                    });
-                    return Ok(AccountEdit {
-                        login: login.clone(),
-                        overrides: Some((grant, deny)),
-                        ..Default::default()
-                    });
-                }
-                let mut access = (changes.iter()).fold(a.access, |access, (b, on)| match on {
-                    true => access.with(*b),
-                    false => access.without(*b),
+                // The account's own keys as stored, but those named here:
+                // on grants, off withholds where anything gives it, as a
+                // key written in its file does. Nothing else is
+                // recomputed against its roles.
+                let own = (a.config.grant, a.config.deny);
+                let (grant, deny) = (changes.iter()).fold(own, |(g, d), (b, on)| match on {
+                    true => (g.with(*b), d.without(*b)),
+                    false if a.access.has(*b) || g.has(*b) || d.has(*b) => {
+                        (g.without(*b), d.with(*b))
+                    }
+                    false => (g, d),
                 });
-                // History not named anywhere follows read-chat, as the
-                // files leave it to; written apart from it, it would be
-                // named from now on.
-                let read_chat = changes.iter().rev().find(|(b, _)| *b == bit::READ_CHAT);
-                let named =
-                    a.config.history_named || changes.iter().any(|(b, _)| *b == bit::CHAT_HISTORY);
-                if let (false, Some((_, on))) = (named, read_chat) {
-                    access = match on {
-                        true => access.with(bit::CHAT_HISTORY),
-                        false => access.without(bit::CHAT_HISTORY),
-                    };
-                }
                 Ok(AccountEdit {
                     login: login.clone(),
-                    access: Some(access),
+                    overrides: Some((grant, deny)),
                     ..Default::default()
                 })
             };
@@ -1083,6 +1064,86 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the stop waits for an act that will never end");
         assert!(crate::store::lock(&core).unwrap().is_some());
+    }
+
+    /// An access edit on the store changes the account's own keys it
+    /// names and no other, whatever the account's roles grant; and leaves
+    /// each key it names as asked. Over drawn accounts, roles and edits.
+    #[test]
+    fn an_access_edit_changes_only_the_keys_it_names() {
+        const KEYS: [&str; 6] = [
+            "send_chat",
+            "read_chat",
+            "read_chat_history",
+            "read_news",
+            "post_news",
+            "disconnect_users",
+        ];
+        const CASES: usize = 80;
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut draw = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        let mut roles = String::new();
+        for i in 0..CASES {
+            let mut file = format!("roles = [\"r{i}\"]\n[access]\n");
+            let mut grants = Vec::new();
+            for key in KEYS {
+                match draw(3) {
+                    0 => file += &format!("{key} = true\n"),
+                    1 => file += &format!("{key} = false\n"),
+                    _ => {}
+                }
+                if draw(2) == 0 {
+                    grants.push(format!("{key} = true"));
+                }
+            }
+            std::fs::write(accounts.join(format!("a{i}.toml")), file).unwrap();
+            roles += &format!("[role.r{i}]\naccess = {{ {} }}\n", grants.join(", "));
+        }
+        let roles_file = dir.path().join("roles.toml");
+        std::fs::write(&roles_file, roles).unwrap();
+        let store = crate::accounts_on_store(dir.path(), &accounts, Some(&roles_file)).unwrap();
+        let core = Core::new().with_admin(store);
+        let config = crate::Config::default();
+        let admin = core.account_admin().unwrap();
+        for i in 0..CASES {
+            let login = format!("a{i}");
+            let mut named = Vec::new();
+            for key in KEYS {
+                if draw(3) == 0 {
+                    named.push((key, draw(2) == 0));
+                }
+            }
+            let changes = named
+                .iter()
+                .map(|(k, on)| format!("{k}={}", if *on { "on" } else { "off" }))
+                .collect();
+            let before = admin.read_account(&login).unwrap().config;
+            let op = Op::AccountAccess {
+                login: login.clone(),
+                changes,
+            };
+            run(&core, &config, &op).unwrap();
+            let after = admin.read_account(&login).unwrap();
+            for key in KEYS {
+                let b = hxd_core::access::named(key).unwrap();
+                match named.iter().rev().find(|(k, _)| *k == key) {
+                    None => assert_eq!(
+                        (after.config.grant.has(b), after.config.deny.has(b)),
+                        (before.grant.has(b), before.deny.has(b)),
+                        "{login}: {key}, not named, changed"
+                    ),
+                    Some((_, on)) => assert_eq!(after.access.has(b), *on, "{login}: {key}"),
+                }
+            }
+        }
     }
 
     #[test]

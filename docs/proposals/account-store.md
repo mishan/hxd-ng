@@ -2513,13 +2513,13 @@ waits for the last.
        leaves a delete's jobs pending for the next start's replay. The
        server's `listen` is called by a server built on the store, which
        `hxd` is from 5c, so the binary wires it then, handing it the lock
-       the socket's handle releases last. `access key=on|off` on the store writes the
-       account's access through the editor's arithmetic, so a key a role
-       already grants is not also written as the account's own, and
-       `add --like` copies the template's access as it resolves, not
-       its own keys; a bot's `messaging` is refused, as a bot's is
-       derived away; read-chat history not named by the account or the
-       command goes on following read-chat, as on the files.
+       the socket's handle releases last. `access key=on|off` on the store changes
+       only the account's own keys it names, as an edit of its file does:
+       every other own key stays as stored, whatever its roles grant, and
+       nothing is recomputed against them, so history the account does
+       not name goes on following read-chat. `add --like` copies the
+       template's access as it resolves, not its own keys; a bot's
+       `messaging` is refused, as a bot's is derived away.
      - **5b-3**: `account.link` and `.unlink`, with their operator acts.
 6. **Transactions for the account acts.** Link, unlink, create-linked
    and the login's claim as single core commits with their jobs (the
