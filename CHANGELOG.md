@@ -472,6 +472,11 @@ as AGENTS.md's "Releasing" describes it.
   lock friendships, blocks and requests are written under, as
   `lock="FriendWriting"` (docs/metrics.md).
 
+### Changed
+
+- The registrar reserves an account's login from the moment the account
+  exists, rather than from the next start or SIGHUP.
+
 ### Fixed
 
 - A session that had proved an identity, or had logged into the

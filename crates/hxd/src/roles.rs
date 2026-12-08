@@ -4,7 +4,7 @@
 //! session is told what its account now resolves to.
 
 use hxd_auth_file::roles::{self, role_table, roles_table, valid_name};
-use hxd_auth_file::{edit_listed, named_bit, Role, Roles, EVERYONE};
+use hxd_auth_file::{edit_listed, named_bit, Roles, EVERYONE};
 use hxd_core::access;
 use hxd_core::AccountAdmin;
 
@@ -24,11 +24,12 @@ fn set_keys(
     changes: &[String],
     check: impl Fn(&str) -> Result<(), String>,
 ) -> Result<String, String> {
+    crate::accounts::files_writable(config)?;
     let changes = changes
         .iter()
         .map(|c| parse_change(c).and_then(|(key, on)| check(key).map(|()| (key, on))))
         .collect::<Result<Vec<_>, String>>()?;
-    let roles = roles::edit(&config.roles.file, |doc| {
+    roles::edit(&config.roles.file, |doc| {
         let role = role_table(doc, name)?;
         let keys = role
             .entry(table)
@@ -47,10 +48,16 @@ fn set_keys(
         }
         Ok(())
     })?;
-    describe(config, roles.get(name).ok_or("the role is gone")?)
+    describe(config, name)
 }
 
-fn describe(config: &Config, role: &Role) -> Result<String, String> {
+/// Role `name` and who holds it, as [`crate::accounts::readers`] reads
+/// them.
+fn describe(config: &Config, name: &str) -> Result<String, String> {
+    let (_, admin, _) = crate::accounts::readers(config)?;
+    let role = (admin.roles().into_iter())
+        .find(|r| r.name == name)
+        .ok_or_else(|| format!("there is no role {name:?}"))?;
     let (names, raw) = access::names_of(role.access);
     let mut out = format!("{}\n  title: {}\n", role.name, role.title);
     if let Some(color) = role.color {
@@ -65,13 +72,11 @@ fn describe(config: &Config, role: &Role) -> Result<String, String> {
     if !raw.is_empty() {
         out += &format!("  raw_bits: {raw:?}\n");
     }
-    out += &format!("  extra: {}\n", role.extra_names().join(" "));
+    out += &format!("  extra: {}\n", role.extra.join(" "));
     if role.name == EVERYONE {
         out += "  held by: every account";
     } else {
-        let holders: Vec<String> = backend(config)?
-            .list_accounts()
-            .map_err(|e| e.to_string())?
+        let holders: Vec<String> = (admin.list_accounts().map_err(|e| e.to_string())?)
             .into_iter()
             .filter(|a| a.roles.contains(&role.name))
             .map(|a| a.login)
@@ -83,8 +88,8 @@ fn describe(config: &Config, role: &Role) -> Result<String, String> {
 
 /// `hxd role list`: highest position first, as clients order them.
 pub fn list(config: &Config) -> Result<String, String> {
-    let roles = load(config)?;
-    let mut all: Vec<&Role> = roles.iter().collect();
+    let (_, admin, _) = crate::accounts::readers(config)?;
+    let mut all = admin.roles();
     all.sort_by(|a, b| b.position.cmp(&a.position).then(a.name.cmp(&b.name)));
     Ok(all
         .iter()
@@ -95,13 +100,7 @@ pub fn list(config: &Config) -> Result<String, String> {
 
 /// `hxd role show <name>`.
 pub fn show(config: &Config, name: &str) -> Result<String, String> {
-    let roles = load(config)?;
-    describe(
-        config,
-        roles
-            .get(name)
-            .ok_or_else(|| format!("there is no role {name:?}"))?,
-    )
+    describe(config, name)
 }
 
 /// A color as `0xRRGGBB` or `#RRGGBB`.
@@ -126,6 +125,7 @@ pub fn add(
     position: Option<i64>,
     access: Option<&str>,
 ) -> Result<String, String> {
+    crate::accounts::files_writable(config)?;
     if name == EVERYONE {
         return Err(format!(
             "{EVERYONE} always exists; give it access with `hxd role access {EVERYONE} KEY=on`"
@@ -149,7 +149,7 @@ pub fn add(
                 .ok_or_else(|| format!("no access key {key:?}"))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let roles = roles::edit(&config.roles.file, |doc| {
+    roles::edit(&config.roles.file, |doc| {
         let table = roles_table(doc)?;
         if table.contains_key(name) {
             return Err(format!("there is a role {name:?} already"));
@@ -177,7 +177,7 @@ pub fn add(
         table.insert(name, toml_edit::Item::Table(role));
         Ok(())
     })?;
-    describe(config, roles.get(name).ok_or("the role is gone")?)
+    describe(config, name)
 }
 
 /// `hxd role access <name> KEY=on|off…`.
@@ -206,6 +206,7 @@ pub fn set_extra(config: &Config, name: &str, changes: &[String]) -> Result<Stri
 /// `hxd role rm <name>`: taken out of every account file listing it
 /// first, so that a removal cut short can be run again.
 pub fn remove(config: &Config, name: &str) -> Result<String, String> {
+    crate::accounts::files_writable(config)?;
     if name == EVERYONE {
         return Err(format!("{EVERYONE} cannot be removed; it is every account"));
     }

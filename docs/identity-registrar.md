@@ -1764,7 +1764,7 @@ startup error, as `[identity]` without `[ng]` is.
 | `attestation_days` | `365` | |
 | `hold_days` | `365` | §5.2 |
 | `handle_min`, `handle_max` | `3`, `32` | §5.1 |
-| `reserved` | built-in list | Additional reserved local parts; the built-in list is `guest`, `admin`, `administrator`, `root`, `system`, `server`, `registrar`, `postmaster`, `abuse`, plus the system account's login and every account login on this server, re-read on SIGHUP |
+| `reserved` | built-in list | Additional reserved local parts; the built-in list is `guest`, `admin`, `administrator`, `root`, `system`, `server`, `registrar`, `postmaster`, `abuse`, plus the system account's login, and every account login on this server, asked at each registration |
 | `rotation_delay` | `86400` when a contact exists, else `0` | §5.4. hxd-ng holds no contacts, so its default is `0` |
 | `records_max_age` | `3600` | §4.9 |
 | `reporting_servers` | empty | §6.7; *(deferred)* servers whose vouch reports are believed, keyed by `server_key` |
@@ -1877,8 +1877,8 @@ the card the registrar keeps. Both read the secret from `--password-file` or
   verifier from `auth`; `signer_cert` is checked before `sig`, and the
   cheap fields before either, as the identity spec's §13 does for cards.
 - **Nothing here needs the roster or the account table** except the
-  reserved-name list, which reads account logins once at startup and
-  on reload. The feature mounts under the ng listener beside the identity
+  reserved-name list, which asks the server's accounts at each
+  registration. The feature mounts under the ng listener beside the identity
   endpoints and can be built with the rest of the server off.
 - **hlid** gains the codecs for §4.2 and §4.4–§4.6 and the envelope
   codec and derivation, all through `hl-identity` (which brings `argon2`

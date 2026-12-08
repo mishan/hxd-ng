@@ -8,10 +8,16 @@
 //! The operator is above the rule a session is held to: any account may
 //! be given anything.
 
+use std::sync::Arc;
+
 use hxd_auth_file::{edit_listed, FileAuth, EVERYONE};
 use hxd_core::access::{self, AccessBits};
 use hxd_core::account::FIELD_MAX_CHARS;
-use hxd_core::{Account, AccountAdmin, AccountEdit, AdminError, RoleChange};
+use hxd_core::account_store::password::Hasher;
+use hxd_core::account_store::MetaKey;
+use hxd_core::accounts::Accounts;
+use hxd_core::{Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, RoleChange};
+use hxd_store_sqlite::SqliteStore;
 
 use crate::Config;
 
@@ -57,6 +63,62 @@ pub(crate) fn backend(config: &Config) -> Result<FileAuth, String> {
         Some(system) => auth.reserving(&system.login),
         None => auth,
     })
+}
+
+/// Whether a start has made the core file the accounts' home, by an
+/// import or a first guest. Until then they are the files, whichever
+/// build serves them (`docs/proposals/account-store.md` §12).
+pub(crate) fn in_store(config: &Config) -> Result<bool, String> {
+    let core = crate::store::core_path(config);
+    if !core.exists() {
+        return Ok(false);
+    }
+    let meta = hxd_store_sqlite::peek(&core)
+        .map_err(|e| format!("{}: {e}", core.display()))?
+        .meta;
+    Ok([MetaKey::Imported, MetaKey::Bootstrapped]
+        .iter()
+        .any(|k| meta.contains_key(k.as_str())))
+}
+
+/// The accounts an operator's command reads, where the server serves
+/// them from: the files until [`in_store`], the core file after, opened
+/// read-only, so a reader beside a running server never writes and never
+/// answers from a file restored where the imported ones were.
+pub(crate) fn readers(config: &Config) -> Result<crate::Backends, String> {
+    if !in_store(config)? {
+        return Ok(crate::backends(Arc::new(backend(config)?)));
+    }
+    let core = crate::store::core_path(config);
+    let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", core.display());
+    let store = SqliteStore::open_read_only(&core).map_err(|e| failed(&e))?;
+    let hasher = Arc::new(Hasher::new().map_err(|e| failed(&e))?);
+    let reserved = config.system.as_ref().map(|s| s.login.as_str());
+    let accounts = Accounts::open(Arc::new(store), hasher, 1, 0, None, reserved);
+    Ok(crate::backends(Arc::new(accounts.map_err(|e| failed(&e))?)))
+}
+
+/// The directory alone, for a reader that needs no roles: on the files,
+/// read without the roles file, so a malformed one does not stop it.
+pub(crate) fn directory(config: &Config) -> Result<Arc<dyn AccountDirectory>, String> {
+    match in_store(config)? {
+        true => readers(config).map(|(_, _, directory)| directory),
+        false => Ok(Arc::new(FileAuth::new(&config.paths.accounts))),
+    }
+}
+
+/// Refused once the accounts are in the core file: written here, they
+/// would land in files nothing reads any more.
+pub(crate) fn files_writable(config: &Config) -> Result<(), String> {
+    match in_store(config)? {
+        true => Err(format!(
+            "the accounts and roles are kept in {} now, and this command writes \
+             them once it reaches the server through its admin socket, which is \
+             not built yet; until then, change them from a client",
+            crate::store::core_path(config).display()
+        )),
+        false => Ok(()),
+    }
 }
 
 /// `key=on` or `key=off`.
@@ -147,7 +209,8 @@ fn describe(a: &Account) -> String {
 
 /// `hxd account list`.
 pub fn list(config: &Config) -> Result<String, String> {
-    let all = backend(config)?
+    let all = readers(config)?
+        .1
         .list_accounts()
         .map_err(|e| refused("", e))?;
     Ok(all
@@ -177,7 +240,7 @@ pub fn list(config: &Config) -> Result<String, String> {
 /// `hxd account show <login>`: the account as it resolves, and the keys
 /// its own file sets over its roles.
 pub fn show(config: &Config, login: &str) -> Result<String, String> {
-    let auth = backend(config)?;
+    let (_, auth, _) = readers(config)?;
     let account = auth.read_account(login).map_err(|e| refused(login, e))?;
     let mut own = auth.own_keys(login).map_err(|e| refused(login, e))?;
     if own.is_empty() {
@@ -202,6 +265,7 @@ pub fn add(
     password: &Password,
     bot: bool,
 ) -> Result<String, String> {
+    files_writable(config)?;
     let auth = backend(config)?;
     let template = like
         .map(|like| auth.document(like).map_err(|e| refused(like, e)))
@@ -258,6 +322,7 @@ pub fn set_bot(
     on: bool,
     password: &Password,
 ) -> Result<String, String> {
+    files_writable(config)?;
     let edit = AccountEdit {
         login: login.to_owned(),
         bot: Some(on),
@@ -281,6 +346,7 @@ fn exists(existing: Option<&Account>, _: &Account) -> Result<(), AdminError> {
 
 /// `hxd account passwd <login>`.
 pub fn passwd(config: &Config, login: &str, password: &Password) -> Result<String, String> {
+    files_writable(config)?;
     let edit = AccountEdit {
         login: login.to_owned(),
         password: Some(
@@ -302,6 +368,7 @@ pub fn passwd(config: &Config, login: &str, password: &Password) -> Result<Strin
 /// where `off` withholds what a role grants. Turning off a bit nothing
 /// gives the account writes nothing.
 pub fn set_access(config: &Config, login: &str, changes: &[String]) -> Result<String, String> {
+    files_writable(config)?;
     let auth = backend(config)?;
     let changes = changes
         .iter()
@@ -349,6 +416,9 @@ pub fn set_access(config: &Config, login: &str, changes: &[String]) -> Result<St
 /// `hxd account roles <login> [+role|-role…]`: with no changes, the roles
 /// the account lists.
 pub fn set_roles(config: &Config, login: &str, changes: &[String]) -> Result<String, String> {
+    if !changes.is_empty() {
+        files_writable(config)?;
+    }
     let auth = backend(config)?;
     let roles = auth.roles();
     let mut edits = Vec::new();
@@ -386,6 +456,7 @@ pub fn set_roles(config: &Config, login: &str, changes: &[String]) -> Result<Str
 
 /// `hxd account rm <login>`.
 pub fn remove(config: &Config, login: &str) -> Result<String, String> {
+    files_writable(config)?;
     let auth = backend(config)?;
     // Read first: once the file is gone, nothing says which identity's
     // mail, subscriptions and devices were the account's.

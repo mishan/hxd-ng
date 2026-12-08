@@ -691,3 +691,175 @@ async fn a_delete_on_the_store_ends_its_session_and_purges_its_stores() {
     boss.call(0x015e, &create).await.unwrap();
     login("gina", "new-pw").await.unwrap();
 }
+
+/// What the operator's commands that read the accounts answer: the roles
+/// and who holds them, and which roles a room's gate may name.
+fn operator_reads(config: &hxd::Config) -> Vec<String> {
+    let mut said = vec![
+        format!("{:?}", hxd::roles::list(config)),
+        format!("{:?}", hxd::accounts::list(config)),
+        format!("{:?}", hxd::accounts::show(config, "alice")),
+    ];
+    for name in ["mods", "everyone", "ghost"] {
+        said.push(format!("{:?}", hxd::roles::show(config, name)));
+    }
+    for gate in ["@mods", "@ghost"] {
+        let args = ["edit", "nope", "--read", gate].map(String::from);
+        said.push(format!("{:?}", hxd::rooms::command(config, &args)));
+    }
+    said
+}
+
+/// Every row of the core file.
+fn rows(dir: &Path) -> Vec<String> {
+    use rusqlite::{types::Value, OpenFlags};
+    let c = rusqlite::Connection::open_with_flags(
+        dir.join("core.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let tables: Vec<String> = c
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut out = Vec::new();
+    for t in tables {
+        let mut q = c.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+        let n = q.column_count();
+        let mut found = q.query([]).unwrap();
+        while let Some(r) = found.next().unwrap() {
+            let row: Vec<Value> = (0..n).map(|i| r.get(i).unwrap()).collect();
+            out.push(format!("{t} {row:?}"));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The core file and its sidecars, each with a hash of its bytes and
+/// when it was last written, but the shared-memory index's, which every
+/// reader of the log writes.
+fn core_files(dir: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    use std::hash::{Hash, Hasher};
+    let mut found: Vec<_> = (std::fs::read_dir(dir).unwrap())
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains("core.db"))
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if name.ends_with("-shm") {
+                return (name, 0, std::time::UNIX_EPOCH);
+            }
+            let modified = p.metadata().unwrap().modified().unwrap();
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            std::fs::read(&p).unwrap().hash(&mut hash);
+            (name, hash.finish(), modified)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The operator's commands that read the accounts read them where the
+/// server does (§12): the files until a start has imported them, the
+/// core file from then on, after a start stopped before its renames too,
+/// and never a file that turns up where the sources were. Each answers
+/// after the import as it did before, and writes nothing.
+#[test]
+fn the_operators_readers_follow_the_accounts_into_the_core_file() {
+    for stop in [Stop::Never, Stop::BeforeRenames] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        install(dir);
+        let config = pinned(dir);
+        let before = operator_reads(&config);
+        let started = hxd::start_accounts(&config, stop);
+        assert_eq!(started.is_ok(), stop == Stop::Never);
+        drop(started);
+        std::fs::create_dir_all(dir.join("accounts")).unwrap();
+        std::fs::write(dir.join("accounts/alice.toml"), "password = \"x\"\n").unwrap();
+        std::fs::write(dir.join("roles.toml"), "[role.ghost]\n").unwrap();
+        let (held, files) = (rows(dir), core_files(dir));
+        assert_eq!(operator_reads(&config), before, "{stop:?}");
+        assert_eq!(rows(dir), held, "{stop:?}: a reader wrote");
+        assert_eq!(core_files(dir), files, "{stop:?}: a reader wrote");
+    }
+}
+
+/// Beside a server serving the core file, with the accounts directory
+/// renamed aside: `hxd friends retire` finds the accounts, and `hxd inbox
+/// purge` a linked account's mail by its key.
+#[tokio::test]
+async fn the_readers_run_beside_a_server_on_the_core_file() {
+    use hxd_core::inbox::{MessageKind, MessageStore, NewMessage};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let d = dir.display();
+    let config = config(
+        dir,
+        &format!(
+            "[store]\npath = \"{d}/core.db\"\n[inbox]\ndb = \"{d}/core.db\"\n\
+             [messaging]\nenabled = true"
+        ),
+    );
+    let _server = serve(&config).await;
+    assert!(!dir.join("accounts").exists());
+    assert_eq!(hxd::friends_retire(&config, 1, true), Ok(Vec::new()));
+    let store = hxd_store_sqlite::SqliteStore::open(
+        dir.join("core.db"),
+        hxd_store_sqlite::Synchronous::Normal,
+    )
+    .unwrap();
+    let message = NewMessage {
+        recipient: Mailbox::identified("carol", CAROL),
+        sender: Some(Mailbox::login("alice")),
+        sender_proved: None,
+        sender_nick: "alice".into(),
+        body: "while you were out".into(),
+        sent_at: std::time::SystemTime::now(),
+        guid: None,
+        kind: MessageKind::Message,
+        media: None,
+        signed: None,
+        friendship: None,
+        sender_address: None,
+        re: None,
+        emoji: None,
+    };
+    store.push(&message, usize::MAX).unwrap();
+    assert_eq!(hxd::inbox_purge(&config, "carol", None, true), Ok(1));
+}
+
+/// Once the accounts are in the core file, the commands that would write
+/// the files are refused before they write anything, until they reach
+/// the server's admin socket: nothing reads the files any more.
+#[test]
+fn the_file_writes_are_refused_once_imported() {
+    use hxd::accounts::{self, Password};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let config = pinned(dir);
+    drop(hxd::start_accounts(&config, Stop::Never).unwrap());
+    let on = ["send_chat=on".to_string()];
+    let refusals = [
+        accounts::add(&config, "zed", None, None, None, &Password::None, false),
+        accounts::set_bot(&config, "alice", true, &Password::None),
+        accounts::passwd(&config, "alice", &Password::None),
+        accounts::set_access(&config, "alice", &on),
+        accounts::set_roles(&config, "alice", &["+mods".to_string()]),
+        accounts::remove(&config, "alice"),
+        hxd::roles::add(&config, "crew", None, None, None, None),
+        hxd::roles::set_access(&config, "mods", &on),
+        hxd::roles::set_extra(&config, "mods", &["can_detach=on".to_string()]),
+        hxd::roles::remove(&config, "mods"),
+    ];
+    for (n, r) in refusals.into_iter().enumerate() {
+        let e = r.expect_err(&n.to_string());
+        assert!(e.contains("admin socket"), "{n}: {e}");
+    }
+    assert!(!dir.join("accounts").exists() && !dir.join("roles.toml").exists());
+}

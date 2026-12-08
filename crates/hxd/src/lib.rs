@@ -4146,10 +4146,10 @@ pub fn inbox_purge(
     let mailbox = match fingerprint {
         Some(fp) => hxd_core::inbox::Mailbox::identified(login.to_ascii_lowercase(), fp),
         None => {
-            let auth = FileAuth::new(&config.paths.accounts);
+            let accounts = accounts::directory(config)?;
             // The account's own view of its mailbox where it still
             // exists, so a linked one is purged by fingerprint.
-            hxd_core::account::AccountDirectory::inbox_account(&auth, login)
+            (accounts.inbox_account(login))
                 .unwrap_or_else(|| hxd_core::inbox::Mailbox::login(login.to_ascii_lowercase()))
         }
     };
@@ -4314,15 +4314,19 @@ pub fn friends_retire(config: &Config, days: u64, dry_run: bool) -> Result<Vec<S
             ))
         }
     };
-    std::fs::read_dir(&config.paths.accounts)
-        .map_err(|e| format!("{}: {e}", config.paths.accounts.display()))?;
+    // An accounts directory that is not there would read as every
+    // identity unlinked.
+    if !accounts::in_store(config)? {
+        std::fs::read_dir(&config.paths.accounts)
+            .map_err(|e| format!("{}: {e}", config.paths.accounts.display()))?;
+    }
     let store = match dry_run {
         true => open_read_only(&path)?,
         false => open_inbox(config)?.ok_or("[inbox] is not configured")?,
     };
     let now = std::time::SystemTime::now();
     let by = now - Duration::from_secs(days * 24 * 3600);
-    let auth = FileAuth::new(&config.paths.accounts);
+    let auth = accounts::directory(config)?;
     let owing: Vec<[u8; 32]> = (store.owed().map_err(|e| e.to_string())?.into_iter())
         .filter_map(|o| match o.work {
             Work::Retire { key, .. } => Some(key),
@@ -4332,7 +4336,7 @@ pub fn friends_retire(config: &Config, days: u64, dry_run: bool) -> Result<Vec<S
     let (mut found, mut parts) = (Vec::new(), Vec::new());
     for (key, since) in store.orphans(by).map_err(|e| e.to_string())? {
         // Linked again by hand: no orphan, whatever its clock says.
-        let linked = hxd_core::AccountDirectory::account_by_key(&auth, &key);
+        let linked = auth.account_by_key(&key);
         if linked.map_err(|e| e.to_string())?.is_some() {
             continue;
         }
@@ -4669,7 +4673,7 @@ pub fn build_ng_ctx(
     let Some(ng) = config.ng.as_ref() else {
         return Ok(None);
     };
-    let registrar = registrar::build(config)?;
+    let registrar = registrar::build(config, legacy.auth.clone())?;
     let identity = match config.identity.as_ref() {
         Some(section) => {
             // Installed before anything can connect, so there is no
@@ -4776,13 +4780,13 @@ pub fn accounts_on_store(
 }
 
 /// One backend as the three account traits.
-type Backends = (
+pub(crate) type Backends = (
     Arc<dyn hxd_core::AuthBackend>,
     Arc<dyn hxd_core::AccountAdmin>,
     Arc<dyn hxd_core::AccountDirectory>,
 );
 
-fn backends<T>(b: Arc<T>) -> Backends
+pub(crate) fn backends<T>(b: Arc<T>) -> Backends
 where
     T: hxd_core::AuthBackend + hxd_core::AccountAdmin + hxd_core::AccountDirectory,
 {

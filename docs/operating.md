@@ -901,7 +901,7 @@ other key takes a restart.
 | Bans, from the database `hxd ban` writes | Sessions a new ban refuses end | Bans unchanged |
 | The account files of everyone logged in, and the roles file | Each session is told what its account now resolves to; the sessions of a removed account end | An account file that cannot be read is skipped; a roles file that does not load leaves the roles unchanged |
 | `[rooms] file` | New rooms are announced and given ids; an archived or removed room, or a narrowed gate, parts whom it no longer admits | Rooms unchanged |
-| `[registrar] reserved` and its invites file | The reserved names, with every account login, are set again; new invite codes are imported | Logged; a config that does not load changes neither, and `[registrar]` taken out of the file stays on until a restart |
+| `[registrar] reserved` and its invites file | The reserved names are set again (account logins need no reload: each registration asks for them); new invite codes are imported | Logged; a config that does not load changes neither, and `[registrar]` taken out of the file stays on until a restart |
 | `[tls] cert` and `key` | The next handshake uses the new pair; nobody is dropped | Certificate in use unchanged |
 | `[[link.peer]]`, and `hxd link suspend` and `resume` | A removed or suspended peer is unlinked, a new one dialed; `hxd ban lift n…` requests are sent | Peers unchanged; `[link]` taken out of the file stays on until a restart |
 | `[banner] file`, when one is in use | The next client to agree is shown the new one | Banner unchanged |

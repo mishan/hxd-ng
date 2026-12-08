@@ -352,9 +352,10 @@ pub fn check(config: &Config) -> Result<(), String> {
     section.settings(identity.clock_skew).map(|_| ())
 }
 
-/// Every name the registrar reserves (§5.2, §11): the built-in list,
-/// the section's additions, the system account's login, and every
-/// account login on this server.
+/// The names the registrar reserves (§5.2, §11) but the account logins,
+/// which the server's registrar asks its accounts for at each
+/// registration: the built-in list, the section's additions and the
+/// system account's login.
 pub fn reserved(config: &Config, section: &RegistrarSection) -> HashSet<String> {
     let mut names: HashSet<String> = hxd_registrar::Config::BUILT_IN_RESERVED
         .iter()
@@ -369,7 +370,6 @@ pub fn reserved(config: &Config, section: &RegistrarSection) -> HashSet<String> 
     if let Some(system) = &config.system {
         names.insert(system.login.to_ascii_lowercase());
     }
-    names.extend(hxd_auth_file::FileAuth::new(&config.paths.accounts).logins());
     names
 }
 
@@ -446,13 +446,21 @@ mod imp {
         Ok(Some(registrar))
     }
 
-    /// The registrar the server runs, creating its key on a first start.
-    pub fn build(config: &Config) -> Result<Option<Arc<Registrar>>, String> {
+    /// The registrar the server runs, creating its key on a first start,
+    /// reserving every login `accounts` holds.
+    pub fn build(
+        config: &Config,
+        accounts: Arc<dyn hxd_core::AuthBackend>,
+    ) -> Result<Option<Arc<Registrar>>, String> {
         let Some(section) = &config.registrar else {
             return Ok(None);
         };
         let key = crate::load_key(&section.key, "registrar")?;
-        let mut reg = assemble(config, key)?.expect("the section is there");
+        // An account that cannot be read is reserved all the same.
+        let mut reg =
+            (assemble(config, key)?.expect("the section is there")).with_accounts(move |h| {
+                !matches!(accounts.lookup(h), Err(hxd_core::AuthError::NoSuchAccount))
+            });
         if section.envelopes {
             reg = reg.with_envelopes(hxd_registrar::Envelopes {
                 max: section.envelope_max,
@@ -485,8 +493,8 @@ mod imp {
         Ok(assemble(config, key)?.expect("the section is there"))
     }
 
-    /// What SIGHUP re-reads: the reserved names (account logins come and
-    /// go) and the invites file.
+    /// What SIGHUP re-reads: the section's reserved names and the
+    /// invites file.
     pub fn reload(reg: &Registrar, path: &Path) -> Result<(usize, usize), String> {
         let config = Config::load(path)?;
         let section = config

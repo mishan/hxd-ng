@@ -1778,7 +1778,7 @@ Ops are the CLI's and no more: `account.list`, `.show`, `.add`, `.passwd`,
 `.access`, `.bot`, `.roles`, `.rm`, `.link`, `.unlink` (new commands,
 for what an operator does today by editing `[identity] fingerprint` by
 hand, as `rotate_link` and `WouldOrphan` tell them to), `.export`,
-`.import`, `.get_toml`, `.put_toml` (for `edit`), `inbox.purge`,
+`.import`, `.get_toml`, `.put_toml` (for `edit`),
 `store.jobs` (list, and `--skip` with confirmation), `role.list`, `.show`,
 `.add`, `.access`, `.extra`, `.rm`. They run as the operator (above `beyond`), as the CLI
 does today, under `account_writes` (an import's hashing and parsing
@@ -1789,21 +1789,30 @@ import is the largest). A request is carried to completion whether or not
 the client is still connected; a client that loses the connection before
 the answer prints that the change may have been made and how to check.
 
-`hxd ban` and the other commands that write the database directly
-(but `hxd inbox purge`, below) keep doing so, as now: they write no account rows and
-the server rereads what they write as it does today. Several of them, and
+`hxd ban`, `hxd inbox purge` and the other commands that write the
+database beside a running server keep doing so, as now, taking no lock
+(the socket is theirs in phase 2, §20 answer 8): this is not the direct
+mode above, which is the account and role commands' with no server
+running. They write no account rows, and the server rereads what they
+write as it does today. Several of them, and
 some startup paths, read the accounts or roles files today and would find
 nothing once those are renamed; each moves to a read of the store (a
 read-only open beside a running server is safe: every commit is atomic,
-and they take no lock):
+and they take no lock). Each reads the files until a start has recorded
+`imported` or `bootstrapped` in the core file, and the core file from
+then on, never a file restored where the sources were (§11.1); so on a
+server still built on the files (before 5c) they read the files as
+today:
 
 | Reader | Today | Then |
 |---|---|---|
 | `hxd friends retire` | lists `[paths] accounts` | the `account` table |
-| `hxd inbox purge` | resolves the mailbox through `FileAuth` | goes through the admin socket while a server runs (`inbox.purge`), so its jobs are enqueued at its install like any act's; with none running, direct: the core rows in one transaction with their jobs, which it then runs itself |
+| `hxd inbox purge` | resolves the mailbox through `FileAuth` | resolves it through the store; its purge stays as it is, beside a running server too, until phase 2 |
 | `hxd ban`, the moderation commands | build their `Core` around `FileAuth` with the roles file | around a read-only `Accounts` over the store |
+| `hxd role list`, `show` | the roles file, and the accounts for who holds a role | the `role` and `account` tables (their writes go to the socket, 5b-2) |
+| `hxd account list`, `show` | the account files | the `account` table (its writes go to the socket, 5b-2) |
 | `hxd room` | checks a gate's role against the roles file | the `role` table (phase 2 moves `hxd room` to the socket) |
-| The registrar's reserved names | `FileAuth::logins()` at start and on SIGHUP, a snapshot | the server's live view, asked at each issuance, so an account made since is reserved at once; the registrar's offline commands read the `account` table |
+| The registrar's reserved names | `FileAuth::logins()` at start and on SIGHUP, a snapshot | the server's accounts, asked at each issuance by a lookup of the handle, so an account made since is reserved at once and one that cannot be read is reserved too; the registrar's offline commands issue nothing and read none |
 
 **The Docker entrypoint** decides today from the files: it writes
 `accounts/guest.toml` into a volume with no accounts directory, and the
@@ -2441,6 +2450,30 @@ waits for the last.
        would queue that commit's jobs ahead of its install, or an older
        job behind them for the marker to skip. The mail purge's hold is measured once
        hxd-load reaches the store, at 5c.
+   - **5b**, in three parts, each built and tested on its own. What
+     §12's op list names beyond these (`export`, `import`, `get_toml`,
+     `put_toml`, `store.jobs`) comes with slice 8, but `account.import`,
+     which the Node harness and the Docker entrypoint need, with 5c.
+     The CLI reads and writes the files until a start has imported them,
+     and the store after, so a server still on the files keeps the
+     commands it has until 5c switches it.
+     - **5b-1** (built): the readers of §12's table moved to the store,
+       through one function (`hxd::accounts::readers`) answering the
+       files or a read-only `Accounts` over the core file: `hxd role
+       list` and `show`, `hxd room`'s gate check, the moderation
+       commands' `Core`, `hxd friends retire` and `hxd inbox purge`'s
+       mailbox. The registrar asks the server's accounts at each
+       registration, on either backend, in place of the snapshot of the
+       accounts directory, so SIGHUP no longer needs to reread them.
+       `hxd inbox purge` and `hxd friends retire` read the accounts
+       directory without the roles file, as before. The commands that
+       write the files (`hxd account` but `list` and `show`, `hxd role`'s
+       but theirs) are refused once the accounts are in the core file,
+       before writing anything, until 5b-2 gives them the socket; on a
+       server still on the files they write the files as before.
+     - **5b-2**: the admin socket and its handler, and `hxd account` and
+       `hxd role` over it, direct to the store with no server running.
+     - **5b-3**: `account.link` and `.unlink`, with their operator acts.
 6. **Transactions for the account acts.** Link, unlink, create-linked
    and the login's claim as single core commits with their jobs (the
    delete's is 5a-2's, and its hold goes here), the live writes and

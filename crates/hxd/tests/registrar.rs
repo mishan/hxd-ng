@@ -39,11 +39,17 @@ struct Server {
 /// A server built the way `hxd` builds one, from a config file with an
 /// `[identity]` and a `[registrar]`, every path inside `dir`.
 async fn start(dir: &Path, registrar_extra: &str) -> Server {
-    start_named(dir, HOST, registrar_extra).await
+    start_named(dir, HOST, registrar_extra, false).await
 }
 
-/// [`start`], the registrar named `host`, which must resolve here.
-async fn start_named(dir: &Path, host: &'static str, registrar_extra: &str) -> Server {
+/// [`start`], the registrar named `host`, which must resolve here, and
+/// the accounts served from the core file `on_store`.
+async fn start_named(
+    dir: &Path,
+    host: &'static str,
+    registrar_extra: &str,
+    on_store: bool,
+) -> Server {
     let d = dir.display();
     // Bound first, so that `hosts` can name the address the tests reach
     // it by: without a name, no `v = 2` proof logs in.
@@ -55,13 +61,22 @@ async fn start_named(dir: &Path, host: &'static str, registrar_extra: &str) -> S
          [identity]\nkey = \"{d}/server.key\"\nsuccessors = \"{d}/successors\"\nenroll = false\n\
          hosts = [\"{ng}\"]\n\
          [registrar]\nhost = \"{host}\"\nkey = \"{d}/registrar.key\"\n\
-         store = \"{d}/registrar.db\"\ninvites = \"{d}/invites\"\n{registrar_extra}\n"
+         store = \"{d}/registrar.db\"\ninvites = \"{d}/invites\"\n{registrar_extra}\n{}",
+        match on_store {
+            true =>
+                format!("[store]\npath = \"{d}/core.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n"),
+            false => String::new(),
+        }
     );
     let config_path = dir.join("hxd-ng.toml");
     std::fs::write(&config_path, &text).unwrap();
     let config = hxd::Config::load(&config_path).unwrap();
     hxd::check_config(&config).unwrap();
-    let ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
+    let ctx = match on_store {
+        true => hxd::build_ctx_on_store(&config, None, None, None, None),
+        false => hxd::build_ctx(&config, None, None, None, None),
+    }
+    .unwrap();
     let ng_ctx = hxd::build_ng_ctx(&config, &ctx, None, None, None)
         .unwrap()
         .unwrap();
@@ -295,6 +310,26 @@ async fn discovery_names_the_registrar_under_its_own_host_only() {
 
     // The key file is the one `hxd` made on its first start.
     assert!(dir.path().join("registrar.key").is_file());
+}
+
+/// A server serving its accounts from the core file reserves their
+/// logins from there, though the import renamed the directory aside and
+/// a file has turned up in its place since.
+#[tokio::test]
+async fn the_accounts_in_the_core_file_are_reserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = dir.path().join("accounts");
+    std::fs::create_dir(&accounts).unwrap();
+    std::fs::write(accounts.join("zoe.toml"), "password = \"pw\"\n").unwrap();
+    let s = start_named(dir.path(), HOST, "signup = \"open\"", true).await;
+    assert!(!accounts.join("zoe.toml").exists(), "imported and renamed");
+    std::fs::create_dir(&accounts).unwrap();
+    std::fs::write(accounts.join("yan.toml"), "password = \"pw\"\n").unwrap();
+    let id = IdentityKey::from_seed(&[1; 32]);
+    let r = register(&s, request(&id, "zoe"), &id).await;
+    assert_eq!(r.json()["error"], "handle_reserved");
+    let r = register(&s, request(&id, "yan"), &id).await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
 }
 
 #[tokio::test]
@@ -1181,7 +1216,7 @@ async fn invites_come_from_the_file_and_from_the_command() {
         200
     );
 
-    // A login created after start is reserved once SIGHUP re-reads.
+    // A login created after start is reserved at once, with no reload.
     std::fs::write(
         dir.path().join("accounts").join("carol.toml"),
         "name = \"Carol\"\npassword = \"pw\"\n",
@@ -1189,7 +1224,6 @@ async fn invites_come_from_the_file_and_from_the_command() {
     .unwrap();
     let carol = IdentityKey::from_seed(&[3; 32]);
     let more = hxd::registrar::invites_add(&s.config, 1).unwrap();
-    hxd::registrar::reload(&s.registrar, &s.config_path).unwrap();
     let r = register(&s, with(&carol, "carol", &more[0]), &carol).await;
     assert_eq!(r.json()["error"], "handle_reserved");
 }
@@ -1838,7 +1872,7 @@ async fn hlid_resets_devices_at_every_registrar_and_a_rerun_past_a_daily_limit_r
     let a = start(&da, "signup = \"open\"").await;
     // Named apart, so the card's attestation for `b` is a target of its
     // own, reached nowhere.
-    let b = start_named(&db, "localhost", "signup = \"open\"").await;
+    let b = start_named(&db, "localhost", "signup = \"open\"", false).await;
     let bin = hlid_binary();
     let home = dir.path().join("hlid");
     let ua = format!("http://{}", a.ng);

@@ -223,9 +223,7 @@ fn operator_core(config: &Config, read_only: bool) -> Result<Core, String> {
         layout.open_core(false)?
     };
     crate::store::check_offline(&layout, config, &store)?;
-    let accounts = Arc::new(
-        hxd_auth_file::FileAuth::new(&config.paths.accounts).with_roles(&config.roles.file)?,
-    );
+    let (_, _, accounts) = crate::accounts::readers(config)?;
     let core = Core::new().with_accounts(accounts.clone());
     // Each store where the server placed it, one store to a file, the
     // core's where it shares the core's file; a file with no schema yet
