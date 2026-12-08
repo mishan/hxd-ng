@@ -22,6 +22,9 @@ pub struct StoreSection {
     pub path: Option<PathBuf>,
     /// The core file's `synchronous`. Absent, `[inbox] sync`.
     pub sync: Option<InboxSync>,
+    /// The admin socket's path; `""` turns it off. Absent, `sock` in the
+    /// directory `<core file>.admin`.
+    pub admin_socket: Option<PathBuf>,
 }
 
 /// A store that may live in a file other than the core's.

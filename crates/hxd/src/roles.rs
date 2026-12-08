@@ -1,14 +1,16 @@
 //! `hxd role`: the operator's roles (`docs/roles.md` §13), against the
-//! roles file directly, so it works with the server down. A running
+//! roles file directly, so it works with the server down, or, once a
+//! start has imported them, against the core file (`crate::admin`). A running
 //! server reads the file again on SIGHUP, with the accounts, and every
 //! session is told what its account now resolves to.
 
 use hxd_auth_file::roles::{self, role_table, roles_table, valid_name};
 use hxd_auth_file::{edit_listed, named_bit, Roles, EVERYONE};
-use hxd_core::access;
+use hxd_core::access::{self, AccessBits};
 use hxd_core::AccountAdmin;
 
 use crate::accounts::{backend, parse_change};
+use crate::admin::Op;
 use crate::Config;
 
 fn load(config: &Config) -> Result<Roles, String> {
@@ -24,7 +26,6 @@ fn set_keys(
     changes: &[String],
     check: impl Fn(&str) -> Result<(), String>,
 ) -> Result<String, String> {
-    crate::accounts::files_writable(config)?;
     let changes = changes
         .iter()
         .map(|c| parse_change(c).and_then(|(key, on)| check(key).map(|()| (key, on))))
@@ -54,7 +55,11 @@ fn set_keys(
 /// Role `name` and who holds it, as [`crate::accounts::readers`] reads
 /// them.
 fn describe(config: &Config, name: &str) -> Result<String, String> {
-    let (_, admin, _) = crate::accounts::readers(config)?;
+    describe_in(&*crate::accounts::readers(config)?.1, name)
+}
+
+/// Role `name` and who holds it, as `admin` has them.
+pub(crate) fn describe_in(admin: &dyn AccountAdmin, name: &str) -> Result<String, String> {
     let role = (admin.roles().into_iter())
         .find(|r| r.name == name)
         .ok_or_else(|| format!("there is no role {name:?}"))?;
@@ -115,17 +120,13 @@ fn parse_color(text: &str) -> Result<u32, String> {
         .ok_or_else(|| format!("{text:?} is not a color: 0xRRGGBB"))
 }
 
-/// `hxd role add <name> [--title T] [--color 0xRRGGBB] [--position N]
-/// [--access KEY,…]`.
-pub fn add(
-    config: &Config,
+/// What a new role `name` is given, checked: its color, and the bits
+/// its `access` list names.
+pub(crate) fn checked_new(
     name: &str,
-    title: Option<&str>,
     color: Option<&str>,
-    position: Option<i64>,
     access: Option<&str>,
-) -> Result<String, String> {
-    crate::accounts::files_writable(config)?;
+) -> Result<(Option<u32>, AccessBits), String> {
     if name == EVERYONE {
         return Err(format!(
             "{EVERYONE} always exists; give it access with `hxd role access {EVERYONE} KEY=on`"
@@ -138,17 +139,42 @@ pub fn add(
         ));
     }
     let color = color.map(parse_color).transpose()?;
-    let keys = access
-        .unwrap_or("")
-        .split(',')
-        .map(str::trim)
+    let keys = (access.unwrap_or("").split(',').map(str::trim))
         .filter(|k| !k.is_empty())
-        .map(|key| {
+        .try_fold(AccessBits::empty(), |a, key| {
             named_bit(key)
-                .map(|_| key)
+                .map(|b| a.with(b))
                 .ok_or_else(|| format!("no access key {key:?}"))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+        })?;
+    Ok((color, keys))
+}
+
+/// `hxd role add <name> [--title T] [--color 0xRRGGBB] [--position N]
+/// [--access KEY,…]`.
+pub fn add(
+    config: &Config,
+    name: &str,
+    title: Option<&str>,
+    color: Option<&str>,
+    position: Option<i64>,
+    access: Option<&str>,
+) -> Result<String, String> {
+    if crate::accounts::in_store(config)? {
+        return crate::admin::request(
+            config,
+            Op::RoleAdd {
+                name: name.into(),
+                title: title.map(Into::into),
+                color: color.map(Into::into),
+                position,
+                access: access.map(Into::into),
+            },
+        );
+    }
+    let (color, _) = checked_new(name, color, access)?;
+    let keys: Vec<&str> = (access.unwrap_or("").split(',').map(str::trim))
+        .filter(|k| !k.is_empty())
+        .collect();
     roles::edit(&config.roles.file, |doc| {
         let table = roles_table(doc)?;
         if table.contains_key(name) {
@@ -182,6 +208,10 @@ pub fn add(
 
 /// `hxd role access <name> KEY=on|off…`.
 pub fn set_access(config: &Config, name: &str, changes: &[String]) -> Result<String, String> {
+    if crate::accounts::in_store(config)? {
+        let (name, changes) = (name.into(), changes.to_vec());
+        return crate::admin::request(config, Op::RoleAccess { name, changes });
+    }
     set_keys(config, name, "access", changes, |key| {
         named_bit(key)
             .map(|_| ())
@@ -191,43 +221,55 @@ pub fn set_access(config: &Config, name: &str, changes: &[String]) -> Result<Str
 
 /// `hxd role extra <name> KEY=on|off…`: only the keys a role may grant.
 pub fn set_extra(config: &Config, name: &str, changes: &[String]) -> Result<String, String> {
-    set_keys(config, name, "extra", changes, |key| {
-        if roles::EXTRA_KEYS.contains(&key) {
-            Ok(())
-        } else {
-            Err(format!(
-                "a role grants only the [extra] keys {}",
-                roles::EXTRA_KEYS.join(", ")
-            ))
-        }
-    })
+    if crate::accounts::in_store(config)? {
+        let (name, changes) = (name.into(), changes.to_vec());
+        return crate::admin::request(config, Op::RoleExtra { name, changes });
+    }
+    set_keys(config, name, "extra", changes, extra_key)
+}
+
+/// Refuse an `[extra]` key no role may grant.
+pub(crate) fn extra_key(key: &str) -> Result<(), String> {
+    match roles::EXTRA_KEYS.contains(&key) {
+        true => Ok(()),
+        false => Err(format!(
+            "a role grants only the [extra] keys {}",
+            roles::EXTRA_KEYS.join(", ")
+        )),
+    }
+}
+
+/// Refuse a role that may not be removed: `everyone`, and one a room's
+/// gate names, since removing a gate's last entry would open what it
+/// gated, so the gate is changed on purpose first (docs/roles.md §5).
+pub(crate) fn removable(config: &Config, name: &str) -> Result<(), String> {
+    if name == EVERYONE {
+        return Err(format!("{EVERYONE} cannot be removed; it is every account"));
+    }
+    let gate = format!("@{name}");
+    let rooms = crate::rooms::FileRooms::new(&config.rooms.file);
+    let rooms = hxd_core::RoomStore::load(&rooms).map_err(|e| e.to_string())?;
+    match (rooms.rooms.iter())
+        .find(|r| !r.deleted && r.read.iter().chain(&r.post).any(|g| *g == gate))
+    {
+        Some(room) => Err(format!(
+            "#{} names {gate}; change its gate with `hxd room edit` first",
+            room.name
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `hxd role rm <name>`: taken out of every account file listing it
 /// first, so that a removal cut short can be run again.
 pub fn remove(config: &Config, name: &str) -> Result<String, String> {
-    crate::accounts::files_writable(config)?;
-    if name == EVERYONE {
-        return Err(format!("{EVERYONE} cannot be removed; it is every account"));
+    if crate::accounts::in_store(config)? {
+        return crate::admin::request(config, Op::RoleRm { name: name.into() });
     }
     if load(config)?.get(name).is_none() {
         return Err(format!("there is no role {name:?}"));
     }
-    // Removing a gate's last entry would open what it gated, so the gate
-    // is changed on purpose first (docs/roles.md §5).
-    let gate = format!("@{name}");
-    let rooms = crate::rooms::FileRooms::new(&config.rooms.file);
-    let rooms = hxd_core::RoomStore::load(&rooms).map_err(|e| e.to_string())?;
-    if let Some(room) = rooms
-        .rooms
-        .iter()
-        .find(|r| !r.deleted && r.read.iter().chain(&r.post).any(|g| *g == gate))
-    {
-        return Err(format!(
-            "#{} names {gate}; change its gate with `hxd room edit` first",
-            room.name
-        ));
-    }
+    removable(config, name)?;
     let auth = backend(config)?;
     let mut held = 0;
     for login in auth.logins() {
