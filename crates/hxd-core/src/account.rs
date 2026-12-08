@@ -736,6 +736,23 @@ pub trait AccountAdmin: Send + Sync + 'static {
         check: &dyn Fn(&Account) -> Result<(), AdminError>,
     ) -> Result<(), AdminError>;
 
+    /// Delete the account `login` names as one commit with what goes with
+    /// it: the parts `with` answers for the account, asked with the
+    /// backend's writes held (refusing is `with`'s), beside the backend's
+    /// own and the separate stores' jobs. `installed` is given the account
+    /// in the commit's install, before its jobs are queued. Answers the
+    /// account as it was, or `None` from a backend that leaves what goes
+    /// with a delete to be taken after it ([`Self::delete_account`]).
+    fn delete_committing(
+        &self,
+        login: &str,
+        with: &dyn Fn(&Account) -> Result<Vec<crate::account_store::TxPart>, AdminError>,
+        installed: &dyn Fn(&Account),
+    ) -> Option<Result<Account, AdminError>> {
+        let _ = (login, with, installed);
+        None
+    }
+
     /// The deletes whose account is gone and what goes with it not yet
     /// taken, each account as it last read; no account is made or linked
     /// in one's place while it is listed.

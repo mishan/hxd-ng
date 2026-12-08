@@ -629,6 +629,11 @@ const INSTALL: &[(&str, &str)] = &[
     ),
     ("accounts/dave.toml", "bot = true\nroles = [\"staff\"]\n"),
     ("accounts/system.toml", "password = \"sys\"\n"),
+    // A delete a stop left unfinished: its login and key held.
+    (
+        "accounts/erin.toml.deleting",
+        "password = \"pw\"\n[identity]\nfingerprint = \"KEY3\"\n",
+    ),
 ];
 
 fn bits() -> impl Strategy<Value = hxd_core::AccessBits> {
@@ -653,7 +658,7 @@ fn write() -> impl Strategy<Value = super::differential::Write> {
     use hxd_core::{AccountEdit, RoleChange, RoleEdit};
     let login = || {
         prop::sample::select(vec![
-            "alice", "Bob", "carol", "dave", "eve", "guest", "system", "@ops",
+            "alice", "Bob", "carol", "dave", "eve", "erin", "guest", "system", "@ops",
         ])
     };
     let role = || prop::sample::select(vec!["mods", "staff", "everyone", "ghost", "Bad"]);
@@ -732,23 +737,27 @@ fn write() -> impl Strategy<Value = super::differential::Write> {
         1 => (key(), key()).prop_map(|(a, b)| Write::Rotate(a, b)),
         1 => (prop::sample::select(vec!["alice", "new", "", "-x"]), key(), bits())
             .prop_map(|(p, k, a)| Write::CreateLinked(p.into(), k, a)),
+        2 => login().prop_map(|l| Write::Delete(l.into())),
     ]
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
-
-    /// Whatever writes an administrator, a login or a rotation makes,
-    /// the store answers each as the files did and is then read as they
-    /// are; one whose commit fails changes nothing.
-    #[test]
-    fn every_write_is_made_on_the_store_as_on_the_files(
-        steps in prop::collection::vec((write(), prop::bool::weighted(0.1), prop::bool::weighted(0.15)), 1..12),
-    ) {
-        let owned: Vec<(&str, String)> = (INSTALL.iter())
-            .map(|(name, body)| (*name, body.replace("KEY1", &fp(1)).replace("KEY2", &fp(2))))
-            .collect();
-        let files: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (*n, b.as_bytes())).collect();
+/// [`super::differential::twin`] of `steps` on [`INSTALL`], on each
+/// store, memory and SQLite, each from files of its own.
+fn twins(steps: &[super::differential::Step]) {
+    let owned: Vec<(&str, String)> = (INSTALL.iter())
+        .map(|(name, body)| {
+            let body = body.replace("KEY1", &fp(1)).replace("KEY2", &fp(2));
+            (*name, body.replace("KEY3", &fp(3)))
+        })
+        .collect();
+    let files: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (*n, b.as_bytes())).collect();
+    let memory = Arc::new(MemoryDb::new());
+    let sqlite = Arc::new(SqliteStore::in_memory().unwrap());
+    let stores: [(Arc<dyn AccountStore>, &dyn RelationshipStore); 2] = [
+        (memory.clone(), &*memory.relationships),
+        (sqlite.clone(), &*sqlite),
+    ];
+    for (store, relationships) in stores {
         let tree = Tree::new(&files);
         let (accounts, roles) = (tree.path("accounts"), tree.path("roles.toml"));
         let src = Sources {
@@ -757,8 +766,52 @@ proptest! {
             successors: None,
             reserved: Some("system"),
         };
-        super::differential::twin(&src, &steps);
+        super::differential::twin(&src, steps, store, relationships);
     }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    /// Whatever writes an administrator, a login or a rotation makes,
+    /// deletes and what is then made or linked in a deleted account's
+    /// place among them, each store answers each as the files did and is
+    /// then read as they are; one whose commit fails changes nothing.
+    #[test]
+    fn every_write_is_made_on_the_store_as_on_the_files(
+        steps in prop::collection::vec((write(), prop::bool::weighted(0.1), prop::bool::weighted(0.15)), 1..12),
+    ) {
+        twins(&steps);
+    }
+}
+
+/// A deleted account's login made again and its key linked again, by
+/// each way there is, and a key an unfinished delete left, answered on
+/// the store as on the files: held, since nothing finishes the delete.
+#[test]
+fn what_is_made_or_linked_in_a_deleted_accounts_place_is_held_alike() {
+    use super::differential::Write;
+    let none = hxd_core::AccessBits::empty();
+    let made = |login: &str| {
+        Write::Account(hxd_core::AccountEdit {
+            login: login.into(),
+            password: Some("pw2".into()),
+            ..hxd_core::AccountEdit::default()
+        })
+    };
+    let steps = [
+        Write::Delete("bob".into()),
+        made("bob"),
+        Write::Link("alice".into(), [1; 32]),
+        Write::Link("alice".into(), [3; 32]),
+        Write::CreateLinked("bob".into(), [1; 32], none),
+        Write::CreateLinked("bob".into(), [4; 32], none),
+        Write::Rotate([2; 32], [1; 32]),
+        Write::Rotate([3; 32], [4; 32]),
+        made("erin"),
+        Write::Delete("bob".into()),
+    ];
+    twins(&steps.map(|w| (w, false, false)));
 }
 
 /// With every login an identity's account could be made under taken,

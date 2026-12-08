@@ -9,9 +9,10 @@
 //! was decided on as expectations, in the outbox's commit sequence, and
 //! installed (§5.3): the view swapped for one with what the commit read
 //! back. Telling the sessions stays the caller's, as it is for every
-//! backend. A delete is not served from here yet.
+//! backend. A delete is one commit with its jobs, and its login and key
+//! are held from a new account or link until those jobs are done (§4.4).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::SystemTime;
 
@@ -25,7 +26,8 @@ use crate::account_store::{
 };
 use crate::admin::EVERYONE;
 use crate::inbox::{Mailbox, StoreError};
-use crate::outbox::{Job, JobQueue, Outbox, StoreName};
+use crate::outbox::{owed, Act, Job, JobKind, JobQueue, MailboxKey, Outbox, StoreName};
+use crate::relationships::{Part, Report};
 use crate::{
     Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, AuthBackend, AuthError,
     LinkCheck, LinkOutcome, Proof, RoleCheck, RoleEdit, RoleView, UnlinkOutcome, WriteCheck,
@@ -36,9 +38,6 @@ mod tests;
 
 /// What a login or a write answers while the view is behind the store.
 const STALE: &str = "busy: the accounts are behind their store until a restart";
-
-/// What a delete answers until it moves onto the store with its jobs.
-const UNWIRED: &str = "account deletes are not served from the store yet";
 
 /// How many password verifies run at once: each holds argon2's memory
 /// for its run, and a handful already reach the CPU's throughput (§6.1),
@@ -154,17 +153,15 @@ impl View {
 }
 
 /// A store's queue until the server's job writers are given
-/// ([`Accounts::install_through`]), and for accounts served with none:
-/// no account commit owes a job yet.
+/// ([`Accounts::install_through`]), and for accounts served with none: a
+/// job stays pending in the core, for the next start's replay.
 struct NoJobs(StoreName);
 
 impl JobQueue for NoJobs {
     fn store(&self) -> StoreName {
         self.0
     }
-    fn push_job(&self, _: Job) {
-        unreachable!("an account commit queued a job with no writers to take it")
-    }
+    fn push_job(&self, _: Job) {}
     fn holds(&self, _: i64) -> bool {
         false
     }
@@ -187,6 +184,29 @@ pub struct Accounts {
     writes: Mutex<()>,
     /// The logins whose secret did not open, said once a run each.
     unopened: Mutex<HashSet<String>>,
+    /// Every login and key a purge job not yet done names, and perhaps
+    /// some whose jobs are done since: read again from the store before
+    /// one is refused.
+    held: Mutex<BTreeSet<MailboxKey>>,
+}
+
+/// The logins and keys a deleted account's mailbox is purged under: its
+/// key's and its bare login's, which a claim not yet made leaves keyed
+/// by the login alone.
+pub fn purged_with(of: &Mailbox) -> Vec<Mailbox> {
+    let bare = of.fingerprint.map(|_| Mailbox::login(of.login.clone()));
+    std::iter::once(of.clone()).chain(bare).collect()
+}
+
+/// What the purge jobs `store` holds undone name.
+fn purges_owed(store: &dyn AccountStore) -> Result<BTreeSet<MailboxKey>, StoreError> {
+    let mut names = BTreeSet::new();
+    for s in StoreName::ALL {
+        let owed = (store.jobs(s, 0)?.into_iter())
+            .filter(|r| !r.done && r.job.spec.kind() == JobKind::Purge);
+        names.extend(owed.flat_map(|r| r.job.spec.names()));
+    }
+    Ok(names)
 }
 
 impl Accounts {
@@ -215,6 +235,7 @@ impl Accounts {
         }
         let queues = StoreName::ALL.map(|s| Arc::new(NoJobs(s)) as Arc<dyn JobQueue>);
         Ok(Accounts {
+            held: Mutex::new(purges_owed(&*store)?),
             store,
             outbox: RwLock::new(Arc::new(Outbox::new(queues.into()))),
             view: RwLock::new(Arc::new(view)),
@@ -276,21 +297,48 @@ impl Accounts {
     /// read back. The caller holds the locks §9 gives its act, and tells
     /// the sessions. A failed commit changes nothing.
     pub fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
+        self.commit_then(tx, || {})
+    }
+
+    /// [`Self::commit`], `then` run in the install once the view is
+    /// swapped, before the commit's jobs are queued.
+    fn commit_then(&self, tx: &StoreTx, then: impl FnOnce()) -> Result<Committed, StoreError> {
         if self.outbox().is_stale() {
             return Err(StoreError(STALE.into()));
-        }
-        if tx.parts.iter().any(|p| matches!(p, TxPart::Job(_))) {
-            return Err(StoreError(
-                "no account commit owes a job before the writers run".into(),
-            ));
         }
         let pending = self.outbox().commit(&*self.store, tx)?;
         let committed = pending.committed.clone();
         pending.install(|c| {
             let next = Arc::new(self.view().with(&c.rows));
             *self.view.write().unwrap_or_else(|e| e.into_inner()) = next;
+            then();
         });
         Ok(committed)
+    }
+
+    /// Whether a purge job not yet done names `name`, under a write's
+    /// hold: a delete adds to what is held under it, and only a job's
+    /// `JobDone` takes away.
+    fn holds(&self, name: MailboxKey) -> Result<bool, StoreError> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.contains(&name) {
+            return Ok(false);
+        }
+        *held = purges_owed(&*self.store)?;
+        Ok(held.contains(&name))
+    }
+
+    /// Refused as busy while a purge job naming `name` is undone: until
+    /// the separate stores' writes queue behind their jobs (slice 6), an
+    /// account made or linked under it would be given what the purge has
+    /// not yet taken, or lose what it writes before the purge runs.
+    fn not_held(&self, name: MailboxKey) -> Result<(), StoreError> {
+        match self.holds(name.clone())? {
+            true => Err(StoreError(format!(
+                "busy: {name:?} waits for a deleted account's purge"
+            ))),
+            false => Ok(()),
+        }
     }
 
     /// Whether the view is what a fresh load of the store builds.
@@ -502,6 +550,7 @@ impl AuthBackend for Accounts {
         if let Some(other) = self.find_by_fingerprint(fingerprint)? {
             return Ok(LinkOutcome::Taken(other));
         }
+        (self.not_held(MailboxKey::Key(*fingerprint))).map_err(auth_failed)?;
         check()?;
         let login = &entry.stored.row.login;
         let expect = vec![
@@ -536,6 +585,11 @@ impl AuthBackend for Accounts {
 
     fn rotate_link(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Option<Account>, AuthError> {
         let writing = self.writing().map_err(auth_failed)?;
+        // A purge owed either key would look for rows the rotation moved
+        // out, or take rows it moved in.
+        for key in [from, to] {
+            self.not_held(MailboxKey::Key(*key)).map_err(auth_failed)?;
+        }
         let view = self.view();
         let Some(entry) = view.by_fp.get(from).and_then(|l| view.accounts.get(l)) else {
             return Ok(None);
@@ -569,6 +623,7 @@ impl AuthBackend for Accounts {
         if let Some(existing) = self.find_by_fingerprint(fingerprint)? {
             return Ok((existing, false));
         }
+        (self.not_held(MailboxKey::Key(*fingerprint))).map_err(auth_failed)?;
         check()?;
         let base: String = (proposed.to_ascii_lowercase().chars())
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
@@ -582,15 +637,19 @@ impl AuthBackend for Accounts {
         // own is never logged in to: an identity given either would hold
         // a login that refuses it.
         let view = self.view();
-        let login = std::iter::once(base.clone())
-            .chain((2..=1000).map(|n| format!("{base}-{n}")))
-            .find(|l| {
-                valid_login(l)
-                    && !resolve::is_reserved_login(l)
-                    && self.reserved.as_ref() != Some(l)
-                    && !view.accounts.contains_key(l)
-            })
-            .ok_or_else(|| AuthError::Backend(format!("no free login for {base}")))?;
+        let mut free = None;
+        for l in std::iter::once(base.clone()).chain((2..=1000).map(|n| format!("{base}-{n}"))) {
+            if valid_login(&l)
+                && !resolve::is_reserved_login(&l)
+                && self.reserved.as_ref() != Some(&l)
+                && !view.accounts.contains_key(&l)
+                && !(self.holds(MailboxKey::Login(l.clone()))).map_err(auth_failed)?
+            {
+                free = Some(l);
+                break;
+            }
+        }
+        let login = free.ok_or_else(|| AuthError::Backend(format!("no free login for {base}")))?;
         let row = AccountRow {
             login: login.clone(),
             name: Some(name.to_owned()),
@@ -660,6 +719,9 @@ impl AccountAdmin for Accounts {
         let view = self.view();
         let stored = view.accounts.get(&login).map(|e| &e.stored);
         let existing = view.accounts.get(&login).map(|e| &e.account);
+        if stored.is_none() {
+            (self.not_held(MailboxKey::Login(login.clone()))).map_err(admin_failed)?;
+        }
         let mut row = stored.map_or_else(
             || AccountRow {
                 login: login.clone(),
@@ -796,12 +858,59 @@ impl AccountAdmin for Accounts {
             .map_err(admin_failed)
     }
 
+    /// [`Self::delete_committing`] with the relationships of
+    /// [`purged_with`]'s mailboxes: a rotation's moved key, and who is
+    /// told, are the core's.
     fn delete_account(
         &self,
-        _login: &str,
-        _check: &dyn Fn(&Account) -> Result<(), AdminError>,
+        login: &str,
+        check: &dyn Fn(&Account) -> Result<(), AdminError>,
     ) -> Result<(), AdminError> {
-        Err(AdminError::Backend(UNWIRED.into()))
+        let with = |account: &Account| {
+            check(account)?;
+            let purged = purged_with(&keyed(account).0).into_iter().map(Part::Purge);
+            Ok(vec![TxPart::Relationships(
+                purged.collect(),
+                Report::none(),
+            )])
+        };
+        self.delete_committing(login, &with, &|_| {})
+            .expect("served")
+            .map(drop)
+    }
+
+    /// The account, its mail and message reactions under each of
+    /// [`purged_with`]'s mailboxes, and every separate store's purge, in
+    /// one commit, decided on the account at its generation.
+    fn delete_committing(
+        &self,
+        login: &str,
+        with: &dyn Fn(&Account) -> Result<Vec<TxPart>, AdminError>,
+        installed: &dyn Fn(&Account),
+    ) -> Option<Result<Account, AdminError>> {
+        Some((|| {
+            let account = self.read_account(login)?;
+            let _writing = self.writing().map_err(admin_failed)?;
+            let entry = self
+                .entry(&account.login)
+                .ok_or(AdminError::NoSuchAccount)?;
+            let (account, login) = (&entry.account, &entry.stored.row.login);
+            let of = keyed(account).0;
+            let jobs = owed(Act::Delete(&of));
+            let mut parts = vec![TxPart::DeleteAccount(login.clone())];
+            parts.extend(purged_with(&of).into_iter().map(TxPart::Purge));
+            parts.extend(with(account)?);
+            // Held before the commit: one that fails leaves only what the
+            // next refusal reads again.
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.extend(jobs.iter().flat_map(|j| j.names()));
+            drop(held);
+            parts.extend(jobs.into_iter().map(TxPart::Job));
+            let expect = vec![Expect::Generation(login.clone(), entry.stored.generation)];
+            let tx = StoreTx { expect, parts };
+            (self.commit_then(&tx, || installed(account))).map_err(admin_failed)?;
+            Ok(account.clone())
+        })())
     }
 
     /// What the account's row names, in bit order, then its `[extra]`.

@@ -13,9 +13,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use hxd_core::access::AccessBits;
 use hxd_core::account_store::failing::Failing;
 use hxd_core::account_store::password::{Hasher, HopeKey, HopeSecrets};
-use hxd_core::account_store::{
-    AccountStore, Committed, MemoryDb, RotationState, Snapshot, StoreTx,
-};
+use hxd_core::account_store::{AccountStore, Committed, RotationState, Snapshot, StoreTx};
 use hxd_core::accounts::Accounts;
 use hxd_core::inbox::{Mailbox, StoreError};
 use hxd_core::outbox::{JobRow, StoreName};
@@ -310,23 +308,30 @@ pub enum Write {
     Unlink([u8; 32]),
     Rotate([u8; 32], [u8; 32]),
     CreateLinked(String, [u8; 32], AccessBits),
+    Delete(String),
 }
 
 /// One step of [`twin`]: a write, whether its check refuses it, and
 /// whether the store's commit fails.
 pub type Step = (Write, bool, bool);
 
-/// `src` imported into a store, then each step made through [`FileAuth`]
-/// on the sources and through [`Accounts`] on the store: each answered
-/// alike, its check asked alike, and then every read answered alike and
-/// the view what a fresh load builds. A step whose commit fails is made
-/// on the store's side alone, and leaves the view and the store as they
-/// were.
-pub fn twin(src: &Sources, steps: &[Step]) {
-    let store = Arc::new(MemoryDb::new());
+/// `src` imported into `store`, whose relationships are `core`, then
+/// each step made through [`FileAuth`] on the sources and through
+/// [`Accounts`] on the store: each answered alike, its check asked alike,
+/// and then every read answered alike and the view what a fresh load
+/// builds. A step whose commit fails is made on the store's side alone,
+/// and leaves the view, the store and its jobs as they were. Nothing
+/// applies a delete's jobs, so its login and key stay held on both, as a
+/// file's tombstone holds them until the delete is finished.
+pub fn twin(
+    src: &Sources,
+    steps: &[Step],
+    store: Arc<dyn AccountStore>,
+    core: &dyn RelationshipStore,
+) {
     let hasher = Arc::new(Hasher::cheap());
     let hope = HopeSecrets::new(HopeKey::generate().unwrap()).unwrap();
-    let import = import(src, &*store.relationships).expect("the sources import");
+    let import = import(src, core).expect("the sources import");
     let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     store
         .commit(&import.tx(at, &hasher, Some(&hope)).unwrap())
@@ -345,8 +350,10 @@ pub fn twin(src: &Sources, steps: &[Step]) {
         .collect();
     let mut keys = BTreeSet::new();
     for (n, (write, refuse, fail)) in steps.iter().enumerate() {
+        let jobs = || StoreName::ALL.map(|n| store.jobs(n, 0).unwrap());
         if *fail {
             let (shown, loaded) = (view.list_accounts().unwrap(), store.load().unwrap());
+            let owed = jobs();
             failing.fail.store(1, Ordering::SeqCst);
             let asked = make(&view, &file, write, *refuse);
             let failed = failing.fail.swap(0, Ordering::SeqCst) == 0;
@@ -360,6 +367,7 @@ pub fn twin(src: &Sources, steps: &[Step]) {
                 "step {n}: the view moved"
             );
             assert_eq!(store.load().unwrap(), loaded, "step {n}: the store moved");
+            assert_eq!(jobs(), owed, "step {n}: a job written");
             assert!(view.view_is_loaded(), "step {n}");
             continue;
         }
@@ -425,6 +433,15 @@ where
             }
             Ok(())
         };
+    let delete_check = |account: &Account| {
+        asked
+            .borrow_mut()
+            .push(format!("delete {}", shown(account)));
+        if refuse {
+            return Err(AdminError::NotAllowed);
+        }
+        Ok(())
+    };
     let link_check = || {
         asked.borrow_mut().push("link".into());
         if refuse {
@@ -475,6 +492,9 @@ where
                 .map(|(a, made)| format!("{} {made}", shown(&a)))
                 .map_err(text)
         }
+        Write::Delete(login) => (backend.delete_account(login, &delete_check))
+            .map(|()| String::new())
+            .map_err(text),
     };
     (answer, asked.into_inner())
 }

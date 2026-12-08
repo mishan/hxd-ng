@@ -2058,16 +2058,35 @@ impl Core {
     /// written is an error, everything as it was.
     pub(crate) fn purge_relationships(
         &self,
-        _writing: &FriendWrites<'_>,
+        writing: &FriendWrites<'_>,
         of: &Mailbox,
     ) -> Result<(), StoreError> {
         let Some(store) = self.relationships.as_ref() else {
             return Ok(());
         };
+        let (purged, audience) = self.purge_plan(writing, of)?;
+        let parts: Vec<Part> = purged.into_iter().map(Part::Purge).collect();
+        store.write(&parts, &Report::none())?;
+        self.tell_purged(&audience);
+        Ok(())
+    }
+
+    /// The mailboxes a delete of `of` purges the relationships of, a key
+    /// a rotation moved its rows to among them, and each party to tell,
+    /// read before anything is written, so a purge whose audience cannot
+    /// be read writes nothing.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn purge_plan(
+        &self,
+        _writing: &FriendWrites<'_>,
+        of: &Mailbox,
+    ) -> Result<(Vec<Mailbox>, Vec<(Mailbox, Mailbox)>), StoreError> {
+        let mut purged = crate::accounts::purged_with(of);
+        let Some(store) = self.relationships.as_ref() else {
+            return Ok((purged, Vec::new()));
+        };
         let now = self.clock.wall();
-        let mut purged = vec![of.clone()];
         if let Some(fp) = of.fingerprint {
-            purged.push(Mailbox::login(of.login.clone()));
             // And where a rotation moved them, its owed work with them, but
             // for a key another account links, whose rows are its own: a
             // directory that cannot say leaves the purge to be tried again.
@@ -2082,8 +2101,6 @@ impl Core {
                 purged.push(Mailbox::identified(of.login.clone(), moved));
             }
         }
-        // Read before anything is written, so a purge whose audience cannot
-        // be read writes nothing.
         let mut audience = Vec::new();
         for m in &purged {
             let rows = store.relationships(m, now)?.into_iter().filter(|r| {
@@ -2096,22 +2113,25 @@ impl Core {
             let waiting = waiting.chain(store.upgrades_to(m, now)?);
             audience.extend(waiting.map(|r| (m.clone(), r.owner)));
         }
-        let parts: Vec<Part> = purged.into_iter().map(Part::Purge).collect();
-        store.write(&parts, &Report::none())?;
+        Ok((purged, audience))
+    }
+
+    /// Everyone [`Self::purge_plan`] found told that its row with the
+    /// deleted account is gone, once the purge is made.
+    pub(crate) fn tell_purged(&self, audience: &[(Mailbox, Mailbox)]) {
         // Each party to a presentation it made is judged again.
         self.unjudge_all();
         let mut r = self.roster.lock().unwrap();
         // Each entry told once, whatever it had with them: an entry for
         // each of the account's mailboxes.
         let mut told = HashSet::new();
-        for (of, other) in &audience {
+        for (of, other) in audience {
             r.friends_changed(of, other, false);
             if told.insert((Key::of(of), Key::of(other))) {
                 let removed = FriendEntry::removed(of);
                 r.tell_mailbox(other, Event::FriendEntry(Box::new(removed)));
             }
         }
-        Ok(())
     }
 
     /// Under the hold, whether `of`, which an act found before it took the

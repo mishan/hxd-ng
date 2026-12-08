@@ -79,7 +79,7 @@ fn jobs() -> Vec<JobSpec> {
 
 /// The mailboxes a job leaves nothing under: a reaction is forgotten
 /// under the bare login too, and an account's avatar is its login's.
-fn emptied(job: &JobSpec) -> Vec<Mailbox> {
+pub fn emptied(job: &JobSpec) -> Vec<Mailbox> {
     let login = Mailbox::login(job.login().unwrap_or_default());
     match (job.kind(), job.store()) {
         (JobKind::Purge, StoreName::History) => vec![job.mailbox(), login],
@@ -101,6 +101,24 @@ fn moved(job: &JobSpec) -> Option<(Mailbox, Mailbox)> {
         (JobKind::Rotate, StoreName::Push) => None,
         (JobKind::Claim, _) => Some((Mailbox::login(login), key(job.fp()?))),
         (JobKind::Rotate, _) => Some((key(job.fp()?), key(job.to_fp()?))),
+    }
+}
+
+/// The memory stores, each under its job half.
+pub fn memory() -> Stores {
+    use crate::avatar::MemoryAvatars;
+    use crate::history::MemoryLog;
+    use crate::news::memory::MemoryNews;
+    use crate::push::memory::MemoryDevices;
+    let log: Arc<dyn ChatLog> = Arc::new(MemoryLog::default());
+    let news: Arc<dyn NewsStore> = Arc::new(MemoryNews::new());
+    let avatars: Arc<dyn AvatarStore> = Arc::new(MemoryAvatars::default());
+    let push: Arc<dyn PushStore> = Arc::new(MemoryDevices::default());
+    Stores {
+        history: (Arc::new(super::Marked::new(log.clone())), log),
+        news: (Arc::new(super::Marked::new(news.clone())), news),
+        avatars: (Arc::new(super::Marked::new(avatars.clone())), avatars),
+        push: (Arc::new(super::Marked::new(push.clone())), push),
     }
 }
 
@@ -169,7 +187,7 @@ fn each_job_does_what_its_methods_do_once(new: &dyn Fn() -> Stores) {
     }
 }
 
-fn jobs_of(s: &Stores, store: StoreName) -> &dyn JobStore {
+pub fn jobs_of(s: &Stores, store: StoreName) -> &dyn JobStore {
     match store {
         StoreName::History => &*s.history.0,
         StoreName::News => &*s.news.0,
@@ -218,7 +236,7 @@ fn device(owner: &Mailbox, id: &str) -> Device {
 
 /// Rows under every mailbox, each store's own way, with some the
 /// successor and the claimed key already hold, so a move must merge.
-fn seeded(new: &dyn Fn() -> Stores) -> Stores {
+pub fn seeded(new: &dyn Fn() -> Stores) -> Stores {
     let s = new();
     let log = &s.history.1;
     let id = log.append_all(&[line(1)]).unwrap()[0].id;
@@ -293,7 +311,7 @@ fn seeded(new: &dyn Fn() -> Stores) -> Stores {
 }
 
 /// What `store` holds under `m`, empty for nothing.
-fn held(s: &Stores, store: StoreName, m: &Mailbox) -> String {
+pub fn held(s: &Stores, store: StoreName, m: &Mailbox) -> String {
     let mut out = String::new();
     match store {
         StoreName::History => {

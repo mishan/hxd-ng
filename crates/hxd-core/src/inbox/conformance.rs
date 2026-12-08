@@ -146,7 +146,7 @@ fn guid(n: u8) -> MessageGuid {
     MessageGuid::parse(&format!("{n:08x}-0000-4000-8000-000000000000")).unwrap()
 }
 
-fn msg(to: &Mailbox, from: &Mailbox, body: &str, sent_at: SystemTime) -> NewMessage {
+pub fn msg(to: &Mailbox, from: &Mailbox, body: &str, sent_at: SystemTime) -> NewMessage {
     NewMessage {
         sender_proved: None,
         recipient: to.clone(),

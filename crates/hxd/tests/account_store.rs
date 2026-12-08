@@ -583,3 +583,111 @@ fn the_owed_tick_applies_a_job_no_install_queued() {
     }
     assert_eq!(subs(), 0);
 }
+
+/// An account act holds the account and friendship locks across its
+/// commit, so on the store it waits seconds for another writer on the
+/// core file, not the minutes a shared connection would: past them it is
+/// refused as busy, and changes nothing.
+#[test]
+fn an_account_write_behind_another_writer_is_refused_at_its_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let store = hxd::start_accounts(&pinned(dir), Stop::Never).unwrap();
+    let writer = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (done, answer) = std::sync::mpsc::channel();
+    let accounts = store.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(accounts.write_pronouns("alice", Some("she/her")));
+    });
+    let answer = (answer.recv_timeout(std::time::Duration::from_secs(30)))
+        .expect("the write waited past its deadline");
+    assert!(
+        matches!(&answer, Err(AdminError::Backend(e)) if e.contains("busy")),
+        "{answer:?}"
+    );
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(store.read_account("alice").unwrap().pronouns, None);
+}
+
+/// On the store a delete over the wire ends its account's session and is
+/// one commit with its jobs, which the writers apply: once they are done
+/// nothing of the account is left in a separate store, and its login may
+/// be made again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_on_the_store_ends_its_session_and_purges_its_stores() {
+    use hxd_testclient::legacy::xor;
+    use hxproto::messages::tag;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    std::fs::write(
+        dir.join("accounts/boss.toml"),
+        "password = \"pw\"\n[access]\ncreate_users = true\ndelete_users = true\n\
+         read_chat = true\nsend_chat = true\n",
+    )
+    .unwrap();
+    let d = dir.display();
+    let config = config(
+        dir,
+        &format!(
+            "[store]\npath = \"{d}/core.db\"\n[inbox]\ndb = \"{d}/core.db\"\n\
+             [news]\ndb = \"{d}/news.db\""
+        ),
+    );
+    let ctx = hxd::build_ctx_on_store(&config, None, None, None, None).unwrap();
+    let core = ctx.core.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(hxd_session::serve(listener, ctx));
+    let news = rusqlite::Connection::open(dir.join("news.db")).unwrap();
+    news.execute(
+        "INSERT INTO news_sub (owner, scope, target, at) VALUES ('gina', 0, 1, 0)",
+        [],
+    )
+    .unwrap();
+    let login = |l: &'static str, p: &'static str| async move {
+        Client::login_at(addr, &Login::account(l, l, p)).await
+    };
+    let mut boss = login("boss", "pw").await.unwrap();
+    let mut gina = login("gina", "gina-pw").await.unwrap();
+    let gina_login = [(tag::LOGIN, xor(b"gina"))];
+    boss.call(0x015f, &gina_login).await.unwrap();
+    let closed = loop {
+        if let Err(e) = gina.recv().await {
+            break e;
+        }
+    };
+    assert!(matches!(closed, Error::Closed), "{closed:?}");
+    let owed = || -> i64 {
+        let c = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+        let q = "SELECT COUNT(*) FROM owed_job WHERE login = 'gina' AND done_at IS NULL";
+        c.query_row(q, [], |r| r.get(0)).unwrap()
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while owed() > 0 {
+        assert!(std::time::Instant::now() < until, "never applied");
+        let core = core.clone();
+        tokio::task::spawn_blocking(move || core.owed_tick())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let subs: i64 = news
+        .query_row(
+            "SELECT COUNT(*) FROM news_sub WHERE owner = 'gina'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(subs, 0);
+    let create = [
+        (tag::LOGIN, xor(b"gina")),
+        (tag::PASSWORD, xor(b"new-pw")),
+        (tag::NAME, b"Gina".to_vec()),
+        (tag::ACCESS, AccessBits::empty().to_wire().to_vec()),
+    ];
+    boss.call(0x015e, &create).await.unwrap();
+    login("gina", "new-pw").await.unwrap();
+}
