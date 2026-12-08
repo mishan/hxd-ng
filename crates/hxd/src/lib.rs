@@ -3875,6 +3875,12 @@ struct RuntimeStores {
     avatars: Option<Arc<dyn hxd_core::AvatarStore>>,
     /// In the core file, which `hxd emoji` writes.
     emoji: Arc<dyn hxd_core::emoji::EmojiStore>,
+    /// The core file and each configured separate store, for the jobs'
+    /// writers.
+    jobs: (
+        Arc<dyn hxd_core::account_store::AccountStore>,
+        hxd_core::outbox::JobStores,
+    ),
     /// The chat log's store as itself, for the tests to ask how it was
     /// opened.
     #[cfg(test)]
@@ -3999,6 +4005,16 @@ fn open_runtime_stores_to(
     .filter_map(|(s, f)| Some((s, f.clone()?)))
     .collect();
     store::prepare(&layout, &core, &files, stamp)?;
+    let job = |s: Store| {
+        let file = files.iter().find(|(f, _)| *f == s);
+        file.map(|(_, f)| f.clone() as Arc<dyn hxd_core::outbox::JobStore>)
+    };
+    let jobs = hxd_core::outbox::JobStores {
+        history: job(Store::History),
+        news: job(Store::News),
+        avatars: job(Store::Avatars),
+        push: job(Store::Push),
+    };
     let news = news.map(|s| s as Arc<dyn hxd_core::NewsStore>);
     let devices = devices.map(|s| s as Arc<dyn hxd_core::PushStore>);
     let avatars = avatars.map(|s| s as Arc<dyn hxd_core::AvatarStore>);
@@ -4018,7 +4034,8 @@ fn open_runtime_stores_to(
         // ban does.
         records: core.clone(),
         avatars,
-        emoji: core,
+        emoji: core.clone(),
+        jobs: (core, jobs),
     })
 }
 
@@ -4968,6 +4985,14 @@ fn build_ctx_with(
         (_, None) => core,
         (None, Some(_)) => return Err("[push] store was not opened".into()),
     };
+    // Once the account acts write jobs, which on the files they do not.
+    let core = match on_store {
+        true => core.with_job_writers(stores.jobs.0, stores.jobs.1),
+        false => core,
+    };
+    if let (Some(accounts), Some(outbox)) = (&stores.accounts, core.job_outbox()) {
+        (accounts.install_through(outbox)).map_err(|e| format!("the accounts' commits: {e}"))?;
+    }
 
     let emoji = core.emoji_policy().is_some();
     Ok(ServerCtx {

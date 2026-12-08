@@ -11,19 +11,22 @@ use std::time::UNIX_EPOCH;
 
 use crate::account_store::{AccountStore, StoreTx, TxPart};
 use crate::avatar::{AvatarOwner, AvatarStore};
-use crate::history::ChatLog;
+use crate::history::{ChatLog, LineId};
 use crate::inbox::{Mailbox, StoreError};
 use crate::news::NewsStore;
-use crate::push::PushStore;
+use crate::push::{Device, PushStore};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod conformance;
 #[cfg(any(test, feature = "test-support"))]
 pub mod harness;
 mod install;
+mod serve;
 mod writer;
 
 pub use install::{Live, Outbox, Pending};
+pub use serve::JobStores;
+pub(crate) use serve::Writers;
 #[cfg(any(test, feature = "test-support"))]
 pub use writer::Ablated;
 pub use writer::{Answer, JobQueue, LiveOp, ReadTicket, Refused, Running, Stepped, Writer};
@@ -259,14 +262,35 @@ pub struct JobRow {
 }
 
 /// What one op of a job did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applied {
     /// At or below the marker: applied before, and left alone.
     Skipped,
     /// Part of it, in a transaction of its own; the marker stays below.
-    More,
+    More(Told),
     /// The rest of it, the marker moved to it in the same transaction.
-    Done,
+    Done(Told),
+}
+
+/// What an op changed that someone outside its store is told of, once
+/// it commits (§7.2's follow-ups): the lines whose reactions a history
+/// job took or merged, owed their rooms' summaries, and the devices a
+/// push job took or moved, told to the gateway.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Told {
+    pub lines: Vec<LineId>,
+    pub devices: Vec<Device>,
+}
+
+impl Told {
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.devices.is_empty()
+    }
+
+    pub fn extend(&mut self, more: Told) {
+        self.lines.extend(more.lines);
+        self.devices.extend(more.devices);
+    }
 }
 
 /// A separate store as a job's writer sees it.
@@ -301,7 +325,7 @@ pub fn replay<S: JobStore + ?Sized>(
     let mut applied = 0;
     if let Some(s) = store {
         for row in rows.iter().filter(|r| r.job.id > marker) {
-            while s.apply_job(&row.job, budget)? == Applied::More {}
+            while matches!(s.apply_job(&row.job, budget)?, Applied::More(_)) {}
             applied += 1;
         }
     }
@@ -322,7 +346,7 @@ pub fn replay<S: JobStore + ?Sized>(
 /// stores' half of [`JobStore`], through [`Marked`].
 pub trait Owes: Send + Sync + 'static {
     const STORE: StoreName;
-    fn owe(&self, job: &JobSpec) -> Result<(), StoreError>;
+    fn owe(&self, job: &JobSpec) -> Result<Told, StoreError>;
 }
 
 fn reactor(fp: [u8; 32]) -> Mailbox {
@@ -335,28 +359,32 @@ fn both(job: &JobSpec) -> ([u8; 32], [u8; 32]) {
 
 impl Owes for dyn ChatLog {
     const STORE: StoreName = StoreName::History;
-    fn owe(&self, job: &JobSpec) -> Result<(), StoreError> {
+    fn owe(&self, job: &JobSpec) -> Result<Told, StoreError> {
         let login = Mailbox::login(job.login().unwrap_or_default());
-        match job.kind {
+        let mut lines = match job.kind {
             JobKind::Purge => {
-                self.forget_reactions(&job.mailbox(), UNIX_EPOCH)?;
-                self.forget_reactions(&login, UNIX_EPOCH)?;
+                let mut lines = self.forget_reactions(&job.mailbox(), UNIX_EPOCH)?;
+                lines.extend(self.forget_reactions(&login, UNIX_EPOCH)?);
+                lines
             }
-            JobKind::Claim => {
-                self.rekey_reactions(&login, &job.mailbox())?;
-            }
+            JobKind::Claim => self.rekey_reactions(&login, &job.mailbox())?,
             JobKind::Rotate => {
                 let (from, to) = both(job);
-                self.rekey_reactions(&reactor(from), &reactor(to))?;
+                self.rekey_reactions(&reactor(from), &reactor(to))?
             }
-        }
-        Ok(())
+        };
+        lines.sort_unstable();
+        lines.dedup();
+        Ok(Told {
+            lines,
+            ..Told::default()
+        })
     }
 }
 
 impl Owes for dyn NewsStore {
     const STORE: StoreName = StoreName::News;
-    fn owe(&self, job: &JobSpec) -> Result<(), StoreError> {
+    fn owe(&self, job: &JobSpec) -> Result<Told, StoreError> {
         let (from, to) = both(job);
         match job.kind {
             JobKind::Purge => self.subs_purge(&job.mailbox()).map(drop),
@@ -368,12 +396,13 @@ impl Owes for dyn NewsStore {
                 self.authors_rotate(&from, &to).map(drop)
             }
         }
+        .map(|()| Told::default())
     }
 }
 
 impl Owes for dyn AvatarStore {
     const STORE: StoreName = StoreName::Avatars;
-    fn owe(&self, job: &JobSpec) -> Result<(), StoreError> {
+    fn owe(&self, job: &JobSpec) -> Result<Told, StoreError> {
         let (from, to) = both(job);
         match job.kind {
             JobKind::Purge => {
@@ -383,20 +412,23 @@ impl Owes for dyn AvatarStore {
             JobKind::Claim => Ok(()),
             JobKind::Rotate => self.rotate_identity(&from, &to),
         }
+        .map(|()| Told::default())
     }
 }
 
 impl Owes for dyn PushStore {
     const STORE: StoreName = StoreName::Push;
-    fn owe(&self, job: &JobSpec) -> Result<(), StoreError> {
+    fn owe(&self, job: &JobSpec) -> Result<Told, StoreError> {
         let (from, to) = both(job);
-        match job.kind {
-            JobKind::Purge => self.devices_purge(&job.mailbox()).map(drop),
-            JobKind::Claim => {
-                (self.devices_claim(job.login().unwrap_or_default(), &from)).map(drop)
-            }
-            JobKind::Rotate => self.devices_rotate(&from, &to).map(drop),
-        }
+        let devices = match job.kind {
+            JobKind::Purge => self.devices_purge(&job.mailbox())?,
+            JobKind::Claim => self.devices_claim(job.login().unwrap_or_default(), &from)?,
+            JobKind::Rotate => self.devices_rotate(&from, &to)?,
+        };
+        Ok(Told {
+            devices,
+            ..Told::default()
+        })
     }
 }
 
@@ -441,9 +473,9 @@ impl<S: Owes + ?Sized> JobStore for Marked<S> {
         if job.id <= *marker {
             return Ok(Applied::Skipped);
         }
-        self.store.owe(&job.spec)?;
+        let told = self.store.owe(&job.spec)?;
         *marker = job.id;
-        Ok(Applied::Done)
+        Ok(Applied::Done(told))
     }
 }
 

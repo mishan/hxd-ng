@@ -1,13 +1,14 @@
 //! What every separate store's [`JobStore`] must answer, run against the
 //! memory stores (through [`super::Marked`]) here and against SQLite in
 //! `hxd-store-sqlite`: each job kind does what the store's own methods
-//! do, empties what it moves or takes, finishes across ops with the
-//! marker set only by its last, and is never applied twice.
+//! do, empties what it moves or takes, tells across its ops what its
+//! methods answer, finishes across ops with the marker set only by its
+//! last, and is never applied twice.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{owed, Act, Applied, Job, JobKind, JobSpec, JobStore, Owes, StoreName};
+use super::{owed, Act, Applied, Job, JobKind, JobSpec, JobStore, Owes, StoreName, Told};
 use crate::avatar::{Avatar, AvatarId, AvatarOwner, AvatarRef, AvatarStore};
 use crate::history::{conformance::line, ChatLog};
 use crate::inbox::Mailbox;
@@ -115,22 +116,37 @@ fn each_job_does_what_its_methods_do_once(new: &dyn Fn() -> Stores) {
         let before = state(&jobbed, store);
         let moving = moved(&spec).map(|(from, to)| (held(&jobbed, store, &from), to));
         let job = Job { id: 5, spec };
-        let mut ops = Vec::new();
+        let mut told = Told::default();
+        let mut ops = 0;
         loop {
             assert_eq!(jobs.applied_through(store).unwrap(), 0, "{job:?}");
-            let applied = jobs.apply_job(&job, 1).unwrap();
-            ops.push(applied);
-            if applied != Applied::More {
-                break;
+            ops += 1;
+            assert!(ops < 100, "{job:?} never finished");
+            match jobs.apply_job(&job, 1).unwrap() {
+                Applied::More(t) => told.extend(t),
+                Applied::Done(t) => break told.extend(t),
+                Applied::Skipped => panic!("{job:?} skipped above the marker"),
             }
-            assert!(ops.len() < 100, "{job:?} never finished");
         }
-        assert_eq!(ops.last(), Some(&Applied::Done), "{job:?}");
         assert_eq!(jobs.applied_through(store).unwrap(), 5);
         let after = state(&jobbed, store);
         assert_ne!(after, before, "{job:?} changed nothing");
-        owe_by_methods(&methods, &job.spec);
+        let mut methods_told = owe_by_methods(&methods, &job.spec);
         assert_eq!(after, state(&methods, store), "{job:?}");
+        for t in [&mut told, &mut methods_told] {
+            t.lines.sort_unstable();
+            t.lines.dedup();
+            t.devices
+                .sort_by_key(|d| format!("{:?} {}", d.owner, d.devid.as_str()));
+        }
+        assert_eq!(
+            told, methods_told,
+            "{job:?} told otherwise than its methods"
+        );
+        // Every history and push job here changes some line's reactions
+        // or takes some device, so a store telling nothing fails.
+        let tells = matches!(store, StoreName::History | StoreName::Push);
+        assert_eq!(told.is_empty(), !tells, "{job:?} told {told:?}");
         for m in emptied(&job.spec) {
             assert_eq!(held(&jobbed, store, &m), "", "{job:?} left {m:?}");
         }
@@ -162,14 +178,14 @@ fn jobs_of(s: &Stores, store: StoreName) -> &dyn JobStore {
     }
 }
 
-fn owe_by_methods(s: &Stores, job: &JobSpec) {
+fn owe_by_methods(s: &Stores, job: &JobSpec) -> Told {
     match job.store() {
         StoreName::History => s.history.1.owe(job),
         StoreName::News => s.news.1.owe(job),
         StoreName::Avatars => s.avatars.1.owe(job),
         StoreName::Push => s.push.1.owe(job),
     }
-    .unwrap();
+    .unwrap()
 }
 
 fn avatar(n: u8) -> Avatar {

@@ -444,7 +444,7 @@ fn a_key_moved_between_accounts_in_one_commit_is_installed_where_it_went() {
 }
 
 /// A commit owing a job is answered an error, and changes nothing,
-/// until the writers run.
+/// until an account act writes jobs.
 #[test]
 fn a_commit_owing_a_job_is_refused() {
     let (store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
@@ -459,6 +459,35 @@ fn a_commit_owing_a_job_is_refused() {
     assert_eq!(store.load().unwrap(), before);
 }
 
+/// Given the job writers' outbox before their first commit, the accounts
+/// commit in its sequence; once a commit has taken a place, installed or
+/// not, another is refused, and the view left stale stays so.
+#[test]
+fn the_accounts_commit_through_the_outbox_given_before_their_first_commit() {
+    let (_, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let outbox = || {
+        let queues = StoreName::ALL.map(|s| Arc::new(NoJobs(s)) as Arc<dyn JobQueue>);
+        Arc::new(Outbox::new(queues.into()))
+    };
+    let theirs = outbox();
+    a.install_through(theirs.clone()).unwrap();
+    let tx = StoreTx {
+        expect: Vec::new(),
+        parts: vec![TxPart::CreateAccount(row("dave"), UNIX_EPOCH)],
+    };
+    a.commit(&tx).unwrap();
+    assert_eq!(theirs.next_install(), 2);
+    assert!(a.install_through(outbox()).is_err());
+    // A commit that has its place and is not yet installed, and then one
+    // abandoned, leaving the view stale.
+    let (store, b) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let pending = b.outbox().commit(&*store, &tx).unwrap();
+    assert!(b.install_through(outbox()).is_err());
+    drop(pending);
+    assert!(b.install_through(outbox()).is_err());
+    assert!(b.commit(&tx).is_err(), "still stale");
+}
+
 /// Once an install is abandoned, the view is behind the store: no login
 /// is answered from it, by the password it held or the one set since,
 /// and no write is decided from it.
@@ -470,7 +499,7 @@ fn a_view_left_behind_its_store_answers_no_login_and_takes_no_write() {
         expect: Vec::new(),
         parts: vec![set],
     };
-    drop(a.outbox.commit(&*store, &tx).unwrap());
+    drop(a.outbox().commit(&*store, &tx).unwrap());
     for given in [PW, "new"] {
         let got = a.authenticate("alice", Proof::Plain(given.as_bytes()));
         assert_eq!(answer(&got), "backend", "{given}");

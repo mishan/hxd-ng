@@ -107,7 +107,7 @@ struct State {
 }
 
 pub(crate) struct Desk {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     /// The flusher's, shared with [`Live`]: also woken by an op posted
     /// to a desk nobody leads, which the flusher's next run applies.
     pub(super) wake: Arc<tokio::sync::Notify>,
@@ -116,19 +116,53 @@ pub(crate) struct Desk {
     /// Lines relayed since the last run, each room's newest, at most its
     /// live window: what the next run takes first.
     relayed: Mutex<HashMap<u32, VecDeque<LineId>>>,
+    /// The rest of the op being applied, set by it to go before every op
+    /// behind it ([`Core::desk_continue`]).
+    rest: Mutex<Option<Work>>,
 }
 
 impl Default for Desk {
     fn default() -> Self {
         let wake = Arc::new(tokio::sync::Notify::new());
         Desk {
-            state: Mutex::default(),
+            state: Arc::default(),
             live: Mutex::new(Live {
                 wake: wake.clone(),
                 ..Live::default()
             }),
             wake,
             relayed: Mutex::default(),
+            rest: Mutex::default(),
+        }
+    }
+}
+
+/// Where an op is posted from without the core in hand: the history
+/// store's job queue, which an install hands its jobs.
+#[derive(Clone)]
+pub(crate) struct Poster {
+    state: Arc<Mutex<State>>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl Poster {
+    /// Queue `f` for the desk's next leader and go on.
+    pub(crate) fn post(&self, f: impl FnOnce(&Core, &mut Live) + Send + 'static) {
+        let work: Work = Box::new(move |c, l| {
+            f(c, l);
+            Box::new(())
+        });
+        let ticket = Arc::new(Ticket {
+            op: Mutex::new(Some(Op::Work(work))),
+            waited: false,
+            slot: Mutex::new(Slot::Waiting),
+            ready: Condvar::new(),
+        });
+        let mut st = self.state.lock().unwrap();
+        st.queue.push_back(ticket);
+        // Otherwise it would wait for whoever next waits on the desk.
+        if !st.leading {
+            self.wake.notify_one();
         }
     }
 }
@@ -145,6 +179,13 @@ fn boxed(r: Result<Reacted, StoreError>) -> Box<dyn Any + Send> {
 }
 
 impl Desk {
+    pub(crate) fn poster(&self) -> Poster {
+        Poster {
+            state: self.state.clone(),
+            wake: self.wake.clone(),
+        }
+    }
+
     pub(super) fn live(&self) -> MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -207,22 +248,17 @@ impl Core {
     /// Queue `f` for the desk's next leader and go on: for a caller that
     /// holds the roster, which may not wait on the desk.
     pub(crate) fn desk_post(&self, f: impl FnOnce(&Core, &mut Live) + Send + 'static) {
+        self.desk.poster().post(f);
+    }
+
+    /// From inside an op: `f` applied next, before every op behind this
+    /// one, as the rest of a piece of work cut into short ops.
+    pub(crate) fn desk_continue(&self, f: impl FnOnce(&Core, &mut Live) + Send + 'static) {
         let work: Work = Box::new(move |c, l| {
             f(c, l);
             Box::new(())
         });
-        let ticket = Arc::new(Ticket {
-            op: Mutex::new(Some(Op::Work(work))),
-            waited: false,
-            slot: Mutex::new(Slot::Waiting),
-            ready: Condvar::new(),
-        });
-        let mut st = self.desk.state.lock().unwrap();
-        st.queue.push_back(ticket);
-        // Otherwise it would wait for whoever next waits on the desk.
-        if !st.leading {
-            self.desk.wake.notify_one();
-        }
+        *self.desk.rest.lock().unwrap_or_else(|e| e.into_inner()) = Some(work);
     }
 
     /// One reaction to the log, in a run's one transaction, and the line
@@ -317,17 +353,16 @@ impl Core {
             }
         }
         let mut answers: Vec<Box<dyn Any + Send>> = Vec::with_capacity(run.len());
-        let ops: Vec<Op> = run
-            .iter()
-            .map(|t| t.op.lock().unwrap().take().expect("an op is applied once"))
-            .collect();
-        let mut ops = ops.into_iter().peekable();
-        while let Some(op) = ops.next() {
-            match op {
+        let take = |t: &Ticket| t.op.lock().unwrap().take().expect("an op is applied once");
+        let is_react = |t: &Ticket| matches!(*t.op.lock().unwrap(), Some(Op::React(_)));
+        let mut i = 0;
+        while i < run.len() {
+            match take(&run[i]) {
                 Op::React(first) => {
                     let mut acts = vec![first];
-                    while let Some(Op::React(_)) = ops.peek() {
-                        if let Some(Op::React(a)) = ops.next() {
+                    while run.get(i + 1).is_some_and(|t| is_react(t)) {
+                        i += 1;
+                        if let Op::React(a) = take(&run[i]) {
                             acts.push(a);
                         }
                     }
@@ -339,6 +374,28 @@ impl Core {
                     }));
                     answers.push(done.unwrap_or_else(|_| panicked()));
                 }
+            }
+            i += 1;
+            let rest = self
+                .desk
+                .rest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(rest) = rest {
+                // The run ends here: the rest, then what the run had not
+                // reached, at the head of the queue, answered in a later run.
+                let mut st = self.desk.state.lock().unwrap();
+                for t in run[i..].iter().rev() {
+                    st.queue.push_front(t.clone());
+                }
+                st.queue.push_front(Arc::new(Ticket {
+                    op: Mutex::new(Some(Op::Work(rest))),
+                    waited: false,
+                    slot: Mutex::new(Slot::Waiting),
+                    ready: Condvar::new(),
+                }));
+                break;
             }
         }
         answers

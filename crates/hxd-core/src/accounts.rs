@@ -153,8 +153,9 @@ impl View {
     }
 }
 
-/// A store's queue while no account write owes it a job: the writers run
-/// once the acts write jobs.
+/// A store's queue until the server's job writers are given
+/// ([`Accounts::install_through`]), and for accounts served with none:
+/// no account commit owes a job yet.
 struct NoJobs(StoreName);
 
 impl JobQueue for NoJobs {
@@ -162,7 +163,10 @@ impl JobQueue for NoJobs {
         self.0
     }
     fn push_job(&self, _: Job) {
-        unreachable!("an account commit queued a job before the writers run")
+        unreachable!("an account commit queued a job with no writers to take it")
+    }
+    fn holds(&self, _: i64) -> bool {
+        false
     }
 }
 
@@ -170,7 +174,8 @@ impl JobQueue for NoJobs {
 /// view.
 pub struct Accounts {
     store: Arc<dyn AccountStore>,
-    outbox: Arc<Outbox>,
+    /// The commit sequence, the job writers' once the server runs them.
+    outbox: RwLock<Arc<Outbox>>,
     view: RwLock<Arc<View>>,
     hasher: Arc<Hasher>,
     verifier: Verifier,
@@ -211,7 +216,7 @@ impl Accounts {
         let queues = StoreName::ALL.map(|s| Arc::new(NoJobs(s)) as Arc<dyn JobQueue>);
         Ok(Accounts {
             store,
-            outbox: Arc::new(Outbox::new(queues.into())),
+            outbox: RwLock::new(Arc::new(Outbox::new(queues.into()))),
             view: RwLock::new(Arc::new(view)),
             verifier: Verifier::new(hasher.clone(), running, waiting),
             hasher,
@@ -220,6 +225,26 @@ impl Accounts {
             writes: Mutex::new(()),
             unopened: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Commit through `outbox`, whose queues are the job writers', from
+    /// now on: given before any commit takes a place, since two sequences
+    /// would not order their installs against each other, and never over
+    /// a stale one, whose staleness the swap would hide.
+    pub fn install_through(&self, outbox: Arc<Outbox>) -> Result<(), StoreError> {
+        let mut held = self.outbox.write().unwrap_or_else(|e| e.into_inner());
+        if held.places_taken() > 0 || held.is_stale() {
+            return Err(StoreError("the accounts have committed already".into()));
+        }
+        *held = outbox;
+        Ok(())
+    }
+
+    fn outbox(&self) -> Arc<Outbox> {
+        self.outbox
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn view(&self) -> Arc<View> {
@@ -240,7 +265,7 @@ impl Accounts {
     /// store took.
     fn writing(&self) -> Result<MutexGuard<'_, ()>, StoreError> {
         let held = self.writes.lock().unwrap_or_else(|e| e.into_inner());
-        match self.outbox.is_stale() {
+        match self.outbox().is_stale() {
             true => Err(StoreError(STALE.into())),
             false => Ok(held),
         }
@@ -251,7 +276,7 @@ impl Accounts {
     /// read back. The caller holds the locks §9 gives its act, and tells
     /// the sessions. A failed commit changes nothing.
     pub fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
-        if self.outbox.is_stale() {
+        if self.outbox().is_stale() {
             return Err(StoreError(STALE.into()));
         }
         if tx.parts.iter().any(|p| matches!(p, TxPart::Job(_))) {
@@ -259,7 +284,7 @@ impl Accounts {
                 "no account commit owes a job before the writers run".into(),
             ));
         }
-        let pending = self.outbox.commit(&*self.store, tx)?;
+        let pending = self.outbox().commit(&*self.store, tx)?;
         let committed = pending.committed.clone();
         pending.install(|c| {
             let next = Arc::new(self.view().with(&c.rows));
@@ -410,7 +435,7 @@ fn keyed(account: &Account) -> (Mailbox, AccessBits) {
 impl AuthBackend for Accounts {
     fn authenticate(&self, login: &str, proof: Proof<'_>) -> Result<Account, AuthError> {
         // A view behind its store may hold a password changed since.
-        if self.outbox.is_stale() {
+        if self.outbox().is_stale() {
             return Err(AuthError::Backend(STALE.into()));
         }
         let login = if login.is_empty() { "guest" } else { login };
@@ -440,7 +465,7 @@ impl AuthBackend for Accounts {
     }
 
     fn find_by_fingerprint(&self, fingerprint: &[u8; 32]) -> Result<Option<Account>, AuthError> {
-        if self.outbox.is_stale() {
+        if self.outbox().is_stale() {
             return Err(AuthError::Backend(STALE.into()));
         }
         // The login and its account from one view, so a key moved between

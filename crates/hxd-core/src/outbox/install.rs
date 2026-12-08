@@ -27,6 +27,9 @@ pub struct Outbox {
     install: RwLock<()>,
     queues: BTreeMap<StoreName, Arc<dyn JobQueue>>,
     stale: AtomicBool,
+    /// Each store's highest job with none pending at or below it, where
+    /// [`Outbox::requeue`] reads from: a done job is never pending again.
+    requeued_through: Mutex<BTreeMap<StoreName, i64>>,
     /// Every thread refused, for the test of an abandoned install's
     /// fallback.
     #[cfg(any(test, feature = "test-support"))]
@@ -78,6 +81,7 @@ impl Outbox {
             install: RwLock::new(()),
             queues,
             stale: AtomicBool::new(false),
+            requeued_through: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             no_threads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -118,9 +122,48 @@ impl Outbox {
         }
     }
 
+    /// Queue every pending job no queue holds, a commit's made outside
+    /// the sequence, answering how many. Under the install lock, so they
+    /// land wholly before or after every live write, and only while
+    /// every commit that took a place is installed: the core answers a
+    /// read of the jobs after any commit under way and its `then`, so a
+    /// job read is one whose commit has its place, and a job queued
+    /// before its install would go ahead of the live writes decided
+    /// before it, and of an earlier commit's jobs, which the marker
+    /// would then skip.
+    pub fn requeue(&self, core: &dyn AccountStore) -> Result<usize, StoreError> {
+        let _held = self.install.write().unwrap_or_else(|e| e.into_inner());
+        let mut floors = self
+            .requeued_through
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut found = Vec::new();
+        for store in StoreName::ALL {
+            let floor = floors.entry(store).or_default();
+            let rows = core.jobs(store, *floor)?;
+            let done = rows.iter().take_while(|r| r.done).last();
+            *floor = done.map_or(*floor, |r| r.job.id);
+            found.extend(rows.into_iter().filter(|r| !r.done).map(|r| r.job));
+        }
+        drop(floors);
+        if self.next.load(Ordering::SeqCst) != self.turns().last + 1 {
+            return Ok(0);
+        }
+        let lost: Vec<Job> = (found.into_iter())
+            .filter(|j| !self.queues[&j.spec.store()].holds(j.id))
+            .collect();
+        self.enqueue(&lost);
+        Ok(lost.len())
+    }
+
     /// Whether an install was abandoned, leaving the view behind.
     pub fn is_stale(&self) -> bool {
         self.stale.load(Ordering::SeqCst)
+    }
+
+    /// How many commits have taken a place in the sequence.
+    pub fn places_taken(&self) -> u64 {
+        self.next.load(Ordering::SeqCst) - 1
     }
 
     /// The place the next install takes.

@@ -2,8 +2,9 @@
 //! core's `owed_job` rows, and a separate store applying a job in one
 //! transaction with its `applied_through:<store>` marker.
 
+use hxd_core::history::LineId;
 use hxd_core::inbox::{Mailbox, StoreError};
-use hxd_core::outbox::{Applied, Job, JobKind, JobRow, JobSpec, JobStore, StoreName};
+use hxd_core::outbox::{Applied, Job, JobKind, JobRow, JobSpec, JobStore, StoreName, Told};
 use hxd_core::reaction::reactor_key;
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -106,9 +107,9 @@ fn marker_in(conn: &Connection, store: StoreName) -> Result<i64, StoreError> {
     })
 }
 
-/// One op of `job`: `Some(true)` where it finished. Only a history
-/// purge, a prolific reactor's, is cut; the rest are one op.
-fn op_in(tx: &Connection, job: &JobSpec, budget: usize) -> Result<bool, StoreError> {
+/// One op of `job`, and whether it finished. Only a history purge, a
+/// prolific reactor's, is cut; the rest are one op.
+fn op_in(tx: &Connection, job: &JobSpec, budget: usize) -> Result<(bool, Told), StoreError> {
     let (from, to) = (
         job.fp().unwrap_or_default(),
         job.to_fp().unwrap_or_default(),
@@ -121,19 +122,28 @@ fn op_in(tx: &Connection, job: &JobSpec, budget: usize) -> Result<bool, StoreErr
                 reactor_key(&Mailbox::login(login)),
             ];
             let budget = i64::try_from(budget.max(1)).unwrap_or(i64::MAX);
-            let taken = sql(tx.execute(
+            let mut stmt = sql(tx.prepare(
                 "DELETE FROM chat_reaction WHERE id IN
-                   (SELECT id FROM chat_reaction WHERE reactor IN (?1, ?2) LIMIT ?3)",
-                params![reactors[0], reactors[1], budget],
+                   (SELECT id FROM chat_reaction WHERE reactor IN (?1, ?2) LIMIT ?3)
+                 RETURNING line",
             ))?;
-            return Ok((taken as i64) < budget);
+            let rows = sql(
+                stmt.query_map(params![reactors[0], reactors[1], budget], |r| {
+                    r.get::<_, i64>(0)
+                }),
+            )?;
+            let taken: Vec<i64> = sql(rows.collect())?;
+            let finished = (taken.len() as i64) < budget;
+            return Ok((finished, lines(taken.into_iter())));
         }
         (StoreName::History, JobKind::Claim) => {
-            crate::rekey_reactions_in(tx, &Mailbox::login(login), &job.mailbox())?;
+            let lost = crate::rekey_reactions_in(tx, &Mailbox::login(login), &job.mailbox())?;
+            return Ok((true, lines(lost.into_iter().map(|l| l as i64))));
         }
         (StoreName::History, JobKind::Rotate) => {
             let key = |fp| Mailbox::identified("", fp);
-            crate::rekey_reactions_in(tx, &key(from), &key(to))?;
+            let lost = crate::rekey_reactions_in(tx, &key(from), &key(to))?;
+            return Ok((true, lines(lost.into_iter().map(|l| l as i64))));
         }
         (StoreName::News, JobKind::Purge) => {
             news::subs_purge_in(tx, &job.mailbox())?;
@@ -149,17 +159,31 @@ fn op_in(tx: &Connection, job: &JobSpec, budget: usize) -> Result<bool, StoreErr
         (StoreName::Avatars, JobKind::Purge) => avatar::purge_account_in(tx, login)?,
         (StoreName::Avatars, JobKind::Claim) => {}
         (StoreName::Avatars, JobKind::Rotate) => avatar::rotate_identity_in(tx, &from, &to)?,
-        (StoreName::Push, JobKind::Purge) => {
-            push::devices_purge_in(tx, &job.mailbox())?;
-        }
-        (StoreName::Push, JobKind::Claim) => {
-            push::devices_claim_in(tx, login, &from)?;
-        }
-        (StoreName::Push, JobKind::Rotate) => {
-            push::devices_rotate_in(tx, &from)?;
+        (StoreName::Push, kind) => {
+            let devices = match kind {
+                JobKind::Purge => push::devices_purge_in(tx, &job.mailbox())?,
+                JobKind::Claim => push::devices_claim_in(tx, login, &from)?,
+                JobKind::Rotate => push::devices_rotate_in(tx, &from)?,
+            };
+            let told = Told {
+                devices,
+                ..Told::default()
+            };
+            return Ok((true, told));
         }
     }
-    Ok(true)
+    Ok((true, Told::default()))
+}
+
+/// The distinct lines among `ids`.
+fn lines(ids: impl Iterator<Item = i64>) -> Told {
+    let mut lines: Vec<LineId> = ids.filter_map(|l| LineId::try_from(l).ok()).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    Told {
+        lines,
+        ..Told::default()
+    }
 }
 
 impl JobStore for SqliteStore {
@@ -173,15 +197,16 @@ impl JobStore for SqliteStore {
             if job.id <= marker_in(tx, store)? {
                 return Ok(Applied::Skipped);
             }
-            if !op_in(tx, &job.spec, budget)? {
-                return Ok(Applied::More);
+            let (finished, told) = op_in(tx, &job.spec, budget)?;
+            if !finished {
+                return Ok(Applied::More(told));
             }
             sql(tx.execute(
                 "INSERT INTO store_meta (key, value) VALUES (?1, ?2)
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                 params![store.marker(), job.id.to_string()],
             ))?;
-            Ok(Applied::Done)
+            Ok(Applied::Done(told))
         })
     }
 }
@@ -269,7 +294,10 @@ mod tests {
             id: 1,
             spec: JobSpec::claim(StoreName::News, "carol", [3; 32]),
         };
-        assert_eq!(s.apply_job(&job, 1).unwrap(), Applied::Done);
+        assert_eq!(
+            s.apply_job(&job, 1).unwrap(),
+            Applied::Done(Told::default())
+        );
         assert!(found(&keyed) && !found(&login));
     }
 
@@ -328,7 +356,18 @@ mod tests {
             );
         }
         ops.push(s.apply_job(&job, 1).unwrap());
-        assert_eq!(ops, [Applied::More, Applied::More, Applied::Done]);
+        let told = |lines: Vec<LineId>| Told {
+            lines,
+            ..Told::default()
+        };
+        assert_eq!(
+            ops,
+            [
+                Applied::More(told(vec![id])),
+                Applied::More(told(vec![id])),
+                Applied::Done(told(vec![]))
+            ]
+        );
         assert_eq!(s.applied_through(StoreName::History).unwrap(), 3);
     }
 }

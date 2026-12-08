@@ -2014,7 +2014,7 @@ impl Batch {
 }
 
 mod desk;
-pub(crate) use desk::Desk;
+pub(crate) use desk::{Desk, Poster};
 mod pm;
 pub(crate) use pm::pm_reader;
 
