@@ -85,7 +85,13 @@ pub(crate) fn open(
     let reserved = config.system.as_ref().map(|s| s.login.as_str());
     let running = accounts::verify_running();
     let waiting = config.server.logins_in_flight;
-    Accounts::open(core, hasher, running, waiting, hope, reserved).map_err(|e| failed(&e))
+    // An account act holds the account and friendship locks across its
+    // commit, so it waits seconds for the file's other writers, not the
+    // shared connection's minutes (§9).
+    let sync = core.synchronous().map_err(|e| failed(&e))?;
+    let commits = SqliteStore::open_for_commits(&path, sync, &core).map_err(|e| failed(&e))?;
+    Accounts::open(Arc::new(commits), hasher, running, waiting, hope, reserved)
+        .map_err(|e| failed(&e))
 }
 
 /// The commit of a core file's first start: the sources imported, or

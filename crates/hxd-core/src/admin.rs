@@ -19,6 +19,7 @@ use crate::access::bit;
 use crate::account::{
     Account, AccountAdmin, AccountEdit, AdminError, DenyMask, RoleEdit, RoleView, FIELD_MAX_CHARS,
 };
+use crate::account_store::TxPart;
 use crate::roster::{Core, Event, RosterInner, Uid};
 
 /// The role every account holds (`docs/roles.md` §2.2).
@@ -386,15 +387,52 @@ impl Core {
         // has gone: an act, or a rotation, that found it before either
         // lands first, and is purged, or finds it gone.
         let friends = self.friend_writes();
+        let may = |account: &Account| match beyond(
+            &actor(admin, &actor_login, bit::DELETE_USERS)?,
+            account,
+            &gated,
+        ) {
+            true => Err(AdminError::Outranked),
+            false => Ok(()),
+        };
+        // On the store, what goes with the account goes in its commit, so
+        // no send or reaction of a doomed session lands between the two.
+        let sends = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
+        let reacting = self.pm_reacting.lock().unwrap_or_else(|e| e.into_inner());
+        let told = std::cell::RefCell::new(Vec::new());
+        let with = |account: &Account| {
+            may(account)?;
+            let of = crate::inbox::Mailbox {
+                login: account.login.clone(),
+                fingerprint: account.identity.fingerprint,
+            };
+            let (purged, audience) =
+                (self.purge_plan(&friends, &of)).map_err(|e| AdminError::Backend(e.to_string()))?;
+            *told.borrow_mut() = audience;
+            let purged = purged.into_iter().map(crate::relationships::Part::Purge);
+            let report = crate::relationships::Report::none();
+            Ok(vec![TxPart::Relationships(purged.collect(), report)])
+        };
+        // Before its jobs can run, as the files' delete ends them before
+        // it purges: a write still in flight from one lands before the
+        // purge that takes it, until those writes queue behind it.
+        let installed = |account: &Account| {
+            self.tell_purged(&told.take());
+            self.end_account(|l| l == account.login, Some(uid));
+        };
+        if let Some(deleted) = admin.delete_committing(login, &with, &installed) {
+            drop((reacting, sends, friends));
+            let deleted = deleted?;
+            self.forget_waiting_reactions_later(crate::inbox::Mailbox {
+                login: deleted.login,
+                fingerprint: deleted.identity.fingerprint,
+            });
+            return Ok(());
+        }
+        drop((reacting, sends));
         let deleted = std::cell::Cell::new(None);
         admin.delete_account(login, &|account| {
-            if beyond(
-                &actor(admin, &actor_login, bit::DELETE_USERS)?,
-                account,
-                &gated,
-            ) {
-                return Err(AdminError::Outranked);
-            }
+            may(account)?;
             deleted.set(Some(crate::inbox::Mailbox {
                 login: account.login.clone(),
                 fingerprint: account.identity.fingerprint,

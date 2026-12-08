@@ -1449,6 +1449,12 @@ impl Core {
         self.desk(move |_, live| live.forget(&who));
     }
 
+    /// [`Self::forget_waiting_reactions`] posted for the desk's next
+    /// leader, for an act that does not wait on the desk (§9).
+    pub(crate) fn forget_waiting_reactions_later(&self, who: Mailbox) {
+        self.desk.poster().post(move |_, live| live.forget(&who));
+    }
+
     /// Tombstone `ids` with their reactions, the live ones that had any
     /// told as cleared in their rooms' next batch: the desk's half of a
     /// redaction or a purge, which waits on it under the room's serial

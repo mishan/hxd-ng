@@ -5,6 +5,7 @@ use super::*;
 use crate::account::resolve::{AccountRow, Role};
 use crate::account_store::password::{HopeKey, SealedSecret};
 use crate::account_store::{link, MemoryDb, TxPart};
+use crate::outbox::{conformance, JobStores};
 
 const PW: &str = "pw";
 
@@ -249,12 +250,16 @@ fn no_password_or_secret_reaches_a_bot() {
 
 /// A server on the store: `root` may do anything to accounts and roles,
 /// `alice` holds `mods` and `bob` links key 1, each logged in once, and
-/// the store failing its next commit when told to.
+/// the store failing its next commit when told to; its relationships
+/// failing a call when told to, and the separate stores, seeded, given
+/// their jobs by writers.
 struct Served {
     core: crate::Core,
     accounts: Arc<Accounts>,
     store: Arc<MemoryDb>,
     failing: Arc<crate::account_store::failing::Failing>,
+    relationships: Arc<crate::relationships::failing::Failing>,
+    stores: conformance::Stores,
     sessions: Vec<(crate::Uid, crate::Events)>,
 }
 
@@ -289,7 +294,25 @@ fn served() -> Served {
     let failing = Arc::new(crate::account_store::failing::Failing::new(store.clone()));
     let accounts =
         Arc::new(Accounts::open(failing.clone(), Arc::new(hasher), 1, 1, None, None).unwrap());
-    let core = crate::Core::new().with_admin(accounts.clone());
+    let relationships = Arc::new(crate::relationships::failing::Failing::new(
+        store.relationships.clone(),
+    ));
+    let stores = conformance::seeded(&conformance::memory);
+    let jobs = JobStores {
+        history: Some(stores.history.0.clone()),
+        news: Some(stores.news.0.clone()),
+        avatars: Some(stores.avatars.0.clone()),
+        push: Some(stores.push.0.clone()),
+    };
+    let policy = crate::InboxPolicy::default();
+    let core = crate::Core::new()
+        .with_inbox(store.inbox.clone(), accounts.clone(), policy)
+        .with_relationships(relationships.clone())
+        .with_admin(accounts.clone())
+        .with_job_writers(store.clone(), jobs);
+    accounts
+        .install_through(core.job_outbox().unwrap())
+        .unwrap();
     let sessions = ["root", "alice", "bob"].map(|login| {
         let account = accounts.lookup(login).unwrap();
         let (uid, rx) = core
@@ -310,6 +333,8 @@ fn served() -> Served {
         accounts,
         store,
         failing,
+        relationships,
+        stores,
         sessions: sessions.into(),
     }
 }
@@ -377,6 +402,7 @@ fn acts() -> Vec<(&'static str, Act)> {
             let _writing = s.core.begin_account_write();
             s.accounts.rotate_link(&[1; 32], &[4; 32]).is_ok()
         }),
+        ("delete", |s| s.core.account_delete(root(s), "bob").is_ok()),
     ]
 }
 
@@ -443,22 +469,6 @@ fn a_key_moved_between_accounts_in_one_commit_is_installed_where_it_went() {
     assert!(a.view_is_loaded());
 }
 
-/// A commit owing a job is answered an error, and changes nothing,
-/// until an account act writes jobs.
-#[test]
-fn a_commit_owing_a_job_is_refused() {
-    let (store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
-    let before = store.load().unwrap();
-    let gone = Mailbox::login("alice");
-    let job = crate::outbox::JobSpec::purge(crate::outbox::StoreName::News, &gone);
-    let tx = StoreTx {
-        expect: Vec::new(),
-        parts: vec![TxPart::DeleteAccount("carol".into()), TxPart::Job(job)],
-    };
-    assert!(a.commit(&tx).is_err());
-    assert_eq!(store.load().unwrap(), before);
-}
-
 /// Given the job writers' outbox before their first commit, the accounts
 /// commit in its sequence; once a commit has taken a place, installed or
 /// not, another is refused, and the view left stale stays so.
@@ -517,4 +527,314 @@ fn a_view_left_behind_its_store_answers_no_login_and_takes_no_write() {
     };
     assert!(a.commit(&again).is_err(), "a commit made directly");
     assert_eq!(store.load().unwrap(), after);
+}
+
+/// alice blocks bob, so a delete of bob has a row to purge and alice to
+/// tell.
+fn blocked_by_alice(s: &Served) {
+    use crate::relationships::{Part, RelationshipStore, Report};
+    let block = Part::SetBlocked(
+        Mailbox::login("alice"),
+        Mailbox::identified("bob", [1; 32]),
+        true,
+        std::time::SystemTime::now(),
+    );
+    s.store
+        .relationships
+        .write(&[block], &Report::none())
+        .unwrap();
+}
+
+/// Everything a delete of bob could change, as it reads now: the store,
+/// its jobs, the rows naming bob, the view and every session.
+fn state(s: &Served) -> String {
+    use crate::relationships::RelationshipStore;
+    let now = std::time::SystemTime::now();
+    let jobs: Vec<_> = (StoreName::ALL.iter())
+        .map(|n| s.store.jobs(*n, 0).unwrap())
+        .collect();
+    let bob = Mailbox::identified("bob", [1; 32]);
+    format!(
+        "{:?}\n{jobs:?}\n{:?}\n{:?}\n{:?}",
+        s.store.load().unwrap(),
+        s.store.relationships.naming(&bob, now).unwrap(),
+        s.accounts.list_accounts(),
+        sessions(s),
+    )
+}
+
+/// A delete refused, or failed at any store call it makes, writes
+/// nothing and tells nobody: each relationship call it makes failed in
+/// turn (its commit failing is among [`acts`]); with none failing it is
+/// made.
+#[test]
+fn a_delete_refused_or_failed_at_any_store_call_writes_nothing_and_tells_nobody() {
+    for n in 0.. {
+        let mut s = served();
+        blocked_by_alice(&s);
+        for (_, rx) in &mut s.sessions {
+            crate::roster::drain(rx);
+        }
+        let before = state(&s);
+        // The first round a session without the bit asks.
+        let (by, failed) = match n {
+            0 => (s.sessions[1].0, None),
+            n => {
+                s.relationships.fail_nth(n);
+                (s.sessions[0].0, Some(()))
+            }
+        };
+        let made = s.core.account_delete(by, "bob");
+        let failed = failed.and(s.relationships.failed());
+        s.relationships.fail_nth(0);
+        if n > 0 && failed.is_none() {
+            made.unwrap();
+            assert!(n > 2, "the delete read nothing to fail");
+            assert_ne!(state(&s), before);
+            break;
+        }
+        assert!(made.is_err(), "round {n}: made");
+        assert_eq!(state(&s), before, "round {n}: {failed:?}");
+        for (uid, rx) in &mut s.sessions {
+            assert_eq!(crate::roster::drain(rx), [], "round {n}: told {uid:?}");
+        }
+    }
+}
+
+fn busy<E: std::fmt::Debug>(r: &Result<impl std::fmt::Debug, E>) -> bool {
+    matches!(r, Err(e) if format!("{e:?}").contains("busy"))
+}
+
+/// A deleted account's login and key are held from a new account, a
+/// link, an identity's new account and a rotation into it while a purge job
+/// naming them is undone, and given back as the last of them is done,
+/// another delete's held still.
+#[test]
+fn a_deleted_accounts_login_and_key_are_held_until_its_purges_are_done() {
+    let (store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let ok = |_: &Account| Ok(());
+    a.delete_account("linked", &ok).unwrap();
+    a.delete_account("carol", &ok).unwrap();
+    let pending = |login: &str| -> Vec<i64> {
+        (StoreName::ALL.iter())
+            .flat_map(|n| store.jobs(*n, 0).unwrap())
+            .filter(|r| !r.done && r.job.spec.login() == Some(login))
+            .map(|r| r.job.id)
+            .collect()
+    };
+    let create = |login: &str| {
+        let edit = crate::AccountEdit {
+            login: login.into(),
+            password: Some(PW.into()),
+            ..crate::AccountEdit::default()
+        };
+        a.write_account(&edit, &|_, _| Ok(()))
+    };
+    let none = AccessBits::empty();
+    let made = a.find_or_create_linked("linked", "L", &[5; 32], none, &|| Ok(()));
+    assert_eq!(
+        made.unwrap().0.login,
+        "linked-2",
+        "a held login is passed over"
+    );
+    let jobs = pending("linked");
+    assert_eq!(jobs.len(), StoreName::ALL.len());
+    for (n, id) in jobs.iter().enumerate() {
+        assert!(busy(&create("linked")), "job {n}: a new account");
+        let link = a.link_identity("alice", &[1; 32], &|| Ok(()));
+        assert!(busy(&link), "job {n}: a link");
+        let made = a.find_or_create_linked("x", "X", &[1; 32], none, &|| Ok(()));
+        assert!(busy(&made), "job {n}: an identity's account");
+        assert!(
+            busy(&a.rotate_link(&[5; 32], &[1; 32])),
+            "job {n}: a rotation"
+        );
+        let done = StoreTx {
+            expect: Vec::new(),
+            parts: vec![TxPart::JobDone(*id)],
+        };
+        store.commit(&done).unwrap();
+    }
+    create("linked").unwrap();
+    let link = a.link_identity("alice", &[1; 32], &|| Ok(()));
+    assert!(matches!(link, Ok(LinkOutcome::Linked(_))), "{link:?}");
+    assert!(
+        a.rotate_link(&[5; 32], &[1; 32]).unwrap().is_none(),
+        "alice's"
+    );
+    assert!(busy(&create("carol")), "another delete's jobs undone");
+    assert!(a.view_is_loaded());
+}
+
+/// A store whose commit of a delete lands and whose process then dies
+/// before the install.
+struct DiesAfterDelete(Arc<MemoryDb>);
+
+impl AccountStore for DiesAfterDelete {
+    fn load(&self) -> Result<Snapshot, StoreError> {
+        self.0.load()
+    }
+    fn commit_then(
+        &self,
+        tx: &StoreTx,
+        then: &mut dyn FnMut(),
+    ) -> Result<crate::account_store::Committed, StoreError> {
+        let committed = self.0.commit_then(tx, then)?;
+        let deletes = (tx.parts.iter()).any(|p| matches!(p, TxPart::DeleteAccount(_)));
+        assert!(!deletes, "died");
+        Ok(committed)
+    }
+    fn jobs(&self, s: StoreName, above: i64) -> Result<Vec<crate::outbox::JobRow>, StoreError> {
+        self.0.jobs(s, above)
+    }
+}
+
+/// A delete stopped at any step, its commit landed and the process gone
+/// before the install, or with some of its stores' jobs applied and some
+/// of those recorded done, is finished by the next start: its accounts
+/// opened and each store's jobs replayed leave nothing of the account in
+/// any store, no job undone and its login and key free.
+#[test]
+fn a_delete_stopped_at_any_step_is_finished_by_the_next_start() {
+    use crate::outbox::{owed, replay, Act};
+    let alice = Mailbox::identified("alice", [1; 32]);
+    let stops = StoreName::ALL.len();
+    // 0, the commit; 1 to 5, that many stores applied; 6 to 10, as many
+    // applied and recorded done.
+    for stop in 0..=2 * stops + 1 {
+        let store = Arc::new(MemoryDb::new());
+        let mut parts = vec![TxPart::CreateAccount(row("alice"), UNIX_EPOCH)];
+        parts.push(password::set("alice", PW, &Hasher::cheap(), None).unwrap());
+        parts.push(link::link("alice", [1; 32]));
+        let tx = StoreTx {
+            expect: Vec::new(),
+            parts,
+        };
+        store.commit(&tx).unwrap();
+        let stores = conformance::seeded(&conformance::memory);
+        let open = |s: Arc<dyn AccountStore>| {
+            Accounts::open(s, Arc::new(Hasher::cheap()), 1, 1, None, None).unwrap()
+        };
+        let ok = |_: &Account| Ok(());
+        if stop == 0 {
+            let a = open(Arc::new(DiesAfterDelete(store.clone())));
+            let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                a.delete_account("alice", &ok)
+            }));
+            assert!(died.is_err());
+        } else {
+            open(store.clone()).delete_account("alice", &ok).unwrap();
+        }
+        let applied = match stop {
+            0 => 0,
+            s => (s - 1) % (stops + 1),
+        };
+        for name in StoreName::ALL.into_iter().take(applied) {
+            let job = store.jobs(name, 0).unwrap().remove(0).job;
+            let jobs = conformance::jobs_of(&stores, name);
+            while matches!(
+                jobs.apply_job(&job, 1).unwrap(),
+                crate::outbox::Applied::More(_)
+            ) {}
+            if stop > stops + 1 {
+                let done = StoreTx {
+                    expect: Vec::new(),
+                    parts: vec![TxPart::JobDone(job.id)],
+                };
+                store.commit(&done).unwrap();
+            }
+        }
+        // The next start: the accounts, then each store's replay.
+        let a = open(store.clone());
+        for name in StoreName::ALL {
+            replay(&*store, Some(conformance::jobs_of(&stores, name)), name, 1).unwrap();
+            assert!(
+                store.jobs(name, 0).unwrap().iter().all(|r| r.done),
+                "{stop}"
+            );
+        }
+        for job in owed(Act::Delete(&alice)) {
+            for m in conformance::emptied(&job) {
+                let left = conformance::held(&stores, job.store(), &m);
+                assert_eq!(left, "", "stop {stop}: {job:?} left {m:?}");
+            }
+        }
+        assert!(matches!(
+            a.read_account("alice"),
+            Err(AdminError::NoSuchAccount)
+        ));
+        let edit = crate::AccountEdit {
+            login: "alice".into(),
+            ..crate::AccountEdit::default()
+        };
+        a.write_account(&edit, &|_, _| Ok(())).unwrap();
+        let none = AccessBits::empty();
+        let made = a.find_or_create_linked("x", "X", &[1; 32], none, &|| Ok(()));
+        assert!(made.unwrap().1, "stop {stop}: the key free");
+    }
+}
+
+/// With nothing failing, a delete takes its mail under its key and its
+/// bare login at once, and its jobs are applied by the writers and
+/// recorded done as the owed tick runs, until nothing of the account is
+/// left in any separate store, its account's avatar among it, and a new
+/// account of its login is made with none of it.
+#[test]
+fn a_deletes_purges_converge_under_clean_ticks() {
+    use crate::avatar::AvatarOwner;
+    use crate::inbox::{conformance::msg, MessageStore};
+    use crate::outbox::{owed, Act};
+    let s = served();
+    let mailboxes = purged_with(&Mailbox::identified("bob", [1; 32]));
+    for to in &mailboxes {
+        let m = msg(
+            to,
+            &Mailbox::login("alice"),
+            "hi",
+            std::time::SystemTime::now(),
+        );
+        s.store.inbox.push(&m, 8).unwrap();
+        assert_eq!(s.store.inbox.purge_count(to).unwrap(), 1);
+    }
+    let owner = AvatarOwner::Account("bob".into());
+    let avatar = s
+        .stores
+        .avatars
+        .1
+        .load(&AvatarOwner::Account("alice".into()));
+    (s.stores.avatars.1)
+        .save(&owner, avatar.unwrap().as_ref())
+        .unwrap();
+    let root = s.sessions[0].0;
+    s.core.account_delete(root, "bob").unwrap();
+    assert!(s.core.roster.lock().unwrap().users[&s.sessions[2].0].kicked);
+    for m in &mailboxes {
+        assert_eq!(s.store.inbox.purge_count(m).unwrap(), 0, "{m:?}");
+    }
+    let pending = || {
+        (StoreName::ALL.iter())
+            .flat_map(|n| s.store.jobs(*n, 0).unwrap())
+            .any(|r| !r.done)
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while pending() {
+        assert!(std::time::Instant::now() < until, "never converged");
+        s.core.owed_tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let bob = Mailbox::identified("bob", [1; 32]);
+    for job in owed(Act::Delete(&bob)) {
+        for m in conformance::emptied(&job) {
+            let left = conformance::held(&s.stores, job.store(), &m);
+            assert_eq!(left, "", "{job:?} left {m:?}");
+        }
+    }
+    let edit = crate::AccountEdit {
+        login: "bob".into(),
+        password: Some(PW.into()),
+        ..crate::AccountEdit::default()
+    };
+    let mode = crate::admin::WriteMode::Create;
+    s.core.account_write(root, &edit, mode).unwrap();
+    assert_eq!(s.stores.avatars.1.load(&owner).unwrap(), None);
 }

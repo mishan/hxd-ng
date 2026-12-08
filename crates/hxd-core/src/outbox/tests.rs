@@ -12,18 +12,7 @@ fn core() -> Arc<dyn AccountStore> {
 
 #[test]
 fn memory_stores_pass_the_job_conformance_suite() {
-    conformance::run(&|| {
-        let log: Arc<dyn ChatLog> = Arc::new(crate::history::MemoryLog::default());
-        let news: Arc<dyn NewsStore> = Arc::new(crate::news::memory::MemoryNews::new());
-        let avatars: Arc<dyn AvatarStore> = Arc::new(crate::avatar::MemoryAvatars::default());
-        let push: Arc<dyn PushStore> = Arc::new(crate::push::memory::MemoryDevices::default());
-        conformance::Stores {
-            history: (Arc::new(Marked::new(log.clone())), log),
-            news: (Arc::new(Marked::new(news.clone())), news),
-            avatars: (Arc::new(Marked::new(avatars.clone())), avatars),
-            push: (Arc::new(Marked::new(push.clone())), push),
-        }
-    });
+    conformance::run(&conformance::memory);
 }
 
 #[test]
@@ -707,4 +696,92 @@ fn the_owed_tick_queues_a_job_no_install_did() {
     assert!(push.devices(&bob, UNIX_EPOCH).unwrap().is_empty());
     core.owed_tick();
     assert_eq!(*gateway.0.lock().unwrap(), [(true, vec![device])]);
+}
+
+/// A core whose jobs are read on another connection than its commits:
+/// a commit is seen before its `then`, which waits for `go`.
+struct Beside {
+    inner: Arc<MemoryDb>,
+    landed: Mutex<std::sync::mpsc::Sender<()>>,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl AccountStore for Beside {
+    fn load(&self) -> Result<crate::account_store::Snapshot, StoreError> {
+        self.inner.load()
+    }
+    fn commit_then(
+        &self,
+        tx: &StoreTx,
+        then: &mut dyn FnMut(),
+    ) -> Result<crate::account_store::Committed, StoreError> {
+        let committed = self.inner.commit(tx)?;
+        self.landed.lock().unwrap().send(()).unwrap();
+        self.go.lock().unwrap().recv().unwrap();
+        then();
+        Ok(committed)
+    }
+    fn jobs(&self, store: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {
+        self.inner.jobs(store, above)
+    }
+}
+
+/// A queue keeping each job it is given.
+struct Kept(StoreName, Mutex<Vec<i64>>);
+
+impl JobQueue for Kept {
+    fn store(&self) -> StoreName {
+        self.0
+    }
+    fn push_job(&self, job: Job) {
+        self.1.lock().unwrap().push(job.id);
+    }
+    fn holds(&self, id: i64) -> bool {
+        self.1.lock().unwrap().contains(&id)
+    }
+}
+
+/// The owed tick's requeue never takes a job whose commit has landed and
+/// not yet taken its place, wherever the core reads its jobs from: it
+/// waits for the place, and the job is queued once, by its install.
+#[test]
+fn a_requeue_never_takes_a_job_whose_commit_has_no_place_yet() {
+    let (landed, on_land) = std::sync::mpsc::channel();
+    let (go, on_go) = std::sync::mpsc::channel();
+    let store = Arc::new(Beside {
+        inner: Arc::new(MemoryDb::new()),
+        landed: Mutex::new(landed),
+        go: Mutex::new(on_go),
+    });
+    let kept: Vec<Arc<Kept>> = (StoreName::ALL.iter())
+        .map(|s| Arc::new(Kept(*s, Mutex::default())))
+        .collect();
+    let queues = kept.iter().map(|k| k.clone() as Arc<dyn JobQueue>);
+    let outbox = Arc::new(Outbox::new(queues.collect()));
+    let (o, s) = (outbox.clone(), store.clone());
+    let committer = std::thread::spawn(move || {
+        let tx = StoreTx {
+            expect: Vec::new(),
+            parts: vec![TxPart::Job(JobSpec::purge(
+                StoreName::Push,
+                &Mailbox::login("bob"),
+            ))],
+        };
+        o.commit(&*s, &tx).unwrap().install(|_| {});
+    });
+    on_land.recv().unwrap();
+    let (answered, answer) = std::sync::mpsc::channel();
+    let (o, s) = (outbox.clone(), store.clone());
+    let tick = std::thread::spawn(move || answered.send(o.requeue(&*s).unwrap()).unwrap());
+    let early = answer.recv_timeout(Duration::from_millis(300));
+    assert!(
+        early.is_err(),
+        "requeued {early:?} before the commit's place"
+    );
+    go.send(()).unwrap();
+    committer.join().unwrap();
+    tick.join().unwrap();
+    assert_eq!(answer.recv().unwrap(), 0);
+    let pushed = kept.iter().find(|k| k.0 == StoreName::Push).unwrap();
+    assert_eq!(pushed.1.lock().unwrap().len(), 1, "queued once");
 }

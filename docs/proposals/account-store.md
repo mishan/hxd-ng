@@ -923,7 +923,7 @@ first slices:
 | `link_identity`, `unlink_identity`, `rotate_link`, `find_or_create_linked` | read-decide-write under `assoc` | decide from the view under `account_writes`, commit with `Expect::Unlinked`/`Generation`, install (§7.2) |
 | `AccountAdmin::read_account`, `list_accounts`, `own_keys`, `roles` | files | view |
 | `write_account`, `write_pronouns`, `write_role`, `delete_role` | TOML edit under `assoc`, `check` inside | core computes the row from the view, runs `check` there, commits with expectations |
-| `delete_account`, `unfinished_deletes`, `finish_delete` | tombstone and tick | `delete_account` is one commit (§7.2); the other two stay on the trait, answering nothing from the store, until `FileAuth` goes |
+| `delete_account`, `unfinished_deletes`, `finish_delete` | tombstone and tick | `delete_committing` is one commit (§7.2), the core's parts given by a closure under the account's write; the other two stay on the trait, answering nothing from the store, until `FileAuth` goes |
 | `reload` | re-read the roles file | nothing to read on the store; deleted with `FileAuth` (§10) |
 | `AccountDirectory::*` | file reads | view |
 
@@ -1530,8 +1530,8 @@ the server a wait.
 What grows is the mail purge, which today runs
 after `friend_writes` is dropped and now runs inside the commit that
 holds it, so a large mailbox stalls friend acts and sends for as long;
-the delete slice measures it with hxd-load and the gate decides the
-bound (a purge could be chunked into commits, each atomic, the account
+it is measured with hxd-load once the store is the server's (5c), and
+the gate decides the bound (a purge could be chunked into commits, each atomic, the account
 gone in the first, the rest owed as core jobs). A rotation's commit holds
 `rotations`, `friend_writes`, `ban_writes`, `flushing` and `pm_reacting`
 for the core moves alone, under `account_writes`, which #511 has it hold
@@ -1582,9 +1582,10 @@ holds neither.
 | `hxd-auth-file` | becomes the TOML codec | Parse and write account and roles documents, and the successors format, for import, export, edit and fixtures; `FileAuth` is deleted in the last slice |
 
 One gap found while writing this: an account's avatar is keyed by login
-(`AvatarOwner::Account`) and the delete does not appear to purge it, so
-the next account of that login would show it. The delete's avatar job
-covers it; the delete slice confirms the gap with a failing test first.
+(`AvatarOwner::Account`) and the delete does not purge it, so the next
+account of that login would show it. The delete's avatar job covers it
+on the store, which the delete slice's convergence test holds, failing
+with the job left out; the files' delete keeps the gap until it goes.
 
 ---
 
@@ -2409,9 +2410,34 @@ waits for the last.
        server gives it (`install_through`, before any commit), and
        through one of queues that take no job until then or where none
        runs.
-     - **Part 3**: the delete as one commit with its jobs, holding its
-       login and key from a re-create or a link (refused busy) while a
-       purge job naming them is undone (§4.4), and §9's commit deadline.
+     - **Part 3** (built): the delete as one commit with its jobs,
+       holding its login and key from a re-create or a link (refused
+       busy) while a purge job naming them is undone (§4.4), and §9's
+       commit deadline. Where the build says more: the trait gains
+       `AccountAdmin::delete_committing`, which `Accounts` answers and
+       `FileAuth` does not, so `Core::account_delete` takes the store's
+       path or the files' by the backend. `Accounts` writes the account's
+       delete, the inbox's purge of the mailbox and of its bare login
+       (`accounts::purged_with`; the files' delete leaves the bare
+       login's mail), and the four purge jobs; the core adds the
+       relationships' purge, a rotation's moved key among it, read with
+       its audience under `friend_writes`, `flushing` and `pm_reacting`
+       before the commit, and in the install, before the jobs are
+       queued, tells the audience and ends the account's sessions, as the
+       files' delete ends them before it purges; the desk's
+       `forget_waiting_reactions` is posted after the locks go, not
+       waited on. The hold is a set of names in `Accounts`, read from the
+       core's undone purge jobs at open, added to by each delete, and read
+       again from the store before anything is refused, so it lifts with
+       the last `JobDone`; an identity's new account passes a held login
+       over, as the files pass a tombstone's. The deadline is the
+       accounts' own connection to the core file
+       (`SqliteStore::open_for_commits`, three seconds); since the
+       writers read the jobs on the shared connection, the owed tick's
+       requeue waits out a commit through the outbox until it has its
+       place, or it would queue that commit's jobs ahead of its install.
+       The mail purge's
+       hold is measured once hxd-load reaches the store, at 5c.
 6. **Transactions for the account acts.** Link, unlink, create-linked
    and the login's claim as single core commits with their jobs (the
    delete's is 5a-2's, and its hold goes here), the live writes and
@@ -2501,7 +2527,8 @@ Flags on decisions made before this design:
 - **D7 drops dangling role names** where M3 says the model is unchanged;
   the alternative is no foreign key and a dangling name kept.
 - **The mail purge's hold.** A delete purges mail inside the commit
-  that holds `friend_writes` (§9); measured at the delete slice.
+  that holds `friend_writes` (§9); measured at 5c, once hxd-load
+  reaches the store.
 - **Existing gap, out of scope.** An article's authorship is keyed by
   login for an account with no link, and a delete leaves it, so a later
   account of that login reads as the author; out of scope (question 13).

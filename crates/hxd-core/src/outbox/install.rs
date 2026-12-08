@@ -22,6 +22,10 @@ use crate::inbox::StoreError;
 pub struct Outbox {
     /// The next commit's place.
     next: AtomicU64,
+    /// Held from a commit's start to its place taken, and by a read of
+    /// the pending jobs: a store whose jobs are read on another
+    /// connection than its commits shows a commit before its `then`.
+    committing: Mutex<()>,
     installed: Mutex<Turns>,
     turn: Condvar,
     install: RwLock<()>,
@@ -76,6 +80,7 @@ impl Outbox {
         );
         Outbox {
             next: AtomicU64::new(1),
+            committing: Mutex::new(()),
             installed: Mutex::default(),
             turn: Condvar::new(),
             install: RwLock::new(()),
@@ -96,6 +101,7 @@ impl Outbox {
         tx: &StoreTx,
     ) -> Result<Pending, StoreError> {
         let mut seq = 0;
+        let _committing = self.committing.lock().unwrap_or_else(|e| e.into_inner());
         let committed = core.commit_then(tx, &mut || {
             seq = self.next.fetch_add(1, Ordering::SeqCst);
         })?;
@@ -125,8 +131,8 @@ impl Outbox {
     /// Queue every pending job no queue holds, a commit's made outside
     /// the sequence, answering how many. Under the install lock, so they
     /// land wholly before or after every live write, and only while
-    /// every commit that took a place is installed: the core answers a
-    /// read of the jobs after any commit under way and its `then`, so a
+    /// every commit that took a place is installed: the read waits out
+    /// any commit under way through this outbox until its `then`, so a
     /// job read is one whose commit has its place, and a job queued
     /// before its install would go ahead of the live writes decided
     /// before it, and of an earlier commit's jobs, which the marker
@@ -138,6 +144,7 @@ impl Outbox {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut found = Vec::new();
+        let committing = self.committing.lock().unwrap_or_else(|e| e.into_inner());
         for store in StoreName::ALL {
             let floor = floors.entry(store).or_default();
             let rows = core.jobs(store, *floor)?;
@@ -145,7 +152,7 @@ impl Outbox {
             *floor = done.map_or(*floor, |r| r.job.id);
             found.extend(rows.into_iter().filter(|r| !r.done).map(|r| r.job));
         }
-        drop(floors);
+        drop((floors, committing));
         if self.next.load(Ordering::SeqCst) != self.turns().last + 1 {
             return Ok(0);
         }
