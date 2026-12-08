@@ -43,8 +43,9 @@ const LOGINS: &[(&str, &str)] = &[
 
 /// Accounts an operator wrote by hand: one with no password and no link
 /// that is not the guest, one whose password is empty, the reserved
-/// system login, and one that reserves its name and denies what its
-/// role grants, with policy of its own and a bit with no name.
+/// system login, and one that reserves its name, links only by the
+/// operator, and denies what its role grants, with policy of its own and
+/// a bit with no name.
 const BY_HAND: &[(&str, &str)] = &[
     ("kiosk", "name = \"Kiosk\"\n[access]\nread_chat = true\n"),
     ("empty", "password = \"\"\n[access]\nsend_chat = true\n"),
@@ -54,7 +55,7 @@ const BY_HAND: &[(&str, &str)] = &[
         "password = \"rita-pw\"\nroles = [\"mods\"]\n\
          [access]\ndisconnect_users = false\nraw_bits = [62]\n\
          [extra]\ncan_detach = false\ninbox = true\n\
-         [identity]\nreserve_name = true\n",
+         [identity]\nreserve_name = true\nallow_self_link = false\n",
     ),
 ];
 
@@ -874,6 +875,11 @@ fn imported(dir: &Path, admin: Option<&str>) -> hxd::Config {
     config
 }
 
+/// Identity key `n`'s fingerprint, as an operator copies one.
+fn key(n: u8) -> String {
+    hl_identity::Fingerprint([n; 32]).to_string()
+}
+
 /// One of the operator's commands, as the command line runs it.
 type Write = dyn Fn(&hxd::Config) -> Result<String, String> + Send;
 
@@ -992,6 +998,29 @@ fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
         ),
         (true, Box::new(|c| r::remove(c, "crew"))),
         (false, Box::new(|c| a::remove(c, "nobody"))),
+        (true, Box::new(move |c| a::link(c, "frank", &key(7)))),
+        (true, Box::new(move |c| a::link(c, "frank", &key(7)))),
+        (false, Box::new(move |c| a::link(c, "gina", &key(7)))),
+        (false, Box::new(move |c| a::link(c, "frank", &key(8)))),
+        (false, Box::new(move |c| a::link(c, "kiosk", &key(8)))),
+        (false, Box::new(move |c| a::link(c, "server", &key(8)))),
+        (false, Box::new(move |c| a::link(c, "nobody", &key(8)))),
+        (false, Box::new(|c| a::link(c, "gina", "not a key"))),
+        // The guest is shared, so it links no identity, password or not.
+        (
+            true,
+            Box::new({
+                let file = file.clone();
+                move |c| a::passwd(c, "guest", &file())
+            }),
+        ),
+        (false, Box::new(move |c| a::link(c, "guest", &key(8)))),
+        (false, Box::new(move |c| a::link(c, "", &key(8)))),
+        (true, Box::new(move |c| a::link(c, "rita", &key(6)))),
+        (false, Box::new(|c| a::unlink(c, "gina"))),
+        (false, Box::new(|c| a::unlink(c, "dave"))),
+        (true, Box::new(|c| a::unlink(c, "frank"))),
+        (true, Box::new(move |c| a::link(c, "gina", &key(7)))),
         (true, Box::new(|c| a::remove(c, "frank"))),
     ]
 }
@@ -1000,7 +1029,7 @@ fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
 /// whether the changed password logs in.
 fn written(config: &hxd::Config) -> Vec<String> {
     let mut said = operator_reads(config);
-    for login in ["zed", "helper", "frank"] {
+    for login in ["zed", "helper", "frank", "gina", "dave"] {
         said.push(format!("{:?}", hxd::accounts::show(config, login)));
     }
     let store = hxd::start_accounts(config, Stop::Never).unwrap();
@@ -1550,5 +1579,35 @@ fn the_operators_writes_made_directly() {
         if !made {
             assert_eq!(rows(dir), before, "{n}: a refused write changed the store");
         }
+    }
+}
+
+/// A key a pending delete holds is not linked to another account until
+/// the delete's purge is done; the refusal writes nothing.
+#[test]
+fn a_key_a_delete_holds_is_not_linked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = imported(dir, None);
+    hxd::accounts::remove(&config, "carol").unwrap();
+    let before = rows(dir);
+    let refused = hxd::accounts::link(&config, "frank", &key(3));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(rows(dir), before);
+}
+
+/// On the files an operator links no identity: that is the identity's
+/// client's, or the account file's.
+#[test]
+fn the_files_link_no_identity_from_the_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let config = pinned(dir);
+    for refused in [
+        hxd::accounts::link(&config, "frank", &key(7)),
+        hxd::accounts::unlink(&config, "carol"),
+    ] {
+        assert!(refused.is_err_and(|e| e.contains("client")));
     }
 }

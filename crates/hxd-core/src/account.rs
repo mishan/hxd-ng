@@ -771,6 +771,34 @@ pub trait AccountAdmin: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The operator's link of `login` to `fingerprint`, as
+    /// [`AuthBackend::link_identity`] makes a client's; a backend the
+    /// operator does not link through says so.
+    fn operator_link(
+        &self,
+        login: &str,
+        fingerprint: &[u8; 32],
+        check: LinkCheck<'_>,
+    ) -> Result<LinkOutcome, AuthError> {
+        let _ = (login, fingerprint, check);
+        Err(AuthError::Backend(
+            "the operator links no identity here".into(),
+        ))
+    }
+
+    /// The operator's unlink of `fingerprint`, as
+    /// [`AuthBackend::unlink_identity`] makes a client's.
+    fn operator_unlink(
+        &self,
+        fingerprint: &[u8; 32],
+        check: LinkCheck<'_>,
+    ) -> Result<UnlinkOutcome, AuthError> {
+        let _ = (fingerprint, check);
+        Err(AuthError::Backend(
+            "the operator unlinks no identity here".into(),
+        ))
+    }
+
     /// The keys `login`'s own record sets over its roles, as `key=value`
     /// (`extra.` before an `[extra]` key's name).
     fn own_keys(&self, login: &str) -> Result<Vec<String>, AdminError> {

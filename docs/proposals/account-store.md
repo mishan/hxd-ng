@@ -2523,7 +2523,25 @@ waits for the last.
        gives is written too. `add --like` copies the
        template's access as it resolves, not its own keys; a bot's
        `messaging` is refused, as a bot's is derived away.
-     - **5b-3**: `account.link` and `.unlink`, with their operator acts.
+     - **5b-3** (built): `hxd account link <login> <fingerprint>` and
+       `hxd account unlink <login>`, the ops `account.link` and
+       `.unlink` over the socket and directly, made as a client's link
+       and unlink are: under `friendships_linking` and
+       `friendships_unlinking`, through `AccountAdmin::operator_link`
+       and `operator_unlink`, which `Accounts` serves with its own link
+       and unlink, the mail following the key. Where the build says
+       more: the operator's link is held to the account's rules as a
+       client's is (a password, no other key, not the guest), but for
+       `allow_self_link`, which marks the accounts the operator links,
+       and an unlink that would leave a password-less account with no
+       way in is refused, the operator setting a password first; an
+       unlink is made only while the account still links the key under
+       the hold; a key a pending delete holds is refused, as for any
+       link; and on the files both commands are refused, the identity's
+       client or the account file linking there as before. A link made
+       directly, with no server, moves the mail and relationships; the
+       news subscriptions and push devices, in stores of their own,
+       follow at the account's next login, as after a claim that failed.
 6. **Transactions for the account acts.** Link, unlink, create-linked
    and the login's claim as single core commits with their jobs (the
    delete's is 5a-2's, and its hold goes here), the live writes and

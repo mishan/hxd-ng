@@ -470,6 +470,33 @@ pub fn set_roles(config: &Config, login: &str, changes: &[String]) -> Result<Str
     Ok(describe(&account))
 }
 
+/// `hxd account link <login> <fingerprint>`: on the files an account is
+/// linked by its identity's client, or by `[identity] fingerprint` in its
+/// file.
+pub fn link(config: &Config, login: &str, fingerprint: &str) -> Result<String, String> {
+    if !in_store(config)? {
+        return Err(FILES_LINK.into());
+    }
+    let (login, fingerprint) = (login.into(), fingerprint.into());
+    crate::admin::request(config, Op::AccountLink { login, fingerprint })
+}
+
+/// `hxd account unlink <login>`.
+pub fn unlink(config: &Config, login: &str) -> Result<String, String> {
+    if !in_store(config)? {
+        return Err(FILES_LINK.into());
+    }
+    crate::admin::request(
+        config,
+        Op::AccountUnlink {
+            login: login.into(),
+        },
+    )
+}
+
+const FILES_LINK: &str = "while the accounts are files, an identity is linked by its own \
+    client, or by `[identity] fingerprint` in the account's file";
+
 /// `hxd account rm <login>`.
 pub fn remove(config: &Config, login: &str) -> Result<String, String> {
     if in_store(config)? {

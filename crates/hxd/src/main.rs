@@ -353,6 +353,13 @@ enum Command {
     AccountRm {
         login: String,
     },
+    AccountLink {
+        login: String,
+        fingerprint: String,
+    },
+    AccountUnlink {
+        login: String,
+    },
     AccountRoles {
         login: String,
         changes: Vec<String>,
@@ -433,6 +440,8 @@ hxd [--config …] account bot <login> on\n  \
 hxd [--config …] account bot <login> off (--password-stdin | --password-file F | --no-password)\n  \
 hxd [--config …] account access <login> KEY=on|off…\n  \
 hxd [--config …] account rm <login>\n  \
+hxd [--config …] account link <login> <fingerprint>\n  \
+hxd [--config …] account unlink <login>\n  \
 hxd [--config …] account roles <login> [+ROLE|-ROLE…]\n  \
 hxd [--config …] role list\n  \
 hxd [--config …] role show <name>\n  \
@@ -1076,6 +1085,13 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
         ["account", "rm", login] => Command::AccountRm {
             login: login.to_string(),
         },
+        ["account", "link", login, fingerprint] => Command::AccountLink {
+            login: login.to_string(),
+            fingerprint: fingerprint.to_string(),
+        },
+        ["account", "unlink", login] => Command::AccountUnlink {
+            login: login.to_string(),
+        },
         ["account", "roles", login, ref changes @ ..] => Command::AccountRoles {
             login: login.to_string(),
             changes: changes.iter().map(|c| c.to_string()).collect(),
@@ -1400,6 +1416,14 @@ async fn main() {
             }
             Command::AccountRm { login } => {
                 println!("{}", hxd::accounts::remove(&config, login)?);
+                return Ok(());
+            }
+            Command::AccountLink { login, fingerprint } => {
+                println!("{}", hxd::accounts::link(&config, login, fingerprint)?);
+                return Ok(());
+            }
+            Command::AccountUnlink { login } => {
+                println!("{}", hxd::accounts::unlink(&config, login)?);
                 return Ok(());
             }
             Command::AccountRoles { login, changes } => {
