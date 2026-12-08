@@ -423,8 +423,9 @@ every signature and sealed message here. P-256 and P-384 fall to the same
 attack, so the 2026 move of some standards and tools (OpenSSH's
 `ssh-keygen` default among them) from Ed25519 to P-384 is about compliance
 lists, not strength, and gives this design nothing. Ed25519 stays: its
-signatures are deterministic, so a bad random source cannot leak the key,
-and it is simpler to implement in constant time than ECDSA.
+signing is deterministic, so a bad random source at signing time cannot
+leak the key (generating one still needs a good one), and it is simpler to
+implement in constant time than ECDSA.
 
 The two halves fail on different clocks:
 
@@ -434,16 +435,25 @@ The two halves fail on different clocks:
   it holds while either half does.
 - *Signatures* only matter while they are checked, so a forgery needs the
   machine to exist first. A `v = 2` object signed by both Ed25519 and
-  ML-DSA covers that, and can follow the KEM.
+  ML-DSA covers that, and can follow the KEM. It covers only objects that
+  carry it: whoever recovers an Ed25519 key can sign new `v = 1` objects,
+  backdated ones included, so once Ed25519 is broken verifiers have to stop
+  accepting `v = 1` signatures. When, and what an identity with only
+  `v = 1` history keeps, is open.
 
 Both arrive as new versions under §3.1 of `hotline-ng-identity.md`; a
 reader that does not know `v = 2` rejects it rather than misreading it, so
 nothing in `v = 1` has to change first. A post-quantum identity key has a
-new fingerprint, so moving to one is a rotation, and the successor
-commitment carries it: `SHA-256` of the next key works for a key of any
-type, and a hash commitment is not what a quantum computer breaks. The
-open part is that rotation records and cards have to be able to name a key
-type other than Ed25519 by then.
+new fingerprint, so moving to one is a rotation. A broken Ed25519 key is a
+stolen identity key for every user at once, so the rotation has to be
+committed while the key is still safe: a held commitment binds the next key
+whatever its type, and a hash commitment is not what a quantum computer
+breaks. One committed to an Ed25519 successor admits only that key, so the
+user rotates to it and commits to a post-quantum key in that rotation's
+`next`. An identity with no commitment is left to the registrar's freeze
+and verified rotation, as in "Stolen identity key". Cards and rotation
+records that can name another key type are deliberately left to `v = 2`;
+they have to ship early enough for users to commit before the break.
 
 Residual risk: until `v = 2` sealed messages ship, a PM recorded today can
 be read by whoever first has the machine.
