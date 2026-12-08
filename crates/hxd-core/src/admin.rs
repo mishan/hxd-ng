@@ -247,11 +247,16 @@ impl Core {
             .into_iter()
             .filter_map(|login| Some((login.clone(), admin.read_account(&login).ok()?)))
             .collect();
-        let r = self.roster.lock().unwrap();
-        accounts.retain(|login, a| {
-            (r.users.values()).any(|s| s.login == *login && s.account.as_deref() != Some(a))
-        });
-        drop(r);
+        let changed: std::collections::HashSet<String> = (self.roster.lock().unwrap().users)
+            .values()
+            .filter(|s| {
+                accounts
+                    .get(&s.login)
+                    .is_some_and(|a| s.account.as_deref() != Some(a))
+            })
+            .map(|s| s.login.clone())
+            .collect();
+        accounts.retain(|login, _| changed.contains(login));
         self.apply_accounts(|l| accounts.get(l));
     }
 

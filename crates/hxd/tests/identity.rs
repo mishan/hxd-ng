@@ -2516,7 +2516,7 @@ async fn create_does_not_make_link_unreachable() {
         unattested: hxd_ng_session::Unattested::Allow,
         ..Default::default()
     };
-    let (_legacy, ng, _ctx) =
+    let (_legacy, ng, ctx) =
         start_server_with(dir.path(), cfg, hxd_session::TrtpLogin::Verify).await;
 
     let p = person(25, "Linker");
@@ -2548,7 +2548,8 @@ async fn create_does_not_make_link_unreachable() {
     // `locked` forbids self-linking, so this is a pending link — not a
     // brand-new account made behind the user's back.
     assert_eq!(auth.json()["outcome"], "classic_pending_link");
-    assert!(!dir.path().join("accounts/direct.toml").exists());
+    let made = ctx.auth.find_by_fingerprint(&q.id.fingerprint().0).unwrap();
+    assert_eq!(made, None);
 }
 
 #[tokio::test]

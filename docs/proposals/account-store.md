@@ -2218,9 +2218,11 @@ waits for the last.
      `Password` part is made by `password::clear` and, for tests, a
      setter of a given string; `FileAuth` keeps its `toml_edit`
      renderer for the spelling and comments of a save, and a test holds
-     each of its editor fixtures to `own_access`; a bit 56 granted by
-     number now counts as named, as a row cannot say how it was named
-     (what an account may do is unchanged); `cred_gen` moves with
+     each of its editor fixtures to `own_access`; a named bit granted
+     by number (`raw_bits`, bit 56 among them) now counts as named, as
+     a row cannot say how it was named (what an account may do is
+     unchanged), so an edit clearing it withholds it where the file
+     dropped it and left it to the roles; `cred_gen` moves with
      `bot` and `identity_login` as they resolve for the account's
      password, so a flag a password-less account reads as true does not
      move it; and both stores refuse a login holding a NUL, a role

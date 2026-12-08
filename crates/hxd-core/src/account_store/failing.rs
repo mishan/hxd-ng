@@ -29,10 +29,12 @@ impl AccountStore for Failing {
     }
 
     fn commit_then(&self, tx: &StoreTx, then: &mut dyn FnMut()) -> Result<Committed, StoreError> {
-        let fail = self.fail.load(Ordering::SeqCst);
-        if fail > 0 {
-            self.fail.store(fail - 1, Ordering::SeqCst);
-            return Err(StoreError("injected".into()));
+        let mut left = self.fail.load(Ordering::SeqCst);
+        while left > 0 {
+            match (self.fail).compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Err(StoreError("injected".into())),
+                Err(now) => left = now,
+            }
         }
         self.inner.commit_then(tx, then)
     }

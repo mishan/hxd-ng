@@ -421,8 +421,61 @@ fn a_write_whose_commit_fails_changes_nothing_and_tells_nobody() {
         }
 
         let s = served();
+        let loaded = s.store.load().unwrap();
         assert!(act(&s), "{name}: not made");
         assert_ne!(s.store.load().unwrap(), loaded, "{name}: made nothing");
         assert!(s.accounts.view_is_loaded(), "{name}");
     }
+}
+
+/// A key moved from one account to another in one commit is the second's
+/// in the view, whichever login sorts first.
+#[test]
+fn a_key_moved_between_accounts_in_one_commit_is_installed_where_it_went() {
+    let (_, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let tx = StoreTx {
+        expect: Vec::new(),
+        parts: vec![link::unlink("linked"), link::link("alice", [1; 32])],
+    };
+    a.commit(&tx).unwrap();
+    let found = a.find_by_fingerprint(&[1; 32]).unwrap();
+    assert_eq!(found.map(|a| a.login), Some("alice".into()));
+    assert!(a.view_is_loaded());
+}
+
+/// A commit owing a job is answered an error, and changes nothing,
+/// until the writers run.
+#[test]
+fn a_commit_owing_a_job_is_refused() {
+    let (store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let before = store.load().unwrap();
+    let gone = Mailbox::login("alice");
+    let job = crate::outbox::JobSpec::purge(crate::outbox::StoreName::News, &gone);
+    let tx = StoreTx {
+        expect: Vec::new(),
+        parts: vec![TxPart::DeleteAccount("carol".into()), TxPart::Job(job)],
+    };
+    assert!(a.commit(&tx).is_err());
+    assert_eq!(store.load().unwrap(), before);
+}
+
+/// Once an install is abandoned, the view is behind the store: no login
+/// is answered from it, by the password it held or the one set since,
+/// and no write is decided from it.
+#[test]
+fn a_view_left_behind_its_store_answers_no_login_and_takes_no_write() {
+    let (store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let set = password::set("alice", "new", &Hasher::cheap(), None).unwrap();
+    let tx = StoreTx {
+        expect: Vec::new(),
+        parts: vec![set],
+    };
+    drop(a.outbox.commit(&*store, &tx).unwrap());
+    for given in [PW, "new"] {
+        let got = a.authenticate("alice", Proof::Plain(given.as_bytes()));
+        assert_eq!(answer(&got), "backend", "{given}");
+    }
+    let after = store.load().unwrap();
+    assert!(a.write_pronouns("alice", Some("she/her")).is_err());
+    assert_eq!(store.load().unwrap(), after);
 }

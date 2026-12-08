@@ -34,6 +34,9 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+/// What a login or a write answers while the view is behind the store.
+const STALE: &str = "busy: the accounts are behind their store until a restart";
+
 /// What a delete answers until it moves onto the store with its jobs.
 const UNWIRED: &str = "account deletes are not served from the store yet";
 
@@ -126,11 +129,13 @@ impl View {
                 next.put(entry.stored.clone());
             }
         }
-        for (login, stored) in &rows.accounts {
+        // Every touched login out before any is put back: a key moved
+        // between two of them is the second's, whichever sorts first.
+        for login in rows.accounts.keys() {
             next.remove(login);
-            if let Some(stored) = stored {
-                next.put(stored.clone());
-            }
+        }
+        for stored in rows.accounts.values().flatten() {
+            next.put(stored.clone());
         }
         next
     }
@@ -230,8 +235,15 @@ impl Accounts {
         self.view().accounts.get(&login).cloned()
     }
 
-    fn writing(&self) -> MutexGuard<'_, ()> {
-        self.writes.lock().unwrap_or_else(|e| e.into_inner())
+    /// The hold a write takes, refused while an install left the view
+    /// behind the store: a write decided from it could undo what the
+    /// store took.
+    fn writing(&self) -> Result<MutexGuard<'_, ()>, StoreError> {
+        let held = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        match self.outbox.is_stale() {
+            true => Err(StoreError(STALE.into())),
+            false => Ok(held),
+        }
     }
 
     /// Commit `tx` in the commit sequence and install it: the view
@@ -239,10 +251,11 @@ impl Accounts {
     /// read back. The caller holds the locks §9 gives its act, and tells
     /// the sessions. A failed commit changes nothing.
     pub fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
-        assert!(
-            !tx.parts.iter().any(|p| matches!(p, TxPart::Job(_))),
-            "no account commit owes a job before the writers run"
-        );
+        if tx.parts.iter().any(|p| matches!(p, TxPart::Job(_))) {
+            return Err(StoreError(
+                "no account commit owes a job before the writers run".into(),
+            ));
+        }
         let pending = self.outbox.commit(&*self.store, tx)?;
         let committed = pending.committed.clone();
         pending.install(|c| {
@@ -287,7 +300,7 @@ impl Accounts {
             Ok(None) => return,
             Err(e) => return tracing::warn!(login, "rehash: {e}"),
         };
-        if let Err(e) = self.write(&self.writing(), Vec::new(), parts) {
+        if let Err(e) = (self.writing()).and_then(|w| self.write(&w, Vec::new(), parts)) {
             tracing::info!(login, "rehash not made: {e}");
         }
     }
@@ -393,6 +406,10 @@ fn keyed(account: &Account) -> (Mailbox, AccessBits) {
 
 impl AuthBackend for Accounts {
     fn authenticate(&self, login: &str, proof: Proof<'_>) -> Result<Account, AuthError> {
+        // A view behind its store may hold a password changed since.
+        if self.outbox.is_stale() {
+            return Err(AuthError::Backend(STALE.into()));
+        }
         let login = if login.is_empty() { "guest" } else { login };
         match proof {
             Proof::Plain(given) => self.plain(login, given),
@@ -431,7 +448,7 @@ impl AuthBackend for Accounts {
         fingerprint: &[u8; 32],
         check: LinkCheck<'_>,
     ) -> Result<LinkOutcome, AuthError> {
-        let writing = self.writing();
+        let writing = self.writing().map_err(auth_failed)?;
         let entry = self.entry(if login.is_empty() { "guest" } else { login });
         let entry = entry.ok_or(AuthError::NoSuchAccount)?;
         let account = entry.account.clone();
@@ -466,7 +483,7 @@ impl AuthBackend for Accounts {
         fingerprint: &[u8; 32],
         check: LinkCheck<'_>,
     ) -> Result<UnlinkOutcome, AuthError> {
-        let writing = self.writing();
+        let writing = self.writing().map_err(auth_failed)?;
         let view = self.view();
         let Some(entry) = view.by_fp.get(fingerprint).and_then(|l| self.entry(l)) else {
             return Ok(UnlinkOutcome::NotLinked);
@@ -482,7 +499,7 @@ impl AuthBackend for Accounts {
     }
 
     fn rotate_link(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Option<Account>, AuthError> {
-        let writing = self.writing();
+        let writing = self.writing().map_err(auth_failed)?;
         let view = self.view();
         let Some(entry) = view.by_fp.get(from).and_then(|l| view.accounts.get(l)) else {
             return Ok(None);
@@ -512,7 +529,7 @@ impl AuthBackend for Accounts {
         access: AccessBits,
         check: LinkCheck<'_>,
     ) -> Result<(Account, bool), AuthError> {
-        let writing = self.writing();
+        let writing = self.writing().map_err(auth_failed)?;
         if let Some(existing) = self.find_by_fingerprint(fingerprint)? {
             return Ok((existing, false));
         }
@@ -530,7 +547,7 @@ impl AuthBackend for Accounts {
         // a login that refuses it.
         let view = self.view();
         let login = std::iter::once(base.clone())
-            .chain((2..=1001).map(|n| format!("{base}-{n}")))
+            .chain((2..=1000).map(|n| format!("{base}-{n}")))
             .find(|l| {
                 valid_login(l)
                     && !resolve::is_reserved_login(l)
@@ -603,7 +620,7 @@ impl AccountAdmin for Accounts {
             ),
             None => None,
         };
-        let writing = self.writing();
+        let writing = self.writing().map_err(admin_failed)?;
         let view = self.view();
         let stored = view.accounts.get(&login).map(|e| &e.stored);
         let existing = view.accounts.get(&login).map(|e| &e.account);
@@ -660,7 +677,7 @@ impl AccountAdmin for Accounts {
 
     fn write_pronouns(&self, login: &str, pronouns: Option<&str>) -> Result<Account, AdminError> {
         self.read_account(login)?;
-        let writing = self.writing();
+        let writing = self.writing().map_err(admin_failed)?;
         let entry = self.entry(login).ok_or(AdminError::NoSuchAccount)?;
         let row = AccountRow {
             pronouns: pronouns.map(str::to_owned),
@@ -682,7 +699,7 @@ impl AccountAdmin for Accounts {
         if let Some(refused) = resolve::role_edit_refusal(edit) {
             return Err(refused);
         }
-        let writing = self.writing();
+        let writing = self.writing().map_err(admin_failed)?;
         let view = self.view();
         let before = view.roles.get(&edit.name);
         match (before, create) {
@@ -726,7 +743,7 @@ impl AccountAdmin for Accounts {
                 "everyone is every account, and cannot be deleted.",
             ));
         }
-        let writing = self.writing();
+        let writing = self.writing().map_err(admin_failed)?;
         let view = self.view();
         let role = view.roles.get(name).ok_or(AdminError::NoSuchRole)?;
         let holders: Vec<Account> = (view.holders(name, self.reserved.as_deref()).iter())

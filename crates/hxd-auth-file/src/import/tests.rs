@@ -760,3 +760,38 @@ proptest! {
         super::differential::twin(&src, &steps);
     }
 }
+
+/// With every login an identity's account could be made under taken,
+/// up to the last either backend tries, both make none.
+#[test]
+fn an_account_for_an_identity_is_made_under_the_same_logins_on_both_backends() {
+    use hxd_core::accounts::Accounts;
+    use hxd_core::{AccessBits, AuthBackend};
+    let tree = Tree::new(&[]);
+    let accounts = tree.path("accounts");
+    for login in std::iter::once("base".to_owned()).chain((2..=1000).map(|n| format!("base-{n}"))) {
+        std::fs::write(accounts.join(format!("{login}.toml")), "").unwrap();
+    }
+    let src = Sources {
+        accounts: &accounts,
+        roles: None,
+        successors: None,
+        reserved: None,
+    };
+    let store = Arc::new(MemoryDb::new());
+    let hasher = Hasher::cheap();
+    let import = super::import(&src, &*store.relationships).unwrap();
+    store
+        .commit(&import.tx(UNIX_EPOCH, &hasher, None).unwrap())
+        .unwrap();
+    let view = Accounts::open(store, Arc::new(hasher), 1, 0, None, None).unwrap();
+    let file = crate::FileAuth::new(&accounts);
+    let none = AccessBits::empty();
+    let made = |b: &dyn AuthBackend| {
+        (b.find_or_create_linked("base", "Base", &[9; 32], none, &|| Ok(())))
+            .map(|(a, made)| (a.login, made))
+            .is_ok()
+    };
+    assert!(!made(&file));
+    assert!(!made(&view));
+}

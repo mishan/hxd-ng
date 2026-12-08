@@ -22,7 +22,7 @@ use hxd_core::outbox::{JobRow, StoreName};
 use hxd_core::relationships::RelationshipStore;
 use hxd_core::{
     Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, AuthBackend, AuthError,
-    Proof, RoleEdit, RoleView,
+    LinkOutcome, Proof, RoleEdit, RoleView, UnlinkOutcome,
 };
 
 use super::{import, Import, Refused, Sources};
@@ -453,10 +453,19 @@ where
             .map(|()| String::new())
             .map_err(text),
         Write::Link(login, fp) => (backend.link_identity(login, fp, &link_check))
-            .map(|o| format!("{o:?}"))
+            .map(|o| match o {
+                LinkOutcome::Linked(a) => format!("Linked {}", shown(&a)),
+                LinkOutcome::Already(a) => format!("Already {}", shown(&a)),
+                LinkOutcome::Taken(a) => format!("Taken {}", shown(&a)),
+                LinkOutcome::Refused(a) => format!("Refused {}", shown(&a)),
+            })
             .map_err(text),
         Write::Unlink(fp) => (backend.unlink_identity(fp, &link_check))
-            .map(|o| format!("{o:?}"))
+            .map(|o| match o {
+                UnlinkOutcome::Unlinked(a) => format!("Unlinked {}", shown(&a)),
+                UnlinkOutcome::WouldOrphan(a) => format!("WouldOrphan {}", shown(&a)),
+                UnlinkOutcome::NotLinked => "NotLinked".into(),
+            })
             .map_err(text),
         Write::Rotate(from, to) => (backend.rotate_link(from, to))
             .map(|a| format!("{:?}", a.map(|a| normalized(file, a))))
