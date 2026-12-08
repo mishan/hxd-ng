@@ -2436,9 +2436,10 @@ waits for the last.
        writers read the jobs on the shared connection, which can show
        a commit before it has its place, the owed tick's requeue notes
        the places taken before and after its read, which it makes
-       holding no lock a commit or an install waits on, and queues
-       nothing when they moved, or it would queue that commit's jobs
-       ahead of its install. The mail purge's hold is measured once
+       holding no lock a commit or an install waits on, and once more
+       under the install lock, and queues nothing when they moved, or it
+       would queue that commit's jobs ahead of its install, or an older
+       job behind them for the marker to skip. The mail purge's hold is measured once
        hxd-load reaches the store, at 5c.
 6. **Transactions for the account acts.** Link, unlink, create-linked
    and the login's claim as single core commits with their jobs (the

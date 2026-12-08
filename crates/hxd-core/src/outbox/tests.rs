@@ -868,3 +868,51 @@ fn a_commit_never_waits_on_a_requeues_read() {
     let pushed = kept.iter().find(|k| k.0 == StoreName::Push).unwrap();
     assert_eq!(pushed.1.lock().unwrap().len(), 1, "queued once");
 }
+
+/// A pause at an outbox seam, told when it is reached and let go.
+fn pause(
+    outbox: &Outbox,
+    at: &'static str,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (came, on_came) = std::sync::mpsc::channel();
+    let (go, on_go) = std::sync::mpsc::channel::<()>();
+    let f = move || {
+        came.send(()).unwrap();
+        on_go.recv().unwrap();
+    };
+    outbox.seams.lock().unwrap().insert(at, Box::new(f));
+    (on_came, go)
+}
+
+/// A requeue that noted the places before a commit took one queues
+/// nothing once that commit has installed and queued its jobs and not
+/// yet advanced its turn: an older pending job queued then would go
+/// behind the commit's, for the store's marker to skip.
+#[test]
+fn a_requeue_queues_nothing_behind_an_install_whose_turn_has_not_advanced() {
+    let store = Arc::new(MemoryDb::new());
+    let job = |who: &str| StoreTx {
+        expect: Vec::new(),
+        parts: vec![TxPart::Job(JobSpec::purge(
+            StoreName::Push,
+            &Mailbox::login(who),
+        ))],
+    };
+    // Written outside the sequence, so no queue holds it.
+    store.commit(&job("alice")).unwrap();
+    let (outbox, kept) = kept();
+    let (noted, after_notes) = pause(&outbox, "requeue noted");
+    let (o, s) = (outbox.clone(), store.clone());
+    let tick = std::thread::spawn(move || o.requeue(&*s).unwrap());
+    noted.recv().unwrap();
+    let (queued, advance) = pause(&outbox, "install queued");
+    let (o, s) = (outbox.clone(), store.clone());
+    let committer = std::thread::spawn(move || o.commit(&*s, &job("bob")).unwrap().install(|_| {}));
+    queued.recv().unwrap();
+    after_notes.send(()).unwrap();
+    assert_eq!(tick.join().unwrap(), 0, "queued behind the install");
+    advance.send(()).unwrap();
+    committer.join().unwrap();
+    let pushed = kept.iter().find(|k| k.0 == StoreName::Push).unwrap();
+    assert_eq!(*pushed.1.lock().unwrap(), [2]);
+}

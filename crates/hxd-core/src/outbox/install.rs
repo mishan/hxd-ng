@@ -19,6 +19,10 @@ use super::{Job, JobQueue, Refused, StoreName};
 use crate::account_store::{AccountStore, Committed, StoreTx};
 use crate::inbox::StoreError;
 
+/// What a test runs at a seam.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) type Seam = Box<dyn FnOnce() + Send>;
+
 pub struct Outbox {
     /// The next commit's place.
     next: AtomicU64,
@@ -42,6 +46,9 @@ pub struct Outbox {
     /// Installs waiting for an earlier turn, for a test to know one is.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) waiting: std::sync::atomic::AtomicUsize,
+    /// What a test runs once where [`Outbox::seam`] names it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) seams: Mutex<BTreeMap<&'static str, Seam>>,
 }
 
 #[derive(Default)]
@@ -92,6 +99,8 @@ impl Outbox {
             no_threads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             waiting: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            seams: Mutex::default(),
         }
     }
 
@@ -147,7 +156,13 @@ impl Outbox {
     /// below until it is installed, and one that took it later had
     /// taken it by the second, which waits for a place-taking under way.
     /// Neither the read nor the second note, taken before the install
-    /// lock, holds anything a commit or an install waits on.
+    /// lock, holds anything a commit or an install waits on. A commit
+    /// that takes its place after the second note has no job in the
+    /// read, and may install and queue its jobs before this takes the
+    /// install lock, its turn not yet advanced: so the places are read
+    /// once more under the lock, and having moved, nothing is queued, or
+    /// an older job would go behind that commit's, for the marker to
+    /// skip. A commit queues jobs only at its install, after its place.
     pub fn requeue(&self, core: &dyn AccountStore) -> Result<usize, StoreError> {
         let mut floors = self
             .requeued_through
@@ -168,7 +183,9 @@ impl Outbox {
         }
         drop(floors);
         let moved = places() != before;
+        self.seam("requeue noted");
         let _held = self.install.write().unwrap_or_else(|e| e.into_inner());
+        let moved = moved || self.next.load(Ordering::SeqCst) != before;
         if moved || before != self.turns().last + 1 {
             return Ok(0);
         }
@@ -177,6 +194,22 @@ impl Outbox {
             .collect();
         self.enqueue(&lost);
         Ok(lost.len())
+    }
+
+    /// Where a test pauses or acts between two steps.
+    fn seam(&self, _at: &'static str) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            // Out of the map before it runs, so a pause leaves it free.
+            let f = self
+                .seams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(_at);
+            if let Some(f) = f {
+                f();
+            }
+        }
     }
 
     /// Whether an install was abandoned, leaving the view behind.
@@ -309,6 +342,7 @@ impl Pending {
         self.outbox.enqueue(&self.jobs);
         self.installed = true;
         drop(held);
+        self.outbox.seam("install queued");
         self.outbox.advance(self.seq);
         if let Err(panic) = stepped {
             resume_unwind(panic);
