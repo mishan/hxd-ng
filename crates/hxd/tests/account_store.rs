@@ -1362,10 +1362,18 @@ async fn the_socket_replaces_a_dead_one_and_refuses_past_its_bound() {
     .await
     .unwrap();
     std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    // Root enters any directory, and is answered as the server's user is.
+    // Root enters any directory, and is answered as the server's user is
+    // where its credentials are read, and refused where they are not.
     let root = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir).unwrap()) == 0;
+    let read = cfg!(any(target_os = "linux", target_os = "android"));
     match root {
-        true => assert!(refused.is_ok(), "{refused:?}"),
+        true if read => assert!(refused.is_ok(), "{refused:?}"),
+        true => assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("peer credentials")),
+            "{refused:?}"
+        ),
         false => {
             assert!(
                 refused
@@ -1485,4 +1493,19 @@ async fn the_command_sends_nothing_where_it_cannot_read_credentials() {
         "{refused:?}"
     );
     assert_eq!(rows(dir), before);
+}
+
+/// History named in the command is the account's own from then on, as a
+/// key written in its file is: taking read-chat away after leaves it on.
+#[test]
+fn history_named_in_the_command_is_kept_through_read_chat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = imported(dir, None);
+    let shown = || hxd::accounts::show(&config, "kiosk").unwrap();
+    hxd::accounts::set_access(&config, "kiosk", &["read_chat_history=on".into()]).unwrap();
+    hxd::accounts::set_access(&config, "kiosk", &["read_chat=off".into()]).unwrap();
+    let access = shown();
+    let access = access.lines().find(|l| l.contains("  access:")).unwrap();
+    assert!(access.contains("read_chat_history"), "{}", shown());
 }

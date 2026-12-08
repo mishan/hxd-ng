@@ -183,6 +183,21 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                         "a bot takes no part in messaging; `hxd account bot {login} off` first"
                     )));
                 }
+                // History named here is the account's own from now on, as
+                // a key written in its file is, so this edit writes the
+                // account's own keys as they come out.
+                if changes.iter().any(|(b, _)| *b == bit::CHAT_HISTORY) {
+                    let own = (a.config.grant, a.config.deny);
+                    let (grant, deny) = (changes.iter()).fold(own, |(g, d), (b, on)| match on {
+                        true => (g.with(*b), d.without(*b)),
+                        false => (g.without(*b), d.with(*b)),
+                    });
+                    return Ok(AccountEdit {
+                        login: login.clone(),
+                        overrides: Some((grant, deny)),
+                        ..Default::default()
+                    });
+                }
                 let mut access = (changes.iter()).fold(a.access, |access, (b, on)| match on {
                     true => access.with(*b),
                     false => access.without(*b),

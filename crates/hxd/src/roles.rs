@@ -64,15 +64,28 @@ fn describe_in(admin: &dyn AccountAdmin, name: &str) -> Result<String, String> {
         .find(|r| r.name == name)
         .ok_or_else(|| format!("there is no role {name:?}"))?;
     // A read, unlike a write's answer, fails whole when its holders do.
-    if role.name != EVERYONE {
-        admin.list_accounts().map_err(|e| e.to_string())?;
-    }
-    Ok(describe_view(admin, &role))
+    let holders = match role.name == EVERYONE {
+        true => Vec::new(),
+        false => admin.list_accounts().map_err(|e| e.to_string())?,
+    };
+    Ok(describe_with(&role, Ok(holders)))
 }
 
 /// `role` as written, and who holds it as `admin` reads now; holders that
 /// cannot be read are said to be so rather than failing a write made.
 pub(crate) fn describe_view(admin: &dyn AccountAdmin, role: &hxd_core::RoleView) -> String {
+    let holders = match role.name == EVERYONE {
+        true => Ok(Vec::new()),
+        false => admin.list_accounts(),
+    };
+    describe_with(role, holders)
+}
+
+/// `role`, and who holds it among `accounts`, read once.
+fn describe_with(
+    role: &hxd_core::RoleView,
+    accounts: Result<Vec<hxd_core::Account>, hxd_core::AdminError>,
+) -> String {
     let (names, raw) = access::names_of(role.access);
     let mut out = format!("{}\n  title: {}\n", role.name, role.title);
     if let Some(color) = role.color {
@@ -91,7 +104,7 @@ pub(crate) fn describe_view(admin: &dyn AccountAdmin, role: &hxd_core::RoleView)
     if role.name == EVERYONE {
         out += "  held by: every account";
     } else {
-        match admin.list_accounts() {
+        match accounts {
             Ok(all) => {
                 let holders: Vec<String> = (all.into_iter())
                     .filter(|a| a.roles.contains(&role.name))
