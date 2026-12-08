@@ -611,12 +611,17 @@ fn envelope_kind(kind: u64) -> Result<EnvelopeKind, Refusal> {
     }
 }
 
+/// Whether a handle is an account's login on the server.
+type IsAccount = dyn Fn(&str) -> bool + Send + Sync;
+
 pub struct Registrar {
     cfg: Config,
     envelopes: Option<Envelopes>,
-    /// Reloadable separately from the rest, because the server's account
-    /// logins change without the registrar's settings changing.
+    /// Reloadable separately from the rest of the settings.
     reserved: RwLock<HashSet<String>>,
+    /// Whether a handle is an account's login here, asked at each
+    /// registration, so an account made since start is reserved at once.
+    accounts: Option<Box<IsAccount>>,
     key: ServerKey,
     store: Arc<dyn RegistrarStore>,
     write: Mutex<()>,
@@ -643,6 +648,7 @@ impl Registrar {
             reserved: RwLock::new(cfg.reserved.clone()),
             cfg,
             envelopes: None,
+            accounts: None,
             key,
             store,
             write: Mutex::new(()),
@@ -661,6 +667,16 @@ impl Registrar {
         self
     }
 
+    /// Reserve every handle `is_account` answers for, as well as the
+    /// configured names.
+    pub fn with_accounts(
+        mut self,
+        is_account: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Registrar {
+        self.accounts = Some(Box::new(is_account));
+        self
+    }
+
     pub fn config(&self) -> &Config {
         &self.cfg
     }
@@ -673,8 +689,7 @@ impl Registrar {
         self.key.public()
     }
 
-    /// Replace the reserved names, as a reload does when the server's
-    /// accounts changed.
+    /// Replace the configured reserved names, as a reload does.
     pub fn set_reserved(&self, reserved: HashSet<String>) {
         *self.reserved.write().unwrap() = reserved;
     }
@@ -847,7 +862,9 @@ impl Registrar {
 
             let mut invite = None;
             if first {
-                if self.reserved.read().unwrap().contains(&req.handle) {
+                if self.reserved.read().unwrap().contains(&req.handle)
+                    || self.accounts.as_ref().is_some_and(|a| a(&req.handle))
+                {
                     return Err(Refusal::HandleReserved);
                 }
                 // Reissues are exempt from both: a registrar that ran out of

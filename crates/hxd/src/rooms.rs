@@ -583,8 +583,8 @@ fn listing(file: &RoomFile, archived: bool) -> String {
         .join("\n")
 }
 
-/// Refuse a gate naming a role the roles file has none of, as the server
-/// refuses one sent from a client.
+/// Refuse a gate naming a role there is none of, as the server refuses
+/// one sent from a client.
 fn gate_roles_exist(config: &Config, edit: &RoomEdit) -> Result<(), String> {
     let named: Vec<&str> = [&edit.read, &edit.post]
         .into_iter()
@@ -595,8 +595,8 @@ fn gate_roles_exist(config: &Config, edit: &RoomEdit) -> Result<(), String> {
     if named.is_empty() {
         return Ok(());
     }
-    let roles = hxd_auth_file::roles::load(&config.roles.file)?;
-    match named.into_iter().find(|n| roles.get(n).is_none()) {
+    let roles = crate::accounts::readers(config)?.1.roles();
+    match (named.into_iter()).find(|n| !roles.iter().any(|r| r.name == *n)) {
         Some(n) => Err(format!("there is no role {n:?}")),
         None => Ok(()),
     }
