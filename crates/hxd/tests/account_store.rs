@@ -528,3 +528,58 @@ fn an_import_waits_for_a_usable_hope_key() {
     let check = |p: &str| p == "alice-pw";
     assert!(store.authenticate("alice", Proof::Keyed(&check)).is_ok());
 }
+
+/// On the store the separate stores' jobs have writers: a job in the
+/// core that no install queued, written here by hand, is queued by the
+/// owed tick and applied to its store, which takes what it names and
+/// moves its marker, and the job is recorded done.
+#[test]
+fn the_owed_tick_applies_a_job_no_install_queued() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let d = dir.display();
+    let config = config(
+        dir,
+        &format!(
+            "[store]\npath = \"{d}/core.db\"\n[inbox]\ndb = \"{d}/core.db\"\n\
+             [news]\ndb = \"{d}/news.db\""
+        ),
+    );
+    let ctx = hxd::build_ctx_on_store(&config, None, None, None, None).unwrap();
+    let news = rusqlite::Connection::open(dir.join("news.db")).unwrap();
+    let subs = || -> i64 {
+        news.query_row(
+            "SELECT COUNT(*) FROM news_sub WHERE owner = 'carol'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    news.execute(
+        "INSERT INTO news_sub (owner, scope, target, at) VALUES ('carol', 0, 1, 0)",
+        [],
+    )
+    .unwrap();
+    sql(
+        dir,
+        "INSERT INTO owed_job (store, kind, login, created_at) VALUES ('news', 0, 'carol', 0)",
+    );
+    let done = || -> bool {
+        let c = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+        c.query_row(
+            "SELECT done_at IS NOT NULL FROM owed_job WHERE login = 'carol'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(subs(), 1);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < until, "never applied");
+        ctx.core.owed_tick();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(subs(), 0);
+}

@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::{replay, Applied, Job, JobStore, Live, MailboxKey, StoreName};
+use super::{Applied, Job, JobStore, Live, MailboxKey, StoreName, Told};
 use crate::account_store::{AccountStore, StoreTx, TxPart};
 use crate::inbox::StoreError;
 
@@ -37,7 +37,7 @@ pub enum Refused {
 }
 
 /// What a writer's step did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stepped {
     /// Nothing to do before `Some` time, or before something is queued.
     Idle(Option<Instant>),
@@ -52,6 +52,9 @@ pub trait JobQueue: Send + Sync {
     /// Queued whatever the bound: an act already committed cannot be
     /// refused.
     fn push_job(&self, job: Job);
+    /// Whether job `id` is queued, being applied, or applied and not yet
+    /// recorded done: what a job found pending is not queued again for.
+    fn holds(&self, id: i64) -> bool;
 }
 
 /// A read's place in the queue: it waits for the items before it that
@@ -143,18 +146,11 @@ const BACKOFF_MOST: Duration = Duration::from_secs(60);
 
 impl<S: JobStore + ?Sized> Writer<S> {
     /// The writer of `name`, its store brought forward by [`replay`]
-    /// before anything can be queued on it: `None` for a store whose
-    /// section is absent, whose jobs are marked done as they come.
-    /// `bound` live writes may wait; a cut job's ops take `budget` rows.
-    pub fn start(
-        name: StoreName,
-        target: Option<Arc<S>>,
-        core: &dyn AccountStore,
-        bound: usize,
-        budget: usize,
-    ) -> Result<Arc<Self>, StoreError> {
-        replay(core, target.as_deref(), name, budget)?;
-        Ok(Arc::new(Writer {
+    /// first, at the start: `None` for a store whose section is absent,
+    /// whose jobs are marked done as they come. `bound` live writes may
+    /// wait; a cut job's ops take `budget` rows.
+    pub fn new(name: StoreName, target: Option<Arc<S>>, bound: usize, budget: usize) -> Arc<Self> {
+        Arc::new(Writer {
             name,
             target,
             bound,
@@ -174,7 +170,7 @@ impl<S: JobStore + ?Sized> Writer<S> {
             }),
             changed: Condvar::new(),
             stepping: Mutex::new(()),
-        }))
+        })
     }
 }
 
@@ -266,6 +262,16 @@ impl<S: ?Sized> Writer<S> {
                 .any(|i| matches!(&i.work, Work::Job(j) if j.spec.names().contains(of)))
     }
 
+    /// The job the next step that applies a job applies.
+    pub fn next_job(&self) -> Option<i64> {
+        let st = self.lock();
+        let queued = st.queue.iter().find_map(|i| match &i.work {
+            Work::Job(j) => Some(j.id),
+            Work::Live(..) => None,
+        });
+        st.current.as_ref().map(|c| c.job.id).or(queued)
+    }
+
     /// The first live write that may go ahead of the current job: none
     /// under a mailbox it names, or that a job or a waiting write before
     /// it names, so each mailbox's items keep their order.
@@ -329,7 +335,7 @@ impl<S: JobStore + ?Sized> Writer<S> {
                     let Some(_) = &self.target else {
                         st.done.push(job.id);
                         self.changed.notify_all();
-                        return Stepped::Job(job.id, Applied::Done);
+                        return Stepped::Job(job.id, Applied::Done(Told::default()));
                     };
                     st.current = Some(Current {
                         ticket,
@@ -367,10 +373,10 @@ impl<S: JobStore + ?Sized> Writer<S> {
         let mut st = self.lock();
         let cur = st.current.as_mut().expect("only this step clears it");
         let stepped = match applied {
-            Ok(Applied::More) => {
+            Ok(Applied::More(told)) => {
                 cur.attempts = 0;
                 cur.retry_at = None;
-                Stepped::Job(job.id, Applied::More)
+                Stepped::Job(job.id, Applied::More(told))
             }
             Ok(a) => {
                 st.current = None;
@@ -456,9 +462,14 @@ impl<S: JobStore + ?Sized> Writer<S> {
         Ok(n)
     }
 
-    /// The writer's thread, stepping as work comes and flushing what it
-    /// applied whenever it runs out, until the handle is dropped.
-    pub fn spawn(self: Arc<Self>, core: Arc<dyn AccountStore>) -> Running
+    /// The writer's thread, stepping as work comes, `told` each op that
+    /// committed, and flushing what it applied whenever it runs out,
+    /// until the handle is dropped.
+    pub fn spawn(
+        self: Arc<Self>,
+        core: Arc<dyn AccountStore>,
+        told: impl Fn(Told) + Send + 'static,
+    ) -> Running
     where
         S: 'static,
     {
@@ -467,8 +478,13 @@ impl<S: JobStore + ?Sized> Writer<S> {
         let thread = std::thread::spawn(move || {
             while !stopping.load(Ordering::SeqCst) {
                 let pushed = writer.lock().pushed;
-                let Stepped::Idle(wake) = writer.step_and_settle(&*core, Instant::now()) else {
-                    continue;
+                let wake = match writer.step_and_settle(&*core, Instant::now()) {
+                    Stepped::Idle(wake) => wake,
+                    Stepped::Job(_, Applied::More(t) | Applied::Done(t)) => {
+                        told(t);
+                        continue;
+                    }
+                    _ => continue,
                 };
                 let flushed = writer.settle(&*core, Instant::now(), 1);
                 let most = if flushed { BACKOFF_MOST } else { BACKOFF_FIRST };
@@ -495,6 +511,13 @@ impl<S: Send + Sync + ?Sized> JobQueue for Writer<S> {
     fn push_job(&self, job: Job) {
         let mut st = self.lock();
         self.push(&mut st, Work::Job(job));
+    }
+
+    fn holds(&self, id: i64) -> bool {
+        let st = self.lock();
+        st.current.as_ref().is_some_and(|c| c.job.id == id)
+            || st.done.contains(&id)
+            || (st.queue.iter()).any(|i| matches!(&i.work, Work::Job(j) if j.id == id))
     }
 }
 

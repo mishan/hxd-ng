@@ -4,7 +4,7 @@
 //! session can lose between a change and its batch.
 
 use std::sync::mpsc;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use super::tests::{batches, bits, hearing, ng, party, said, server, thumbs};
@@ -928,4 +928,165 @@ fn waits_without_the_roster(parked_in: &'static str) {
     }
     rostering.join().unwrap();
     redacting.join().unwrap();
+}
+
+/// A history store whose next job ops fail.
+struct FailingJobs(
+    crate::outbox::Marked<dyn ChatLog>,
+    std::sync::atomic::AtomicU32,
+);
+
+impl crate::outbox::JobStore for FailingJobs {
+    fn applied_through(&self, s: crate::outbox::StoreName) -> Result<i64, StoreError> {
+        self.0.applied_through(s)
+    }
+
+    fn apply_job(
+        &self,
+        job: &crate::outbox::Job,
+        budget: usize,
+    ) -> Result<crate::outbox::Applied, StoreError> {
+        use std::sync::atomic::Ordering;
+        let fail = self.1.load(Ordering::SeqCst);
+        if fail > 0 {
+            self.1.store(fail - 1, Ordering::SeqCst);
+            return Err(StoreError::new("down"));
+        }
+        self.0.apply_job(job, budget)
+    }
+}
+
+/// The history store's jobs at the desk: one that fails changes nothing
+/// and stays pending, the job behind it with it, while the desk's other
+/// ops go on and are told; the owed tick applies both in order once the
+/// store takes them, and each line they took reactions from is told once,
+/// in its room's next batch.
+#[test]
+fn a_failing_history_job_holds_back_only_the_jobs_behind_it() {
+    use crate::account_store::{AccountStore, MemoryDb, StoreTx, TxPart};
+    use crate::outbox::{JobSpec, JobStores, Marked, StoreName};
+    let log = Arc::new(crate::history::MemoryLog::default());
+    let jobs = Arc::new(FailingJobs(
+        Marked::new(log.clone() as Arc<dyn ChatLog>),
+        1.into(),
+    ));
+    let store: Arc<dyn AccountStore> = Arc::new(MemoryDb::new());
+    let stores = JobStores {
+        history: Some(jobs),
+        ..JobStores::default()
+    };
+    let core = Core::new()
+        .with_history(log, HistoryPolicy::default())
+        .with_reactions(ReactionPolicy::default())
+        .with_job_writers(store.clone(), stores);
+    let core = Arc::new(core);
+    let (alice, mut ra) = hearing(&core, "alice", ng(), false);
+    let (bob, _) = hearing(&core, "bob", ng(), false);
+    let (carol, _) = hearing(&core, "carol", ng(), false);
+    let line = said(&core, alice, "one");
+    core.react(bob, 0, line, &thumbs(), true).unwrap();
+    core.react(carol, 0, line, &party(), true).unwrap();
+    flush(&core);
+    drain(&mut ra);
+    let outbox = core.job_outbox().unwrap();
+    for who in ["bob", "carol"] {
+        let purge = JobSpec::purge(StoreName::History, &Mailbox::login(who));
+        let tx = StoreTx {
+            expect: Vec::new(),
+            parts: vec![TxPart::Job(purge)],
+        };
+        outbox.commit(&*store, &tx).unwrap().install(|_| {});
+    }
+    core.react(alice, 0, line, &thumbs(), true).unwrap();
+    flush(&core);
+    let pending = || {
+        (store.jobs(StoreName::History, 0).unwrap().iter())
+            .filter(|r| !r.done)
+            .count()
+    };
+    assert_eq!(pending(), 2);
+    assert_eq!(
+        batches(&mut ra),
+        [vec![(
+            line,
+            Some((vec![(thumbs(), 2), (party(), 1)], vec![0]))
+        )]],
+        "alice's reaction went past the failed job, which took nothing"
+    );
+    core.owed_tick();
+    assert_eq!(pending(), 0);
+    flush(&core);
+    assert_eq!(
+        batches(&mut ra),
+        [vec![(line, Some((vec![(thumbs(), 1)], vec![0])))]]
+    );
+    core.owed_tick();
+    flush(&core);
+    assert!(batches(&mut ra).is_empty(), "told once");
+}
+
+/// A history store that cuts every job in two ops, the first taking
+/// nothing, as a purge past its budget is cut.
+struct CuttingJobs(crate::outbox::Marked<dyn ChatLog>, Mutex<Vec<i64>>);
+
+impl crate::outbox::JobStore for CuttingJobs {
+    fn applied_through(&self, s: crate::outbox::StoreName) -> Result<i64, StoreError> {
+        self.0.applied_through(s)
+    }
+
+    fn apply_job(
+        &self,
+        job: &crate::outbox::Job,
+        budget: usize,
+    ) -> Result<crate::outbox::Applied, StoreError> {
+        let mut cut = self.1.lock().unwrap();
+        if !cut.contains(&job.id) {
+            cut.push(job.id);
+            return Ok(crate::outbox::Applied::More(Default::default()));
+        }
+        self.0.apply_job(job, budget)
+    }
+}
+
+/// A cut history job's next op goes before every desk op posted after
+/// its install: a reaction made after a purge was installed is kept,
+/// however the purge is cut.
+#[test]
+fn a_cut_history_job_finishes_before_what_came_after_it() {
+    use crate::account_store::{AccountStore, MemoryDb, StoreTx, TxPart};
+    use crate::outbox::{JobSpec, JobStores, Marked, StoreName};
+    let log = Arc::new(crate::history::MemoryLog::default());
+    let jobs = Arc::new(CuttingJobs(
+        Marked::new(log.clone() as Arc<dyn ChatLog>),
+        Mutex::default(),
+    ));
+    let store: Arc<dyn AccountStore> = Arc::new(MemoryDb::new());
+    let stores = JobStores {
+        history: Some(jobs),
+        ..JobStores::default()
+    };
+    let core = Core::new()
+        .with_history(log, HistoryPolicy::default())
+        .with_reactions(ReactionPolicy::default())
+        .with_job_writers(store.clone(), stores);
+    let core = Arc::new(core);
+    let (alice, mut ra) = hearing(&core, "alice", ng(), false);
+    let (bob, _) = hearing(&core, "bob", ng(), false);
+    let line = said(&core, alice, "one");
+    core.react(bob, 0, line, &thumbs(), true).unwrap();
+    flush(&core);
+    drain(&mut ra);
+    let purge = JobSpec::purge(StoreName::History, &Mailbox::login("bob"));
+    let tx = StoreTx {
+        expect: Vec::new(),
+        parts: vec![TxPart::Job(purge)],
+    };
+    let outbox = core.job_outbox().unwrap();
+    outbox.commit(&*store, &tx).unwrap().install(|_| {});
+    core.react(bob, 0, line, &party(), true).unwrap();
+    flush(&core);
+    assert_eq!(
+        batches(&mut ra),
+        [vec![(line, Some((vec![(party(), 1)], vec![])))]]
+    );
 }

@@ -824,6 +824,7 @@ impl Core {
     }
 
     /// The deletes a stop left unfinished ([`Core::finish_deletes`]), the
+    /// separate stores' jobs left pending ([`Core::jobs_tick`]), the
     /// retires the identities orphaned past their window owe, and the owed
     /// work whose backoff is over, tried again, the `Reset`
     /// records past [`RESET_KEPT`] lapsed and the rows that lapsed
@@ -832,6 +833,7 @@ impl Core {
     /// reactor.
     pub fn owed_tick(&self) {
         self.finish_deletes();
+        self.jobs_tick();
         self.owe_retirements();
         self.sweep_offers(Vec::new());
         if let Some(store) = &self.relationships {

@@ -13,6 +13,9 @@
 //! - every done job applied again through its store's marker changes
 //!   nothing (11);
 //!
+//! - every row a job's op took or moved once the store was serving is
+//!   told, by the op's follow-up, exactly once (invariant 6's follow-ups);
+//!
 //! and as it runs: no live write under a mailbox a cut job names lands
 //! between the job's ops (12), what a job names is what the core's state
 //! at its commit says (13), and a read keyed by a mailbox never finds
@@ -28,8 +31,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    owed, Ablated, Act, Applied, Job, JobKind, JobQueue, JobSpec, JobStore, Live, MailboxKey,
-    Outbox, Pending, ReadTicket, Stepped, StoreName, Writer,
+    owed, replay, Ablated, Act, Applied, Job, JobKind, JobQueue, JobSpec, JobStore, Live,
+    MailboxKey, Outbox, Pending, ReadTicket, Stepped, StoreName, Told, Writer,
 };
 use crate::account_store::failing::Failing;
 use crate::account_store::{AccountStore, StoreTx, TxPart};
@@ -73,6 +76,9 @@ pub enum Op {
     Read(u8, u8),
     Step(u8),
     Flush(u8),
+    /// The pending jobs no queue holds queued again, as the owed tick
+    /// does.
+    Requeue,
     /// The store's next two calls fail.
     StoreFault(u8),
     /// The core's next commit fails.
@@ -87,7 +93,7 @@ impl Op {
     /// An op from a drawn number, installs and steps the likeliest.
     pub fn decode(n: u32) -> Op {
         let (a, b) = ((n >> 8) as u8, (n >> 16) as u8);
-        match n % 20 {
+        match n % 21 {
             0 => Op::Create(a),
             1 => Op::Delete(a),
             2 => Op::Link(a),
@@ -102,6 +108,7 @@ impl Op {
             16 => Op::CoreFault,
             17 => Op::Snapshot(a),
             18 => Op::Restore(a),
+            19 => Op::Requeue,
             _ => Op::Crash,
         }
     }
@@ -138,6 +145,13 @@ struct ModelState {
     /// The names of a job between its ops.
     cut: Option<Vec<MailboxKey>>,
     broken: Vec<String>,
+    /// Off while a start replays, which tells nobody: nobody is served
+    /// yet.
+    serving: bool,
+    /// The rows jobs' ops took or moved while serving, and those their
+    /// follow-ups were told.
+    took: Vec<u64>,
+    told: Vec<u64>,
 }
 
 /// A separate store: rows keyed by mailbox, a purge cut a row at a time.
@@ -198,11 +212,14 @@ impl JobStore for Model {
         }
         let spec = &job.spec;
         let mut moving = |from: MailboxKey, to: MailboxKey| {
-            for k in st.rows.values_mut().filter(|k| **k == from) {
+            let mut moved = Vec::new();
+            for (id, k) in st.rows.iter_mut().filter(|(_, k)| **k == from) {
                 *k = to.clone();
+                moved.push(*id);
             }
+            moved
         };
-        match spec.kind() {
+        let (touched, more) = match spec.kind() {
             JobKind::Purge => {
                 let of = MailboxKey::from(&spec.mailbox());
                 let ids: Vec<u64> = (st.rows.iter())
@@ -210,26 +227,41 @@ impl JobStore for Model {
                     .map(|(id, _)| *id)
                     .take(budget.saturating_add(1))
                     .collect();
-                for id in ids.iter().take(budget) {
+                let taken: Vec<u64> = ids.iter().take(budget).copied().collect();
+                for id in &taken {
                     st.rows.remove(id);
                 }
-                if ids.len() > budget {
-                    st.cut = Some(spec.names());
-                    return Ok(Applied::More);
-                }
+                (taken, ids.len() > budget)
             }
-            JobKind::Claim => moving(
-                MailboxKey::Login(spec.login().unwrap().into()),
-                MailboxKey::Key(spec.fp().unwrap()),
+            JobKind::Claim => (
+                moving(
+                    MailboxKey::Login(spec.login().unwrap().into()),
+                    MailboxKey::Key(spec.fp().unwrap()),
+                ),
+                false,
             ),
-            JobKind::Rotate => moving(
-                MailboxKey::Key(spec.fp().unwrap()),
-                MailboxKey::Key(spec.to_fp().unwrap()),
+            JobKind::Rotate => (
+                moving(
+                    MailboxKey::Key(spec.fp().unwrap()),
+                    MailboxKey::Key(spec.to_fp().unwrap()),
+                ),
+                false,
             ),
+        };
+        if st.serving {
+            st.took.extend(&touched);
+        }
+        let told = Told {
+            lines: touched,
+            ..Told::default()
+        };
+        if more {
+            st.cut = Some(spec.names());
+            return Ok(Applied::More(told));
         }
         st.cut = None;
         st.marker = job.id;
-        Ok(Applied::Done)
+        Ok(Applied::Done(told))
     }
 }
 
@@ -409,13 +441,16 @@ fn start(
     for (i, name) in StoreName::ALL.into_iter().enumerate() {
         let target = CONFIGURED.contains(&i).then(|| models[i].clone());
         let mut tries = 0;
-        let writer = loop {
-            match Writer::start(name, target.clone(), &**core, BOUND, 1) {
-                Ok(w) => break w,
+        models[i].lock().serving = false;
+        loop {
+            match replay(&**core, target.as_deref(), name, 1) {
+                Ok(_) => break,
                 Err(_) if tries < 20 => tries += 1,
                 Err(e) => return Err(format!("{name:?} would not start: {e}")),
             }
-        };
+        }
+        let writer = Writer::new(name, target, BOUND, 1);
+        models[i].lock().serving = true;
         writer.ablate(Ablated {
             unparked: ablation == Ablation::Unparked,
             behind_unblocked: ablation == Ablation::BehindUnblocked,
@@ -554,10 +589,20 @@ impl World {
         }
         if let Some(i) = restore {
             if let Some((snap, at)) = self.snapshots[i].clone() {
-                // The rows and the marker go back; what was seen broken stays.
+                // The rows and the marker go back; what was seen broken,
+                // and what was taken and told, stays.
                 let mut model = self.models[i].lock();
-                let broken = std::mem::take(&mut model.broken);
-                *model = ModelState { broken, ..snap };
+                let (broken, took, told) = (
+                    std::mem::take(&mut model.broken),
+                    std::mem::take(&mut model.took),
+                    std::mem::take(&mut model.told),
+                );
+                *model = ModelState {
+                    broken,
+                    took,
+                    told,
+                    ..snap
+                };
                 drop(model);
                 let lost = |w: &Write| w.store == i && matches!(w.fate, Fate::Kept(t) if t > at);
                 for w in writes.iter_mut().filter(|w| lost(w)) {
@@ -617,11 +662,15 @@ impl World {
             Op::Step(k) => {
                 self.poll(any(k));
                 self.now += Duration::from_secs(1);
-                self.writers[any(k)].step_and_settle(&*self.core, self.now);
+                let stepped = self.writers[any(k)].step_and_settle(&*self.core, self.now);
+                self.tell(any(k), stepped);
                 self.settle_reads();
             }
             Op::Flush(k) => {
                 let _ = self.writers[any(k)].flush_done(&*self.core);
+            }
+            Op::Requeue => {
+                let _ = self.outbox.requeue(&*self.core);
             }
             Op::StoreFault(k) => self.models[configured(k)].lock().fail += 2,
             Op::CoreFault => {
@@ -635,6 +684,13 @@ impl World {
             }
             Op::Restore(k) => self.crash(Some(configured(k))),
             Op::Crash => self.crash(None),
+        }
+    }
+
+    /// A step's follow-up: the rows its op touched told.
+    fn tell(&self, i: usize, stepped: Stepped) {
+        if let Stepped::Job(_, Applied::More(t) | Applied::Done(t)) = stepped {
+            self.models[i].lock().told.extend(t.lines);
         }
     }
 
@@ -663,6 +719,7 @@ impl World {
                     if matches!(stepped, Stepped::Idle(_)) {
                         break;
                     }
+                    self.tell(i, stepped);
                     self.settle_reads();
                     busy = true;
                 }
@@ -721,6 +778,17 @@ fn converged(
             broken.push(format!("{store:?}'s marker is not at its last job {last}"));
         }
         broken.extend(model.lock().broken.iter().cloned());
+        let (mut took, mut told) = {
+            let st = model.lock();
+            (st.took.clone(), st.told.clone())
+        };
+        took.sort_unstable();
+        told.sort_unstable();
+        if took != told {
+            broken.push(format!(
+                "{store:?}'s jobs took or moved {took:?} and told {told:?}"
+            ));
+        }
         let rows = model.rows();
         for (id, under) in &rows {
             let w = &writes[*id as usize];
@@ -992,8 +1060,13 @@ pub fn run_threaded(new_core: &dyn Fn() -> Arc<dyn AccountStore>, seed: u64) -> 
     let view = Mutex::new(Accounts::new());
     let keys = Mutex::new((0u16, 0u32));
     let broken = Mutex::new(Vec::new());
-    let running: Vec<_> = (w.writers.iter())
-        .map(|wr| wr.clone().spawn(w.core.clone()))
+    let running: Vec<_> = (w.writers.iter().zip(&w.models))
+        .map(|(wr, model)| {
+            let model = model.clone();
+            wr.clone().spawn(w.core.clone(), move |t| {
+                model.lock().told.extend(t.lines);
+            })
+        })
         .collect();
     std::thread::scope(|scope| {
         let (core, outbox, log) = (&w.core, &w.outbox, &w.log);

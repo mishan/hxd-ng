@@ -1783,7 +1783,8 @@ async fn main() {
         if ctx.core.messaging_enabled() {
             tokio::spawn(hxd::presence_flusher(ctx.core.clone()));
         }
-        if ctx.core.reaction_policy().is_some() {
+        // Also where the history store's jobs are posted to the desk.
+        if ctx.core.reaction_policy().is_some() || ctx.core.job_outbox().is_some() {
             tokio::spawn(hxd::reactions_flusher(ctx.core.clone()));
         }
         if ctx.core.push_enabled() {
