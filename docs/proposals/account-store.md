@@ -2514,10 +2514,13 @@ waits for the last.
        server's `listen` is called by a server built on the store, which
        `hxd` is from 5c, so the binary wires it then, handing it the lock
        the socket's handle releases last. `access key=on|off` on the store changes
-       only the account's own keys it names, as an edit of its file does:
-       every other own key stays as stored, whatever its roles grant, and
-       nothing is recomputed against them, so history the account does
-       not name goes on following read-chat. `add --like` copies the
+       only the account's own keys it names, each written as the
+       account's own, so an off is withheld whatever a role, another key
+       of the edit or a derivation would give: every other own key stays
+       as stored, whatever its roles grant, and nothing is recomputed
+       against them, so history the account does not name goes on
+       following read-chat. Unlike the files, an off of a bit nothing
+       gives is written too. `add --like` copies the
        template's access as it resolves, not its own keys; a bot's
        `messaging` is refused, as a bot's is derived away.
      - **5b-3**: `account.link` and `.unlink`, with their operator acts.

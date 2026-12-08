@@ -183,17 +183,14 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                         "a bot takes no part in messaging; `hxd account bot {login} off` first"
                     )));
                 }
-                // The account's own keys as stored, but those named here:
-                // on grants, off withholds where anything gives it, as a
-                // key written in its file does. Nothing else is
-                // recomputed against its roles.
+                // The account's own keys as stored, but those named here,
+                // each the account's own as named: an off is withheld
+                // whatever else of the edit, a role or a derivation would
+                // give it. Nothing else is recomputed against its roles.
                 let own = (a.config.grant, a.config.deny);
                 let (grant, deny) = (changes.iter()).fold(own, |(g, d), (b, on)| match on {
                     true => (g.with(*b), d.without(*b)),
-                    false if a.access.has(*b) || g.has(*b) || d.has(*b) => {
-                        (g.without(*b), d.with(*b))
-                    }
-                    false => (g, d),
+                    false => (g.without(*b), d.with(*b)),
                 });
                 Ok(AccountEdit {
                     login: login.clone(),
@@ -1094,7 +1091,9 @@ mod tests {
         for i in 0..CASES {
             let mut file = format!("roles = [\"r{i}\"]\n[access]\n");
             let mut grants = Vec::new();
-            for key in KEYS {
+            // A quarter of the accounts name nothing and are given nothing.
+            let blank = draw(4) == 0;
+            for key in KEYS.into_iter().filter(|_| !blank) {
                 match draw(3) {
                     0 => file += &format!("{key} = true\n"),
                     1 => file += &format!("{key} = false\n"),
@@ -1121,6 +1120,19 @@ mod tests {
                     named.push((key, draw(2) == 0));
                 }
             }
+            // Read-chat and the history derived from it, named together
+            // in either order.
+            if draw(2) == 0 {
+                let pair = [
+                    ("read_chat", draw(2) == 0),
+                    ("read_chat_history", draw(2) == 0),
+                ];
+                named.retain(|(k, _)| !pair.iter().any(|(p, _)| p == k));
+                match draw(2) {
+                    0 => named.extend(pair),
+                    _ => named.extend(pair.into_iter().rev()),
+                }
+            }
             let changes = named
                 .iter()
                 .map(|(k, on)| format!("{k}={}", if *on { "on" } else { "off" }))
@@ -1143,6 +1155,35 @@ mod tests {
                     Some((_, on)) => assert_eq!(after.access.has(b), *on, "{login}: {key}"),
                 }
             }
+        }
+    }
+
+    /// A named off holds against what the whole edit derives: history
+    /// off beside read-chat on, in either order, on an account naming
+    /// nothing and given nothing, is off afterwards.
+    #[test]
+    fn a_named_off_holds_against_what_the_edit_derives() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        for login in ["first", "second"] {
+            std::fs::write(accounts.join(format!("{login}.toml")), "name = \"x\"\n").unwrap();
+        }
+        let roles = dir.path().join("roles.toml");
+        std::fs::write(&roles, "").unwrap();
+        let store = crate::accounts_on_store(dir.path(), &accounts, Some(&roles)).unwrap();
+        let core = Core::new().with_admin(store);
+        let config = crate::Config::default();
+        let (on, off) = ("read_chat=on", "read_chat_history=off");
+        for (login, changes) in [("first", [on, off]), ("second", [off, on])] {
+            let op = Op::AccountAccess {
+                login: login.into(),
+                changes: changes.map(String::from).to_vec(),
+            };
+            run(&core, &config, &op).unwrap();
+            let a = core.account_admin().unwrap().read_account(login).unwrap();
+            assert!(a.access.has(bit::READ_CHAT), "{login}");
+            assert!(!a.access.has(bit::CHAT_HISTORY), "{login}: {changes:?}");
         }
     }
 
