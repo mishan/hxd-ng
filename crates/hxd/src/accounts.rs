@@ -416,9 +416,12 @@ pub fn set_access(config: &Config, login: &str, changes: &[String]) -> Result<St
 /// `hxd account roles <login> [+role|-role…]`: with no changes, the roles
 /// the account lists.
 pub fn set_roles(config: &Config, login: &str, changes: &[String]) -> Result<String, String> {
-    if !changes.is_empty() {
-        files_writable(config)?;
+    if changes.is_empty() {
+        let (_, auth, _) = readers(config)?;
+        let account = auth.read_account(login).map_err(|e| refused(login, e))?;
+        return Ok(describe(&account));
     }
+    files_writable(config)?;
     let auth = backend(config)?;
     let roles = auth.roles();
     let mut edits = Vec::new();
@@ -434,10 +437,8 @@ pub fn set_roles(config: &Config, login: &str, changes: &[String]) -> Result<Str
             _ => return Err(format!("{change:?} is not +role or -role")),
         }
     }
-    let account = if edits.is_empty() {
-        auth.read_account(login)
-    } else {
-        auth.edit_account(login, |doc| {
+    let account = auth
+        .edit_account(login, |doc| {
             edit_listed(doc, |listed| {
                 for (add, name) in edits {
                     if !add {
@@ -449,8 +450,7 @@ pub fn set_roles(config: &Config, login: &str, changes: &[String]) -> Result<Str
             });
             Ok(())
         })
-    }
-    .map_err(|e| refused(login, e))?;
+        .map_err(|e| refused(login, e))?;
     Ok(describe(&account))
 }
 

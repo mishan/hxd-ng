@@ -699,6 +699,7 @@ fn operator_reads(config: &hxd::Config) -> Vec<String> {
         format!("{:?}", hxd::roles::list(config)),
         format!("{:?}", hxd::accounts::list(config)),
         format!("{:?}", hxd::accounts::show(config, "alice")),
+        format!("{:?}", hxd::accounts::set_roles(config, "alice", &[])),
     ];
     for name in ["mods", "everyone", "ghost"] {
         said.push(format!("{:?}", hxd::roles::show(config, name)));
@@ -773,7 +774,8 @@ fn the_operators_readers_follow_the_accounts_into_the_core_file() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         install(dir);
-        let config = pinned(dir);
+        let mut config = pinned(dir);
+        config.rooms.file = dir.join("rooms.toml");
         let before = operator_reads(&config);
         let started = hxd::start_accounts(&config, stop);
         assert_eq!(started.is_ok(), stop == Stop::Never);
