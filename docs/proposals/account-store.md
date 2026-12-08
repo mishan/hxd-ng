@@ -489,7 +489,10 @@ session is refused, a session of a linked account resolves to the key, a
 re-created login's writes are queued after the old account's purge and
 kept. Nothing needs to be held: a login may be re-created, a key linked
 or a rotation's successor written to at once, and no write is answered
-busy for want of a job.
+busy for want of a job. That holds once slice 6 moves the live writes
+onto the writers; until then a live write goes to its store directly,
+so a delete committed before it (5a-2) holds its login and its key
+from a re-create or a link while a purge job naming them is undone.
 
 **Mailboxes resolved at write time.** That resolution is what lets the
 separate stores drop the claim at every login. Today a session writes
@@ -901,8 +904,13 @@ On #511, `friendships_linking` and `friendships_unlinking` already take
 `begin_account_write` before `friend_writes` and call the link or unlink
 inside, and the rotation calls `rotate_link` with `account_writes` held;
 a trait method that took `account_writes` itself would deadlock on
-itself. So the trait methods take nothing, from the slice that wires
-them on.
+itself. So the trait methods take no core lock, from the slice that
+wires them on. They take one of `Accounts`' own, `writes`, held from a
+write's read of the view through its install: a rehash at a login,
+which holds no core lock, takes it too, so it never moves a generation
+an administrator's write was decided on. It is a leaf but for what a
+write runs under it: its check, the store's connection, the commit
+sequence and the view.
 
 `Accounts` implements the three traits, so callers do not change in the
 first slices:
@@ -915,8 +923,8 @@ first slices:
 | `link_identity`, `unlink_identity`, `rotate_link`, `find_or_create_linked` | read-decide-write under `assoc` | decide from the view under `account_writes`, commit with `Expect::Unlinked`/`Generation`, install (§7.2) |
 | `AccountAdmin::read_account`, `list_accounts`, `own_keys`, `roles` | files | view |
 | `write_account`, `write_pronouns`, `write_role`, `delete_role` | TOML edit under `assoc`, `check` inside | core computes the row from the view, runs `check` there, commits with expectations |
-| `delete_account`, `unfinished_deletes`, `finish_delete` | tombstone and tick | `delete_account` is one commit (§7.2); the other two are deleted from the trait |
-| `reload` | re-read the roles file | deleted (§10) |
+| `delete_account`, `unfinished_deletes`, `finish_delete` | tombstone and tick | `delete_account` is one commit (§7.2); the other two stay on the trait, answering nothing from the store, until `FileAuth` goes |
+| `reload` | re-read the roles file | nothing to read on the store; deleted with `FileAuth` (§10) |
 | `AccountDirectory::*` | file reads | view |
 
 The `check` closures (`WriteCheck`, `RoleCheck`, `LinkCheck`) keep their
@@ -1002,7 +1010,7 @@ roster lock) and reconciles the sessions against it as a restart would.
 |---|---|---|---|
 | Password hash | `password::set` (makes `PasswordChange`, always with its HOPE half), and `password::import`, in the same module, for an imported `password_hash` and `hope_sealed`: it opens the sealed secret and argon2-verifies it against the hash, dropping it with a warning when they disagree, so an import cannot pair a new hash with an old secret | `password::Verifier::verify` | `PasswordChange` and `PasswordHash` have private fields and constructors in `hxd-core::account_store::password`; `AccountRow` has no hash field |
 | HOPE secret | `password::set`, `password::import`, and `password::clear_all` (makes `ClearHopeSecrets`) | `HopeSecrets::check` | Sealed only in `password::hope`, and written only inside a `PasswordChange`; `TxPart::ClearHopeSecrets` carries a token type with a private constructor in `password`, so no other module can build the part; both stores refuse a secret under another key than `store_meta`'s `hope_key_id` |
-| Identity link | `Core::link_change` (link, unlink, rotate, create-linked) | the view's `by_fp` | `LinkChange` private constructors; `AccountRow` has no fingerprint field; `UpdateAccount` cannot touch `identity_fp` (the SQL names its columns) |
+| Identity link | `Accounts`' link, unlink, rotate and create-linked; `Core::link_change` once the claim rides them (slice 6) | the view's `by_fp` | `LinkChange` private constructors; `AccountRow` has no fingerprint field; `UpdateAccount` cannot touch `identity_fp` (the SQL names its columns) |
 
 A password change that cannot seal a HOPE secret (no key, HOPE off) still
 deletes the old secret in the same transaction: a secret that outlived
@@ -1218,7 +1226,7 @@ when its plain login captures it (open question 3).
 
 - *absent*;
 - *absent*, with jobs of its delete still queued in a separate store:
-  nothing is held; the login can be made again at once, and the new
+  nothing is held (from slice 6; until then the hold of §4.4); the login can be made again at once, and the new
   account's writes and mailbox-keyed reads queue behind the old purge, so
   it neither keeps nor sees the old rows (§4.4). This replaces the
   tombstone's hold on the login and the key;
@@ -1296,7 +1304,7 @@ anything. Jobs (§4.4) are written in that commit and applied after it;
 | Role create/modify | manages roles, `role_may` | `PutRole`, `Expect::RoleIs` | - | | holders reapplied from the view; `roles_changed` |
 | Role delete | not `everyone`, no gate names it | `DeleteRole` (cascade) | - | | holders reapplied; `roles_changed` |
 | `hxd hope clear` | the operator's | the new key staged, `ClearHopeSecrets` carrying the new key's id for `hope_key_id`, the key renamed into place, then the rewind | - | no secrets | log |
-| A job applied | queued, at the head of its store's queue | the store's own transaction setting its marker (§4.4), then `JobDone` in the core, which may lag | - | applied, then done | its follow-up (the gateway, a room's reaction batch) |
+| A job applied | queued, at the head of its store's queue | the store's own transaction setting its marker (§4.4), then `JobDone` in the core, which may lag | - | applied, then done | its follow-up (the gateway, a room's reaction batch), from what `apply_job` answers it changed: the devices purged, the lines whose reactions went (5a-2 adds these to `Applied`, which says only how far it got) |
 | Owed: unlinked drops, retire | as today | as today, the drop carrying `Expect::Unlinked` | - | | as today |
 | Replay at start | a store behind the job log | the store's transactions | - | the store caught up | log |
 
@@ -1349,8 +1357,9 @@ non-empty.
 ### 7.3 Intermediate states, and who sees what
 
 Between an act's install and its last job, the core has moved and a
-separate store has not. Nothing is held, since every later write and
-mailbox-keyed read of the store queues behind the job (§4.4); what can
+separate store has not. Nothing is held (from slice 6, §4.4), since
+every later write and mailbox-keyed read of the store queues behind the
+job; what can
 still be seen is what is read without a mailbox:
 
 | State | Who sees what |
@@ -1491,7 +1500,9 @@ under `account_writes` (a delete's `forget_reactions`, a rotation's
 `rekey_all_reactions`, and `forget_waiting_reactions` among a delete's
 follow-ups), that wait is gone: the history job and the follow-up's op
 are posted to the desk without leading it, and the act does not wait
-for them. A live reaction posts its op under the install lock shared
+for them. Posting a job as desk ops comes with the writers (5a-2); the
+desk taking every live write as the history store's writer proper,
+parking and bound included, is slice 6's. A live reaction posts its op under the install lock shared
 without leading either, and only after releasing the install lock waits
 for its answer or takes the lead; so nothing leads the desk while
 holding the install lock, and the order is: a room's serial or
@@ -2207,9 +2218,11 @@ waits for the last.
      `Password` part is made by `password::clear` and, for tests, a
      setter of a given string; `FileAuth` keeps its `toml_edit`
      renderer for the spelling and comments of a save, and a test holds
-     each of its editor fixtures to `own_access`; a bit 56 granted by
-     number now counts as named, as a row cannot say how it was named
-     (what an account may do is unchanged); `cred_gen` moves with
+     each of its editor fixtures to `own_access`; a named bit granted
+     by number (`raw_bits`, bit 56 among them) now counts as named, as
+     a row cannot say how it was named (what an account may do is
+     unchanged), so an edit clearing it withholds it where the file
+     dropped it and left it to the roles; `cred_gen` moves with
      `bot` and `identity_login` as they resolve for the account's
      password, so a flag a password-less account reads as true does not
      move it; and both stores refuse a login holding a NUL, a role
@@ -2326,12 +2339,14 @@ waits for the last.
      server reads it until slice 7, which imports it. The import hashes
      serially. The differential check now asks `Accounts` itself.
      `build_ctx_on_store` builds a server this way for the tests;
-     `build_ctx` stays on `FileAuth` until 5a-2.
+     `build_ctx` stays on `FileAuth` until 5c.
    - **5a-2**: the account writes through `Accounts::commit` and the
-     install of §5.3, and the switch. A delete cannot keep today's
-     tombstone in the store without its jobs (slice 6) or a row of its
-     own for the unfinished part. The switch waits for 5b and 5c as
-     well: once the import has renamed the accounts directory, `hxd
+     install of §5.3, in three parts, built and tested, not yet the
+     server's. A delete cannot keep today's tombstone in the store, so
+     it comes with its jobs. `build_ctx` switches at 5c, and the
+     `FileAuth`-only machinery (tombstones, `finish_deletes`, `assoc`,
+     `not_deleting`, `account_epoch`, `account_settled`, #511's marks)
+     stays until then: once the import has renamed the accounts directory, `hxd
      account`, `hxd role` and SIGHUP's reload, the Node e2e harness's
      `server.account()` (which writes into a running server's
      directory), the Docker entrypoint and its smoke test all write or
@@ -2340,9 +2355,37 @@ waits for the last.
      `hxd/src/registrar.rs`, and `hxd/src/roles.rs`'s read of the
      accounts) to the store before the switch, or the registrar
      reserves nothing once the directory is renamed.
-6. **Transactions for the account acts.** Delete, link, unlink,
-   create-linked and the login's claim as single core commits with their
-   jobs, the separate stores resolving mailboxes from the view
+     - **Part 1** (done): `Accounts::commit` on the outbox's commit
+       sequence, installing as §5.3 does, the sessions told by today's
+       callers as for any backend; `write_account`, `write_pronouns`,
+       `write_role`, `delete_role`, and link, unlink, `rotate_link` and
+       `find_or_create_linked` as `LinkChange`s, each decided from the
+       view, its check run before the commit, and committed with what it
+       was decided on as expectations; the rehash on that sequence. Where
+       the build says more: `Accounts` keeps a lock of its own (§5.2); a
+       password is hashed before it, but under the caller's
+       `account_writes`, which `Core` takes before it calls the backend;
+       a role's commit resolves every account again rather than keeping
+       a roles generation; the outbox's queues take no job, and a commit
+       owing one is refused, until part 2; and `Core`'s reapplying of a
+       role's holders tells only a session whose account changed, so a
+       role delete that fails tells nobody. The writes are held to
+       `FileAuth`'s by a twin run over drawn writes (`import::differential::twin`),
+       a write whose commit fails to changing nothing and telling nobody,
+       and the view after each to a fresh load; e2e cases of accounts,
+       identity and friendships run on both backends
+       (`hxd::accounts_on_store`).
+     - **Part 2**: the outbox's writers running for jobs only (news,
+       avatars, push; history's jobs as desk ops), `apply_job` answering
+       what a follow-up needs.
+     - **Part 3**: the delete as one commit with its jobs, holding its
+       login and key from a re-create or a link (refused busy) while a
+       purge job naming them is undone (§4.4), and §9's commit deadline.
+6. **Transactions for the account acts.** Link, unlink, create-linked
+   and the login's claim as single core commits with their jobs (the
+   delete's is 5a-2's, and its hold goes here), the live writes and
+   mailbox-keyed reads of the separate stores moving onto their
+   writers and resolving mailboxes from the view
    at write time and the import's one claim per linked account; tombstones, `finish_deletes`, `assoc`, the
    settle-after-link go; the attach check replaces the epoch
    (and #511's parts of it); `holds_its_key` and `still_account` read the

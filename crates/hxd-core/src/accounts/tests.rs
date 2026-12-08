@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::time::UNIX_EPOCH;
 
 use super::*;
-use crate::account::resolve::AccountRow;
+use crate::account::resolve::{AccountRow, Role};
 use crate::account_store::password::{HopeKey, SealedSecret};
 use crate::account_store::{link, MemoryDb, TxPart};
 
@@ -186,9 +186,7 @@ fn a_rehash_leaves_a_password_set_since_its_verify() {
         expect: Vec::new(),
         parts: vec![set],
     };
-    let writing = a.writes.lock().unwrap();
-    a.install(&writing, &store.commit(&tx).unwrap().rows);
-    drop(writing);
+    a.commit(&tx).unwrap();
     let was = store.load().unwrap().accounts["alice"].clone();
     a.rehash("alice", PW.as_bytes(), &verified);
     assert_eq!(store.load().unwrap().accounts["alice"], was);
@@ -247,4 +245,247 @@ fn no_password_or_secret_reaches_a_bot() {
     assert_eq!(answer(&keyed), "wrong password");
     let plain = a.authenticate("robot", Proof::Plain(PW.as_bytes()));
     assert_eq!(answer(&plain), "wrong password");
+}
+
+/// A server on the store: `root` may do anything to accounts and roles,
+/// `alice` holds `mods` and `bob` links key 1, each logged in once, and
+/// the store failing its next commit when told to.
+struct Served {
+    core: crate::Core,
+    accounts: Arc<Accounts>,
+    store: Arc<MemoryDb>,
+    failing: Arc<crate::account_store::failing::Failing>,
+    sessions: Vec<(crate::Uid, crate::Events)>,
+}
+
+fn served() -> Served {
+    use crate::access::bit;
+    let store = Arc::new(MemoryDb::new());
+    let all = (0..64).fold(AccessBits::empty(), |a, b| a.with(b));
+    let mut root = row("root");
+    root.access = (0..64).map(|b| (b, true)).collect();
+    root.extra.insert("manage_roles".into(), true);
+    let mods = Role {
+        access: AccessBits::empty().with(bit::DISCONNECT_USERS),
+        ..Role::empty("mods")
+    };
+    let alice = AccountRow {
+        roles: vec!["mods".into()],
+        ..row("alice")
+    };
+    let hasher = Hasher::cheap();
+    let mut parts = vec![TxPart::PutRole(mods)];
+    for r in [root, alice, row("bob")] {
+        let login = r.login.clone();
+        parts.push(TxPart::CreateAccount(r, UNIX_EPOCH));
+        parts.push(password::set(&login, PW, &hasher, None).unwrap());
+    }
+    parts.push(link::link("bob", [1; 32]));
+    let tx = StoreTx {
+        expect: Vec::new(),
+        parts,
+    };
+    store.commit(&tx).unwrap();
+    let failing = Arc::new(crate::account_store::failing::Failing::new(store.clone()));
+    let accounts =
+        Arc::new(Accounts::open(failing.clone(), Arc::new(hasher), 1, 1, None, None).unwrap());
+    let core = crate::Core::new().with_admin(accounts.clone());
+    let sessions = ["root", "alice", "bob"].map(|login| {
+        let account = accounts.lookup(login).unwrap();
+        let (uid, rx) = core
+            .attach(crate::roster::AttachInfo {
+                identity: account.identity.fingerprint,
+                account: Some(Box::new(account.clone())),
+                ..crate::roster::test_attach_info(login, account.access)
+            })
+            .unwrap();
+        core.announce(uid);
+        (uid, rx)
+    });
+    assert_eq!(accounts.lookup("root").unwrap().access, all);
+    // Each session as its account now gives it.
+    core.reload_accounts();
+    Served {
+        core,
+        accounts,
+        store,
+        failing,
+        sessions: sessions.into(),
+    }
+}
+
+/// An account write as its caller makes it: whether it was made.
+type Act = fn(&Served) -> bool;
+
+/// Every account write a server serves from the store.
+fn acts() -> Vec<(&'static str, Act)> {
+    use crate::admin::WriteMode;
+    use crate::{AccountEdit, RoleEdit};
+    fn root(s: &Served) -> crate::Uid {
+        s.sessions[0].0
+    }
+    vec![
+        ("modify", |s| {
+            let edit = AccountEdit {
+                login: "alice".into(),
+                access: Some(AccessBits::empty()),
+                ..AccountEdit::default()
+            };
+            (s.core.account_write(root(s), &edit, WriteMode::Modify)).is_ok()
+        }),
+        ("create", |s| {
+            let edit = AccountEdit {
+                login: "newbie".into(),
+                password: Some(PW.into()),
+                ..AccountEdit::default()
+            };
+            (s.core.account_write(root(s), &edit, WriteMode::Create)).is_ok()
+        }),
+        ("pronouns", |s| {
+            let alice = s.sessions[1].0;
+            let serial = s.core.session_serial(alice).unwrap();
+            s.core.set_pronouns(alice, serial, Some("she/her")).is_ok()
+        }),
+        ("role", |s| {
+            let edit = RoleEdit {
+                name: "mods".into(),
+                access: Some(AccessBits::empty()),
+                ..RoleEdit::default()
+            };
+            s.core.role_write(root(s), &edit, false).is_ok()
+        }),
+        ("role delete", |s| {
+            s.core.role_delete(root(s), "mods").is_ok()
+        }),
+        ("link", |s| {
+            let link = || s.accounts.link_identity("alice", &[2; 32], &|| Ok(()));
+            s.core.friendships_linking(&[2; 32], link).is_ok()
+        }),
+        ("unlink", |s| {
+            (s.core.friendships_unlinking(&[1; 32], |owe| {
+                let owe = || owe().map_err(|e| AuthError::Backend(e.to_string()));
+                s.accounts.unlink_identity(&[1; 32], &owe)
+            }))
+            .is_ok()
+        }),
+        ("create linked", |s| {
+            let none = AccessBits::empty();
+            let made = || (s.accounts).find_or_create_linked("x", "X", &[3; 32], none, &|| Ok(()));
+            s.core.friendships_linking(&[3; 32], made).is_ok()
+        }),
+        ("rotate", |s| {
+            let _writing = s.core.begin_account_write();
+            s.accounts.rotate_link(&[1; 32], &[4; 32]).is_ok()
+        }),
+    ]
+}
+
+/// What each session holds and shows, as the roster has it.
+fn sessions(s: &Served) -> Vec<String> {
+    let r = s.core.roster.lock().unwrap();
+    (s.sessions.iter())
+        .map(|(uid, _)| {
+            let u = &r.users[uid];
+            format!("{:?} {:?} {:?}", u.access, u.account, u.info)
+        })
+        .collect()
+}
+
+/// A write whose commit fails leaves the view, the store and every
+/// session as they were and tells nobody anything; the same write with
+/// the commit made changes the store and the view as one.
+#[test]
+fn a_write_whose_commit_fails_changes_nothing_and_tells_nobody() {
+    for (name, act) in acts() {
+        let mut s = served();
+        let (loaded, shown, held) = (
+            s.store.load().unwrap(),
+            s.accounts.list_accounts(),
+            sessions(&s),
+        );
+        for (_, rx) in &mut s.sessions {
+            crate::roster::drain(rx);
+        }
+        s.failing.fail.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(!act(&s), "{name}: answered as made");
+        assert_eq!(
+            s.failing.fail.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{name}: no commit"
+        );
+        assert_eq!(s.store.load().unwrap(), loaded, "{name}: the store");
+        assert_eq!(s.accounts.list_accounts(), shown, "{name}: the view");
+        assert_eq!(sessions(&s), held, "{name}: the sessions");
+        for (uid, rx) in &mut s.sessions {
+            assert_eq!(crate::roster::drain(rx), [], "{name}: told {uid:?}");
+        }
+
+        let s = served();
+        let loaded = s.store.load().unwrap();
+        assert!(act(&s), "{name}: not made");
+        assert_ne!(s.store.load().unwrap(), loaded, "{name}: made nothing");
+        assert!(s.accounts.view_is_loaded(), "{name}");
+    }
+}
+
+/// A key moved from one account to another in one commit is the second's
+/// in the view, whichever login sorts first.
+#[test]
+fn a_key_moved_between_accounts_in_one_commit_is_installed_where_it_went() {
+    let (_, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let tx = StoreTx {
+        expect: Vec::new(),
+        parts: vec![link::unlink("linked"), link::link("alice", [1; 32])],
+    };
+    a.commit(&tx).unwrap();
+    let found = a.find_by_fingerprint(&[1; 32]).unwrap();
+    assert_eq!(found.map(|a| a.login), Some("alice".into()));
+    assert!(a.view_is_loaded());
+}
+
+/// A commit owing a job is answered an error, and changes nothing,
+/// until the writers run.
+#[test]
+fn a_commit_owing_a_job_is_refused() {
+    let (store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let before = store.load().unwrap();
+    let gone = Mailbox::login("alice");
+    let job = crate::outbox::JobSpec::purge(crate::outbox::StoreName::News, &gone);
+    let tx = StoreTx {
+        expect: Vec::new(),
+        parts: vec![TxPart::DeleteAccount("carol".into()), TxPart::Job(job)],
+    };
+    assert!(a.commit(&tx).is_err());
+    assert_eq!(store.load().unwrap(), before);
+}
+
+/// Once an install is abandoned, the view is behind the store: no login
+/// is answered from it, by the password it held or the one set since,
+/// and no write is decided from it.
+#[test]
+fn a_view_left_behind_its_store_answers_no_login_and_takes_no_write() {
+    let (store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let set = password::set("alice", "new", &Hasher::cheap(), None).unwrap();
+    let tx = StoreTx {
+        expect: Vec::new(),
+        parts: vec![set],
+    };
+    drop(a.outbox.commit(&*store, &tx).unwrap());
+    for given in [PW, "new"] {
+        let got = a.authenticate("alice", Proof::Plain(given.as_bytes()));
+        assert_eq!(answer(&got), "backend", "{given}");
+    }
+    assert!(
+        matches!(a.find_by_fingerprint(&[9; 32]), Err(AuthError::Backend(_))),
+        "a lookup by key"
+    );
+    let after = store.load().unwrap();
+    assert!(a.write_pronouns("alice", Some("she/her")).is_err());
+    let again = password::set("alice", "newer", &Hasher::cheap(), None).unwrap();
+    let again = StoreTx {
+        expect: Vec::new(),
+        parts: vec![again],
+    };
+    assert!(a.commit(&again).is_err(), "a commit made directly");
+    assert_eq!(store.load().unwrap(), after);
 }

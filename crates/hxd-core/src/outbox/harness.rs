@@ -23,15 +23,16 @@
 //! a search that finds nothing is known to be able to find something.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    owed, Ablated, Act, Applied, Job, JobKind, JobQueue, JobRow, JobSpec, JobStore, Live,
-    MailboxKey, Outbox, Pending, ReadTicket, Stepped, StoreName, Writer,
+    owed, Ablated, Act, Applied, Job, JobKind, JobQueue, JobSpec, JobStore, Live, MailboxKey,
+    Outbox, Pending, ReadTicket, Stepped, StoreName, Writer,
 };
-use crate::account_store::{AccountStore, Committed, StoreTx, TxPart};
+use crate::account_store::failing::Failing;
+use crate::account_store::{AccountStore, StoreTx, TxPart};
 use crate::inbox::{Mailbox, StoreError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,31 +126,6 @@ fn key_of(login: &str, a: &Account) -> MailboxKey {
     match a.fp {
         Some(fp) => MailboxKey::Key(fp),
         None => MailboxKey::Login(login.to_string()),
-    }
-}
-
-/// The core, failing its next commits when told to.
-struct Flaky {
-    inner: Arc<dyn AccountStore>,
-    fail: AtomicU32,
-}
-
-impl AccountStore for Flaky {
-    fn load(&self) -> Result<crate::account_store::Snapshot, StoreError> {
-        self.inner.load()
-    }
-
-    fn commit_then(&self, tx: &StoreTx, then: &mut dyn FnMut()) -> Result<Committed, StoreError> {
-        let fail = self.fail.load(Ordering::SeqCst);
-        if fail > 0 {
-            self.fail.store(fail - 1, Ordering::SeqCst);
-            return Err(StoreError("injected".into()));
-        }
-        self.inner.commit_then(tx, then)
-    }
-
-    fn jobs(&self, store: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {
-        self.inner.jobs(store, above)
     }
 }
 
@@ -399,7 +375,7 @@ fn plan(
 
 struct World {
     ablation: Ablation,
-    core: Arc<Flaky>,
+    core: Arc<Failing>,
     committed: Accounts,
     view: Accounts,
     outbox: Arc<Outbox>,
@@ -424,7 +400,11 @@ struct World {
 /// as a supervisor would, each try spending a fault.
 type Started = (Arc<Outbox>, Vec<Arc<Writer<Model>>>);
 
-fn start(core: &Arc<Flaky>, models: &[Arc<Model>], ablation: Ablation) -> Result<Started, String> {
+fn start(
+    core: &Arc<Failing>,
+    models: &[Arc<Model>],
+    ablation: Ablation,
+) -> Result<Started, String> {
     let mut writers = Vec::new();
     for (i, name) in StoreName::ALL.into_iter().enumerate() {
         let target = CONFIGURED.contains(&i).then(|| models[i].clone());
@@ -456,10 +436,7 @@ fn highest(core: &dyn AccountStore, store: StoreName) -> i64 {
 
 impl World {
     fn new(core: Arc<dyn AccountStore>, ablation: Ablation) -> Self {
-        let core = Arc::new(Flaky {
-            inner: core,
-            fail: AtomicU32::new(0),
-        });
+        let core = Arc::new(Failing::new(core));
         let models: Vec<_> = (0..StoreName::ALL.len())
             .map(|_| {
                 Arc::new(Model {

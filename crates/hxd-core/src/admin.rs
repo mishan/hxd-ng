@@ -227,7 +227,8 @@ impl Core {
     }
 
     /// Read again the accounts of the sessions `holds` picks, and give
-    /// each what it now says. Under the account-write lock.
+    /// each whose account changed what it now says. Under the
+    /// account-write lock.
     fn reapply(&self, holds: impl Fn(&Account) -> bool) {
         let Some(admin) = self.admin.as_deref() else {
             return;
@@ -242,10 +243,20 @@ impl Core {
         };
         logins.sort();
         logins.dedup();
-        let accounts: std::collections::HashMap<String, Account> = logins
+        let mut accounts: std::collections::HashMap<String, Account> = logins
             .into_iter()
             .filter_map(|login| Some((login.clone(), admin.read_account(&login).ok()?)))
             .collect();
+        let changed: std::collections::HashSet<String> = (self.roster.lock().unwrap().users)
+            .values()
+            .filter(|s| {
+                accounts
+                    .get(&s.login)
+                    .is_some_and(|a| s.account.as_deref() != Some(a))
+            })
+            .map(|s| s.login.clone())
+            .collect();
+        accounts.retain(|login, _| changed.contains(login));
         self.apply_accounts(|l| accounts.get(l));
     }
 

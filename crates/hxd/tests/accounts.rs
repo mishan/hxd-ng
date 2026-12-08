@@ -53,13 +53,66 @@ struct Running {
     ng: SocketAddr,
     accounts: tempfile::TempDir,
     core: Arc<Core>,
+    /// The accounts, where they are served from the store, and the roles
+    /// file they were imported with.
+    store: Option<(Arc<hxd_core::accounts::Accounts>, Option<String>)>,
 }
 
 impl Running {
     fn file(&self, login: &str) -> std::path::PathBuf {
         self.accounts.path().join(format!("{login}.toml"))
     }
+
+    /// `login`'s account file written as an operator writes one before
+    /// the account is used, or, on the store, imported as it would be.
+    fn put(&self, login: &str, text: &str) {
+        use hxd_auth_file::import::{import, Sources};
+        use hxd_core::account_store::{password::Hasher, MemoryDb, TxPart};
+        let Some((store, roles)) = &self.store else {
+            return write(self.accounts.path(), login, text);
+        };
+        let src = tempfile::tempdir().unwrap();
+        let (accounts, roles_file) = (src.path().join("accounts"), src.path().join("roles.toml"));
+        std::fs::create_dir(&accounts).unwrap();
+        write(&accounts, login, text);
+        std::fs::write(&roles_file, roles.as_deref().unwrap_or_default()).unwrap();
+        let src = Sources {
+            accounts: &accounts,
+            roles: Some(&roles_file),
+            successors: None,
+            reserved: None,
+        };
+        let found = import(&src, &*MemoryDb::new().relationships).unwrap();
+        let now = std::time::SystemTime::now();
+        let mut tx = found.tx(now, &Hasher::new().unwrap(), None).unwrap();
+        tx.parts.retain(|p| !matches!(p, TxPart::PutRole(_)));
+        store.commit(&tx).unwrap();
+    }
 }
+
+thread_local! {
+    /// Whether this thread's server serves its accounts from the store.
+    static ON_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The cases named, run again with the accounts served from the store.
+macro_rules! on_store {
+    ($($case:ident),* $(,)?) => {
+        mod on_store {
+            $(#[test]
+            fn $case() {
+                super::ON_STORE.set(true);
+                super::$case()
+            })*
+        }
+    };
+}
+
+on_store!(
+    a_change_reaches_the_account_on_both_wires_at_once,
+    a_masked_session_is_told_without_what_its_mask_denies_through_an_edit,
+    a_role_is_given_only_by_someone_holding_what_it_grants,
+);
 
 async fn start() -> Running {
     start_with(None).await
@@ -81,35 +134,55 @@ async fn start_bulk(roles: Option<&str>, bulk_rows: usize) -> Running {
 async fn start_core(
     roles: Option<&str>,
     bulk_rows: usize,
-    with: impl FnOnce(Core, Arc<hxd_auth_file::FileAuth>) -> Core,
+    with: impl FnOnce(Core, Arc<dyn hxd_core::AccountDirectory>) -> Core,
 ) -> Running {
     let accounts = tempfile::tempdir().unwrap();
+    // On the store, the files are imported from beside its core file.
+    let on_store = ON_STORE.get();
+    let dir = match on_store {
+        true => accounts.path().join("accounts"),
+        false => accounts.path().to_owned(),
+    };
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
-        accounts.path().join("guest.toml"),
+        dir.join("guest.toml"),
         "name = \"guest\"\n[access]\nread_chat = true\n",
     )
     .unwrap();
     for (login, access) in ACCOUNTS {
         write(
-            accounts.path(),
+            &dir,
             login,
             &format!("password = \"pw\"\n[access]\n{access}"),
         );
     }
-    let mut files = hxd_auth_file::FileAuth::new(accounts.path());
+    let mut files = hxd_auth_file::FileAuth::new(&dir);
     let mut core = Core::new().with_bulk_rows(bulk_rows);
+    let path = accounts.path().join("roles.toml");
     if let Some(roles) = roles {
-        let path = accounts.path().join("roles.toml");
         std::fs::write(&path, roles).unwrap();
-        files = files.with_roles(path).unwrap();
+        files = files.with_roles(&path).unwrap();
         core = core.with_system(hxd_core::SystemPolicy::default());
     }
-    let files = Arc::new(files);
-    let core = Arc::new(with(core.with_admin(files.clone()), files.clone()));
+    let store = on_store.then(|| {
+        let roles = roles.map(|_| path.as_path());
+        hxd::accounts_on_store(accounts.path(), &dir, roles).unwrap()
+    });
+    let (auth, admin, directory): (
+        Arc<dyn hxd_core::AuthBackend>,
+        Arc<dyn hxd_core::AccountAdmin>,
+        Arc<dyn hxd_core::AccountDirectory>,
+    ) = match &store {
+        Some(a) => (a.clone(), a.clone(), a.clone()),
+        None => {
+            let a = Arc::new(files);
+            (a.clone(), a.clone(), a)
+        }
+    };
+    let core = Arc::new(with(core.with_admin(admin), directory));
     if roles.is_some() {
         core.start_system_session().unwrap();
     }
-    let auth: Arc<dyn hxd_core::AuthBackend> = files;
     let legacy_ctx = ServerCtx {
         core: core.clone(),
         auth: auth.clone(),
@@ -154,6 +227,7 @@ async fn start_core(
         ng: ng.local_addr().unwrap(),
         accounts,
         core,
+        store: store.map(|a| (a, roles.map(str::to_owned))),
     };
     tokio::spawn(hxd_session::serve(legacy, legacy_ctx));
     tokio::spawn(hxd_ng_session::serve(ng, ng_ctx));
@@ -505,8 +579,7 @@ async fn the_classic_editor_changes_only_what_it_can_say() {
 #[tokio::test]
 async fn a_change_reaches_the_account_on_both_wires_at_once() {
     let server = start().await;
-    write(
-        server.accounts.path(),
+    server.put(
         "dana",
         "name = \"Dana\"\npassword = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\n\
          get_user_info = true\nread_users = true\n",
@@ -585,8 +658,7 @@ async fn a_change_reaches_the_account_on_both_wires_at_once() {
 #[tokio::test]
 async fn a_masked_session_is_told_without_what_its_mask_denies_through_an_edit() {
     let server = start().await;
-    write(
-        server.accounts.path(),
+    server.put(
         "dana",
         "password = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\n",
     );
@@ -1286,7 +1358,7 @@ const ROLES: &str = "[role.staff]\ntitle = \"Staff\"\nposition = 10\n\
 #[tokio::test]
 async fn a_role_is_given_only_by_someone_holding_what_it_grants() {
     let server = start_with(Some(ROLES)).await;
-    write(server.accounts.path(), "tess", "password = \"pw\"\n");
+    server.put("tess", "password = \"pw\"\n");
     let mut tess = classic(&server, "tess", "pw").await;
     let (mut modern_tess, _) = ng::Client::account(server.ng, "tess", "pw", "tess-ng")
         .await

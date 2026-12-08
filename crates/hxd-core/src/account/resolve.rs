@@ -6,7 +6,9 @@
 
 use std::collections::BTreeMap;
 
-use super::{Account, AccountConfig, AdminError, Extras, IdentityLink, RoleChange};
+use super::{
+    Account, AccountConfig, AdminError, Extras, IdentityLink, RoleChange, RoleEdit, FIELD_MAX_CHARS,
+};
 use crate::access::{self, bit, AccessBits};
 use crate::admin::EVERYONE;
 
@@ -409,4 +411,67 @@ pub fn overrides(grant: AccessBits, deny: AccessBits) -> BTreeMap<u8, bool> {
             _ => None,
         })
         .collect()
+}
+
+/// Why a role write is refused before anything is read: a name a role
+/// cannot have, an `[extra]` key no role may grant, a title past what a
+/// classic client shows, a color past 0xRRGGBB.
+pub fn role_edit_refusal(edit: &RoleEdit) -> Option<AdminError> {
+    if !valid_name(&edit.name) {
+        return Some(AdminError::BadRole(
+            "A role's name is 1 to 30 lowercase letters, digits, - and _, \
+             starting with a letter or digit.",
+        ));
+    }
+    if (edit.extra.iter().flatten()).any(|k| !EXTRA_KEYS.contains(&k.as_str())) {
+        return Some(AdminError::BadRole(
+            "A role grants only the [extra] keys that say what an account may do.",
+        ));
+    }
+    if (edit.title.as_ref()).is_some_and(|t| t.is_empty() || t.chars().count() > FIELD_MAX_CHARS) {
+        return Some(AdminError::BadRole("A title is 1 to 31 characters."));
+    }
+    if edit.color.flatten().is_some_and(|c| c > 0xff_ffff) {
+        return Some(AdminError::BadRole("A color is 0xRRGGBB."));
+    }
+    None
+}
+
+/// `role` with what `edit` names replaced.
+pub fn edit_role(mut role: Role, edit: &RoleEdit) -> Role {
+    if let Some(title) = &edit.title {
+        role.title = title.clone();
+    }
+    if let Some(color) = edit.color {
+        role.color = color;
+    }
+    if let Some(position) = edit.position {
+        role.position = position;
+    }
+    if let Some(mentionable) = edit.mentionable {
+        role.mentionable = mentionable;
+    }
+    if let Some(access) = edit.access {
+        role.access = access;
+    }
+    if let Some(extra) = &edit.extra {
+        role.extra = Extras::default();
+        for key in extra {
+            if let Some(slot) = extra_slot(&mut role.extra, key) {
+                *slot = true;
+            }
+        }
+    }
+    role
+}
+
+/// Why a row may not be a bot's, with a password or not and linked to a
+/// key or not: a bot has neither, and the guest is never one.
+pub fn bot_refusal(row: &AccountRow, has_password: bool, linked: bool) -> Option<&'static str> {
+    match () {
+        _ if !row.bot => None,
+        _ if has_password => Some("A bot account has no password."),
+        _ if linked => Some("A bot account has no linked identity."),
+        _ => (row.login == "guest").then_some("The guest account cannot be a bot."),
+    }
 }

@@ -5,29 +5,40 @@
 //! verified through the [`Verifier`]'s bound, HOPE proofs through the
 //! [`HopeSecrets`].
 //!
-//! The account writes are not served from here yet: each answers that
-//! the store does not take it, until they move onto the store's commits.
+//! A write is decided from the view and committed with the facts it
+//! was decided on as expectations, in the outbox's commit sequence, and
+//! installed (§5.3): the view swapped for one with what the commit read
+//! back. Telling the sessions stays the caller's, as it is for every
+//! backend. A delete is not served from here yet.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, RwLock};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::time::SystemTime;
 
 use crate::access::AccessBits;
-use crate::account::resolve::{resolve, Roles};
+use crate::account::resolve::{self, resolve, AccountRow, Role, Roles};
 use crate::account_store::password::{
     self, Hasher, HopeSecrets, PasswordHash, Verifier, VerifyError,
 };
-use crate::account_store::{AccountStore, Rows, Snapshot, StoreTx, StoredAccount};
+use crate::account_store::{
+    link, AccountStore, Committed, Expect, Rows, Snapshot, StoreTx, StoredAccount, TxPart,
+};
+use crate::admin::EVERYONE;
 use crate::inbox::{Mailbox, StoreError};
+use crate::outbox::{Job, JobQueue, Outbox, StoreName};
 use crate::{
     Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, AuthBackend, AuthError,
-    LinkCheck, LinkOutcome, Proof, RoleView, UnlinkOutcome, WriteCheck,
+    LinkCheck, LinkOutcome, Proof, RoleCheck, RoleEdit, RoleView, UnlinkOutcome, WriteCheck,
 };
 
 #[cfg(test)]
 mod tests;
 
-/// What a write answers until the writes move onto the store.
-const UNWIRED: &str = "account writes are not served from the store yet";
+/// What a login or a write answers while the view is behind the store.
+const STALE: &str = "busy: the accounts are behind their store until a restart";
+
+/// What a delete answers until it moves onto the store with its jobs.
+const UNWIRED: &str = "account deletes are not served from the store yet";
 
 /// How many password verifies run at once: each holds argon2's memory
 /// for its run, and a handful already reach the CPU's throughput (§6.1),
@@ -39,22 +50,27 @@ pub fn verify_running() -> usize {
 }
 
 /// An account as the view holds it: its rows, and what they resolve to.
+#[derive(PartialEq)]
 struct Entry {
     stored: StoredAccount,
     account: Account,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct View {
     accounts: HashMap<String, Arc<Entry>>,
     by_fp: HashMap<[u8; 32], String>,
+    /// The roles as the store holds them, and as they resolve, with
+    /// `everyone` whether it holds it or not.
+    stored_roles: BTreeMap<String, Role>,
     roles: Arc<Roles>,
 }
 
 impl View {
     fn build(snap: Snapshot) -> View {
         let mut view = View {
-            roles: Arc::new(snap.roles.into_values().collect()),
+            roles: Arc::new(snap.roles.values().cloned().collect()),
+            stored_roles: snap.roles,
             ..View::default()
         };
         for stored in snap.accounts.into_values() {
@@ -88,23 +104,65 @@ impl View {
         }
     }
 
-    /// The next view: this one with each account row `rows` answers as
-    /// it now reads. A role's commit would resolve every holder again,
-    /// and no commit here writes one yet.
+    /// The next view: this one with each row `rows` answers as it now
+    /// reads, and every account resolved again where a role changed.
     fn with(&self, rows: &Rows) -> View {
-        assert!(rows.roles.is_empty(), "a role written through the view");
+        let mut stored_roles = self.stored_roles.clone();
+        for (name, role) in &rows.roles {
+            match role {
+                Some(role) => stored_roles.insert(name.clone(), role.clone()),
+                None => stored_roles.remove(name),
+            };
+        }
+        let roles = match rows.roles.is_empty() {
+            true => self.roles.clone(),
+            false => Arc::new(stored_roles.values().cloned().collect()),
+        };
         let mut next = View {
             accounts: self.accounts.clone(),
             by_fp: self.by_fp.clone(),
-            roles: self.roles.clone(),
+            stored_roles,
+            roles,
         };
-        for (login, stored) in &rows.accounts {
-            next.remove(login);
-            if let Some(stored) = stored {
-                next.put(stored.clone());
+        if !rows.roles.is_empty() {
+            for entry in self.accounts.values() {
+                next.put(entry.stored.clone());
             }
         }
+        // Every touched login out before any is put back: a key moved
+        // between two of them is the second's, whichever sorts first.
+        for login in rows.accounts.keys() {
+            next.remove(login);
+        }
+        for stored in rows.accounts.values().flatten() {
+            next.put(stored.clone());
+        }
         next
+    }
+
+    /// The accounts listing role `name`, every account for `everyone`,
+    /// by login, the reserved one aside.
+    fn holders(&self, name: &str, reserved: Option<&str>) -> Vec<&StoredAccount> {
+        let mut held: Vec<&StoredAccount> = (self.accounts.values())
+            .map(|e| &e.stored)
+            .filter(|s| reserved != Some(s.row.login.as_str()))
+            .filter(|s| name == EVERYONE || s.row.roles.iter().any(|r| r == name))
+            .collect();
+        held.sort_by(|a, b| a.row.login.cmp(&b.row.login));
+        held
+    }
+}
+
+/// A store's queue while no account write owes it a job: the writers run
+/// once the acts write jobs.
+struct NoJobs(StoreName);
+
+impl JobQueue for NoJobs {
+    fn store(&self) -> StoreName {
+        self.0
+    }
+    fn push_job(&self, _: Job) {
+        unreachable!("an account commit queued a job before the writers run")
     }
 }
 
@@ -112,13 +170,15 @@ impl View {
 /// view.
 pub struct Accounts {
     store: Arc<dyn AccountStore>,
+    outbox: Arc<Outbox>,
     view: RwLock<Arc<View>>,
     hasher: Arc<Hasher>,
     verifier: Verifier,
     hope: Option<HopeSecrets>,
     /// The server's own login, which nobody logs in as or looks up.
     reserved: Option<String>,
-    /// Held from a rehash's read of the view through its install.
+    /// Held from a write's read of the view through its install, so a
+    /// rehash at a login does not move a generation a write decided on.
     writes: Mutex<()>,
     /// The logins whose secret did not open, said once a run each.
     unopened: Mutex<HashSet<String>>,
@@ -148,8 +208,10 @@ impl Accounts {
                 );
             }
         }
+        let queues = StoreName::ALL.map(|s| Arc::new(NoJobs(s)) as Arc<dyn JobQueue>);
         Ok(Accounts {
             store,
+            outbox: Arc::new(Outbox::new(queues.into())),
             view: RwLock::new(Arc::new(view)),
             verifier: Verifier::new(hasher.clone(), running, waiting),
             hasher,
@@ -173,11 +235,61 @@ impl Accounts {
         self.view().accounts.get(&login).cloned()
     }
 
-    /// The view replaced by one with what a commit made under `_writing`
-    /// read back.
-    fn install(&self, _writing: &std::sync::MutexGuard<'_, ()>, rows: &Rows) {
-        let next = Arc::new(self.view().with(rows));
-        *self.view.write().unwrap_or_else(|e| e.into_inner()) = next;
+    /// The hold a write takes, refused while an install left the view
+    /// behind the store: a write decided from it could undo what the
+    /// store took.
+    fn writing(&self) -> Result<MutexGuard<'_, ()>, StoreError> {
+        let held = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        match self.outbox.is_stale() {
+            true => Err(StoreError(STALE.into())),
+            false => Ok(held),
+        }
+    }
+
+    /// Commit `tx` in the commit sequence and install it: the view
+    /// swapped, in the sequence's order, for one with what the commit
+    /// read back. The caller holds the locks §9 gives its act, and tells
+    /// the sessions. A failed commit changes nothing.
+    pub fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
+        if self.outbox.is_stale() {
+            return Err(StoreError(STALE.into()));
+        }
+        if tx.parts.iter().any(|p| matches!(p, TxPart::Job(_))) {
+            return Err(StoreError(
+                "no account commit owes a job before the writers run".into(),
+            ));
+        }
+        let pending = self.outbox.commit(&*self.store, tx)?;
+        let committed = pending.committed.clone();
+        pending.install(|c| {
+            let next = Arc::new(self.view().with(&c.rows));
+            *self.view.write().unwrap_or_else(|e| e.into_inner()) = next;
+        });
+        Ok(committed)
+    }
+
+    /// Whether the view is what a fresh load of the store builds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn view_is_loaded(&self) -> bool {
+        *self.view() == View::build(self.store.load().unwrap())
+    }
+
+    /// Commit `parts` over `expect` under the hold of `_writing`, as a
+    /// write decided from the view it read.
+    fn write(
+        &self,
+        _writing: &MutexGuard<'_, ()>,
+        expect: Vec<Expect>,
+        parts: Vec<TxPart>,
+    ) -> Result<(), StoreError> {
+        self.commit(&StoreTx { expect, parts }).map(drop)
+    }
+
+    /// The account `login` resolves to in the view.
+    fn resolved(&self, login: &str) -> Result<Account, StoreError> {
+        (self.view().accounts.get(login))
+            .map(|e| e.account.clone())
+            .ok_or_else(|| StoreError(format!("{login}: not in the view after its write")))
     }
 
     /// `login`'s hash `from` made again at this build's parameters, from
@@ -191,13 +303,8 @@ impl Accounts {
             Ok(None) => return,
             Err(e) => return tracing::warn!(login, "rehash: {e}"),
         };
-        let writing = self.writes.lock().unwrap_or_else(|e| e.into_inner());
-        match self.store.commit(&StoreTx {
-            expect: Vec::new(),
-            parts,
-        }) {
-            Ok(committed) => self.install(&writing, &committed.rows),
-            Err(e) => tracing::info!(login, "rehash not made: {e}"),
+        if let Err(e) = (self.writing()).and_then(|w| self.write(&w, Vec::new(), parts)) {
+            tracing::info!(login, "rehash not made: {e}");
         }
     }
 
@@ -283,6 +390,14 @@ fn valid_login(login: &str) -> bool {
         && !login.starts_with('.')
 }
 
+fn auth_failed(e: StoreError) -> AuthError {
+    AuthError::Backend(e.to_string())
+}
+
+fn admin_failed(e: StoreError) -> AdminError {
+    AdminError::Backend(e.to_string())
+}
+
 /// An account as the mailbox rule keys it, and what it may do.
 fn keyed(account: &Account) -> (Mailbox, AccessBits) {
     let mailbox = match account.identity.fingerprint {
@@ -294,6 +409,10 @@ fn keyed(account: &Account) -> (Mailbox, AccessBits) {
 
 impl AuthBackend for Accounts {
     fn authenticate(&self, login: &str, proof: Proof<'_>) -> Result<Account, AuthError> {
+        // A view behind its store may hold a password changed since.
+        if self.outbox.is_stale() {
+            return Err(AuthError::Backend(STALE.into()));
+        }
         let login = if login.is_empty() { "guest" } else { login };
         match proof {
             Proof::Plain(given) => self.plain(login, given),
@@ -321,41 +440,150 @@ impl AuthBackend for Accounts {
     }
 
     fn find_by_fingerprint(&self, fingerprint: &[u8; 32]) -> Result<Option<Account>, AuthError> {
+        if self.outbox.is_stale() {
+            return Err(AuthError::Backend(STALE.into()));
+        }
+        // The login and its account from one view, so a key moved between
+        // the two reads cannot name another's account.
         let view = self.view();
-        let login = view.by_fp.get(fingerprint);
-        Ok(login.and_then(|l| self.entry(l)).map(|e| e.account.clone()))
+        let login =
+            (view.by_fp.get(fingerprint)).filter(|l| self.reserved.as_deref() != Some(l.as_str()));
+        Ok(login
+            .and_then(|l| view.accounts.get(l))
+            .map(|e| e.account.clone()))
     }
 
     fn link_identity(
         &self,
-        _login: &str,
-        _fingerprint: &[u8; 32],
-        _check: LinkCheck<'_>,
+        login: &str,
+        fingerprint: &[u8; 32],
+        check: LinkCheck<'_>,
     ) -> Result<LinkOutcome, AuthError> {
-        Err(AuthError::Backend(UNWIRED.into()))
+        let writing = self.writing().map_err(auth_failed)?;
+        let entry = self.entry(if login.is_empty() { "guest" } else { login });
+        let entry = entry.ok_or(AuthError::NoSuchAccount)?;
+        let account = entry.account.clone();
+        if account.identity.fingerprint == Some(*fingerprint) {
+            return Ok(LinkOutcome::Already(account));
+        }
+        // A password-less account has nothing to prove: the empty
+        // password, which reaches it, would hand it to whoever asked.
+        if !account.has_password
+            || account.identity.fingerprint.is_some()
+            || !account.identity.allow_self_link
+        {
+            return Ok(LinkOutcome::Refused(account));
+        }
+        if let Some(other) = self.find_by_fingerprint(fingerprint)? {
+            return Ok(LinkOutcome::Taken(other));
+        }
+        check()?;
+        let login = &entry.stored.row.login;
+        let expect = vec![
+            Expect::Generation(login.clone(), entry.stored.generation),
+            Expect::Unlinked(*fingerprint),
+        ];
+        (self.write(&writing, expect, vec![link::link(login, *fingerprint)]))
+            .and_then(|()| self.resolved(login))
+            .map(LinkOutcome::Linked)
+            .map_err(auth_failed)
     }
 
     fn unlink_identity(
         &self,
-        _fingerprint: &[u8; 32],
-        _check: LinkCheck<'_>,
+        fingerprint: &[u8; 32],
+        check: LinkCheck<'_>,
     ) -> Result<UnlinkOutcome, AuthError> {
-        Err(AuthError::Backend(UNWIRED.into()))
+        let writing = self.writing().map_err(auth_failed)?;
+        let view = self.view();
+        let Some(entry) = view.by_fp.get(fingerprint).and_then(|l| self.entry(l)) else {
+            return Ok(UnlinkOutcome::NotLinked);
+        };
+        if !entry.account.has_password {
+            return Ok(UnlinkOutcome::WouldOrphan(entry.account.clone()));
+        }
+        check()?;
+        let login = &entry.stored.row.login;
+        let expect = vec![Expect::Generation(login.clone(), entry.stored.generation)];
+        (self.write(&writing, expect, vec![link::unlink(login)])).map_err(auth_failed)?;
+        Ok(UnlinkOutcome::Unlinked(entry.account.clone()))
     }
 
-    fn rotate_link(&self, _from: &[u8; 32], _to: &[u8; 32]) -> Result<Option<Account>, AuthError> {
-        Err(AuthError::Backend(UNWIRED.into()))
+    fn rotate_link(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Option<Account>, AuthError> {
+        let writing = self.writing().map_err(auth_failed)?;
+        let view = self.view();
+        let Some(entry) = view.by_fp.get(from).and_then(|l| view.accounts.get(l)) else {
+            return Ok(None);
+        };
+        let login = &entry.stored.row.login;
+        if let Some(other) = view.by_fp.get(to) {
+            tracing::warn!(
+                "{login}: its identity rotated to a key that account {other} already links; left as it was"
+            );
+            return Ok(None);
+        }
+        let expect = vec![
+            Expect::Generation(login.clone(), entry.stored.generation),
+            Expect::Unlinked(*to),
+        ];
+        (self.write(&writing, expect, vec![link::link(login, *to)]))
+            .and_then(|()| self.resolved(login))
+            .map(Some)
+            .map_err(auth_failed)
     }
 
     fn find_or_create_linked(
         &self,
-        _proposed: &str,
-        _name: &str,
-        _fingerprint: &[u8; 32],
-        _access: AccessBits,
-        _check: LinkCheck<'_>,
+        proposed: &str,
+        name: &str,
+        fingerprint: &[u8; 32],
+        access: AccessBits,
+        check: LinkCheck<'_>,
     ) -> Result<(Account, bool), AuthError> {
-        Err(AuthError::Backend(UNWIRED.into()))
+        let writing = self.writing().map_err(auth_failed)?;
+        if let Some(existing) = self.find_by_fingerprint(fingerprint)? {
+            return Ok((existing, false));
+        }
+        check()?;
+        let base: String = (proposed.to_ascii_lowercase().chars())
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .take(24)
+            .collect();
+        let base = match base.trim_start_matches(['.', '-']) {
+            "" => format!("id-{}", hl_identity::Fingerprint(*fingerprint).short()),
+            base => base.to_owned(),
+        };
+        // `guest` is the login an empty one resolves to, and the server's
+        // own is never logged in to: an identity given either would hold
+        // a login that refuses it.
+        let view = self.view();
+        let login = std::iter::once(base.clone())
+            .chain((2..=1000).map(|n| format!("{base}-{n}")))
+            .find(|l| {
+                valid_login(l)
+                    && !resolve::is_reserved_login(l)
+                    && self.reserved.as_ref() != Some(l)
+                    && !view.accounts.contains_key(l)
+            })
+            .ok_or_else(|| AuthError::Backend(format!("no free login for {base}")))?;
+        let row = AccountRow {
+            login: login.clone(),
+            name: Some(name.to_owned()),
+            access: resolve::own_access(&BTreeMap::new(), access, view.roles.granted(&[]), None),
+            ..AccountRow::default()
+        };
+        let expect = vec![
+            Expect::Absent(login.clone()),
+            Expect::Unlinked(*fingerprint),
+        ];
+        let parts = vec![
+            TxPart::CreateAccount(row, SystemTime::now()),
+            link::link(&login, *fingerprint),
+        ];
+        (self.write(&writing, expect, parts))
+            .and_then(|()| self.resolved(&login))
+            .map(|a| (a, true))
+            .map_err(auth_failed)
     }
 
     fn reserved_by(&self, name: &str) -> Result<Option<String>, AuthError> {
@@ -386,10 +614,161 @@ impl AccountAdmin for Accounts {
 
     fn write_account(
         &self,
-        _edit: &AccountEdit,
-        _check: WriteCheck<'_>,
+        edit: &AccountEdit,
+        check: WriteCheck<'_>,
     ) -> Result<Account, AdminError> {
-        Err(AdminError::Backend(UNWIRED.into()))
+        let login = edit.login.to_ascii_lowercase();
+        if !valid_login(&login) || self.reserved.as_ref() == Some(&login) || login.starts_with('@')
+        {
+            return Err(AdminError::InvalidLogin);
+        }
+        // Hashed before the hold: an argon2 run is the slow part.
+        let password = match edit.password.as_deref() {
+            Some("") => Some(password::clear(&login)),
+            Some(p) => Some(
+                password::set(&login, p, &self.hasher, self.hope.as_ref())
+                    .map_err(|e| AdminError::Backend(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let writing = self.writing().map_err(admin_failed)?;
+        let view = self.view();
+        let stored = view.accounts.get(&login).map(|e| &e.stored);
+        let existing = view.accounts.get(&login).map(|e| &e.account);
+        let mut row = stored.map_or_else(
+            || AccountRow {
+                login: login.clone(),
+                ..AccountRow::default()
+            },
+            |s| s.row.clone(),
+        );
+        if let Some(name) = &edit.name {
+            row.name = Some(name.clone());
+        }
+        if let Some(bot) = edit.bot {
+            row.bot = bot;
+        }
+        row.roles = resolve::edit_roles(row.roles, &edit.roles, &view.roles)?;
+        let access = (edit.access)
+            .map(|sent| resolve::merge_shown(sent, edit.shown, existing))
+            .map(|a| resolve::keep_bot_messaging(a, existing));
+        if let Some((grant, deny)) = edit.overrides {
+            row.access = resolve::overrides(grant, deny);
+        } else if let Some(access) = access {
+            let baseline = view.roles.granted(&row.roles);
+            row.access = resolve::own_access(&row.access, access, baseline, edit.editor_tier);
+        }
+        let has_password = match &password {
+            Some(TxPart::Password(p)) => p.hash().is_some(),
+            _ => stored.is_some_and(|s| s.password.is_some()),
+        };
+        let fingerprint = stored.and_then(|s| s.fingerprint);
+        let after = resolve(&row, has_password, fingerprint, &view.roles);
+        check(existing, &after)?;
+        if let Some(why) = resolve::bot_refusal(&row, has_password, fingerprint.is_some()) {
+            return Err(AdminError::BadBot(why));
+        }
+        let (expect, part) = match stored {
+            Some(s) => (
+                Expect::Generation(login.clone(), s.generation),
+                TxPart::UpdateAccount(row),
+            ),
+            None => (
+                Expect::Absent(login.clone()),
+                TxPart::CreateAccount(row, SystemTime::now()),
+            ),
+        };
+        // A new account has no password to clear.
+        let password = password.filter(|_| has_password || stored.is_some());
+        let parts = std::iter::once(part).chain(password).collect();
+        (self.write(&writing, vec![expect], parts))
+            .and_then(|()| self.resolved(&login))
+            .map_err(admin_failed)
+    }
+
+    fn write_pronouns(&self, login: &str, pronouns: Option<&str>) -> Result<Account, AdminError> {
+        self.read_account(login)?;
+        let writing = self.writing().map_err(admin_failed)?;
+        let entry = self.entry(login).ok_or(AdminError::NoSuchAccount)?;
+        let row = AccountRow {
+            pronouns: pronouns.map(str::to_owned),
+            ..entry.stored.row.clone()
+        };
+        let login = &row.login.clone();
+        let expect = vec![Expect::Generation(login.clone(), entry.stored.generation)];
+        (self.write(&writing, expect, vec![TxPart::UpdateAccount(row)]))
+            .and_then(|()| self.resolved(login))
+            .map_err(admin_failed)
+    }
+
+    fn write_role(
+        &self,
+        edit: &RoleEdit,
+        create: bool,
+        check: RoleCheck<'_>,
+    ) -> Result<RoleView, AdminError> {
+        if let Some(refused) = resolve::role_edit_refusal(edit) {
+            return Err(refused);
+        }
+        let writing = self.writing().map_err(admin_failed)?;
+        let view = self.view();
+        let before = view.roles.get(&edit.name);
+        match (before, create) {
+            (Some(_), true) => return Err(AdminError::Exists),
+            (None, false) => return Err(AdminError::NoSuchRole),
+            _ => {}
+        }
+        let role = resolve::edit_role(
+            before.cloned().unwrap_or_else(|| Role::empty(&edit.name)),
+            edit,
+        );
+        // Its holders as they read now, and as the write would leave them:
+        // a bit it grants may bring others that derive from it.
+        let roles: Roles = (view.roles.iter().filter(|r| r.name != role.name))
+            .chain([&role])
+            .cloned()
+            .collect();
+        let holders = view.holders(&edit.name, self.reserved.as_deref());
+        let now: Vec<Account> = (holders.iter())
+            .map(|s| view.accounts[&s.row.login].account.clone())
+            .collect();
+        let then: Vec<Account> = (holders.iter())
+            .map(|s| resolve(&s.row, s.password.is_some(), s.fingerprint, &roles))
+            .collect();
+        check(
+            before.map(Role::view).as_ref(),
+            Some(&role.view()),
+            &now,
+            &then,
+        )?;
+        let stored = view.stored_roles.get(&edit.name).cloned();
+        let expect = vec![Expect::RoleIs(edit.name.clone(), stored)];
+        (self.write(&writing, expect, vec![TxPart::PutRole(role.clone())]))
+            .map_err(admin_failed)?;
+        Ok(role.view())
+    }
+
+    fn delete_role(&self, name: &str, check: RoleCheck<'_>) -> Result<(), AdminError> {
+        if name == EVERYONE {
+            return Err(AdminError::BadRole(
+                "everyone is every account, and cannot be deleted.",
+            ));
+        }
+        let writing = self.writing().map_err(admin_failed)?;
+        let view = self.view();
+        let role = view.roles.get(name).ok_or(AdminError::NoSuchRole)?;
+        let holders: Vec<Account> = (view.holders(name, self.reserved.as_deref()).iter())
+            .map(|s| view.accounts[&s.row.login].account.clone())
+            .collect();
+        // Taking a role away brings nothing with it, so there is nobody to
+        // check as the delete leaves them.
+        check(Some(&role.view()), None, &holders, &[])?;
+        let expect = vec![Expect::RoleIs(
+            name.to_owned(),
+            view.stored_roles.get(name).cloned(),
+        )];
+        (self.write(&writing, expect, vec![TxPart::DeleteRole(name.to_owned())]))
+            .map_err(admin_failed)
     }
 
     fn delete_account(

@@ -4738,6 +4738,26 @@ pub fn build_ctx_on_store(
     build_ctx_with(config, voice, files, push, banner, true)
 }
 
+/// The accounts [`build_ctx_on_store`] serves, imported from `accounts`
+/// and `roles` into a core file in `dir` at its first start: for a test
+/// that builds the rest of its server by hand.
+#[doc(hidden)]
+pub fn accounts_on_store(
+    dir: &Path,
+    accounts: &Path,
+    roles: Option<&Path>,
+) -> Result<Arc<Accounts>, String> {
+    let roles = roles.map_or_else(|| dir.join("roles.toml"), Path::to_owned);
+    let text = format!(
+        "[paths]\naccounts = {accounts:?}\n[roles]\nfile = {roles:?}\n\
+         [hope]\nsecret_key = {:?}\n[store]\npath = {:?}\n",
+        dir.join("hope.key"),
+        dir.join("core.db"),
+    );
+    let config: Config = toml::from_str(&text).map_err(|e| e.to_string())?;
+    start_accounts(&config, import::Stop::Never)
+}
+
 /// One backend as the three account traits.
 type Backends = (
     Arc<dyn hxd_core::AuthBackend>,

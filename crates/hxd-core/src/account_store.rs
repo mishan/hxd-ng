@@ -16,6 +16,8 @@ use crate::relationships::{self, Cause, Did, Left, Rekeyed, Report, Work};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod conformance;
+#[cfg(any(test, feature = "test-support"))]
+pub mod failing;
 pub mod link;
 pub mod memory;
 pub mod password;
