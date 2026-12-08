@@ -1749,6 +1749,11 @@ impl Run {
         // A device still refused stays signed out, its slot holding uid 0,
         // which no core hands out, so it reads as ended whatever core runs.
         let who = &self.people[p];
+        // Each frontend claims a linked account's rows at every login, so
+        // a claim a link left unfinished is finished there.
+        if self.linked(p) {
+            self.core.inbox_claim(LOGINS[p], &who.fp());
+        }
         self.ended.insert(0);
         for d in 0..2 {
             match try_attach(&self.core, LOGINS[p], who, d, true) {
@@ -2181,6 +2186,7 @@ impl Run {
         // While an account links nothing, the other's roster may name it
         // twice; what its bare login's entry is told is not the pair's.
         let bare = [!self.linked(0), !self.linked(1)];
+        let mut offers = Vec::new();
         for (p, told) in out.iter_mut().enumerate() {
             for (slot, out) in told.iter_mut().enumerate() {
                 let rx = if slot < 2 {
@@ -2207,6 +2213,7 @@ impl Run {
                         }
                         Event::FriendRequest { login, offer, .. } if login == LOGINS[1 - p] => {
                             self.requested += 1;
+                            offers.extend(offer.clone().map(|o| (p, o)));
                             if slot == 2 {
                                 assert!(offer.is_none(), "{} told an offer", LOGINS[p]);
                             }
@@ -2224,6 +2231,14 @@ impl Run {
                     }
                 }
             }
+        }
+        // An 805 would refuse it: a client shown it could not accept it.
+        for (p, o) in offers {
+            assert!(
+                !self.refused_offer(&o),
+                "{} told an offer the lists refuse",
+                LOGINS[p]
+            );
         }
         out
     }
@@ -2413,7 +2428,8 @@ impl Run {
         );
         // An unlink takes what the unlinked identity presented, and of the
         // other's only a copy that, judged alone once that is gone, no
-        // longer holds.
+        // longer stands: the owed work its sweep runs drops a revoked
+        // device's whoever presented it.
         if matches!(step, Step::Unlink) {
             let keys = self.keys(p);
             let left: Vec<Presentation> = (presented.iter())
@@ -2423,7 +2439,7 @@ impl Run {
             let gone = before.rows.iter().filter(|r| !after.rows.contains(r));
             for row in gone {
                 let orphaned = (left.iter().find(|x| row_of(x) == *row))
-                    .is_some_and(|x| self.judged(x, &left) == Some(false));
+                    .is_some_and(|x| !self.stands(x, &left));
                 assert!(
                     keys.contains(&row.0) || orphaned,
                     "{what}: took the other's evidence"
@@ -2820,6 +2836,24 @@ impl Run {
     /// covers what a rotation has keyed under it since.
     fn identity_revoked(&self, fp: &[u8; 32]) -> bool {
         (self.chain(fp).iter()).any(|k| self.listed.identities.contains(k))
+    }
+
+    /// Whether the lists installed refuse an offer, as an 805 would before
+    /// the drop they owe takes it: its device revoked by the operator, or
+    /// by a registrar under a key of its offerer's chain, or a key of
+    /// either party's chain revoked.
+    fn refused_offer(&self, offer: &[u8]) -> bool {
+        let o = Offer::check(offer, u64::MAX, &[], |_| 0).expect("an offer kept");
+        let cert = DeviceCert::parse(&o.cert).expect("a certificate");
+        let (from, device) = (
+            Fingerprint::of(&cert.identity).0,
+            Fingerprint::of(&cert.device).0,
+        );
+        let chain = self.chain(&from);
+        self.revoked.contains(&device)
+            || (self.listed.devices.iter()).any(|(i, d)| *d == device && chain.contains(i))
+            || self.identity_revoked(&from)
+            || self.identity_revoked(&o.to.0)
     }
 
     /// Whether what is installed now forbids an offer: its device revoked
@@ -3512,6 +3546,21 @@ pub const FOUND: &[&[u32]] = &[
         1264283763, 1916917301, 2844350876, 1614912634, 1807140754, 3822349536,
     ],
     &[222720221, 206374765, 3990115183, 2843651776, 3470215250],
+    // An unlink whose sweep runs a revoked device's owed drop of the other
+    // party's presentation, by the operator's list, then a registrar's.
+    &[711258027, 1935909716, 3311449743, 1603447506],
+    &[1912665237, 56656922, 3635575957, 3955197682],
+    // A relink whose claim fails, finished at the sign-in after it, then a
+    // request from the relinked party to one waiting on its bare login.
+    &[2637249543, 3768409810, 1814410080, 217185106, 2312210560],
+    // A revoked device's drop taking a Reset record, and the upgrade Bob's
+    // request had become, while Alice takes no part.
+    &[4243242867, 2328028384, 180068692, 2351030791, 160973195],
+    // An upgrade offer whose device is revoked with its drop owed, then an
+    // unblock by its target, which is not shown the offer again.
+    &[
+        3230090158, 1138278131, 3200605736, 1098332164, 2640957959, 3232776672, 107, 4263737356,
+    ],
 ];
 
 /// Sequences each reaching an act that tells from what its step left, in
@@ -3560,6 +3609,28 @@ pub const FOUND_CROWDED: &[(u32, &[u32])] = &[
         &[
             286316734, 1981560941, 1303501024, 316890368, 3465367592, 2995535840,
         ],
+    ),
+    // An unblock by the target of an upgrade offer waiting, told the
+    // removal of an entry it never had and shown the offer still.
+    (
+        1,
+        &[
+            3230090158, 1138278131, 3200605736, 1098332164, 2640957959, 3232776672, 4263737356,
+        ],
+    ),
+    // The same, Bob unblocking, reached through a floor and a rotation.
+    (
+        16,
+        &[
+            3895362944, 3436364649, 2804427412, 276863891, 3664564253, 3464189268, 2237964655,
+            1194918527, 484759426, 425661548,
+        ],
+    ),
+    // A relink whose claim fails: Bob's request to Alice's bare login is
+    // shown beside her identity's entry until a sign-in claims it.
+    (
+        29,
+        &[3062178951, 3768409810, 1814410080, 217185106, 2466760682],
     ),
 ];
 
