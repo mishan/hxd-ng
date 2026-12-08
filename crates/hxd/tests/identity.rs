@@ -24,6 +24,33 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
+thread_local! {
+    /// Whether this thread's server serves its accounts from the store.
+    static ON_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The cases named, run again with the accounts served from the store.
+macro_rules! on_store {
+    ($($case:ident),* $(,)?) => {
+        mod on_store {
+            $(#[test]
+            fn $case() {
+                super::ON_STORE.set(true);
+                super::$case()
+            })*
+        }
+    };
+}
+
+on_store!(
+    deny_is_re_decided_when_a_device_on_file_comes_back,
+    create_does_not_make_link_unreachable,
+    a_management_token_still_opens_a_socket,
+    deny_reaches_the_tunnel_inside_the_token_window,
+    linking_an_identity_takes_the_accounts_mail_with_it,
+    an_unlinked_account_is_never_shown_a_cursor_twice,
+);
+
 const REQ_LOGIN: u32 = 0x6b;
 const HDR_TASK: u32 = 0x0001_0000;
 const HDR_SELFINFO: u32 = 0x162;
@@ -210,11 +237,23 @@ async fn start_server_inner(
         "name = \"Alice\"\npassword = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\nsend_msgs = true\nuse_any_name = true\n",
     )
     .unwrap();
-    let file_auth = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let (auth, directory): (
+        Arc<dyn hxd_core::AuthBackend>,
+        Arc<dyn hxd_core::AccountDirectory>,
+    ) = match ON_STORE.get() {
+        true => {
+            let a = hxd::accounts_on_store(dir, &accounts, None).unwrap();
+            (a.clone(), a)
+        }
+        false => {
+            let a = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+            (a.clone(), a)
+        }
+    };
     let core = if inbox {
         Core::new().with_inbox(
             Arc::new(hxd_core::MemoryStore::new()),
-            file_auth.clone(),
+            directory,
             hxd_core::InboxPolicy::default(),
         )
     } else {
@@ -246,7 +285,6 @@ async fn start_server_inner(
         None => core,
     };
     let core = Arc::new(core);
-    let auth: Arc<dyn hxd_core::AuthBackend> = file_auth;
     let legacy_ctx = ServerCtx {
         core: core.clone(),
         auth: auth.clone(),

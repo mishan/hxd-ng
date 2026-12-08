@@ -604,3 +604,159 @@ fn the_fuzz_targets_body_holds_over_its_seeds() {
         super::differential::fuzz_one(tempfile::tempdir().unwrap().path(), &seed);
     }
 }
+
+/// An install as `FileAuth` leaves one: roles, a password account
+/// holding one, a linked account with a password and one without, a
+/// bot, and the reserved login's file.
+const INSTALL: &[(&str, &str)] = &[
+    (
+        "roles.toml",
+        "[role.mods]\ntitle = \"Mods\"\nposition = 2\naccess = { disconnect_users = true }\n\
+         extra = { moderate = true }\n[role.staff]\naccess = { send_chat = true }\n",
+    ),
+    ("accounts/guest.toml", "[access]\nread_chat = true\n"),
+    (
+        "accounts/alice.toml",
+        "password = \"pw\"\nroles = [\"mods\"]\n[access]\nread_chat = true\n",
+    ),
+    (
+        "accounts/bob.toml",
+        "password = \"pw\"\n[identity]\nfingerprint = \"KEY1\"\n",
+    ),
+    (
+        "accounts/carol.toml",
+        "[identity]\nfingerprint = \"KEY2\"\n",
+    ),
+    ("accounts/dave.toml", "bot = true\nroles = [\"staff\"]\n"),
+    ("accounts/system.toml", "password = \"sys\"\n"),
+];
+
+fn bits() -> impl Strategy<Value = hxd_core::AccessBits> {
+    use hxd_core::access::bit;
+    let sets: Vec<&[u8]> = vec![
+        &[],
+        &[bit::READ_CHAT, bit::SEND_CHAT],
+        &[bit::DISCONNECT_USERS, 41],
+        &[bit::CHAT_HISTORY],
+        &[bit::MESSAGING, bit::SEND_CHAT],
+    ];
+    prop::sample::select(sets)
+        .prop_map(|s| (s.iter()).fold(hxd_core::AccessBits::empty(), |a, b| a.with(*b)))
+}
+
+fn key() -> impl Strategy<Value = [u8; 32]> {
+    (1u8..5).prop_map(|n| [n; 32])
+}
+
+fn write() -> impl Strategy<Value = super::differential::Write> {
+    use super::differential::Write;
+    use hxd_core::{AccountEdit, RoleChange, RoleEdit};
+    let login = || {
+        prop::sample::select(vec![
+            "alice", "Bob", "carol", "dave", "eve", "guest", "system", "@ops",
+        ])
+    };
+    let role = || prop::sample::select(vec!["mods", "staff", "everyone", "ghost", "Bad"]);
+    let change = prop_oneof![
+        role().prop_map(|r| RoleChange::Add(r.into())),
+        role().prop_map(|r| RoleChange::Remove(r.into())),
+        prop::collection::vec(role(), 0..3)
+            .prop_map(|r| RoleChange::Set(r.into_iter().map(String::from).collect())),
+    ];
+    let edit = (
+        login(),
+        prop::option::of(prop::sample::select(vec!["Al", ""])),
+        prop::option::of(prop::sample::select(vec!["", "pw2"])),
+        prop::option::of(any::<bool>()),
+        prop::option::of(bits()),
+        prop::option::of(prop::sample::select(vec![31u8, 41])),
+        prop::option::of(bits()),
+        prop::option::of((bits(), bits())),
+        prop::collection::vec(change, 0..2),
+    )
+        .prop_map(
+            |(login, name, password, bot, access, tier, shown, overrides, roles)| {
+                Write::Account(AccountEdit {
+                    login: login.into(),
+                    name: name.map(String::from),
+                    password: password.map(String::from),
+                    bot,
+                    access,
+                    editor_tier: tier,
+                    shown,
+                    // A wire refuses a bit both granted and denied.
+                    overrides: overrides
+                        .map(|(g, d)| (g, hxd_core::AccessBits::from_raw(d.raw() & !g.raw()))),
+                    roles,
+                })
+            },
+        );
+    let role_edit = (
+        role(),
+        prop::option::of(prop::sample::select(vec!["T", ""])),
+        prop::option::of(prop::option::of(prop::sample::select(vec![
+            0xffu32, 0x100_0000,
+        ]))),
+        prop::option::of(0i64..3),
+        prop::option::of(any::<bool>()),
+        prop::option::of(bits()),
+        prop::option::of(prop::sample::select(vec![
+            vec!["moderate"],
+            vec!["inbox"],
+            vec![],
+        ])),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(name, title, color, position, mentionable, access, extra, create)| {
+                let edit = RoleEdit {
+                    name: name.into(),
+                    title: title.map(String::from),
+                    color,
+                    position,
+                    mentionable,
+                    access,
+                    extra: extra.map(|x| x.into_iter().map(String::from).collect()),
+                };
+                Write::Role(edit, create)
+            },
+        );
+    prop_oneof![
+        3 => edit,
+        2 => role_edit,
+        1 => role().prop_map(|r| Write::DeleteRole(r.into())),
+        1 => (login(), prop::option::of(prop::sample::select(vec!["she/her", "x"])))
+            .prop_map(|(l, p)| Write::Pronouns(l.into(), p.map(String::from))),
+        1 => (login(), key()).prop_map(|(l, k)| Write::Link(l.into(), k)),
+        1 => key().prop_map(Write::Unlink),
+        1 => (key(), key()).prop_map(|(a, b)| Write::Rotate(a, b)),
+        1 => (prop::sample::select(vec!["alice", "new", "", "-x"]), key(), bits())
+            .prop_map(|(p, k, a)| Write::CreateLinked(p.into(), k, a)),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    /// Whatever writes an administrator, a login or a rotation makes,
+    /// the store answers each as the files did and is then read as they
+    /// are; one whose commit fails changes nothing.
+    #[test]
+    fn every_write_is_made_on_the_store_as_on_the_files(
+        steps in prop::collection::vec((write(), prop::bool::weighted(0.1), prop::bool::weighted(0.15)), 1..12),
+    ) {
+        let owned: Vec<(&str, String)> = (INSTALL.iter())
+            .map(|(name, body)| (*name, body.replace("KEY1", &fp(1)).replace("KEY2", &fp(2))))
+            .collect();
+        let files: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (*n, b.as_bytes())).collect();
+        let tree = Tree::new(&files);
+        let (accounts, roles) = (tree.path("accounts"), tree.path("roles.toml"));
+        let src = Sources {
+            accounts: &accounts,
+            roles: Some(&roles),
+            successors: None,
+            reserved: Some("system"),
+        };
+        super::differential::twin(&src, &steps);
+    }
+}

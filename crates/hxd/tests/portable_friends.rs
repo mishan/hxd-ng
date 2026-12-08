@@ -72,6 +72,30 @@ fn fp(p: &Person) -> Fingerprint {
     Fingerprint::of(&p.id.public())
 }
 
+thread_local! {
+    /// Whether this thread's server serves its accounts from the store.
+    static ON_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The cases named, run again with the accounts served from the store.
+macro_rules! on_store {
+    ($($case:ident),* $(,)?) => {
+        mod on_store {
+            $(#[test]
+            fn $case() {
+                super::ON_STORE.set(true);
+                super::$case()
+            })*
+        }
+    };
+}
+
+on_store!(
+    an_unlinked_identity_makes_no_more_friendship_acts,
+    an_unlinked_identitys_session_asks_nobody_under_it,
+    a_request_an_unlink_leaves_unanswerable_is_told_gone_to_both_parties,
+);
+
 /// Linked by `carol` on every server.
 fn carol() -> Person {
     person(9)
@@ -107,17 +131,26 @@ fn accounts(dir: &Path, alice: &Person, bob: &Person) -> std::path::PathBuf {
 async fn start(dir: &Path, alice: &Person, bob: &Person, anchors: bool, messaging: bool) -> Server {
     let accounts = accounts(dir, alice, bob);
     let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
-    let auth = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let (auth, admin, directory): (
+        Arc<dyn hxd_core::AuthBackend>,
+        Arc<dyn hxd_core::AccountAdmin>,
+        Arc<dyn hxd_core::AccountDirectory>,
+    ) = match ON_STORE.get() {
+        true => {
+            let a = hxd::accounts_on_store(dir, &accounts, None).unwrap();
+            (a.clone(), a.clone(), a)
+        }
+        false => {
+            let a = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+            (a.clone(), a.clone(), a)
+        }
+    };
     let core = Arc::new(
         Core::new()
-            .with_inbox(
-                store.clone(),
-                auth.clone(),
-                hxd_core::InboxPolicy::default(),
-            )
+            .with_inbox(store.clone(), directory, hxd_core::InboxPolicy::default())
             .with_relationships(store.clone())
             .with_record_cache(store)
-            .with_admin(auth.clone())
+            .with_admin(admin)
             .with_messaging(MessagingPolicy {
                 enabled: messaging,
                 presence_debounce: Duration::from_millis(50),
@@ -130,7 +163,6 @@ async fn start(dir: &Path, alice: &Person, bob: &Person, anchors: bool, messagin
         .await
         .unwrap();
     let flusher = tokio::spawn(hxd::presence_flusher(core.clone()));
-    let auth: Arc<dyn hxd_core::AuthBackend> = auth;
     let legacy_ctx = ServerCtx {
         core: core.clone(),
         auth: auth.clone(),

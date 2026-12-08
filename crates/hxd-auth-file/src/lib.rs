@@ -44,7 +44,6 @@ use std::time::SystemTime;
 
 use hxd_core::access::{self, bit, AccessBits, NAMES};
 use hxd_core::account::resolve::{self as resolution, is_reserved_login};
-use hxd_core::account::FIELD_MAX_CHARS;
 use hxd_core::inbox::Mailbox;
 use hxd_core::{
     Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, AuthBackend, AuthError,
@@ -843,31 +842,8 @@ impl AccountAdmin for FileAuth {
         check: RoleCheck<'_>,
     ) -> Result<RoleView, AdminError> {
         let path = self.roles_file.as_ref().ok_or(AdminError::Unsupported)?;
-        if !roles::valid_name(&edit.name) {
-            return Err(AdminError::BadRole(
-                "A role's name is 1 to 30 lowercase letters, digits, - and _, \
-                 starting with a letter or digit.",
-            ));
-        }
-        if edit
-            .extra
-            .iter()
-            .flatten()
-            .any(|k| !roles::EXTRA_KEYS.contains(&k.as_str()))
-        {
-            return Err(AdminError::BadRole(
-                "A role grants only the [extra] keys that say what an account may do.",
-            ));
-        }
-        if edit
-            .title
-            .as_ref()
-            .is_some_and(|t| t.is_empty() || t.chars().count() > FIELD_MAX_CHARS)
-        {
-            return Err(AdminError::BadRole("A title is 1 to 31 characters."));
-        }
-        if edit.color.flatten().is_some_and(|c| c > 0xff_ffff) {
-            return Err(AdminError::BadRole("A color is 0xRRGGBB."));
+        if let Some(refused) = resolution::role_edit_refusal(edit) {
+            return Err(refused);
         }
         let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
         // The file as it is on disk, which `hxd role` may have changed
