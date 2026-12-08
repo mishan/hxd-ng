@@ -952,13 +952,46 @@ impl Core {
                     .unwrap_or_else(|| FriendEntry::removed(other))
             };
             portable::fields_left(left, i, &mut entry);
-            if entry.state == RosterState::Removed {
+            let removed = entry.state == RosterState::Removed;
+            if removed {
                 entry.withdraw = withdraw.map(<[u8]>::to_vec);
             }
-            self.roster
-                .lock()
-                .unwrap()
-                .tell_mailbox(of, Event::FriendEntry(Box::new(entry)));
+            // A friendships session shown the other's upgrade offer keeps
+            // showing it while it is stored: the removal alone would clear
+            // it, and nothing but the next presentation answered `Reset`
+            // would show it again. One the lists refuse is left as the
+            // drop they owe will tell it, never shown again, as 805 would
+            // refuse it.
+            let waiting = (theirs.and_then(|t| t.pending_out.as_ref()))
+                .filter(|p| removed && p.upgrade)
+                .zip(left.offers[1 - i].as_ref());
+            let refused = waiting.is_some_and(|(_, o)| {
+                let store = self.relationships.as_ref();
+                match (store, other.fingerprint, of.fingerprint) {
+                    (Some(store), Some(a), Some(b)) => {
+                        !matches!(self.offer_refused(store, &o.offer, [a, b]), Ok(false))
+                    }
+                    _ => true,
+                }
+            });
+            let mut r = self.roster.lock().unwrap();
+            let told = Event::FriendEntry(Box::new(entry));
+            match (waiting, refused) {
+                (Some(_), true) => r.tell_plain(of, told),
+                (Some((p, o)), false) => {
+                    r.tell_mailbox(of, told);
+                    r.tell_friendships(
+                        of,
+                        Event::FriendRequest {
+                            login: other.login.clone(),
+                            fingerprint: other.fingerprint,
+                            note: p.note.clone(),
+                            offer: Some(o.offer.clone()),
+                        },
+                    );
+                }
+                (None, _) => r.tell_mailbox(of, told),
+            }
         }
     }
 

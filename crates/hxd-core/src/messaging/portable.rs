@@ -1624,7 +1624,7 @@ impl Core {
     /// until it runs this alone keeps the offer from being made evidence.
     /// It relies on a list installed carrying an unread identity's entries
     /// from the last, as the drops owed for them stay owed.
-    fn offer_refused(
+    pub(super) fn offer_refused(
         &self,
         store: &Arc<dyn RelationshipStore>,
         offer: &[u8],
@@ -2189,18 +2189,18 @@ impl Core {
         Ok(())
     }
 
-    /// A `Reset` record left `left`'s pair: both parties told their
-    /// entries as the drop left them, where the directory names both.
+    /// A `Reset` record left `left`'s pair: each party the directory
+    /// names told its entry as the drop left it.
     fn record_left(&self, left: &Left) {
         // The drop is written already: one the directory cannot answer
-        // for is told nothing rather than told on a guess.
+        // for is told nothing rather than told on a guess, and the other
+        // party, whose request the record may have taken, is told still.
         let named = |m: &Mailbox| {
             m.fingerprint
                 .and_then(|fp| self.mailbox_of(&fp).ok().flatten())
+                .is_some()
         };
-        if left.pair.iter().all(|m| named(m).is_some()) {
-            self.tell_left(left, [true, true]);
-        }
+        self.tell_left(left, left.pair.each_ref().map(named));
     }
 
     /// A presentation `present` answered as replaced, where its evidence
