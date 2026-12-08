@@ -23,6 +23,7 @@ use hxd_session::{cap, Caps, ServerConfig, ServerCtx, TrtpLogin};
 use serde::Deserialize;
 
 pub mod accounts;
+pub mod admin;
 pub mod banner;
 pub mod device;
 pub mod emoji;

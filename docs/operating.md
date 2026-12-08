@@ -1158,6 +1158,8 @@ server has one.
                                    # else [news] db, else hxd-ng.db in the
                                    # directory that holds [paths] accounts
 # sync = "full"                    # e.g.; absent, [inbox] sync, else "normal"
+# admin_socket = ""                # e.g.; absent, <core file>.admin/sock;
+                                   # "" turns it off
 ```
 
 Core data is never moved between files, so a start is refused, naming
@@ -1184,6 +1186,20 @@ the same core file waits a while for it and then refuses to start, and
 it. The lock needs a
 Unix system, and a filesystem whose `flock` works, as SQLite's own
 locking does; elsewhere the server refuses to start.
+
+Once the accounts are kept in the core file, `hxd account` and `hxd role`
+write them through the running server's admin socket, so its sessions
+are told at once, and directly, holding the lock, when no server runs;
+never directly while a server holds it. The socket is made in a
+directory of its own that only the server's user may enter; an existing
+directory others may enter is refused, not changed. It answers that
+user and root alone, and the commands send nothing to a socket in a
+directory others may enter or served by another user. A socket that
+cannot be made is logged and the server runs without it; the commands
+then say so. A stopping server finishes the requests it began before it
+lets go of the core file. Until a release serves
+the accounts from the core file, they edit the accounts directory as
+before.
 
 ### `[roles]`
 

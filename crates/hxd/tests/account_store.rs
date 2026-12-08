@@ -835,33 +835,720 @@ async fn the_readers_run_beside_a_server_on_the_core_file() {
     assert_eq!(hxd::inbox_purge(&config, "carol", None, true), Ok(1));
 }
 
-/// Once the accounts are in the core file, the commands that would write
-/// the files are refused before they write anything, until they reach
-/// the server's admin socket: nothing reads the files any more.
-#[test]
-fn the_file_writes_are_refused_once_imported() {
-    use hxd::accounts::{self, Password};
+/// A server on the core file as `hxd` runs one: holding the file's lock,
+/// with its admin socket where it could make one.
+struct Holding {
+    server: Server,
+    socket: hxd::admin::AdminSocket,
+}
+
+async fn hold_and_serve(dir: &Path, config: &hxd::Config) -> Holding {
+    let lock = hxd::store::hold(&dir.join("core.db")).unwrap();
+    let ctx = hxd::build_ctx_on_store(config, None, None, None, None).unwrap();
+    let ng_ctx = hxd::build_ng_ctx(config, &ctx, None, None, None)
+        .unwrap()
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ng = listener.local_addr().unwrap();
+    let again = hxd::Config::load(&dir.join("hxd-ng.toml")).unwrap();
+    let socket = hxd::admin::listen(Arc::new(again), ctx.core.clone(), lock);
+    tokio::spawn(hxd_ng_session::serve(listener, ng_ctx));
+    Holding {
+        server: Server { legacy: ng, ng },
+        socket,
+    }
+}
+
+/// An install imported into its core file, its config naming the admin
+/// socket `admin`, if given, and a password file.
+fn imported(dir: &Path, admin: Option<&str>) -> hxd::Config {
+    install(dir);
+    let d = dir.display();
+    let socket = admin.map_or(String::new(), |a| format!("admin_socket = {a:?}\n"));
+    let config = config(
+        dir,
+        &format!("[store]\npath = \"{d}/core.db\"\n{socket}[inbox]\ndb = \"{d}/core.db\""),
+    );
+    drop(hxd::start_accounts(&config, Stop::Never).unwrap());
+    std::fs::write(dir.join("pw"), "new-pw\n").unwrap();
+    config
+}
+
+/// One of the operator's commands, as the command line runs it.
+type Write = dyn Fn(&hxd::Config) -> Result<String, String> + Send;
+
+/// The operator's writes, each with whether it is made: as many refused
+/// as made, so the refusals are held to changing nothing.
+fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
+    use hxd::accounts::{self as a, Password};
+    use hxd::roles as r;
+    let pw = dir.join("pw");
+    let file = move || Password::File(pw.clone());
+    let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    vec![
+        (
+            false,
+            Box::new(|c| a::add(c, "alice", None, None, None, &Password::None, false)),
+        ),
+        (
+            true,
+            Box::new({
+                let file = file.clone();
+                move |c| {
+                    a::add(
+                        c,
+                        "zed",
+                        Some("Zed".into()),
+                        None,
+                        Some("send_chat,read_chat"),
+                        &file(),
+                        false,
+                    )
+                }
+            }),
+        ),
+        (
+            false,
+            Box::new({
+                let file = file.clone();
+                move |c| a::passwd(c, "nobody", &file())
+            }),
+        ),
+        (
+            true,
+            Box::new({
+                let file = file.clone();
+                move |c| a::passwd(c, "zed", &file())
+            }),
+        ),
+        (
+            true,
+            Box::new(move |c| a::set_access(c, "alice", &s(&["send_chat=off"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| a::set_access(c, "alice", &s(&["read_chat=off", "bogus=on"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| a::set_roles(c, "alice", &s(&["+ghost"]))),
+        ),
+        (
+            true,
+            Box::new(move |c| a::set_roles(c, "zed", &s(&["+mods"]))),
+        ),
+        (
+            true,
+            Box::new(move |c| a::set_roles(c, "zed", &s(&["-crew", "-crew"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| a::set_access(c, "helper", &s(&["messaging=on"]))),
+        ),
+        (
+            true,
+            Box::new({
+                let file = file.clone();
+                move |c| a::set_bot(c, "helper", false, &file())
+            }),
+        ),
+        (
+            false,
+            Box::new(|c| r::add(c, "Bad!", None, None, None, None)),
+        ),
+        (
+            true,
+            Box::new(|c| {
+                r::add(
+                    c,
+                    "crew",
+                    Some("Crew"),
+                    Some("#00ff00"),
+                    Some(3),
+                    Some("read_chat"),
+                )
+            }),
+        ),
+        (
+            false,
+            Box::new(|c| r::add(c, "crew", None, None, None, None)),
+        ),
+        (
+            true,
+            Box::new(move |c| r::set_access(c, "crew", &s(&["send_chat=on"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| r::set_extra(c, "crew", &s(&["nope=on"]))),
+        ),
+        (
+            true,
+            Box::new(move |c| r::set_extra(c, "crew", &s(&["moderate=on"]))),
+        ),
+        (false, Box::new(|c| r::remove(c, "everyone"))),
+        (
+            true,
+            Box::new(move |c| a::set_roles(c, "zed", &s(&["+crew"]))),
+        ),
+        (true, Box::new(|c| r::remove(c, "crew"))),
+        (false, Box::new(|c| a::remove(c, "nobody"))),
+        (true, Box::new(|c| a::remove(c, "frank"))),
+    ]
+}
+
+/// What the store says after the writes: every account, every role, and
+/// whether the changed password logs in.
+fn written(config: &hxd::Config) -> Vec<String> {
+    let mut said = operator_reads(config);
+    for login in ["zed", "helper", "frank"] {
+        said.push(format!("{:?}", hxd::accounts::show(config, login)));
+    }
+    let store = hxd::start_accounts(config, Stop::Never).unwrap();
+    for login in ["zed", "helper"] {
+        let told = store.authenticate(login, Proof::Plain(b"new-pw"));
+        said.push(format!("{login}: {:?}", told.map(|a| a.login)));
+    }
+    said
+}
+
+/// The operator's writes over the admin socket to a running server, and
+/// the same writes made directly with no server, answer alike and leave
+/// the core file saying the same; on either path a refused write changes
+/// no row, and over the socket tells a session nothing, while a made one
+/// is told it at once.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_operators_writes_answer_alike_over_the_socket_and_directly() {
+    let (by_socket, by_hand) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut answers = Vec::new();
+    for (dir, server) in [(by_socket.path(), true), (by_hand.path(), false)] {
+        let config = Arc::new(imported(dir, None));
+        let held = match server {
+            true => Some(hold_and_serve(dir, &config).await),
+            false => None,
+        };
+        let mut alice = match &held {
+            Some(h) => Some(
+                ng::Client::account(h.server.ng, "alice", "alice-pw", "alice")
+                    .await
+                    .unwrap()
+                    .0,
+            ),
+            None => None,
+        };
+        let mut said = Vec::new();
+        for (n, (made, write)) in operator_writes(dir).into_iter().enumerate() {
+            let before = rows(dir);
+            let c = config.clone();
+            let answer = tokio::task::spawn_blocking(move || write(&c))
+                .await
+                .unwrap();
+            assert_eq!(answer.is_ok(), made, "{n}: {answer:?}");
+            let told = match alice.as_mut() {
+                Some(alice) => {
+                    alice
+                        .request_frame("emoji_list", serde_json::json!({}))
+                        .await
+                        .unwrap();
+                    alice.rx.take_backlog().into_iter().map(|e| e.ev).collect()
+                }
+                None => Vec::new(),
+            };
+            if !made {
+                assert_eq!(rows(dir), before, "{n}: a refused write changed the store");
+                assert_eq!(told, Vec::<String>::new(), "{n}: a refused write was told");
+            } else if n == 4 && server {
+                assert!(told.contains(&"account_changed".to_string()), "{told:?}");
+            }
+            said.push(answer);
+        }
+        drop(held);
+        assert!(!dir.join("accounts").exists() && !dir.join("roles.toml").exists());
+        answers.push((said, written(&config)));
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
+/// A write that finds a server holding the core file and no socket to
+/// reach it by, its socket turned off or one it could not make, is
+/// refused saying so and writes nothing; that server runs on all the
+/// same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_beside_a_server_without_a_socket_is_refused() {
+    for (admin, why) in [("", "admin_socket is off"), ("long", "has no admin socket")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // Longer than a socket's path may be.
+        let long = dir.join("a".repeat(120)).join("sock");
+        let admin = match admin {
+            "" => String::new(),
+            _ => long.display().to_string(),
+        };
+        let config = Arc::new(imported(dir, Some(&admin)));
+        let held = hold_and_serve(dir, &config).await;
+        assert!(!held.socket.is_listening());
+        ng::Client::account(held.server.ng, "alice", "alice-pw", "alice")
+            .await
+            .unwrap();
+        let before = rows(dir);
+        let c = config.clone();
+        let refused = tokio::task::spawn_blocking(move || {
+            hxd::accounts::set_access(&c, "alice", &["send_chat=off".into()])
+        })
+        .await
+        .unwrap();
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains(why)),
+            "{refused:?}"
+        );
+        assert_eq!(rows(dir), before);
+    }
+}
+
+/// A server starting, holding the core file before it answers, is waited
+/// for. One stopping lets go of the core file only once the act it
+/// began has finished, so a write that finds its socket gone waits, then
+/// is made directly after it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_waits_for_a_server_starting_or_stopping() {
+    use std::time::Duration;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
-    install(dir);
-    let config = pinned(dir);
-    drop(hxd::start_accounts(&config, Stop::Never).unwrap());
-    let on = ["send_chat=on".to_string()];
-    let refusals = [
-        accounts::add(&config, "zed", None, None, None, &Password::None, false),
-        accounts::set_bot(&config, "alice", true, &Password::None),
-        accounts::passwd(&config, "alice", &Password::None),
-        accounts::set_access(&config, "alice", &on),
-        accounts::set_roles(&config, "alice", &["+mods".to_string()]),
-        accounts::remove(&config, "alice"),
-        hxd::roles::add(&config, "crew", None, None, None, None),
-        hxd::roles::set_access(&config, "mods", &on),
-        hxd::roles::set_extra(&config, "mods", &["can_detach=on".to_string()]),
-        hxd::roles::remove(&config, "mods"),
-    ];
-    for (n, r) in refusals.into_iter().enumerate() {
-        let e = r.expect_err(&n.to_string());
-        assert!(e.contains("admin socket"), "{n}: {e}");
+    let config = Arc::new(imported(dir, None));
+    let early = hxd::store::lock(&dir.join("core.db")).unwrap().unwrap();
+    let write = |change: &'static str| {
+        let c = config.clone();
+        tokio::task::spawn_blocking(move || {
+            hxd::accounts::set_access(&c, "alice", &[change.to_string()])
+        })
+    };
+    let first = write("send_chat=off");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(early);
+    let held = hold_and_serve(dir, &config).await;
+    assert!(first.await.unwrap().is_ok());
+
+    // An act held at its commit by another writer of the file.
+    let blocker = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let held_act = write("send_chat=on");
+    let admitted_by = tokio::time::Instant::now() + Duration::from_secs(10);
+    while held.socket.acts_under_way() == 0 {
+        assert!(
+            !held_act.is_finished(),
+            "the write ended before its act began"
+        );
+        assert!(tokio::time::Instant::now() < admitted_by, "no act began");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(!dir.join("accounts").exists() && !dir.join("roles.toml").exists());
+    let stopping = tokio::task::spawn_blocking(move || drop(held));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        hxd::store::lock(&dir.join("core.db")).unwrap().is_none(),
+        "the lock went while an act was under way"
+    );
+    let after = write("read_chat=off");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!after.is_finished());
+    blocker.execute_batch("ROLLBACK").unwrap();
+    assert!(held_act.await.unwrap().is_ok());
+    stopping.await.unwrap();
+    let told = after.await.unwrap().unwrap();
+    assert!(
+        told.contains("send_chat") && !told.contains("read_chat"),
+        "{told}"
+    );
+}
+
+/// A socket in a directory other users may enter is neither made by the
+/// server nor trusted by the command, which sends nothing to whatever
+/// answers there; and a server does not take over a socket another
+/// answers at.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_socket_is_used_only_where_no_one_else_may_enter() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let open = dir.join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let path = open.join("sock");
+    let config = Arc::new(imported(dir, Some(&path.display().to_string())));
+    let held = hold_and_serve(dir, &config).await;
+    assert!(!held.socket.is_listening());
+    let mode = std::fs::metadata(&open).unwrap().permissions().mode();
+    assert_eq!(
+        mode & 0o777,
+        0o777,
+        "the server changed a directory it did not make"
+    );
+
+    // Answers whatever it is sent as the server would, and says what it
+    // heard.
+    // Greets as the server would, the core file's id and all, and says
+    // what it heard in the time the command takes.
+    let core_id: String = rusqlite::Connection::open(dir.join("core.db"))
+        .unwrap()
+        .query_row(
+            "SELECT value FROM store_meta WHERE key = 'core_id'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let impostor = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    impostor.set_nonblocking(true).unwrap();
+    let heard = std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        for _ in 0..30 {
+            if let Ok((mut s, _)) = impostor.accept() {
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(format!("{{\"core_id\": \"{core_id}\"}}\n").as_bytes());
+                let mut line = String::new();
+                let _ = std::io::BufReader::new(&s).read_line(&mut line);
+                let _ = s.write_all(b"{\"ok\": true, \"result\": \"done\"}\n");
+                return line;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        String::new()
+    });
+    let c = config.clone();
+    let refused = tokio::task::spawn_blocking(move || {
+        hxd::accounts::passwd(
+            &c,
+            "alice",
+            &hxd::accounts::Password::File(c.paths.accounts.with_file_name("pw")),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("nothing was sent")),
+        "{refused:?}"
+    );
+    let heard = heard.join().unwrap();
+    assert!(heard.is_empty(), "the impostor heard {heard}");
+    drop(held);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = Arc::new(imported(dir, None));
+    let first = hold_and_serve(dir, &config).await;
+    let spare = std::fs::File::open(dir.join("pw")).unwrap();
+    let second = hxd::admin::listen(config.clone(), Arc::new(hxd_core::Core::new()), spare);
+    assert!(!second.is_listening());
+    drop(second);
+    let c = config.clone();
+    let made = tokio::task::spawn_blocking(move || {
+        hxd::accounts::set_access(&c, "alice", &["send_chat=off".into()])
+    });
+    assert!(made.await.unwrap().is_ok());
+    drop(first);
+}
+
+/// The socket reads a request whole before acting: one past the bound, cut
+/// short, or not a request is refused and changes nothing, and one
+/// whose client hangs up before the answer is made all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_socket_reads_a_request_whole_and_carries_it_through() {
+    use std::io::{Read, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = Arc::new(imported(dir, None));
+    let _held = hold_and_serve(dir, &config).await;
+    let path = dir.join("core.db.admin").join("sock");
+    let ask = move |request: &[u8], hang_up: bool| {
+        let mut s = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        s.write_all(request).unwrap();
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = String::new();
+        // One cut off past the bound may find the connection reset.
+        if !hang_up {
+            let _ = s.read_to_string(&mut answer);
+        }
+        answer
+    };
+    let rm = b"{\"v\": 1, \"op\": \"account.rm\", \"login\": \"frank\"}";
+    // A whole request of `len` bytes, its last the newline.
+    let padded = |login: &str, len: usize| {
+        let head =
+            format!("{{\"v\": 1, \"op\": \"account.rm\", \"login\": \"{login}\", \"pad\": \"");
+        let pad = "x".repeat(len - head.len() - 3);
+        format!("{head}{pad}\"}}\n").into_bytes()
+    };
+    let at_bound = padded("gina", 64 * 1024);
+    assert_eq!(at_bound.len(), 64 * 1024);
+    let answer = (tokio::task::spawn_blocking({
+        let ask = ask.clone();
+        move || ask(&at_bound, false)
+    }))
+    .await
+    .unwrap();
+    assert!(answer.contains("\"ok\":true"), "{answer}");
+    let before = rows(dir);
+    for request in [
+        padded("frank", 64 * 1024 + 1),
+        rm.to_vec(),
+        b"{\"v\": 1, \"op\": \"account.rm\"}\n".to_vec(),
+    ] {
+        let ask = ask.clone();
+        let answer = tokio::task::spawn_blocking(move || ask(&request, false))
+            .await
+            .unwrap();
+        assert!(!answer.contains("\"ok\":true"), "{answer}");
+    }
+    assert_eq!(rows(dir), before);
+    let whole = [&rm[..], b"\n"].concat();
+    tokio::task::spawn_blocking(move || ask(&whole, true))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if hxd::accounts::show(&config, "frank").is_err() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("frank was not deleted");
+}
+
+/// A socket file left by a server that has gone is removed and the
+/// socket made in its place; past eight requests at once the rest are
+/// refused as busy, doing nothing; and a command that may not enter the
+/// socket's directory is told so, never writing directly.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_socket_replaces_a_dead_one_and_refuses_past_its_bound() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = Arc::new(imported(dir, None));
+    let admin = dir.join("core.db.admin");
+    std::fs::create_dir(&admin).unwrap();
+    std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = admin.join("sock");
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    let held = hold_and_serve(dir, &config).await;
+    assert!(held.socket.is_listening());
+
+    // Each holds a place, sending nothing.
+    let idle: Vec<_> = (0..8)
+        .map(|_| std::os::unix::net::UnixStream::connect(&path).unwrap())
+        .collect();
+    let before = rows(dir);
+    let p = path.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        let mut s = std::os::unix::net::UnixStream::connect(p).unwrap();
+        s.write_all(b"{\"v\": 1, \"op\": \"account.rm\", \"login\": \"frank\"}\n")
+            .unwrap();
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).unwrap();
+        answer
+    })
+    .await
+    .unwrap();
+    assert!(answer.contains("busy"), "{answer}");
+    assert_eq!(rows(dir), before);
+    drop(idle);
+
+    std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let c = config.clone();
+    let refused = tokio::task::spawn_blocking(move || {
+        hxd::accounts::set_access(&c, "alice", &["send_chat=off".into()])
+    })
+    .await
+    .unwrap();
+    std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Root enters any directory, and is answered as the server's user is
+    // where its credentials are read, and refused where they are not.
+    let root = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir).unwrap()) == 0;
+    let read = cfg!(any(target_os = "linux", target_os = "android"));
+    match root {
+        true if read => assert!(refused.is_ok(), "{refused:?}"),
+        true => assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("peer credentials")),
+            "{refused:?}"
+        ),
+        false => {
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("permission denied")),
+                "{refused:?}"
+            );
+            assert_eq!(rows(dir), before);
+        }
+    }
+}
+
+/// Two servers' configs naming one socket path: the command for the
+/// second core file sends nothing to the first's server, whose store is
+/// left as it was.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_sends_nothing_to_another_core_files_server() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let shared = first.path().join("admin").join("sock");
+    let shared = shared.display().to_string();
+    let config = Arc::new(imported(first.path(), Some(&shared)));
+    let held = hold_and_serve(first.path(), &config).await;
+    assert!(held.socket.is_listening());
+    let other = Arc::new(imported(second.path(), Some(&shared)));
+    let before = rows(first.path());
+    let c = other.clone();
+    let refused = tokio::task::spawn_blocking(move || {
+        hxd::accounts::set_access(&c, "alice", &["send_chat=off".into()])
+    })
+    .await
+    .unwrap();
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("another core file")),
+        "{refused:?}"
+    );
+    assert_eq!(rows(first.path()), before);
+}
+
+/// A connection closed before any greeting, as one still queued when its
+/// server stops is, sent nothing: the command waits it out as no server
+/// and, once the lock is free, makes the write directly.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_closed_before_its_greeting_is_waited_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = Arc::new(imported(dir, None));
+    let admin = dir.join("core.db.admin");
+    std::fs::create_dir(&admin).unwrap();
+    std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let closing = std::os::unix::net::UnixListener::bind(admin.join("sock")).unwrap();
+    closing.set_nonblocking(true).unwrap();
+    let lock = hxd::store::lock(&dir.join("core.db")).unwrap().unwrap();
+    let stopping = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < until {
+            if let Ok((s, _)) = closing.accept() {
+                drop(s);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop((closing, lock));
+    });
+    let c = config.clone();
+    let made = tokio::task::spawn_blocking(move || {
+        hxd::accounts::set_access(&c, "alice", &["send_chat=off".into()])
+    })
+    .await
+    .unwrap();
+    stopping.join().unwrap();
+    assert!(made.is_ok(), "{made:?}");
+}
+
+/// Taking away read-chat from an account whose history follows it leaves
+/// history following it, as the files do, rather than naming history as
+/// the account's own.
+#[test]
+fn history_follows_read_chat_through_an_access_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = imported(dir, None);
+    let own = || {
+        let shown = hxd::accounts::show(&config, "kiosk").unwrap();
+        let own = shown.lines().find(|l| l.contains("own keys:")).unwrap();
+        own.to_string()
+    };
+    assert!(!own().contains("read_chat_history"), "{}", own());
+    hxd::accounts::set_access(&config, "kiosk", &["read_chat=off".into()]).unwrap();
+    assert!(!own().contains("read_chat_history"), "{}", own());
+    assert!(own().contains("read_chat=false"), "{}", own());
+}
+
+/// Where the server's credentials are not read, the command sends a
+/// running server nothing and says why.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_sends_nothing_where_it_cannot_read_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = Arc::new(imported(dir, None));
+    let _held = hold_and_serve(dir, &config).await;
+    let before = rows(dir);
+    let c = config.clone();
+    let refused = tokio::task::spawn_blocking(move || {
+        hxd::accounts::set_access(&c, "alice", &["send_chat=off".into()])
+    })
+    .await
+    .unwrap();
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("peer credentials")),
+        "{refused:?}"
+    );
+    assert_eq!(rows(dir), before);
+}
+
+/// History named in the command is the account's own from then on, as a
+/// key written in its file is: taking read-chat away after leaves it on.
+#[test]
+fn history_named_in_the_command_is_kept_through_read_chat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = imported(dir, None);
+    let shown = || hxd::accounts::show(&config, "kiosk").unwrap();
+    hxd::accounts::set_access(&config, "kiosk", &["read_chat_history=on".into()]).unwrap();
+    hxd::accounts::set_access(&config, "kiosk", &["read_chat=off".into()]).unwrap();
+    let access = shown();
+    let access = access.lines().find(|l| l.contains("  access:")).unwrap();
+    assert!(access.contains("read_chat_history"), "{}", shown());
+}
+
+/// History an account names as its own outlasts a role that granted it
+/// too, through an edit that does not name it.
+#[test]
+fn an_own_key_a_role_also_grants_outlasts_the_role() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = imported(dir, None);
+    let history = |c: &hxd::Config| {
+        let shown = hxd::accounts::show(c, "kiosk").unwrap();
+        let access = shown.lines().find(|l| l.contains("  access:")).unwrap();
+        access.contains("read_chat_history")
+    };
+    let on = |k: &str| vec![format!("{k}=on")];
+    let off = |k: &str| vec![format!("{k}=off")];
+    hxd::roles::set_access(&config, "mods", &on("read_chat_history")).unwrap();
+    hxd::accounts::set_roles(&config, "kiosk", &["+mods".into()]).unwrap();
+    hxd::accounts::set_access(&config, "kiosk", &on("read_chat_history")).unwrap();
+    hxd::accounts::set_access(&config, "kiosk", &off("read_chat")).unwrap();
+    hxd::roles::set_access(&config, "mods", &off("read_chat_history")).unwrap();
+    assert!(
+        history(&config),
+        "{}",
+        hxd::accounts::show(&config, "kiosk").unwrap()
+    );
+}
+
+/// The operator's writes made directly with no server, on every Unix:
+/// each made or refused as listed, a refused one changing no row.
+#[test]
+fn the_operators_writes_made_directly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = imported(dir, None);
+    for (n, (made, write)) in operator_writes(dir).into_iter().enumerate() {
+        let before = rows(dir);
+        let answer = write(&config);
+        assert_eq!(answer.is_ok(), made, "{n}: {answer:?}");
+        if !made {
+            assert_eq!(rows(dir), before, "{n}: a refused write changed the store");
+        }
+    }
 }

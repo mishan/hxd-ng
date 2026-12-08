@@ -1749,11 +1749,28 @@ the lock waits for it, logging once, up to a bound, then refuses to
 start.
 
 **Socket.** `[store] admin_socket`, default `<store path>.admin/sock`.
-The server, holding the lock, makes the socket's directory 0700 (owned
-by its uid, refusing one owned by another) and binds inside it, so no
-umask change is needed, which in a multi-threaded process would race the
-other threads' file creation; it removes a stale socket file there
-first. The directory is the first barrier and the peer credentials the
+The server, holding the lock, makes the socket's directory 0700 and
+binds inside it, so no umask change is needed, which in a multi-threaded
+process would race the other threads' file creation; a directory it
+finds there must be its own and entered by nobody else, and is refused,
+never changed, otherwise. It removes a socket file there only when
+nothing answers at it. The command checks the directory before it
+connects, so only a trusted server can keep it waiting there, and
+trusts the socket before it sends
+anything, passwords included: its directory owned by the command's
+user, root or the core file's owner and entered by nobody else, and the
+server's peer credentials one of those users; otherwise it refuses,
+having sent nothing. Once connected it gives the whole exchange one minute, and past it
+says the request may have been sent and its outcome is unknown, never
+retrying. Off Linux, where it does not read the server's credentials,
+it sends nothing and the change is made with the server stopped. A directory it
+may not enter it reports as such, and does not write directly. The lock
+is held by the socket's own handle, which on stopping takes no new
+request (one read meanwhile is answered that the server is stopping,
+and the command waits on as for one starting), waits for every act it
+began, each ending even if it panics, removes its file, and only then
+releases the lock, so a command that finds no socket cannot write
+directly while an act of the socket's is under way. The directory is the first barrier and the peer credentials the
 gate: each connection's (`SO_PEERCRED`, or `getpeereid`) must be the
 server's own uid, or root, or it is closed unanswered. A connection has a
 read deadline (a few seconds for the request), the server takes a
@@ -1770,17 +1787,30 @@ connection.
 
 ```json
 {"v": 1, "op": "account.passwd", "login": "alice", "password": "..."}
-{"ok": true, "result": {"account": {...}}}
-{"ok": false, "error": {"kind": "no_such_account", "message": "..."}}
+{"ok": true, "result": "alice's password is changed; ..."}
+{"ok": false, "error": {"message": "there is no account \"alice\""}}
 ```
 
-Ops are the CLI's and no more: `account.list`, `.show`, `.add`, `.passwd`,
+The server's first line on a connection names its core file's
+`core_id`, and the command sends nothing to a server of another core
+file sharing the socket path; a server that cannot read its `core_id`
+makes no socket. A connection closed before any greeting, as one queued
+while its server stopped is, sent nothing and is waited out as no
+server. A change to an account's or a role's keys
+is applied to it as it stands under `account_writes`, so a write that
+lands meanwhile is kept. A request carries the command's own arguments, and the answer is the
+text the command prints, so the socket and direct mode answer alike by
+construction: both run one function over the same `Core` acts.
+
+Ops are the CLI's writes and no more (`list` and `show` read the store
+read-only, as §12's readers below do, beside a server or not):
+`account.add`, `.passwd`,
 `.access`, `.bot`, `.roles`, `.rm`, `.link`, `.unlink` (new commands,
 for what an operator does today by editing `[identity] fingerprint` by
 hand, as `rotate_link` and `WouldOrphan` tell them to), `.export`,
 `.import`, `.get_toml`, `.put_toml` (for `edit`),
-`store.jobs` (list, and `--skip` with confirmation), `role.list`, `.show`,
-`.add`, `.access`, `.extra`, `.rm`. They run as the operator (above `beyond`), as the CLI
+`store.jobs` (list, and `--skip` with confirmation), `role.add`,
+`.access`, `.extra`, `.rm`. They run as the operator (above `beyond`), as the CLI
 does today, under `account_writes` (an import's hashing and parsing
 done first, with no lock held, so only its transaction runs under it),
 through the same `Core` acts as a
@@ -2471,8 +2501,28 @@ waits for the last.
        but theirs) are refused once the accounts are in the core file,
        before writing anything, until 5b-2 gives them the socket; on a
        server still on the files they write the files as before.
-     - **5b-2**: the admin socket and its handler, and `hxd account` and
-       `hxd role` over it, direct to the store with no server running.
+     - **5b-2** (built): the admin socket (`hxd::admin`) and its
+       handler, and `hxd account` and `hxd role`'s writes over it, or
+       direct to the store with no server running, in place of 5b-1's
+       refusal; both run `admin::run` through `Core`'s acts as the
+       operator (`Core::operator_account_write` and the rest, held to
+       no actor's rule). Where the build says more: a request carries
+       the command's arguments and its answer is the text printed; the
+       command waits ten seconds for a server holding the lock to answer
+       or let go; direct mode checks the schema read-only first, and
+       leaves a delete's jobs pending for the next start's replay. The
+       server's `listen` is called by a server built on the store, which
+       `hxd` is from 5c, so the binary wires it then, handing it the lock
+       the socket's handle releases last. `access key=on|off` on the store changes
+       only the account's own keys it names, each written as the
+       account's own, so an off is withheld whatever a role, another key
+       of the edit or a derivation would give: every other own key stays
+       as stored, whatever its roles grant, and nothing is recomputed
+       against them, so history the account does not name goes on
+       following read-chat. Unlike the files, an off of a bit nothing
+       gives is written too. `add --like` copies the
+       template's access as it resolves, not its own keys; a bot's
+       `messaging` is refused, as a bot's is derived away.
      - **5b-3**: `account.link` and `.unlink`, with their operator acts.
 6. **Transactions for the account acts.** Link, unlink, create-linked
    and the login's claim as single core commits with their jobs (the

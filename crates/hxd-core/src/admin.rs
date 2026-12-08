@@ -103,6 +103,24 @@ fn actor(admin: &dyn AccountAdmin, login: &str, need: u8) -> Result<Account, Adm
     Ok(account)
 }
 
+/// Who changes an account or a role: a session, held to what its account
+/// may do, or the operator at the admin socket or the command line, held
+/// to nothing (`docs/proposals/account-store.md` §12).
+#[derive(Debug, Clone, Copy)]
+enum Editor {
+    Session(Uid),
+    Operator,
+}
+
+impl Editor {
+    fn session(self) -> Option<Uid> {
+        match self {
+            Editor::Session(uid) => Some(uid),
+            Editor::Operator => None,
+        }
+    }
+}
+
 impl Core {
     /// Does this server administer accounts at all?
     pub fn accounts_enabled(&self) -> bool {
@@ -175,15 +193,48 @@ impl Core {
         edit: &RoleEdit,
         create: bool,
     ) -> Result<RoleView, AdminError> {
+        self.role_write_by(Editor::Session(uid), || Ok(edit.clone()), create)
+    }
+
+    /// [`Core::role_write`] for the operator, who may give anything.
+    pub fn operator_role_write(
+        &self,
+        edit: &RoleEdit,
+        create: bool,
+    ) -> Result<RoleView, AdminError> {
+        self.role_write_by(Editor::Operator, || Ok(edit.clone()), create)
+    }
+
+    /// Change role `name` for the operator by `change`, made from the
+    /// role as it stands under the account-write hold, so no write lands
+    /// between the read and the write.
+    pub fn operator_role_update(
+        &self,
+        name: &str,
+        change: impl FnOnce(&RoleView) -> RoleEdit,
+    ) -> Result<RoleView, AdminError> {
+        let admin = self.account_admin()?;
+        let edit = || {
+            let role = (admin.roles().into_iter()).find(|r| r.name == name);
+            role.map(|r| change(&r)).ok_or(AdminError::NoSuchRole)
+        };
+        self.role_write_by(Editor::Operator, edit, false)
+    }
+
+    fn role_write_by(
+        &self,
+        by: Editor,
+        edit: impl FnOnce() -> Result<RoleEdit, AdminError>,
+        create: bool,
+    ) -> Result<RoleView, AdminError> {
         let admin = self.admin.as_deref().ok_or(AdminError::Unsupported)?;
-        if !self.manages_roles(uid) {
-            return Err(AdminError::NotAllowed);
-        }
-        let login = self.login_of(uid)?;
+        let login = self.role_editor(by)?;
         let _writing = self.begin_account_write();
+        let edit = edit()?;
         let shown_before = admin.roles().into_iter().find(|r| r.name == edit.name);
-        let role = admin.write_role(edit, create, &|before, after, now, then| {
-            role_may(admin, &login, before, after, now, then)
+        let role = admin.write_role(&edit, create, &|before, after, now, then| match &login {
+            Some(login) => role_may(admin, login, before, after, now, then),
+            None => Ok(()),
         })?;
         // Before any holder is told: a color never travels as their rows.
         self.refresh_role_colors();
@@ -204,11 +255,17 @@ impl Core {
 
     /// Delete a role for session `uid`, under [`Core::role_write`]'s rule.
     pub fn role_delete(&self, uid: Uid, name: &str) -> Result<(), AdminError> {
+        self.role_delete_by(Editor::Session(uid), name)
+    }
+
+    /// [`Core::role_delete`] for the operator.
+    pub fn operator_role_delete(&self, name: &str) -> Result<(), AdminError> {
+        self.role_delete_by(Editor::Operator, name)
+    }
+
+    fn role_delete_by(&self, by: Editor, name: &str) -> Result<(), AdminError> {
         let admin = self.admin.as_deref().ok_or(AdminError::Unsupported)?;
-        if !self.manages_roles(uid) {
-            return Err(AdminError::NotAllowed);
-        }
-        let login = self.login_of(uid)?;
+        let login = self.role_editor(by)?;
         let _writing = self.begin_account_write();
         // Held through the delete, so no gate comes to name it meanwhile.
         let _rooms = self.room_state.writes.lock().unwrap();
@@ -216,8 +273,9 @@ impl Core {
         if gated.iter().any(|g| g == name) {
             return Err(AdminError::RoleInUse);
         }
-        let deleted = admin.delete_role(name, &|before, after, now, then| {
-            role_may(admin, &login, before, after, now, then)
+        let deleted = admin.delete_role(name, &|before, after, now, then| match &login {
+            Some(login) => role_may(admin, login, before, after, now, then),
+            None => Ok(()),
         });
         // Even one cut short may have taken it from some of its holders.
         self.refresh_role_colors();
@@ -346,26 +404,65 @@ impl Core {
         edit: &AccountEdit,
         mode: WriteMode,
     ) -> Result<Account, AdminError> {
+        self.account_write_by(Editor::Session(uid), || Ok(edit.clone()), mode)
+    }
+
+    /// [`Core::account_write`] for the operator, who may give any account
+    /// anything.
+    pub fn operator_account_write(
+        &self,
+        edit: &AccountEdit,
+        mode: WriteMode,
+    ) -> Result<Account, AdminError> {
+        self.account_write_by(Editor::Operator, || Ok(edit.clone()), mode)
+    }
+
+    /// Change account `login` for the operator by `change`, made from the
+    /// account as it stands under the account-write hold, so no write
+    /// lands between the read and the write.
+    pub fn operator_account_update(
+        &self,
+        login: &str,
+        change: impl FnOnce(&Account) -> Result<AccountEdit, AdminError>,
+    ) -> Result<Account, AdminError> {
+        let admin = self.account_admin()?;
+        let edit = || change(&admin.read_account(login)?);
+        self.account_write_by(Editor::Operator, edit, WriteMode::Modify)
+    }
+
+    fn account_write_by(
+        &self,
+        by: Editor,
+        edit: impl FnOnce() -> Result<AccountEdit, AdminError>,
+        mode: WriteMode,
+    ) -> Result<Account, AdminError> {
         let need = match mode {
             WriteMode::Create => bit::CREATE_USERS,
             WriteMode::Modify | WriteMode::CreateOrModify => bit::MODIFY_USERS,
         };
-        let admin = self.admin_backend(uid, need)?;
-        let login = self.login_of(uid)?;
+        let (admin, login) = self.account_editor(by, need)?;
         let _writing = self.begin_account_write();
         // So no gate comes to name a role this edit gives meanwhile.
         let _rooms = self.room_state.writes.lock().unwrap();
         let gated = self.gated_roles();
-        let account = admin.write_account(edit, &|existing, after| {
-            let actor = actor(admin, &login, need)?;
+        let edit = edit()?;
+        let account = admin.write_account(&edit, &|existing, after| {
+            let actor = login.as_ref().map(|l| actor(admin, l, need)).transpose()?;
             match (mode, existing) {
                 (WriteMode::Create, Some(_)) => return Err(AdminError::Exists),
                 (WriteMode::Modify, None) => return Err(AdminError::NoSuchAccount),
-                (_, None) if !actor.access.has(bit::CREATE_USERS) => {
+                (_, None)
+                    if actor
+                        .as_ref()
+                        .is_some_and(|a| !a.access.has(bit::CREATE_USERS)) =>
+                {
                     return Err(AdminError::NotAllowed)
                 }
                 _ => {}
             }
+            let Some(actor) = actor else {
+                return Ok(());
+            };
             if existing.is_some_and(|a| beyond(&actor, a, &gated)) || beyond(&actor, after, &gated)
             {
                 return Err(AdminError::Outranked);
@@ -379,21 +476,28 @@ impl Core {
     /// Delete the account `login` names for session `uid`, and
     /// disconnect every other session logged in as it.
     pub fn account_delete(&self, uid: Uid, login: &str) -> Result<(), AdminError> {
-        let admin = self.admin_backend(uid, bit::DELETE_USERS)?;
-        let actor_login = self.login_of(uid)?;
+        self.account_delete_by(Editor::Session(uid), login)
+    }
+
+    /// [`Core::account_delete`] for the operator.
+    pub fn operator_account_delete(&self, login: &str) -> Result<(), AdminError> {
+        self.account_delete_by(Editor::Operator, login)
+    }
+
+    fn account_delete_by(&self, by: Editor, login: &str) -> Result<(), AdminError> {
+        let (admin, actor_login) = self.account_editor(by, bit::DELETE_USERS)?;
+        let uid = by.session();
         let _writing = self.begin_account_write();
         let gated = self.gated_roles();
         // One hold from before the account goes until what goes with it
         // has gone: an act, or a rotation, that found it before either
         // lands first, and is purged, or finds it gone.
         let friends = self.friend_writes();
-        let may = |account: &Account| match beyond(
-            &actor(admin, &actor_login, bit::DELETE_USERS)?,
-            account,
-            &gated,
-        ) {
-            true => Err(AdminError::Outranked),
-            false => Ok(()),
+        let may = |account: &Account| match &actor_login {
+            Some(l) if beyond(&actor(admin, l, bit::DELETE_USERS)?, account, &gated) => {
+                Err(AdminError::Outranked)
+            }
+            _ => Ok(()),
         };
         // On the store, what goes with the account goes in its commit, so
         // no send or reaction of a doomed session lands between the two.
@@ -418,7 +522,7 @@ impl Core {
         // purge that takes it, until those writes queue behind it.
         let installed = |account: &Account| {
             self.tell_purged(&told.take());
-            self.end_account(|l| l == account.login, Some(uid));
+            self.end_account(|l| l == account.login, uid);
         };
         if let Some(deleted) = admin.delete_committing(login, &with, &installed) {
             drop((reacting, sends, friends));
@@ -444,7 +548,7 @@ impl Core {
         // whoever is given them next inherits none of it
         // (`docs/private-messages.md` §4).
         if let Some(mailbox) = deleted.take() {
-            self.finish_delete_of(admin, friends, &mailbox, Some(uid));
+            self.finish_delete_of(admin, friends, &mailbox, uid);
         }
         Ok(())
     }
@@ -498,6 +602,34 @@ impl Core {
         if let Err(e) = admin.finish_delete(&of.login) {
             tracing::warn!(login = %of.login, "a delete finishes later: {e}");
         }
+    }
+
+    /// The backend for `by`, and the login of the session it is, holding
+    /// `need`; the operator holds everything.
+    fn account_editor(
+        &self,
+        by: Editor,
+        need: u8,
+    ) -> Result<(&dyn AccountAdmin, Option<String>), AdminError> {
+        match by {
+            Editor::Session(uid) => Ok((self.admin_backend(uid, need)?, Some(self.login_of(uid)?))),
+            Editor::Operator => Ok((self.account_admin()?, None)),
+        }
+    }
+
+    /// The login of the session `by` is, which must manage roles; `None`
+    /// for the operator.
+    fn role_editor(&self, by: Editor) -> Result<Option<String>, AdminError> {
+        match by {
+            Editor::Session(uid) if !self.manages_roles(uid) => Err(AdminError::NotAllowed),
+            Editor::Session(uid) => self.login_of(uid).map(Some),
+            Editor::Operator => Ok(None),
+        }
+    }
+
+    /// The backend, for the operator's reads.
+    pub fn account_admin(&self) -> Result<&dyn AccountAdmin, AdminError> {
+        self.admin.as_deref().ok_or(AdminError::Unsupported)
     }
 
     /// The backend, for a session holding `need`. A server without one
@@ -1137,6 +1269,7 @@ mod tests {
 
     impl AccountAdmin for Parked {
         fn read_account(&self, login: &str) -> Result<Account, AdminError> {
+            self.1.at("read");
             self.0.read_account(login)
         }
         fn list_accounts(&self) -> Result<Vec<Account>, AdminError> {
@@ -1179,6 +1312,31 @@ mod tests {
             deleting.join().unwrap().unwrap();
             let (bob, _) = test_attach(&core, "bob", AccessBits::empty().with(bit::SEND_CHAT));
             assert!(!core.account_settled(bob, epoch));
+        });
+    }
+
+    /// The operator's update reads the account it changes under the
+    /// account-write hold, so no write lands between its read and its
+    /// write: the hold is under way at the read.
+    #[test]
+    fn an_operator_update_reads_its_account_under_the_hold() {
+        let (_, accounts, _) = server();
+        let park = Arc::new(crate::relationships::failing::Park::default());
+        let core = Core::new().with_admin(Arc::new(Parked(accounts, park.clone())));
+        let parked = park.arm("read");
+        std::thread::scope(|t| {
+            let updating = t.spawn(|| {
+                core.operator_account_update("bob", |a| {
+                    Ok(AccountEdit {
+                        login: a.login.clone(),
+                        ..Default::default()
+                    })
+                })
+            });
+            parked.arrived();
+            assert_eq!(core.account_epoch() % 2, 1, "read before the hold");
+            parked.release();
+            updating.join().unwrap().unwrap();
         });
     }
 

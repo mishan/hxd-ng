@@ -22,6 +22,9 @@ pub struct StoreSection {
     pub path: Option<PathBuf>,
     /// The core file's `synchronous`. Absent, `[inbox] sync`.
     pub sync: Option<InboxSync>,
+    /// The admin socket's path; `""` turns it off. Absent, `sock` in the
+    /// directory `<core file>.admin`.
+    pub admin_socket: Option<PathBuf>,
 }
 
 /// A store that may live in a file other than the core's.
@@ -104,7 +107,7 @@ impl Store {
 pub(crate) const ORIGIN: &str = "core_origin";
 /// The core file's random id, which each separate store's file carries,
 /// so no store is brought forward from another server's core.
-const CORE_ID: &str = "core_id";
+pub(crate) const CORE_ID: &str = "core_id";
 /// The core was made by a build that places stores: a section added later
 /// with no file of its own gets one beside the core.
 pub(crate) const CREATED: &str = "created";
