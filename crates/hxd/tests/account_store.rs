@@ -939,6 +939,14 @@ fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
         ),
         (
             true,
+            Box::new(move |c| a::set_roles(c, "zed", &s(&["-crew", "-crew"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| a::set_access(c, "helper", &s(&["messaging=on"]))),
+        ),
+        (
+            true,
             Box::new({
                 let file = file.clone();
                 move |c| a::set_bot(c, "helper", false, &file())
@@ -1123,7 +1131,9 @@ async fn a_write_waits_for_a_server_starting_or_stopping() {
     let blocker = rusqlite::Connection::open(dir.join("core.db")).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     let held_act = write("send_chat=on");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    while held.socket.acts_under_way() == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let stopping = tokio::task::spawn_blocking(move || drop(held));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
@@ -1168,14 +1178,32 @@ async fn the_socket_is_used_only_where_no_one_else_may_enter() {
 
     // Answers whatever it is sent as the server would, and says what it
     // heard.
+    // Greets as the server would, the core file's id and all, and says
+    // what it heard in the time the command takes.
+    let core_id: String = rusqlite::Connection::open(dir.join("core.db"))
+        .unwrap()
+        .query_row(
+            "SELECT value FROM store_meta WHERE key = 'core_id'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     let impostor = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    impostor.set_nonblocking(true).unwrap();
     let heard = std::thread::spawn(move || {
         use std::io::{BufRead, Write};
-        let (mut s, _) = impostor.accept().unwrap();
-        let mut line = String::new();
-        let _ = std::io::BufReader::new(&s).read_line(&mut line);
-        let _ = s.write_all(b"{\"ok\": true, \"result\": \"done\"}\n");
-        line
+        for _ in 0..30 {
+            if let Ok((mut s, _)) = impostor.accept() {
+                s.set_nonblocking(false).unwrap();
+                let _ = s.write_all(format!("{{\"core_id\": \"{core_id}\"}}\n").as_bytes());
+                let mut line = String::new();
+                let _ = std::io::BufReader::new(&s).read_line(&mut line);
+                let _ = s.write_all(b"{\"ok\": true, \"result\": \"done\"}\n");
+                return line;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        String::new()
     });
     let c = config.clone();
     let refused = tokio::task::spawn_blocking(move || {
@@ -1236,13 +1264,25 @@ async fn the_socket_reads_a_request_whole_and_carries_it_through() {
         answer
     };
     let rm = b"{\"v\": 1, \"op\": \"account.rm\", \"login\": \"frank\"}";
+    // A whole request of `len` bytes, its last the newline.
+    let padded = |login: &str, len: usize| {
+        let head =
+            format!("{{\"v\": 1, \"op\": \"account.rm\", \"login\": \"{login}\", \"pad\": \"");
+        let pad = "x".repeat(len - head.len() - 3);
+        format!("{head}{pad}\"}}\n").into_bytes()
+    };
+    let at_bound = padded("gina", 64 * 1024);
+    assert_eq!(at_bound.len(), 64 * 1024);
+    let answer = (tokio::task::spawn_blocking({
+        let ask = ask.clone();
+        move || ask(&at_bound, false)
+    }))
+    .await
+    .unwrap();
+    assert!(answer.contains("\"ok\":true"), "{answer}");
     let before = rows(dir);
-    let padded = format!(
-        "{{\"v\": 1, \"op\": \"account.rm\", \"login\": \"frank\", \"pad\": \"{}\"}}\n",
-        "x".repeat(70 * 1024)
-    );
     for request in [
-        padded.into_bytes(),
+        padded("frank", 64 * 1024 + 1),
         rm.to_vec(),
         b"{\"v\": 1, \"op\": \"account.rm\"}\n".to_vec(),
     ] {
@@ -1313,11 +1353,81 @@ async fn the_socket_replaces_a_dead_one_and_refuses_past_its_bound() {
     .await
     .unwrap();
     std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Root enters any directory, and is answered as the server's user is.
+    let root = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir).unwrap()) == 0;
+    match root {
+        true => assert!(refused.is_ok(), "{refused:?}"),
+        false => {
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.contains("permission denied")),
+                "{refused:?}"
+            );
+            assert_eq!(rows(dir), before);
+        }
+    }
+}
+
+/// Two servers' configs naming one socket path: the command for the
+/// second core file sends nothing to the first's server, whose store is
+/// left as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_sends_nothing_to_another_core_files_server() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let shared = first.path().join("admin").join("sock");
+    let shared = shared.display().to_string();
+    let config = Arc::new(imported(first.path(), Some(&shared)));
+    let held = hold_and_serve(first.path(), &config).await;
+    assert!(held.socket.is_listening());
+    let other = Arc::new(imported(second.path(), Some(&shared)));
+    let before = rows(first.path());
+    let c = other.clone();
+    let refused = tokio::task::spawn_blocking(move || {
+        hxd::accounts::set_access(&c, "alice", &["send_chat=off".into()])
+    })
+    .await
+    .unwrap();
     assert!(
         refused
             .as_ref()
-            .is_err_and(|e| e.contains("permission denied")),
+            .is_err_and(|e| e.contains("another core file")),
         "{refused:?}"
     );
-    assert_eq!(rows(dir), before);
+    assert_eq!(rows(first.path()), before);
+}
+
+/// A connection closed before any greeting, as one still queued when its
+/// server stops is, sent nothing: the command waits it out as no server
+/// and, once the lock is free, makes the write directly.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_closed_before_its_greeting_is_waited_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = Arc::new(imported(dir, None));
+    let admin = dir.join("core.db.admin");
+    std::fs::create_dir(&admin).unwrap();
+    std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let closing = std::os::unix::net::UnixListener::bind(admin.join("sock")).unwrap();
+    closing.set_nonblocking(true).unwrap();
+    let lock = hxd::store::lock(&dir.join("core.db")).unwrap().unwrap();
+    let stopping = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while std::time::Instant::now() < until {
+            if let Ok((s, _)) = closing.accept() {
+                drop(s);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop((closing, lock));
+    });
+    let c = config.clone();
+    let made = tokio::task::spawn_blocking(move || {
+        hxd::accounts::set_access(&c, "alice", &["send_chat=off".into()])
+    })
+    .await
+    .unwrap();
+    stopping.join().unwrap();
+    assert!(made.is_ok(), "{made:?}");
 }

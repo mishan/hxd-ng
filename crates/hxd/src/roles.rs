@@ -59,10 +59,16 @@ fn describe(config: &Config, name: &str) -> Result<String, String> {
 }
 
 /// Role `name` and who holds it, as `admin` has them.
-pub(crate) fn describe_in(admin: &dyn AccountAdmin, name: &str) -> Result<String, String> {
+fn describe_in(admin: &dyn AccountAdmin, name: &str) -> Result<String, String> {
     let role = (admin.roles().into_iter())
         .find(|r| r.name == name)
         .ok_or_else(|| format!("there is no role {name:?}"))?;
+    Ok(describe_view(admin, &role))
+}
+
+/// `role` as written, and who holds it as `admin` reads now; holders that
+/// cannot be read are said to be so rather than failing a write made.
+pub(crate) fn describe_view(admin: &dyn AccountAdmin, role: &hxd_core::RoleView) -> String {
     let (names, raw) = access::names_of(role.access);
     let mut out = format!("{}\n  title: {}\n", role.name, role.title);
     if let Some(color) = role.color {
@@ -81,14 +87,18 @@ pub(crate) fn describe_in(admin: &dyn AccountAdmin, name: &str) -> Result<String
     if role.name == EVERYONE {
         out += "  held by: every account";
     } else {
-        let holders: Vec<String> = (admin.list_accounts().map_err(|e| e.to_string())?)
-            .into_iter()
-            .filter(|a| a.roles.contains(&role.name))
-            .map(|a| a.login)
-            .collect();
-        out += &format!("  held by: {}", holders.join(" "));
+        match admin.list_accounts() {
+            Ok(all) => {
+                let holders: Vec<String> = (all.into_iter())
+                    .filter(|a| a.roles.contains(&role.name))
+                    .map(|a| a.login)
+                    .collect();
+                out += &format!("  held by: {}", holders.join(" "));
+            }
+            Err(e) => out += &format!("  held by: not read ({e})"),
+        }
     }
-    Ok(out)
+    out
 }
 
 /// `hxd role list`: highest position first, as clients order them.

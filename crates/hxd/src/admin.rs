@@ -4,13 +4,14 @@
 //! once, or directly when no server holds it. Both run [`run`], through
 //! the same `Core` acts as a session's, as the operator.
 
-use std::io::{BufRead, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hxd_core::access::bit;
 use hxd_core::admin::WriteMode;
-use hxd_core::{AccountEdit, Core, RoleChange, RoleEdit};
+use hxd_core::{AccountEdit, AdminError, Core, RoleChange, RoleEdit};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -161,25 +162,38 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
             })
         }
         Op::AccountAccess { login, changes } => {
-            let mut access = (admin.read_account(login))
-                .map_err(|e| refused(login, e))?
-                .access;
-            for change in changes {
-                let (key, on) = parse_change(change)?;
-                let b =
-                    hxd_core::access::named(key).ok_or_else(|| format!("no access key {key:?}"))?;
-                access = if on {
-                    access.with(b)
-                } else {
-                    access.without(b)
-                };
-            }
-            let edit = AccountEdit {
-                login: login.clone(),
-                access: Some(access),
-                ..Default::default()
+            let changes = (changes.iter())
+                .map(|change| {
+                    let (key, on) = parse_change(change)?;
+                    let b = hxd_core::access::named(key)
+                        .ok_or_else(|| format!("no access key {key:?}"))?;
+                    Ok((b, on))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let messaging = changes.iter().any(|(b, _)| *b == bit::MESSAGING);
+            let edit = |a: &hxd_core::Account| {
+                // A bot's messaging is derived away whatever is asked, so
+                // a change to it would be reported and not kept.
+                if messaging && a.is_bot() {
+                    return Err(AdminError::Backend(format!(
+                        "a bot takes no part in messaging; `hxd account bot {login} off` first"
+                    )));
+                }
+                let access = (changes.iter()).fold(a.access, |access, (b, on)| match on {
+                    true => access.with(*b),
+                    false => access.without(*b),
+                });
+                Ok(AccountEdit {
+                    login: login.clone(),
+                    access: Some(access),
+                    ..Default::default()
+                })
             };
-            modify(edit).map(|a| describe(&a))
+            #[cfg(test)]
+            tests::before_the_write();
+            (core.operator_account_update(login, edit))
+                .map(|a| describe(&a))
+                .map_err(|e| refused(login, e))
         }
         Op::AccountRoles { login, changes } => {
             let mut edits = Vec::new();
@@ -191,17 +205,32 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                             hxd_auth_file::EVERYONE
                         ))
                     }
-                    (Some("+"), Some(name)) => edits.push(RoleChange::Add(role(name)?.name)),
-                    (Some("-"), Some(name)) => edits.push(RoleChange::Remove(name.into())),
+                    (Some("+"), Some(name)) => edits.push((true, role(name)?.name)),
+                    (Some("-"), Some(name)) => edits.push((false, name.to_string())),
                     _ => return Err(format!("{change:?} is not +role or -role")),
                 }
             }
-            let edit = AccountEdit {
-                login: login.clone(),
-                roles: edits,
-                ..Default::default()
+            // Taking away a role the account does not list changes
+            // nothing, as on the files.
+            let edit = |a: &hxd_core::Account| {
+                let mut listed = a.roles.clone();
+                for (add, name) in &edits {
+                    listed.retain(|n| n != name);
+                    if *add {
+                        listed.push(name.clone());
+                    }
+                }
+                Ok(AccountEdit {
+                    login: login.clone(),
+                    roles: vec![RoleChange::Set(listed)],
+                    ..Default::default()
+                })
             };
-            modify(edit).map(|a| describe(&a))
+            #[cfg(test)]
+            tests::before_the_write();
+            (core.operator_account_update(login, edit))
+                .map(|a| describe(&a))
+                .map_err(|e| refused(login, e))
         }
         Op::AccountRm { login } => {
             (core.operator_account_delete(login)).map_err(|e| refused(login, e))?;
@@ -226,51 +255,64 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                 access: Some(keys),
                 ..Default::default()
             };
-            (core.operator_role_write(&edit, true)).map_err(|e| match e {
-                hxd_core::AdminError::Exists => format!("there is a role {name:?} already"),
+            let made = (core.operator_role_write(&edit, true)).map_err(|e| match e {
+                AdminError::Exists => format!("there is a role {name:?} already"),
                 e => e.to_string(),
             })?;
-            crate::roles::describe_in(admin, name)
+            Ok(crate::roles::describe_view(admin, &made))
         }
         Op::RoleAccess { name, changes } => {
-            let mut access = role(name)?.access;
-            for change in changes {
-                let (key, on) = parse_change(change)?;
-                let b = hxd_auth_file::named_bit(key)
-                    .ok_or_else(|| format!("no access key {key:?}"))?;
-                access = if on {
-                    access.with(b)
-                } else {
-                    access.without(b)
-                };
-            }
-            let edit = RoleEdit {
-                name: name.clone(),
-                access: Some(access),
-                ..Default::default()
+            let changes = (changes.iter())
+                .map(|change| {
+                    let (key, on) = parse_change(change)?;
+                    let b = hxd_auth_file::named_bit(key)
+                        .ok_or_else(|| format!("no access key {key:?}"))?;
+                    Ok((b, on))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let edit = |r: &hxd_core::RoleView| {
+                let access = (changes.iter()).fold(r.access, |access, (b, on)| match on {
+                    true => access.with(*b),
+                    false => access.without(*b),
+                });
+                RoleEdit {
+                    name: name.clone(),
+                    access: Some(access),
+                    ..Default::default()
+                }
             };
-            core.operator_role_write(&edit, false)
-                .map_err(|e| e.to_string())?;
-            crate::roles::describe_in(admin, name)
+            #[cfg(test)]
+            tests::before_the_write();
+            let made = core
+                .operator_role_update(name, edit)
+                .map_err(role_refused(name))?;
+            Ok(crate::roles::describe_view(admin, &made))
         }
         Op::RoleExtra { name, changes } => {
-            let mut extra: Vec<String> = role(name)?.extra.iter().map(|k| k.to_string()).collect();
-            for change in changes {
-                let (key, on) = parse_change(change)?;
-                crate::roles::extra_key(key)?;
-                extra.retain(|k| k != key);
-                if on {
-                    extra.push(key.into());
+            let changes = (changes.iter())
+                .map(|change| {
+                    let (key, on) = parse_change(change)?;
+                    crate::roles::extra_key(key).map(|()| (key.to_string(), on))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let edit = |r: &hxd_core::RoleView| {
+                let mut extra: Vec<String> = r.extra.iter().map(|k| k.to_string()).collect();
+                for (key, on) in &changes {
+                    extra.retain(|k| k != key);
+                    if *on {
+                        extra.push(key.clone());
+                    }
                 }
-            }
-            let edit = RoleEdit {
-                name: name.clone(),
-                extra: Some(extra),
-                ..Default::default()
+                RoleEdit {
+                    name: name.clone(),
+                    extra: Some(extra),
+                    ..Default::default()
+                }
             };
-            core.operator_role_write(&edit, false)
-                .map_err(|e| e.to_string())?;
-            crate::roles::describe_in(admin, name)
+            let made = core
+                .operator_role_update(name, edit)
+                .map_err(role_refused(name))?;
+            Ok(crate::roles::describe_view(admin, &made))
         }
         Op::RoleRm { name } => {
             crate::roles::removable(config, name)?;
@@ -284,6 +326,13 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                 "deleted role {name}; {held} accounts listed it and no longer do"
             ))
         }
+    }
+}
+
+fn role_refused(name: &str) -> impl Fn(AdminError) -> String + '_ {
+    move |e| match e {
+        AdminError::NoSuchRole => format!("there is no role {name:?}"),
+        e => e.to_string(),
     }
 }
 
@@ -366,6 +415,12 @@ impl AdminSocket {
     pub fn is_listening(&self) -> bool {
         self.listening.is_some()
     }
+
+    /// The acts begun and not yet finished, for a test to wait on.
+    #[doc(hidden)]
+    pub fn acts_under_way(&self) -> usize {
+        self.acts.state.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
 }
 
 impl Drop for AdminSocket {
@@ -385,9 +440,17 @@ impl Drop for AdminSocket {
 /// socket.
 pub fn listen(config: Arc<Config>, core: Arc<Core>, lock: std::fs::File) -> AdminSocket {
     let acts = Arc::new(Acts::default());
-    let listening = socket_path(&config).and_then(|path| match bind(&path) {
-        Ok(listener) => {
-            let task = tokio::spawn(accept(listener, config, core, acts.clone()));
+    // A greeting naming no core file would have every command refuse it
+    // for the server's life, so there is no socket instead.
+    let id = core_id(&config).ok_or("the core file's core_id is not readable");
+    let made = |path: &Path| {
+        let id = id.clone()?.to_string();
+        Ok::<_, String>((bind(path)?, id))
+    };
+    let listening = socket_path(&config).and_then(|path| match made(&path) {
+        Ok((listener, id)) => {
+            let greeting = Arc::new(greeting(Some(id)));
+            let task = tokio::spawn(accept(listener, config, core, acts.clone(), greeting));
             Some((path, task))
         }
         Err(e) => {
@@ -443,7 +506,28 @@ fn bind(path: &Path) -> Result<UnixListener, String> {
     UnixListener::bind(path).map_err(|e| e.to_string())
 }
 
-async fn accept(listener: UnixListener, config: Arc<Config>, core: Arc<Core>, acts: Arc<Acts>) {
+/// The core file's `core_id`, by which a command tells the server of its
+/// core file from another's at the same socket path.
+fn core_id(config: &Config) -> Option<String> {
+    let peek = hxd_store_sqlite::peek(&crate::store::core_path(config)).ok()?;
+    peek.meta.get(crate::store::CORE_ID).cloned()
+}
+
+/// What the server says first on every connection, before it reads.
+fn greeting(core_id: Option<String>) -> Vec<u8> {
+    let mut line = serde_json::to_vec(&serde_json::json!({ "core_id": core_id }))
+        .expect("a string serializes");
+    line.push(b'\n');
+    line
+}
+
+async fn accept(
+    listener: UnixListener,
+    config: Arc<Config>,
+    core: Arc<Core>,
+    acts: Arc<Acts>,
+    greeting: Arc<Vec<u8>>,
+) {
     let room = Arc::new(tokio::sync::Semaphore::new(AT_ONCE));
     loop {
         let Ok((stream, _)) = listener.accept().await else {
@@ -459,7 +543,12 @@ async fn accept(listener: UnixListener, config: Arc<Config>, core: Arc<Core>, ac
         }
         let (config, core, acts) = (config.clone(), core.clone(), acts.clone());
         let place = room.clone().try_acquire_owned();
+        let greeting = greeting.clone();
         tokio::spawn(async move {
+            // A client gone already may have left its request whole,
+            // which is made all the same.
+            let mut stream = stream;
+            let _ = stream.write_all(&greeting).await;
             let answer = match place {
                 Ok(_place) => serve(stream, config, core, acts).await,
                 Err(_) => refuse_busy(stream).await,
@@ -482,19 +571,21 @@ async fn serve(
     let (mut read, write) = stream.into_split();
     let (got, line) = read_request(&mut read).await;
     let answered = match got {
-        Ok(Ok(_)) if line.ends_with(b"\n") => match serde_json::from_slice::<Request>(&line) {
-            Ok(Request { v: 1, op }) => match acts.begin() {
-                Some(act) => tokio::task::spawn_blocking(move || {
-                    let _act = act;
-                    run(&core, &config, &op)
-                })
-                .await
-                .unwrap_or_else(|e| Err(format!("the act failed: {e}"))),
-                None => Err(STOPPING.into()),
-            },
-            Ok(_) => Err("a request of another version".into()),
-            Err(_) => Err("not a request".into()),
-        },
+        Ok(Ok(n)) if line.ends_with(b"\n") && n as u64 <= MAX_REQUEST => {
+            match serde_json::from_slice::<Request>(&line) {
+                Ok(Request { v: 1, op }) => match acts.begin() {
+                    Some(act) => tokio::task::spawn_blocking(move || {
+                        let _act = act;
+                        run(&core, &config, &op)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("the act failed: {e}"))),
+                    None => Err(STOPPING.into()),
+                },
+                Ok(_) => Err("a request of another version".into()),
+                Err(_) => Err("not a request".into()),
+            }
+        }
         Ok(Ok(_)) => Err("a request is one line, and short".into()),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("no request in time".into()),
@@ -553,30 +644,86 @@ enum Asked {
 /// Whether what listens at `path` is a server the request, passwords and
 /// all, may go to: in a directory only `trusted` users own and no one
 /// else may enter, and run by one of them.
-fn vouch(
-    path: &Path,
-    stream: &std::os::unix::net::UnixStream,
-    trusted: &[u32],
-) -> Result<(), String> {
+/// Whether the socket's directory is one only `trusted` users own and no
+/// one else may enter; checked before connecting, so only a trusted
+/// server can keep the command waiting at connect.
+fn vouch_dir(path: &Path, trusted: &[u32]) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let dir = path.parent().ok_or("no directory")?;
-    let m = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if !trusted.contains(&m.uid()) || m.mode() & 0o077 != 0 {
-        return Err(format!(
+    let Ok(m) = std::fs::metadata(dir) else {
+        return Ok(());
+    };
+    match trusted.contains(&m.uid()) && m.mode() & 0o077 == 0 {
+        true => Ok(()),
+        false => Err(format!(
             "{} is not a directory only the server's user may enter (owner {}, mode {:o})",
             dir.display(),
             m.uid(),
             m.mode() & 0o777
-        ));
-    }
-    let peer = rustix::net::sockopt::socket_peercred(stream).map_err(|e| e.to_string())?;
-    match trusted.contains(&peer.uid.as_raw()) {
-        true => Ok(()),
-        false => Err(format!("{} is served by another user", path.display())),
+        )),
     }
 }
 
-fn ask(path: &Path, op: &Op, trusted: &[u32]) -> Asked {
+/// The user serving the other end of `stream`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_uid(stream: &std::os::unix::net::UnixStream) -> Result<u32, String> {
+    let peer = rustix::net::sockopt::socket_peercred(stream).map_err(|e| e.to_string())?;
+    Ok(peer.uid.as_raw())
+}
+
+/// Where the server's user cannot be read, nothing is sent to it.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn peer_uid(_: &std::os::unix::net::UnixStream) -> Result<u32, String> {
+    Err(
+        "this platform's peer credentials are not read; stop the server to make the change \
+         directly"
+            .into(),
+    )
+}
+
+/// Why no line was read: the connection closed or was reset before any
+/// byte came, or anything else.
+enum Cut {
+    Closed,
+    Other,
+}
+
+/// One line from `stream` by `deadline`, at most `max` bytes.
+fn read_line_by(
+    stream: &mut std::os::unix::net::UnixStream,
+    deadline: Instant,
+    max: usize,
+) -> Result<Vec<u8>, Cut> {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+    let mut line = Vec::new();
+    let mut byte = [0u8];
+    while line.last() != Some(&b'\n') && line.len() < max {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(Cut::Other)?;
+        (stream.set_read_timeout(Some(left.max(Duration::from_millis(1)))))
+            .map_err(|_| Cut::Other)?;
+        match stream.read(&mut byte) {
+            Ok(1) => line.push(byte[0]),
+            Ok(_) if line.is_empty() => return Err(Cut::Closed),
+            Err(e)
+                if line.is_empty() && matches!(e.kind(), ConnectionReset | ConnectionAborted) =>
+            {
+                return Err(Cut::Closed)
+            }
+            _ => return Err(Cut::Other),
+        }
+    }
+    match line.ends_with(b"\n") {
+        true => Ok(line),
+        false => Err(Cut::Other),
+    }
+}
+
+fn ask(path: &Path, op: &Op, trusted: &[u32], core_id: Option<&str>) -> Asked {
+    if let Err(why) = vouch_dir(path, trusted) {
+        return Asked::Untrusted(why);
+    }
     let mut stream = match std::os::unix::net::UnixStream::connect(path) {
         Ok(stream) => stream,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -587,8 +734,28 @@ fn ask(path: &Path, op: &Op, trusted: &[u32]) -> Asked {
         }
         Err(_) => return Asked::Nobody,
     };
-    if let Err(why) = vouch(path, &stream, trusted) {
-        return Asked::Untrusted(why);
+    match peer_uid(&stream) {
+        Ok(uid) if trusted.contains(&uid) => {}
+        Ok(_) => return Asked::Untrusted(format!("{} is served by another user", path.display())),
+        Err(why) => return Asked::Untrusted(why),
+    }
+    // One deadline for the whole exchange once connected.
+    let deadline = Instant::now() + ANSWER_WAIT;
+    // A connection still queued as its server stopped is closed before
+    // it is greeted: nothing was sent, so it is waited out as no server.
+    let greeted = match read_line_by(&mut stream, deadline, 1024) {
+        Ok(line) => serde_json::from_slice::<serde_json::Value>(&line).ok(),
+        Err(Cut::Closed) => return Asked::Nobody,
+        Err(Cut::Other) => None,
+    };
+    let Some(greeted) = greeted else {
+        return Asked::Untrusted(format!("{} did not greet as a server", path.display()));
+    };
+    if core_id.is_none() || greeted["core_id"].as_str() != core_id {
+        return Asked::Untrusted(format!(
+            "{} is the socket of a server of another core file",
+            path.display()
+        ));
     }
     let mut request = match serde_json::to_vec(&Request {
         v: 1,
@@ -598,13 +765,16 @@ fn ask(path: &Path, op: &Op, trusted: &[u32]) -> Asked {
         Err(e) => return Asked::Answered(Err(e.to_string())),
     };
     request.push(b'\n');
+    let left = deadline.saturating_duration_since(Instant::now());
+    if let Err(e) = stream.set_write_timeout(Some(left.max(Duration::from_millis(1)))) {
+        return Asked::Untrusted(e.to_string());
+    }
     if let Err(e) = stream.write_all(&request) {
         return Asked::Lost(e.to_string());
     }
-    let mut line = String::new();
-    let _ = stream.set_read_timeout(Some(ANSWER_WAIT));
-    let _ = std::io::BufReader::new(stream).read_line(&mut line);
-    let Ok(answer) = serde_json::from_str::<serde_json::Value>(&line) else {
+    let answer = (read_line_by(&mut stream, deadline, 1 << 20).ok())
+        .and_then(|l| serde_json::from_slice::<serde_json::Value>(&l).ok());
+    let Some(answer) = answer else {
         return Asked::Lost("sent, but no answer came".into());
     };
     if answer["error"]["kind"] == "stopping" {
@@ -628,9 +798,10 @@ pub fn request(config: &Config, op: Op) -> Result<String, String> {
     // server run as its own user makes its directory and socket as.
     let owner = std::fs::metadata(&core).map_err(|e| format!("{}: {e}", core.display()))?;
     let trusted = [own_uid(), 0, owner.uid()];
+    let core_id = core_id(config);
     let deadline = Instant::now() + WAIT;
     loop {
-        match socket.as_deref().map(|p| ask(p, &op, &trusted)) {
+        match (socket.as_deref()).map(|p| ask(p, &op, &trusted, core_id.as_deref())) {
             Some(Asked::Answered(answer)) => return answer,
             Some(Asked::Untrusted(why)) => return Err(format!("{why}: nothing was sent")),
             Some(Asked::Lost(why)) => {
@@ -702,8 +873,114 @@ fn direct(config: &Config, op: &Op, _lock: std::fs::File) -> Result<String, Stri
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use hxd_core::access::bit;
+    use hxd_core::{AccountEdit, Core, RoleChange, RoleEdit};
+
+    use super::{run, Op};
+
     pub(super) static PANIC_IN_ACT: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static BEFORE_THE_WRITE: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// What a test runs after a change is parsed and before it is made.
+    pub(super) fn before_the_write() {
+        let hook = BEFORE_THE_WRITE.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Another writer's change, made after `run` has parsed its own and
+    /// before it makes it.
+    fn meanwhile(write: impl FnOnce() + Send + 'static) {
+        *BEFORE_THE_WRITE.lock().unwrap() = Some(Box::new(write));
+    }
+
+    /// An access change to an account or a role is made to it as it
+    /// stands when the write is made, so a write that landed after the
+    /// command parsed its change is kept, not undone.
+    #[test]
+    fn a_key_change_keeps_a_write_made_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        std::fs::write(
+            accounts.join("alice.toml"),
+            "password = \"pw\"\n[access]\nsend_chat = true\nread_chat = true\n",
+        )
+        .unwrap();
+        let roles = dir.path().join("roles.toml");
+        std::fs::write(
+            &roles,
+            "[role.crew]\naccess = { read_chat = true }\n[role.staff]\n",
+        )
+        .unwrap();
+        let store = crate::accounts_on_store(dir.path(), &accounts, Some(&roles)).unwrap();
+        let core = Arc::new(Core::new().with_admin(store));
+        let config = crate::Config::default();
+
+        let other = core.clone();
+        meanwhile(move || {
+            let off = |a: &hxd_core::Account| {
+                Ok(AccountEdit {
+                    login: a.login.clone(),
+                    access: Some(a.access.without(bit::READ_CHAT)),
+                    ..Default::default()
+                })
+            };
+            other.operator_account_update("alice", off).unwrap();
+        });
+        let op = Op::AccountAccess {
+            login: "alice".into(),
+            changes: vec!["send_chat=off".into()],
+        };
+        run(&core, &config, &op).unwrap();
+        let alice = core.account_admin().unwrap().read_account("alice").unwrap();
+        assert!(!alice.access.has(bit::SEND_CHAT), "the command's change");
+        assert!(!alice.access.has(bit::READ_CHAT), "the other writer's");
+
+        let other = core.clone();
+        meanwhile(move || {
+            let staff = |a: &hxd_core::Account| {
+                Ok(AccountEdit {
+                    login: a.login.clone(),
+                    roles: vec![RoleChange::Add("staff".into())],
+                    ..Default::default()
+                })
+            };
+            other.operator_account_update("alice", staff).unwrap();
+        });
+        let op = Op::AccountRoles {
+            login: "alice".into(),
+            changes: vec!["+crew".into()],
+        };
+        run(&core, &config, &op).unwrap();
+        let alice = core.account_admin().unwrap().read_account("alice").unwrap();
+        assert_eq!(alice.roles, ["staff", "crew"]);
+
+        let other = core.clone();
+        meanwhile(move || {
+            let off = |r: &hxd_core::RoleView| RoleEdit {
+                name: r.name.clone(),
+                access: Some(r.access.without(bit::READ_CHAT)),
+                ..Default::default()
+            };
+            other.operator_role_update("crew", off).unwrap();
+        });
+        let op = Op::RoleAccess {
+            name: "crew".into(),
+            changes: vec!["send_chat=on".into()],
+        };
+        run(&core, &config, &op).unwrap();
+        let roles = core.account_admin().unwrap().roles();
+        let crew = roles.iter().find(|r| r.name == "crew").unwrap();
+        assert!(crew.access.has(bit::SEND_CHAT), "the command's change");
+        assert!(!crew.access.has(bit::READ_CHAT), "the other writer's");
+    }
 
     /// An act that panics still ends, so the socket's stop finishes and
     /// lets go of the lock.
@@ -714,6 +991,9 @@ mod tests {
         let core = dir.path().join("core.db");
         let mut config = crate::Config::default();
         config.store.admin_socket = Some(dir.path().join("admin").join("sock"));
+        config.store.path = Some(core.clone());
+        let layout = crate::store::Layout::resolve(&config).unwrap();
+        drop(layout.open_core(true).unwrap());
         let lock = crate::store::lock(&core).unwrap().unwrap();
         let socket = super::listen(
             std::sync::Arc::new(config),

@@ -1754,12 +1754,16 @@ binds inside it, so no umask change is needed, which in a multi-threaded
 process would race the other threads' file creation; a directory it
 finds there must be its own and entered by nobody else, and is refused,
 never changed, otherwise. It removes a socket file there only when
-nothing answers at it. The command trusts the socket before it sends
+nothing answers at it. The command checks the directory before it
+connects, so only a trusted server can keep it waiting there, and
+trusts the socket before it sends
 anything, passwords included: its directory owned by the command's
 user, root or the core file's owner and entered by nobody else, and the
 server's peer credentials one of those users; otherwise it refuses,
-having sent nothing. It waits a minute for an answer and then says the
-request was sent and its outcome unknown, never retrying. A directory it
+having sent nothing. Once connected it gives the whole exchange one minute, and past it
+says the request may have been sent and its outcome is unknown, never
+retrying. Off Linux, where it does not read the server's credentials,
+it sends nothing and the change is made with the server stopped. A directory it
 may not enter it reports as such, and does not write directly. The lock
 is held by the socket's own handle, which on stopping takes no new
 request (one read meanwhile is answered that the server is stopping,
@@ -1787,7 +1791,14 @@ connection.
 {"ok": false, "error": {"message": "there is no account \"alice\""}}
 ```
 
-A request carries the command's own arguments, and the answer is the
+The server's first line on a connection names its core file's
+`core_id`, and the command sends nothing to a server of another core
+file sharing the socket path; a server that cannot read its `core_id`
+makes no socket. A connection closed before any greeting, as one queued
+while its server stopped is, sent nothing and is waited out as no
+server. A change to an account's or a role's keys
+is applied to it as it stands under `account_writes`, so a write that
+lands meanwhile is kept. A request carries the command's own arguments, and the answer is the
 text the command prints, so the socket and direct mode answer alike by
 construction: both run one function over the same `Core` acts.
 
@@ -2504,7 +2515,10 @@ waits for the last.
        `hxd` is from 5c, so the binary wires it then, handing it the lock
        the socket's handle releases last. `access key=on|off` on the store writes the
        account's access through the editor's arithmetic, so a key a role
-       already grants is not also written as the account's own.
+       already grants is not also written as the account's own, and
+       `add --like` copies the template's access as it resolves, not
+       its own keys; a bot's `messaging` is refused, as a bot's is
+       derived away.
      - **5b-3**: `account.link` and `.unlink`, with their operator acts.
 6. **Transactions for the account acts.** Link, unlink, create-linked
    and the login's claim as single core commits with their jobs (the

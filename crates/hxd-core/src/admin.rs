@@ -193,7 +193,7 @@ impl Core {
         edit: &RoleEdit,
         create: bool,
     ) -> Result<RoleView, AdminError> {
-        self.role_write_by(Editor::Session(uid), edit, create)
+        self.role_write_by(Editor::Session(uid), || Ok(edit.clone()), create)
     }
 
     /// [`Core::role_write`] for the operator, who may give anything.
@@ -202,20 +202,37 @@ impl Core {
         edit: &RoleEdit,
         create: bool,
     ) -> Result<RoleView, AdminError> {
-        self.role_write_by(Editor::Operator, edit, create)
+        self.role_write_by(Editor::Operator, || Ok(edit.clone()), create)
+    }
+
+    /// Change role `name` for the operator by `change`, made from the
+    /// role as it stands under the account-write hold, so no write lands
+    /// between the read and the write.
+    pub fn operator_role_update(
+        &self,
+        name: &str,
+        change: impl FnOnce(&RoleView) -> RoleEdit,
+    ) -> Result<RoleView, AdminError> {
+        let admin = self.account_admin()?;
+        let edit = || {
+            let role = (admin.roles().into_iter()).find(|r| r.name == name);
+            role.map(|r| change(&r)).ok_or(AdminError::NoSuchRole)
+        };
+        self.role_write_by(Editor::Operator, edit, false)
     }
 
     fn role_write_by(
         &self,
         by: Editor,
-        edit: &RoleEdit,
+        edit: impl FnOnce() -> Result<RoleEdit, AdminError>,
         create: bool,
     ) -> Result<RoleView, AdminError> {
         let admin = self.admin.as_deref().ok_or(AdminError::Unsupported)?;
         let login = self.role_editor(by)?;
         let _writing = self.begin_account_write();
+        let edit = edit()?;
         let shown_before = admin.roles().into_iter().find(|r| r.name == edit.name);
-        let role = admin.write_role(edit, create, &|before, after, now, then| match &login {
+        let role = admin.write_role(&edit, create, &|before, after, now, then| match &login {
             Some(login) => role_may(admin, login, before, after, now, then),
             None => Ok(()),
         })?;
@@ -387,7 +404,7 @@ impl Core {
         edit: &AccountEdit,
         mode: WriteMode,
     ) -> Result<Account, AdminError> {
-        self.account_write_by(Editor::Session(uid), edit, mode)
+        self.account_write_by(Editor::Session(uid), || Ok(edit.clone()), mode)
     }
 
     /// [`Core::account_write`] for the operator, who may give any account
@@ -397,13 +414,26 @@ impl Core {
         edit: &AccountEdit,
         mode: WriteMode,
     ) -> Result<Account, AdminError> {
-        self.account_write_by(Editor::Operator, edit, mode)
+        self.account_write_by(Editor::Operator, || Ok(edit.clone()), mode)
+    }
+
+    /// Change account `login` for the operator by `change`, made from the
+    /// account as it stands under the account-write hold, so no write
+    /// lands between the read and the write.
+    pub fn operator_account_update(
+        &self,
+        login: &str,
+        change: impl FnOnce(&Account) -> Result<AccountEdit, AdminError>,
+    ) -> Result<Account, AdminError> {
+        let admin = self.account_admin()?;
+        let edit = || change(&admin.read_account(login)?);
+        self.account_write_by(Editor::Operator, edit, WriteMode::Modify)
     }
 
     fn account_write_by(
         &self,
         by: Editor,
-        edit: &AccountEdit,
+        edit: impl FnOnce() -> Result<AccountEdit, AdminError>,
         mode: WriteMode,
     ) -> Result<Account, AdminError> {
         let need = match mode {
@@ -415,7 +445,8 @@ impl Core {
         // So no gate comes to name a role this edit gives meanwhile.
         let _rooms = self.room_state.writes.lock().unwrap();
         let gated = self.gated_roles();
-        let account = admin.write_account(edit, &|existing, after| {
+        let edit = edit()?;
+        let account = admin.write_account(&edit, &|existing, after| {
             let actor = login.as_ref().map(|l| actor(admin, l, need)).transpose()?;
             match (mode, existing) {
                 (WriteMode::Create, Some(_)) => return Err(AdminError::Exists),
@@ -1238,6 +1269,7 @@ mod tests {
 
     impl AccountAdmin for Parked {
         fn read_account(&self, login: &str) -> Result<Account, AdminError> {
+            self.1.at("read");
             self.0.read_account(login)
         }
         fn list_accounts(&self) -> Result<Vec<Account>, AdminError> {
@@ -1280,6 +1312,31 @@ mod tests {
             deleting.join().unwrap().unwrap();
             let (bob, _) = test_attach(&core, "bob", AccessBits::empty().with(bit::SEND_CHAT));
             assert!(!core.account_settled(bob, epoch));
+        });
+    }
+
+    /// The operator's update reads the account it changes under the
+    /// account-write hold, so no write lands between its read and its
+    /// write: the hold is under way at the read.
+    #[test]
+    fn an_operator_update_reads_its_account_under_the_hold() {
+        let (_, accounts, _) = server();
+        let park = Arc::new(crate::relationships::failing::Park::default());
+        let core = Core::new().with_admin(Arc::new(Parked(accounts, park.clone())));
+        let parked = park.arm("read");
+        std::thread::scope(|t| {
+            let updating = t.spawn(|| {
+                core.operator_account_update("bob", |a| {
+                    Ok(AccountEdit {
+                        login: a.login.clone(),
+                        ..Default::default()
+                    })
+                })
+            });
+            parked.arrived();
+            assert_eq!(core.account_epoch() % 2, 1, "read before the hold");
+            parked.release();
+            updating.join().unwrap().unwrap();
         });
     }
 
