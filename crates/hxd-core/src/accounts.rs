@@ -251,6 +251,9 @@ impl Accounts {
     /// read back. The caller holds the locks §9 gives its act, and tells
     /// the sessions. A failed commit changes nothing.
     pub fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
+        if self.outbox.is_stale() {
+            return Err(StoreError(STALE.into()));
+        }
         if tx.parts.iter().any(|p| matches!(p, TxPart::Job(_))) {
             return Err(StoreError(
                 "no account commit owes a job before the writers run".into(),
@@ -437,9 +440,17 @@ impl AuthBackend for Accounts {
     }
 
     fn find_by_fingerprint(&self, fingerprint: &[u8; 32]) -> Result<Option<Account>, AuthError> {
+        if self.outbox.is_stale() {
+            return Err(AuthError::Backend(STALE.into()));
+        }
+        // The login and its account from one view, so a key moved between
+        // the two reads cannot name another's account.
         let view = self.view();
-        let login = view.by_fp.get(fingerprint);
-        Ok(login.and_then(|l| self.entry(l)).map(|e| e.account.clone()))
+        let login =
+            (view.by_fp.get(fingerprint)).filter(|l| self.reserved.as_deref() != Some(l.as_str()));
+        Ok(login
+            .and_then(|l| view.accounts.get(l))
+            .map(|e| e.account.clone()))
     }
 
     fn link_identity(

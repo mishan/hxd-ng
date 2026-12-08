@@ -475,7 +475,17 @@ fn a_view_left_behind_its_store_answers_no_login_and_takes_no_write() {
         let got = a.authenticate("alice", Proof::Plain(given.as_bytes()));
         assert_eq!(answer(&got), "backend", "{given}");
     }
+    assert!(
+        matches!(a.find_by_fingerprint(&[9; 32]), Err(AuthError::Backend(_))),
+        "a lookup by key"
+    );
     let after = store.load().unwrap();
     assert!(a.write_pronouns("alice", Some("she/her")).is_err());
+    let again = password::set("alice", "newer", &Hasher::cheap(), None).unwrap();
+    let again = StoreTx {
+        expect: Vec::new(),
+        parts: vec![again],
+    };
+    assert!(a.commit(&again).is_err(), "a commit made directly");
     assert_eq!(store.load().unwrap(), after);
 }
