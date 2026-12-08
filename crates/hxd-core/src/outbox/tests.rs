@@ -698,12 +698,56 @@ fn the_owed_tick_queues_a_job_no_install_did() {
     assert_eq!(*gateway.0.lock().unwrap(), [(true, vec![device])]);
 }
 
+/// A gate a store's call stops at once: it says it has come, then waits
+/// to be let go.
+struct Gate {
+    came: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    go: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl Gate {
+    /// The gate, how a test hears a call has come, and lets it go.
+    fn new() -> (
+        Gate,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (came, on_came) = std::sync::mpsc::channel();
+        let (go, on_go) = std::sync::mpsc::channel();
+        let gate = Gate {
+            came: Mutex::new(Some(came)),
+            go: Mutex::new(Some(on_go)),
+        };
+        (gate, on_came, go)
+    }
+
+    fn open() -> Gate {
+        Gate {
+            came: Mutex::default(),
+            go: Mutex::default(),
+        }
+    }
+
+    fn pass(&self) {
+        let (came, go) = (
+            self.came.lock().unwrap().take(),
+            self.go.lock().unwrap().take(),
+        );
+        if let (Some(came), Some(go)) = (came, go) {
+            came.send(()).unwrap();
+            go.recv().unwrap();
+        }
+    }
+}
+
 /// A core whose jobs are read on another connection than its commits:
-/// a commit is seen before its `then`, which waits for `go`.
+/// a commit is seen before its `then`. The first commit stops at
+/// `landed` between the two, and the first read of the jobs at `read`
+/// before it reads.
 struct Beside {
     inner: Arc<MemoryDb>,
-    landed: Mutex<std::sync::mpsc::Sender<()>>,
-    go: Mutex<std::sync::mpsc::Receiver<()>>,
+    landed: Gate,
+    read: Gate,
 }
 
 impl AccountStore for Beside {
@@ -716,12 +760,12 @@ impl AccountStore for Beside {
         then: &mut dyn FnMut(),
     ) -> Result<crate::account_store::Committed, StoreError> {
         let committed = self.inner.commit(tx)?;
-        self.landed.lock().unwrap().send(()).unwrap();
-        self.go.lock().unwrap().recv().unwrap();
+        self.landed.pass();
         then();
         Ok(committed)
     }
     fn jobs(&self, store: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {
+        self.read.pass();
         self.inner.jobs(store, above)
     }
 }
@@ -741,25 +785,18 @@ impl JobQueue for Kept {
     }
 }
 
-/// The owed tick's requeue never takes a job whose commit has landed and
-/// not yet taken its place, wherever the core reads its jobs from: it
-/// waits for the place, and the job is queued once, by its install.
-#[test]
-fn a_requeue_never_takes_a_job_whose_commit_has_no_place_yet() {
-    let (landed, on_land) = std::sync::mpsc::channel();
-    let (go, on_go) = std::sync::mpsc::channel();
-    let store = Arc::new(Beside {
-        inner: Arc::new(MemoryDb::new()),
-        landed: Mutex::new(landed),
-        go: Mutex::new(on_go),
-    });
+fn kept() -> (Arc<Outbox>, Vec<Arc<Kept>>) {
     let kept: Vec<Arc<Kept>> = (StoreName::ALL.iter())
         .map(|s| Arc::new(Kept(*s, Mutex::default())))
         .collect();
     let queues = kept.iter().map(|k| k.clone() as Arc<dyn JobQueue>);
-    let outbox = Arc::new(Outbox::new(queues.collect()));
+    (Arc::new(Outbox::new(queues.collect())), kept)
+}
+
+/// A commit of a push job through `outbox`, on a thread of its own.
+fn committing(outbox: &Arc<Outbox>, store: &Arc<Beside>) -> std::thread::JoinHandle<()> {
     let (o, s) = (outbox.clone(), store.clone());
-    let committer = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let tx = StoreTx {
             expect: Vec::new(),
             parts: vec![TxPart::Job(JobSpec::purge(
@@ -768,20 +805,66 @@ fn a_requeue_never_takes_a_job_whose_commit_has_no_place_yet() {
             ))],
         };
         o.commit(&*s, &tx).unwrap().install(|_| {});
+    })
+}
+
+/// The owed tick's requeue never takes a job whose commit landed during
+/// its read and has not yet taken its place, wherever the core reads its
+/// jobs from: it queues nothing that round, and the job is queued once,
+/// by its install.
+#[test]
+fn a_requeue_never_takes_a_job_whose_commit_has_no_place_yet() {
+    let (landed, on_land, land) = Gate::new();
+    let (read, on_read, let_read) = Gate::new();
+    let store = Arc::new(Beside {
+        inner: Arc::new(MemoryDb::new()),
+        landed,
+        read,
     });
-    on_land.recv().unwrap();
+    let (outbox, kept) = kept();
     let (answered, answer) = std::sync::mpsc::channel();
     let (o, s) = (outbox.clone(), store.clone());
     let tick = std::thread::spawn(move || answered.send(o.requeue(&*s).unwrap()).unwrap());
+    on_read.recv().unwrap();
+    let committer = committing(&outbox, &store);
+    on_land.recv().unwrap();
+    let_read.send(()).unwrap();
     let early = answer.recv_timeout(Duration::from_millis(300));
     assert!(
         early.is_err(),
         "requeued {early:?} before the commit's place"
     );
-    go.send(()).unwrap();
+    land.send(()).unwrap();
     committer.join().unwrap();
     tick.join().unwrap();
     assert_eq!(answer.recv().unwrap(), 0);
+    let pushed = kept.iter().find(|k| k.0 == StoreName::Push).unwrap();
+    assert_eq!(pushed.1.lock().unwrap().len(), 1, "queued once");
+}
+
+/// A requeue whose read of the jobs waits on the store holds no commit
+/// back: a commit through the outbox meanwhile is made and installed.
+#[test]
+fn a_commit_never_waits_on_a_requeues_read() {
+    let (read, on_read, let_read) = Gate::new();
+    let store = Arc::new(Beside {
+        inner: Arc::new(MemoryDb::new()),
+        landed: Gate::open(),
+        read,
+    });
+    let (outbox, kept) = kept();
+    let (o, s) = (outbox.clone(), store.clone());
+    let tick = std::thread::spawn(move || o.requeue(&*s).unwrap());
+    on_read.recv().unwrap();
+    let committer = committing(&outbox, &store);
+    let until = Instant::now() + Duration::from_secs(5);
+    while !committer.is_finished() {
+        assert!(Instant::now() < until, "the commit waited on the read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    committer.join().unwrap();
+    let_read.send(()).unwrap();
+    assert_eq!(tick.join().unwrap(), 0, "the read saw a place taken");
     let pushed = kept.iter().find(|k| k.0 == StoreName::Push).unwrap();
     assert_eq!(pushed.1.lock().unwrap().len(), 1, "queued once");
 }

@@ -1861,7 +1861,7 @@ at the next start, or by the operator.
 | A replay that fails | The start is refused, naming the job; the store as the last applied job left it (§4.4) |
 | A store restored from before the compacted floor | Refused; recreate it or restore a newer copy (§4.4) |
 | Installs out of commit order | Cannot happen: an install waits for the one before it in the commit sequence (§5.3); the harness's out-of-order variant is the negative test that shows why |
-| A writer that learns of jobs other than at their install (by polling the job table) | Not built: the spike broke that way; jobs reach a queue at their install, by replay before serving, or by the owed tick's requeue of a pending job no queue holds, made under the install lock exclusive and only while every commit that took a place is installed (§17, 5a-2) |
+| A writer that learns of jobs other than at their install (by polling the job table) | Not built: the spike broke that way; jobs reach a queue at their install, by replay before serving, or by the owed tick's requeue of a pending job no queue holds, queued under the install lock exclusive and only while every commit that took a place is installed (§17, 5a-2) |
 | A direct-mode CLI against a store an older server still runs | Read-only check first; refused before any migration (§12, C12) |
 | A separate store's resolution moves to another file | Refused against its recorded placement (§4.1) |
 | A job that fails every time | Its store's queue waits behind it; reported at error; `hxd store jobs --skip` lifts it on the operator's word (§4.4) |
@@ -2398,8 +2398,8 @@ waits for the last.
        before a crash is not told after it: a line's count is read
        afresh by the next batch it is owed, and a device so taken stays
        in a uniqush sidecar's copy, which no push names. The owed tick
-       queues a pending job no queue holds (`Outbox::requeue`), under
-       the install lock exclusive and only while every commit that took
+       queues a pending job no queue holds (`Outbox::requeue`),
+       queued under the install lock exclusive and only while every commit that took
        a place is installed, so no job goes ahead of its install; a job
        written outside the sequence below one a store has applied would
        be skipped by the marker, so only a path with no commit through
@@ -2433,11 +2433,13 @@ waits for the last.
        over, as the files pass a tombstone's. The deadline is the
        accounts' own connection to the core file
        (`SqliteStore::open_for_commits`, three seconds); since the
-       writers read the jobs on the shared connection, the owed tick's
-       requeue waits out a commit through the outbox until it has its
-       place, or it would queue that commit's jobs ahead of its install.
-       The mail purge's
-       hold is measured once hxd-load reaches the store, at 5c.
+       writers read the jobs on the shared connection, which can show
+       a commit before it has its place, the owed tick's requeue notes
+       the places taken before and after its read, which it makes
+       holding no lock a commit or an install waits on, and queues
+       nothing when they moved, or it would queue that commit's jobs
+       ahead of its install. The mail purge's hold is measured once
+       hxd-load reaches the store, at 5c.
 6. **Transactions for the account acts.** Link, unlink, create-linked
    and the login's claim as single core commits with their jobs (the
    delete's is 5a-2's, and its hold goes here), the live writes and

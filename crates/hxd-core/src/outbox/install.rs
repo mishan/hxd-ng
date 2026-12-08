@@ -22,9 +22,10 @@ use crate::inbox::StoreError;
 pub struct Outbox {
     /// The next commit's place.
     next: AtomicU64,
-    /// Held from a commit's start to its place taken, and by a read of
-    /// the pending jobs: a store whose jobs are read on another
-    /// connection than its commits shows a commit before its `then`.
+    /// Held from a commit's start to its place taken, and briefly by a
+    /// requeue on each side of its read of the jobs: a store whose jobs
+    /// are read on another connection than its commits shows a commit
+    /// before its `then`.
     committing: Mutex<()>,
     installed: Mutex<Turns>,
     turn: Condvar,
@@ -129,22 +130,35 @@ impl Outbox {
     }
 
     /// Queue every pending job no queue holds, a commit's made outside
-    /// the sequence, answering how many. Under the install lock, so they
-    /// land wholly before or after every live write, and only while
-    /// every commit that took a place is installed: the read waits out
-    /// any commit under way through this outbox until its `then`, so a
-    /// job read is one whose commit has its place, and a job queued
+    /// the sequence, answering how many. Queued under the install lock,
+    /// so they land wholly before or after every live write, and only while
+    /// every commit that took a place is installed, since a job queued
     /// before its install would go ahead of the live writes decided
     /// before it, and of an earlier commit's jobs, which the marker
     /// would then skip.
+    ///
+    /// The read may see a commit landed whose `then` has not yet taken
+    /// its place. So the places taken are noted before the read and
+    /// again after it, each under `committing`, which a commit holds
+    /// from its start through its `then`, and a read across which they
+    /// moved queues nothing, for the next tick to retry. A job the read
+    /// saw is a commit's that landed before the read ended: one that
+    /// took its place before the first note is held back by the turn
+    /// below until it is installed, and one that took it later had
+    /// taken it by the second, which waits for a place-taking under way.
+    /// Neither the read nor the second note, taken before the install
+    /// lock, holds anything a commit or an install waits on.
     pub fn requeue(&self, core: &dyn AccountStore) -> Result<usize, StoreError> {
-        let _held = self.install.write().unwrap_or_else(|e| e.into_inner());
         let mut floors = self
             .requeued_through
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut found = Vec::new();
-        let committing = self.committing.lock().unwrap_or_else(|e| e.into_inner());
+        let places = || {
+            let _committing = self.committing.lock().unwrap_or_else(|e| e.into_inner());
+            self.next.load(Ordering::SeqCst)
+        };
+        let before = places();
         for store in StoreName::ALL {
             let floor = floors.entry(store).or_default();
             let rows = core.jobs(store, *floor)?;
@@ -152,8 +166,10 @@ impl Outbox {
             *floor = done.map_or(*floor, |r| r.job.id);
             found.extend(rows.into_iter().filter(|r| !r.done).map(|r| r.job));
         }
-        drop((floors, committing));
-        if self.next.load(Ordering::SeqCst) != self.turns().last + 1 {
+        drop(floors);
+        let moved = places() != before;
+        let _held = self.install.write().unwrap_or_else(|e| e.into_inner());
+        if moved || before != self.turns().last + 1 {
             return Ok(0);
         }
         let lost: Vec<Job> = (found.into_iter())
