@@ -193,24 +193,30 @@ async fn reload_on_hangup(
     }
 }
 
-async fn shutdown_signal() -> Result<(), String> {
+/// The shutdown signals, listened for from this call on, so one arriving
+/// before they are waited for still takes the server down its own way.
+fn shutdown_signal() -> Result<impl std::future::Future<Output = Result<(), String>>, String> {
     #[cfg(unix)]
     {
+        use tokio::signal::unix::{signal, SignalKind};
         let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .map_err(|e| format!("install SIGTERM handler: {e}"))?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => {
-                result.map_err(|e| format!("install Ctrl-C handler: {e}"))
+            signal(SignalKind::terminate()).map_err(|e| format!("install SIGTERM handler: {e}"))?;
+        let mut interrupt =
+            signal(SignalKind::interrupt()).map_err(|e| format!("install Ctrl-C handler: {e}"))?;
+        Ok(async move {
+            tokio::select! {
+                _ = terminate.recv() => Ok(()),
+                _ = interrupt.recv() => Ok(()),
             }
-            _ = terminate.recv() => Ok(()),
-        }
+        })
     }
 
     #[cfg(not(unix))]
-    tokio::signal::ctrl_c()
-        .await
-        .map_err(|e| format!("install Ctrl-C handler: {e}"))
+    Ok(async {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|e| format!("install Ctrl-C handler: {e}"))
+    })
 }
 
 /// What the command line asked for.
@@ -1558,7 +1564,10 @@ async fn main() {
         };
         // Held while the server runs: an offline command that finds it
         // held knows a server has the store.
-        let _held = hxd::store::hold(&hxd::store::core_path(&config))?;
+        // Before the admin socket is made, so a SIGTERM from then on goes
+        // the way that takes its file away.
+        let shutdown = shutdown_signal()?;
+        let held = hxd::store::hold(&hxd::store::core_path(&config))?;
         let mut ctx = build_ctx(
             &config,
             voice.as_ref(),
@@ -1566,6 +1575,14 @@ async fn main() {
             push.as_ref(),
             banner.clone(),
         )?;
+        // On the store, the socket's handle holds the lock, so its file is
+        // gone, and the acts it began are done, before the lock goes.
+        #[cfg(feature = "store-accounts")]
+        let config = std::sync::Arc::new(config);
+        #[cfg(feature = "store-accounts")]
+        let admin = hxd::admin::listen(config.clone(), ctx.core.clone(), held);
+        #[cfg(not(feature = "store-accounts"))]
+        let _held = held;
         // The reserved account takes its uid before any client can
         // connect: a period client needs a real uid on a private
         // message for a window to open, and needs it to still be there
@@ -1958,7 +1975,7 @@ async fn main() {
             () = classic_wire => {
                 unreachable!("the accept loop waits out its errors and never returns")
             }
-            signal = shutdown_signal() => {
+            signal = shutdown => {
                 signal?;
                 tracing::info!("shutting down");
                 Ok(())
@@ -1985,6 +2002,8 @@ async fn main() {
             let _ = writer.await;
             let _ = std::fs::remove_file(path);
         }
+        #[cfg(feature = "store-accounts")]
+        drop(admin);
         outcome
     }
     .await;

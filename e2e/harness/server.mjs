@@ -208,6 +208,11 @@ function materialize({ config, ports, name, guest }) {
   for (const [section, body] of Object.entries(config)) {
     merged[section] = body === undefined ? undefined : { ...(merged[section] ?? {}), ...body };
   }
+  // The core file named, as a server on the store requires: the file the
+  // sections resolve it to without one, the inbox's, else history's, else
+  // news's, else `hxd-ng.db` beside the accounts.
+  const core = merged.inbox?.db ?? merged.history?.db ?? merged.news?.db ?? 'hxd-ng.db';
+  merged.store = { path: core, ...merged.store };
   const dir = mkdtempSync(join(tmpdir(), 'hxd-e2e-'));
   // The accounts directory is deliberately left for the server to make.
   // `FileAuth::bootstrap` returns early if it already exists, so a

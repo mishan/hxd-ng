@@ -498,6 +498,20 @@ impl Core {
         }
     }
 
+    /// Account `login`'s pronouns written for the operator, or cleared
+    /// with `None`, and the account given to its sessions.
+    pub fn operator_pronouns(
+        &self,
+        login: &str,
+        pronouns: Option<&str>,
+    ) -> Result<Account, AdminError> {
+        let admin = self.account_admin()?;
+        let _writing = self.begin_account_write();
+        let account = admin.write_pronouns(login, pronouns)?;
+        self.apply_account(&account);
+        Ok(account)
+    }
+
     /// [`Core::account_delete`] for the operator.
     pub fn operator_account_delete(&self, login: &str) -> Result<(), AdminError> {
         self.account_delete_by(Editor::Operator, login)

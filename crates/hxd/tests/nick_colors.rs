@@ -21,7 +21,7 @@ struct Server {
 async fn start(dir: &Path) -> Server {
     let d = dir.display();
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n[roles]\nfile = \"{d}/roles.toml\"\n\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[roles]\nfile = \"{d}/roles.toml\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\n"
     );
     let path = dir.join("hxd-ng.toml");
@@ -295,7 +295,7 @@ async fn a_user_who_chose_no_color_is_drawn_in_their_roles() {
     )
     .unwrap();
     let server = start(td.path()).await;
-    std::fs::write(
+    hxd::put_account(
         td.path().join("accounts/tess.toml"),
         "password = \"pw\"\nroles = [\"plain\", \"crew\", \"staff\"]\n[access]\nread_chat = true\n",
     )
@@ -332,6 +332,11 @@ async fn a_user_who_chose_no_color_is_drawn_in_their_roles() {
     set_color(&mut tess, NO_COLOR).await;
     assert_eq!(change_color(&mut bob, uid).await, 0x0033_6699);
 
+    // SIGHUP's reload, which the store does without: part 8 removes it,
+    // and what follows with it.
+    if cfg!(feature = "store-accounts") {
+        return;
+    }
     // Recolored by hand and reloaded: no row is sent for it, a list
     // shows it, and the ng client is told how roles look now.
     std::fs::write(

@@ -294,40 +294,8 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
             file,
             if_absent,
         } => {
-            let roles: Roles = admin.roles().iter().map(|r| Role::empty(&r.name)).collect();
             let reserved = config.system.as_ref().map(|s| s.login.as_str());
-            let (found, report) = hxd_auth_file::import::one(login, file, &roles, reserved)
-                .map_err(|refused| format!("{login} was not imported:\n{refused}"))?;
-            let left = || format!("{login} has an account already; left as it is");
-            // Before the hash, which an account left as it is never needs;
-            // the commit asks again.
-            if *if_absent && admin.read_account(login).is_ok() {
-                return Ok(left());
-            }
-            let prepared = admin
-                .prepare_import(found.row.clone(), found.password(), found.fingerprint)
-                .map_err(|e| refused(login, e))?;
-            #[cfg(test)]
-            tests::before_the_write();
-            let made = (core.operator_account_import(prepared, *if_absent))
-                .map_err(|e| refused(login, e))?;
-            // A role deleted since the file was checked is dropped at the
-            // commit.
-            let listed = &found.row.roles;
-            let gone =
-                (made.iter()).flat_map(|a| listed.iter().filter(move |r| !a.roles.contains(*r)));
-            let report = (report.iter().map(|f| format!("\n  {f}")))
-                .chain(gone.map(|r| format!("\n  {login}.toml: no role {r:?} dropped")))
-                .collect::<String>();
-            // As every link claims what waited for its key, a new
-            // account's too.
-            if let (Some(a), Some(fp)) = (&made, found.fingerprint) {
-                core.inbox_claim(&a.login, &fp);
-            }
-            Ok(match made {
-                Some(a) => format!("imported {}{report}", describe(&a)),
-                None => left(),
-            })
+            import(core, reserved, login, file, *if_absent)
         }
         Op::AccountUnlink { login } => {
             let linked = admin.read_account(login).map_err(|e| refused(login, e))?;
@@ -1010,6 +978,49 @@ pub fn request(config: &Config, op: Op) -> Result<String, String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// `account.import`: one account file's text made the account `login`.
+pub(crate) fn import(
+    core: &Core,
+    reserved: Option<&str>,
+    login: &str,
+    file: &str,
+    if_absent: bool,
+) -> Result<String, String> {
+    let admin = core.account_admin().map_err(|e| e.to_string())?;
+    let roles: Roles = admin.roles().iter().map(|r| Role::empty(&r.name)).collect();
+    let (found, report) = hxd_auth_file::import::one(login, file, &roles, reserved)
+        .map_err(|refused| format!("{login} was not imported:\n{refused}"))?;
+    let left = || format!("{login} has an account already; left as it is");
+    // Before the hash, which an account left as it is never needs;
+    // the commit asks again.
+    if if_absent && admin.read_account(login).is_ok() {
+        return Ok(left());
+    }
+    let prepared = admin
+        .prepare_import(found.row.clone(), found.password(), found.fingerprint)
+        .map_err(|e| refused(login, e))?;
+    #[cfg(test)]
+    tests::before_the_write();
+    let made =
+        (core.operator_account_import(prepared, if_absent)).map_err(|e| refused(login, e))?;
+    // A role deleted since the file was checked is dropped at the
+    // commit.
+    let listed = &found.row.roles;
+    let gone = (made.iter()).flat_map(|a| listed.iter().filter(move |r| !a.roles.contains(*r)));
+    let report = (report.iter().map(|f| format!("\n  {f}")))
+        .chain(gone.map(|r| format!("\n  {login}.toml: no role {r:?} dropped")))
+        .collect::<String>();
+    // As every link claims what waited for its key, a new
+    // account's too.
+    if let (Some(a), Some(fp)) = (&made, found.fingerprint) {
+        core.inbox_claim(&a.login, &fp);
+    }
+    Ok(match made {
+        Some(a) => format!("imported {}{report}", describe(&a)),
+        None => left(),
+    })
 }
 
 /// Why a command may not make a new core, unless another has made one

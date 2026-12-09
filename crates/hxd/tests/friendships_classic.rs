@@ -134,7 +134,7 @@ async fn start(dir: &Path) -> Server {
     // A case logs one account in more often than a person would, and an
     // identity guest sends at once.
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [limits]\nconnections_per_account = 0\nreconnect_seconds = 0\n\
          [inbox]\ndb = \"{d}/hx.db\"\n\
          [messaging]\nenabled = true\n\

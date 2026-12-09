@@ -60,7 +60,7 @@ async fn start(
     hxd_auth_file::FileAuth::bootstrap(&accounts).unwrap();
     // Every act on another user, so that a refusal for a ghost is the
     // ghost's and never a missing privilege's.
-    std::fs::write(
+    hxd::put_account(
         accounts.join("admin.toml"),
         "name = \"Admin\"\npassword = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\n\
          send_msgs = true\nget_user_info = true\ndisconnect_users = true\ncreate_pchats = true\n",
@@ -69,14 +69,9 @@ async fn start(
     // The people who log in with their keys, on whichever server a test
     // puts them.
     for (n, login) in [(1, "alice"), (2, "bob"), (3, "carol")] {
-        std::fs::write(
+        hxd::put_account(
             accounts.join(format!("{login}.toml")),
-            format!(
-                "name = \"{login}\"\npassword = \"pw\"\n[access]\nread_chat = true\n\
-                 send_chat = true\nsend_msgs = true\nread_chat_history = true\n\
-                 [identity]\nfingerprint = \"{}\"\n",
-                fingerprint(&person(n))
-            ),
+            person_file(n, login),
         )
         .unwrap();
     }
@@ -89,7 +84,7 @@ async fn start(
     let ngl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ng = ngl.local_addr().unwrap();
     let text = format!(
-        "[server]\nname = \"{tag} server\"\n{server}\n[paths]\naccounts = \"{d}/accounts\"\n\
+        "[server]\nname = \"{tag} server\"\n{server}\n[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [inbox]\ndb = \"{d}/hx.db\"\n[history]\n\
          [ng]\nbind = \"127.0.0.1:0\"\n\
          [identity]\nkey = \"{d}/identity.key\"\nsuccessors = \"\"\nhosts = [\"{ng}\"]\n\
@@ -236,6 +231,16 @@ async fn pair_full(
 /// Every link feature this server implements, as `[[link.peer]]` names
 /// them.
 const EVERY_FEATURE: &str = r#"["chat", "msgs", "info"]"#;
+
+/// The account file of person `n`, who logs in with `login` and a key.
+fn person_file(n: u8, login: &str) -> String {
+    format!(
+        "name = \"{login}\"\npassword = \"pw\"\n[access]\nread_chat = true\n\
+         send_chat = true\nsend_msgs = true\nread_chat_history = true\n\
+         [identity]\nfingerprint = \"{}\"\n",
+        fingerprint(&person(n))
+    )
+}
 
 async fn pair(a_holds: u8, b_holds: u8) -> (Server, Server, [tempfile::TempDir; 2]) {
     pair_with(a_holds, b_holds, "", EVERY_FEATURE, "", "").await
@@ -1154,10 +1159,10 @@ async fn ghost_pronouns(here: &str) {
     assert!(comes_up(&b.hub, 1, Duration::from_secs(10)).await);
     let cjk = "\u{5f7c}/\u{5979}";
     let mut there = Vec::new();
-    for (login, pronouns) in [("bob", "he/him"), ("carol", cjk)] {
+    for (n, login, pronouns) in [(2, "bob", "he/him"), (3, "carol", cjk)] {
         let path = dirs[1].path().join(format!("accounts/{login}.toml"));
-        let text = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(
+        let text = person_file(n, login);
+        hxd::put_account(
             &path,
             format!("{text}[profile]\npronouns = \"{pronouns}\"\n"),
         )
@@ -1262,7 +1267,7 @@ async fn a_link_without_messages_refuses_them_and_names_the_server_for_info() {
 async fn a_kick_hides_a_ghost_at_its_kicker_and_a_ban_is_placed_by_its_home_server() {
     let (a, b, dirs) = linked("").await;
     // An account of eve's own, as a ban is placed on a person's account.
-    std::fs::write(
+    hxd::put_account(
         dirs[1].path().join("accounts/eve.toml"),
         "name = \"eve\"\npassword = \"pw\"\n[access]\nread_chat = true\n",
     )
@@ -1622,7 +1627,7 @@ async fn a_kick_two_links_away_is_carried_out_by_the_users_home() {
 #[tokio::test]
 async fn a_ban_two_links_away_is_placed_and_enforced_by_the_users_home() {
     let (a, _b, c, dirs) = chain().await;
-    std::fs::write(
+    hxd::put_account(
         dirs[2].path().join("accounts/cat.toml"),
         "name = \"cat\"\npassword = \"pw\"\n[access]\nread_chat = true\n",
     )

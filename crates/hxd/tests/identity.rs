@@ -5878,7 +5878,7 @@ fn handover_config(dir: &Path, hosts: &[SocketAddr]) -> std::path::PathBuf {
     let d = dir.display();
     let hosts: Vec<String> = hosts.iter().map(|h| format!("\"{h}\"")).collect();
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\n\
          [identity]\nkey = \"{d}/server.key\"\nsuccessors = \"{d}/successors\"\n\
          next_key = \"{d}/server.next\"\nhandovers = \"{d}/server.handovers\"\n\

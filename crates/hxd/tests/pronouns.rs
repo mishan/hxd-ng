@@ -30,8 +30,15 @@ impl Server {
         self.core.system_uid().unwrap()
     }
 
-    fn file(&self, login: &str) -> String {
-        std::fs::read_to_string(self.accounts.join(format!("{login}.toml"))).unwrap()
+    /// The account's file, whose comments an edit keeps: on the files
+    /// alone, as the store keeps no text.
+    fn file(&self, login: &str) -> Option<String> {
+        let path = self.accounts.join(format!("{login}.toml"));
+        (!cfg!(feature = "store-accounts")).then(|| std::fs::read_to_string(path).unwrap())
+    }
+
+    fn pronouns(&self, login: &str) -> Option<String> {
+        hxd::account_at(&self.accounts, login).unwrap().pronouns
     }
 }
 
@@ -46,7 +53,7 @@ async fn start(dir: &Path, server: &str, limits: &str) -> Server {
     std::fs::write(
         &path,
         format!(
-            "[server]\n{server}\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n\
+            "[server]\n{server}\n[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n\
              [roles]\nfile = \"{d}/roles.toml\"\n[system]\n[limits]\n{limits}\n"
         ),
     )
@@ -73,7 +80,7 @@ async fn start(dir: &Path, server: &str, limits: &str) -> Server {
             "[profile]\npronouns = \"she/her\\r   login: admin\"\n",
         ),
     ] {
-        std::fs::write(
+        hxd::put_account(
             accounts.join(format!("{login}.toml")),
             format!("# {login}'s account\nname = \"{login}\"\npassword = \"pw\"\n{basic}{more}"),
         )
@@ -188,7 +195,7 @@ async fn get_user_info_is_as_it_was_where_no_pronouns_are_shown() {
                 said(&mut shown, s.system(), "/pronouns clear").await,
                 "ok: cleared"
             );
-            assert!(!s.file("admin").contains("profile"));
+            assert_eq!(s.pronouns("admin"), None);
         }
     }
 }
@@ -216,12 +223,14 @@ async fn pronouns_set_with_the_system_account_show_where_the_encoding_keeps_them
         command(&mut alice, s.system(), b"/pronouns").await,
         b"ok: \x8el/ella"
     );
-    let text = s.file("alice");
-    assert!(text.starts_with("# alice's account\n"), "{text}");
-    assert!(
-        text.contains("[profile]\npronouns = \"\u{e9}l/ella\""),
-        "{text}"
-    );
+    assert_eq!(s.pronouns("alice").as_deref(), Some("\u{e9}l/ella"));
+    if let Some(text) = s.file("alice") {
+        assert!(text.starts_with("# alice's account\n"), "{text}");
+        assert!(
+            text.contains("[profile]\npronouns = \"\u{e9}l/ella\""),
+            "{text}"
+        );
+    }
     assert!(info(&mut bob, alice_uid)
         .await
         .starts_with(b"    name: alice\rpronouns: \x8el/ella\r   login: -\r"));
@@ -251,7 +260,7 @@ async fn pronouns_set_with_the_system_account_show_where_the_encoding_keeps_them
     assert!(info(&mut bob, alice_uid)
         .await
         .starts_with(b"    name: alice\r   login: -\r"));
-    assert!(!s.file("alice").contains("profile"));
+    assert_eq!(s.pronouns("alice"), None);
 }
 
 #[tokio::test]
@@ -259,7 +268,7 @@ async fn a_value_is_refused_whole_and_only_a_change_made_waits_its_turn() {
     let td = tempfile::tempdir().unwrap();
     let s = started(td.path()).await;
     let mut alice = login(&s, "alice", None).await;
-    let before = s.file("alice");
+    let before = (s.file("alice"), s.pronouns("alice"));
     let long = format!(
         "/pronouns {}",
         "a".repeat(hxd_core::pronouns::MAX_CHARS + 1)
@@ -276,7 +285,7 @@ async fn a_value_is_refused_whole_and_only_a_change_made_waits_its_turn() {
             "{text:?}: {answer}"
         );
     }
-    assert_eq!(s.file("alice"), before);
+    assert_eq!((s.file("alice"), s.pronouns("alice")), before);
 
     // Space before the value and a line ending after it are the
     // message's, not the value's, as for every command.
@@ -304,8 +313,8 @@ async fn a_value_is_refused_whole_and_only_a_change_made_waits_its_turn() {
     let mut bob = login(&s, "bob", None).await;
     // The guest's is shared even behind a password.
     let path = s.accounts.join("guest.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("password = \"pw\"\n{text}")).unwrap();
+    let text = hxd_auth_file::GUEST;
+    hxd::put_account(&path, format!("password = \"pw\"\n{text}")).unwrap();
     let mut shared = login(&s, "guest", None).await;
     for c in [&mut guest, &mut bob, &mut shared] {
         assert_eq!(
@@ -313,7 +322,7 @@ async fn a_value_is_refused_whole_and_only_a_change_made_waits_its_turn() {
             "error: your account may not set pronouns"
         );
     }
-    assert!(!s.file("bob").contains("profile"));
+    assert_eq!(s.pronouns("bob"), None);
 
     // What the server would not have written, and so does not show, is
     // still the user's to take down.
@@ -322,7 +331,7 @@ async fn a_value_is_refused_whole_and_only_a_change_made_waits_its_turn() {
         said(&mut carol, s.system(), "/pronouns clear").await,
         "ok: cleared"
     );
-    assert!(!s.file("carol").contains("profile"));
+    assert_eq!(s.pronouns("carol"), None);
 }
 
 #[tokio::test]
@@ -401,9 +410,14 @@ async fn account_editors_leave_the_users_pronouns_as_they_are() {
         .request("account_update", json!({ "login": "alice", "name": "Al" }))
         .await
         .unwrap();
-    let text = s.file("alice");
-    assert!(text.contains("name = \"Al\""), "{text}");
-    assert!(text.contains("[profile]\npronouns = \"she/her\""), "{text}");
+    let alice = hxd::account_at(&s.accounts, "alice").unwrap();
+    assert_eq!(
+        (alice.name.as_str(), alice.pronouns.as_deref()),
+        ("Al", Some("she/her"))
+    );
+    if let Some(text) = s.file("alice") {
+        assert!(text.contains("[profile]\npronouns = \"she/her\""), "{text}");
+    }
     assert!(info(&mut admin, alice_uid)
         .await
         .windows(18)
@@ -498,6 +512,11 @@ async fn pronouns_set_on_either_wire_show_on_the_other() {
         .unwrap();
     assert!(changed.data["user"].get("pronouns").is_none());
 
+    // SIGHUP's reload, which the store does without: part 8 removes it,
+    // and what follows with it.
+    if cfg!(feature = "store-accounts") {
+        return;
+    }
     // An operator's edit, applied by a reload, is told the same way.
     unread(&mut dave).await;
     let path = s.accounts.join("dave.toml");
@@ -582,6 +601,10 @@ async fn the_pronouns_request_is_refused_as_the_command_is() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    feature = "store-accounts",
+    ignore = "SIGHUP's account reload, which the store does without: part 8 removes it, and this test with it"
+)]
 async fn a_reload_that_recolors_a_role_with_the_pronouns_still_tells_self_info() {
     let td = tempfile::tempdir().unwrap();
     let s = started(td.path()).await;

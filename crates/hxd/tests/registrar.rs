@@ -56,17 +56,12 @@ async fn start_named(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ng = listener.local_addr().unwrap();
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\n\
          [identity]\nkey = \"{d}/server.key\"\nsuccessors = \"{d}/successors\"\nenroll = false\n\
          hosts = [\"{ng}\"]\n\
          [registrar]\nhost = \"{host}\"\nkey = \"{d}/registrar.key\"\n\
-         store = \"{d}/registrar.db\"\ninvites = \"{d}/invites\"\n{registrar_extra}\n{}",
-        match on_store {
-            true =>
-                format!("[store]\npath = \"{d}/core.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n"),
-            false => String::new(),
-        }
+         store = \"{d}/registrar.db\"\ninvites = \"{d}/invites\"\n{registrar_extra}\n"
     );
     let config_path = dir.join("hxd-ng.toml");
     std::fs::write(&config_path, &text).unwrap();
@@ -1217,7 +1212,7 @@ async fn invites_come_from_the_file_and_from_the_command() {
     );
 
     // A login created after start is reserved at once, with no reload.
-    std::fs::write(
+    hxd::put_account(
         dir.path().join("accounts").join("carol.toml"),
         "name = \"Carol\"\npassword = \"pw\"\n",
     )
@@ -2107,7 +2102,7 @@ async fn verifier_serving(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ng = listener.local_addr().unwrap();
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n\
+        "[store]\npath = \"{d}/server.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [inbox]\ndb = \"{d}/server.db\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\n\
          [identity]\nkey = \"{d}/server.key\"\nsuccessors = \"{d}/successors\"\nenroll = false\n\
@@ -2467,7 +2462,7 @@ async fn linked_verifier(
     hxd_auth_file::FileAuth::bootstrap(&accounts).unwrap();
     for (login, seed) in [("alice", 1), ("bob", 2)] {
         let fp = IdentityKey::from_seed(&[seed; 32]).fingerprint();
-        std::fs::write(
+        hxd::put_account(
             accounts.join(format!("{login}.toml")),
             format!("name = \"{login}\"\npassword = \"pw\"\n[identity]\nfingerprint = \"{fp}\"\n"),
         )
@@ -4648,7 +4643,7 @@ async fn a_registrars_rotation_into_a_key_anchored_elsewhere_refuses_the_old_key
     let live = format!("http://{}", r.ng);
     let (v, identity) = verifier(&there, &r, Trust::Key, &live, "").await;
     let [old, new, other] = [1, 2, 3].map(|s| IdentityKey::from_seed(&[s; 32]));
-    std::fs::write(
+    hxd::put_account(
         there.join("accounts/alice.toml"),
         format!(
             "name = \"alice\"\npassword = \"pw\"\n[identity]\nfingerprint = \"{}\"\n",
@@ -4702,8 +4697,8 @@ async fn a_registrars_rotation_into_a_key_anchored_elsewhere_refuses_the_old_key
         (reply.status, reply.json().get("account").cloned()),
         (200, Some(Value::Null))
     );
-    let alice = std::fs::read_to_string(there.join("accounts/alice.toml")).unwrap();
-    assert!(alice.contains(&old.fingerprint().to_string()), "{alice}");
+    let alice = hxd::account_at(there.join("accounts"), "alice").unwrap();
+    assert_eq!(alice.identity.fingerprint, Some(old.fingerprint().0));
     let file = std::fs::read_to_string(there.join("successors")).unwrap();
     assert!(
         file.contains(&format!(

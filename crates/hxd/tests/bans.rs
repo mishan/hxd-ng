@@ -68,7 +68,7 @@ async fn start_with(dir: &Path, extra: &str) -> Server {
         std::fs::write(
             &path,
             format!(
-                "[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n\
+                "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n\
                  [ng]\nbind = \"127.0.0.1:0\"\n{extra}"
             ),
         )
@@ -80,7 +80,7 @@ async fn start_with(dir: &Path, extra: &str) -> Server {
     let ng_ctx = hxd::build_ng_ctx(&config, &ctx, None, None, None)
         .unwrap()
         .unwrap();
-    std::fs::write(
+    hxd::put_account(
         dir.join("accounts/bob.toml"),
         "name = \"bob\"\npassword = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\n",
     )
@@ -294,7 +294,7 @@ async fn a_session_banned_while_away_is_refused_its_resume_and_ended() {
     let server = start(td.path()).await;
     // Unkickable, so the ban spares the session where it stands and its
     // resume is the next connection that is refused.
-    std::fs::write(
+    hxd::put_account(
         td.path().join("accounts/tank.toml"),
         "name = \"tank\"\npassword = \"pw\"\n[access]\nread_chat = true\n\
          cant_be_disconnected = true\n",
@@ -384,13 +384,13 @@ async fn an_address_ban_placed_between_connecting_and_logging_in_ends_the_sessio
 /// A moderator's account, and alice's, beside bob's: every password
 /// `pw`.
 fn more_accounts(dir: &Path) {
-    std::fs::write(
+    hxd::put_account(
         dir.join("accounts/mod.toml"),
         "name = \"mod\"\npassword = \"pw\"\n[access]\nread_chat = true\n\
          send_chat = true\ndisconnect_users = true\n",
     )
     .unwrap();
-    std::fs::write(
+    hxd::put_account(
         dir.join("accounts/alice.toml"),
         "name = \"alice\"\npassword = \"pw\"\n[access]\nread_chat = true\n",
     )

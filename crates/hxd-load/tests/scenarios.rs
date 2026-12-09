@@ -25,7 +25,7 @@ async fn start(dir: &Path, ng: &str) -> Server {
     let text = format!(
         "[limits]\nchat_lines = 0\nspam_points = 0\nng_requests = 0\nnews_posts = 0\n\
          reconnect_seconds = 0\n\
-         [paths]\naccounts = \"{d}/accounts\"\n\
+         [store]\npath = \"{d}/messages.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\n{ng}\n"
     );
     let path = dir.join("hxd-ng.toml");
@@ -62,6 +62,27 @@ fn scenario(server: &Server, kind: Kind, duration: f64) -> Scenario {
 
 fn assert_clean(report: &hxd_load::report::Report) {
     assert_eq!(report.violations, 0, "{}", report.summary());
+}
+
+/// [`hxd_load::accounts::write`], put where a running server takes its
+/// accounts from (`hxd::put_account`), as a run's accounts would be
+/// imported before it.
+fn put_accounts(
+    dir: &Path,
+    prefix: &str,
+    count: usize,
+    password: &str,
+    admin: Option<&str>,
+    linked: bool,
+) -> Result<(), String> {
+    let staged = tempfile::tempdir().map_err(|e| e.to_string())?;
+    hxd_load::accounts::write(staged.path(), prefix, count, password, admin, linked)?;
+    for e in std::fs::read_dir(staged.path()).map_err(|e| e.to_string())? {
+        let e = e.map_err(|e| e.to_string())?.path();
+        let text = std::fs::read_to_string(&e).map_err(|e| e.to_string())?;
+        hxd::put_account(dir.join(e.file_name().unwrap()), text).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -124,7 +145,7 @@ async fn a_login_storm_hears_the_mail_waiting_for_it_while_more_is_sent() {
         count: 40,
         password: "load-test".into(),
     };
-    hxd_load::accounts::write(
+    put_accounts(
         &td.path().join("accounts"),
         &accounts.prefix,
         accounts.count,
@@ -183,7 +204,7 @@ async fn a_login_storm_of_persons_is_heard_to_join_once_a_person_where_devices_a
             password: "load-test".into(),
         };
         let dir = td.path().join("accounts");
-        hxd_load::accounts::write(
+        put_accounts(
             &dir,
             &accounts.prefix,
             accounts.count,
@@ -231,7 +252,7 @@ async fn persons_ending_out_of_order_never_share_an_account() {
         count: 4,
         password: "load-test".into(),
     };
-    hxd_load::accounts::write(
+    put_accounts(
         &td.path().join("accounts"),
         &accounts.prefix,
         accounts.count,
@@ -273,7 +294,7 @@ async fn churn_keeps_seqs_gapless_across_drops_resumes_and_kicks() {
         count: 6,
         password: "load-test".into(),
     };
-    hxd_load::accounts::write(
+    put_accounts(
         &td.path().join("accounts"),
         &accounts.prefix,
         accounts.count,
@@ -369,7 +390,7 @@ async fn a_reaction_storm_is_told_a_batch_a_window_and_converges() {
         count: 4,
         password: "load-test".into(),
     };
-    hxd_load::accounts::write(
+    put_accounts(
         &td.path().join("accounts"),
         &accounts.prefix,
         accounts.count,
@@ -436,7 +457,7 @@ async fn start_linked_with(
     let text = format!(
         "[limits]\nchat_lines = 0\nspam_points = 0\nng_requests = 0\nnews_posts = 0\n\
          reconnect_seconds = 0\n\
-         [paths]\naccounts = \"{d}/accounts\"\n\
+         [store]\npath = \"{d}/messages.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\nmax_detached_per_addr = 16\n\
          [tls]\ncert = \"{d}/cert.pem\"\nkey = \"{d}/key.pem\"\n\
          [link]\ntag = \"{tag}\"\nkey = \"{d}/link.key\"\n{peer}\n"
@@ -718,7 +739,7 @@ async fn churn_on_one_server_is_mirrored_on_the_other_and_freed_uids_stay_freed(
         count: 6,
         password: "load-test".into(),
     };
-    hxd_load::accounts::write(
+    put_accounts(
         &da.path().join("accounts"),
         &accounts.prefix,
         accounts.count,
@@ -883,7 +904,7 @@ async fn kicks_and_bans_across_a_link_are_carried_out_and_cost_the_room_nothing(
         password: "load-test".into(),
     };
     for dir in [&da, &db] {
-        hxd_load::accounts::write(
+        put_accounts(
             &dir.path().join("accounts"),
             &accounts.prefix,
             accounts.count,

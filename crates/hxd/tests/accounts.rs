@@ -235,7 +235,7 @@ async fn start_core(
 }
 
 fn write(dir: &Path, login: &str, text: &str) {
-    std::fs::write(dir.join(format!("{login}.toml")), text).unwrap();
+    hxd::put_account(dir.join(format!("{login}.toml")), text).unwrap();
 }
 
 async fn classic(server: &Running, login: &str, password: &str) -> legacy::Client {
@@ -1023,11 +1023,15 @@ async fn an_ng_administrator_keeps_accounts_and_its_target_hears() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    feature = "store-accounts",
+    ignore = "SIGHUP's account reload, which the store does without: part 8 removes it, and this test with it"
+)]
 async fn the_command_line_keeps_accounts_and_a_reload_reaches_their_sessions() {
     let td = tempfile::tempdir().unwrap();
     let d = td.path().display();
     let path = td.path().join("hxd-ng.toml");
-    std::fs::write(&path, format!("[paths]\naccounts = \"{d}/accounts\"\n")).unwrap();
+    std::fs::write(&path, format!("[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n")).unwrap();
     let config = hxd::Config::load(&path).unwrap();
     let ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
     let core = ctx.core.clone();
@@ -1149,7 +1153,7 @@ async fn a_role_grants_its_holders_and_an_edit_reaches_them_on_reload() {
     std::fs::write(
         &path,
         format!(
-            "[paths]\naccounts = \"{d}/accounts\"\n[roles]\nfile = \"{d}/roles.toml\"\n\
+            "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[roles]\nfile = \"{d}/roles.toml\"\n\
              [rooms]\nfile = \"{d}/rooms.toml\"\n"
         ),
     )
@@ -1180,6 +1184,11 @@ async fn a_role_grants_its_holders_and_an_edit_reaches_them_on_reload() {
         .await;
     assert!(told.is_ok(), "{told:?}");
 
+    // SIGHUP's reload, which the store does without: part 8 removes it,
+    // and what follows with it.
+    if cfg!(feature = "store-accounts") {
+        return;
+    }
     hxd::roles::set_access(&config, "staff", &["send_chat=on".into()]).unwrap();
     assert_eq!(core.reload_accounts(), (1, 0));
     let told = rita
@@ -1266,7 +1275,7 @@ async fn a_classic_save_keeps_the_bits_above_its_editor() {
     let path = td.path().join("hxd-ng.toml");
     std::fs::write(
         &path,
-        format!("[paths]\naccounts = \"{d}/accounts\"\n[roles]\nfile = \"{d}/roles.toml\"\n"),
+        format!("[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[roles]\nfile = \"{d}/roles.toml\"\n"),
     )
     .unwrap();
     let config = hxd::Config::load(&path).unwrap();
@@ -1312,14 +1321,17 @@ async fn a_classic_save_keeps_the_bits_above_its_editor() {
         boss.call(ACCOUNT_MODIFY, &user("tess", None, "", sent))
             .await
             .unwrap();
-        let saved = std::fs::read_to_string(dir.join("tess.toml")).unwrap();
         let mut expected = tess.replace("send_chat = true", "send_chat = false");
         let mut access = opened.without(bit::SEND_CHAT);
         if tier >= 41 {
             expected = expected.replace("raw_bits = [41]\n", "");
             access = access.without(41);
         }
-        assert_eq!(saved, expected, "version {version}");
+        // The store keeps no text; the access read back below holds on both.
+        if !cfg!(feature = "store-accounts") {
+            let saved = std::fs::read_to_string(dir.join("tess.toml")).unwrap();
+            assert_eq!(saved, expected, "version {version}");
+        }
         let reread = boss.call(ACCOUNT_READ, &read).await.unwrap();
         assert_eq!(
             reread.bytes(tag::ACCESS).unwrap(),

@@ -46,6 +46,10 @@ fn free_port() -> SocketAddr {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    feature = "store-accounts",
+    ignore = "the core file found with none named, which the store refuses: part 8 makes [store] path required, and rewrites this test"
+)]
 async fn a_server_naming_no_database_keeps_its_core_file_beside_the_accounts() {
     let dir = tempfile::tempdir().unwrap();
     let _server = serve(dir.path(), "").unwrap();
@@ -107,6 +111,10 @@ async fn a_start_is_refused_while_core_data_is_in_another_file() {
 /// section leaves it, is still the core: a section naming a file later
 /// does not make that file the core in its place.
 #[test]
+#[cfg_attr(
+    feature = "store-accounts",
+    ignore = "the core file found with none named, which the store refuses: part 8 makes [store] path required, and rewrites this test"
+)]
 fn a_core_holding_only_its_record_is_not_moved_by_a_section_naming_a_file() {
     let dir = tempfile::tempdir().unwrap();
     start(dir.path(), "").unwrap();
@@ -134,6 +142,23 @@ const HN: &str = "[history]\n[news]\n";
 /// start run in this process finds what the binary would.
 fn write_config(dir: &Path, sections: &str) {
     let d = dir.display();
+    // The store requires the core file named: the one the sections name;
+    // and a server from before had an accounts directory to import.
+    if cfg!(feature = "store-accounts") && !dir.join("accounts.imported").exists() {
+        std::fs::create_dir_all(dir.join("accounts")).unwrap();
+    }
+    let sections = match (
+        cfg!(feature = "store-accounts"),
+        sections.contains("[store]"),
+    ) {
+        (true, false) => {
+            let inbox = (sections.split_once("[inbox]\ndb = "))
+                .and_then(|(_, rest)| rest.lines().next())
+                .unwrap_or("\"@/hxd-ng.db\"");
+            format!("[store]\npath = {inbox}\n{sections}")
+        }
+        _ => sections.to_owned(),
+    };
     std::fs::write(
         dir.join("hxd-ng.toml"),
         format!(
@@ -478,7 +503,10 @@ fn a_store_moved_out_with_its_run_id_is_accepted() {
         dir,
         "h.db",
         "DELETE FROM run_log; DELETE FROM store_meta WHERE key <> 'core_id'
-         AND key NOT LIKE 'applied_through:%' AND key NOT LIKE 'run_id:%';",
+         AND key NOT LIKE 'applied_through:%' AND key NOT LIKE 'run_id:%';
+         DELETE FROM account_role; DELETE FROM account_access; DELETE FROM account_extra;
+         DELETE FROM hope_secret; DELETE FROM account; DELETE FROM role_access;
+         DELETE FROM role_extra; DELETE FROM role; DELETE FROM owed_job;",
     );
     let own = "[store]\npath = \"@/hx.db\"\n[history]\ndb = \"@/h.db\"\n";
     start(dir, own).unwrap();

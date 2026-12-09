@@ -1931,3 +1931,154 @@ fn the_files_link_no_identity_from_the_command() {
         assert!(refused.is_err_and(|e| e.contains("client")));
     }
 }
+
+/// The binary on the store answers the operator over its admin socket,
+/// and stopping it on SIGTERM takes the socket's file away and lets the
+/// core file's lock go: a command after finds no server and runs
+/// directly.
+#[cfg(all(feature = "store-accounts", target_os = "linux"))]
+#[test]
+fn the_binary_on_the_store_serves_its_socket_and_lets_go_on_sigterm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let d = dir.display();
+    let ng = (std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .local_addr()
+        .unwrap();
+    std::fs::write(
+        dir.join("hxd-ng.toml"),
+        format!(
+            "[server]\nclassic = false\n[ng]\nbind = \"{ng}\"\n[store]\npath = \"{d}/core.db\"\n\
+             [hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
+             [roles]\nfile = \"{d}/roles.toml\"\n"
+        ),
+    )
+    .unwrap();
+    let hxd = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_hxd"))
+            .arg("--config")
+            .arg(dir.join("hxd-ng.toml"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // Killed however the test ends, so a failure leaves no server behind.
+    struct Killed(std::process::Child);
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = std::process::Command::new(env!("CARGO_BIN_EXE_hxd"))
+        .arg("--config")
+        .arg(dir.join("hxd-ng.toml"))
+        .stderr(std::fs::File::create(dir.join("log")).unwrap())
+        .spawn()
+        .map(Killed)
+        .unwrap();
+    let log = || std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+    let socket = dir.join("core.db.admin").join("sock");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !socket.exists() {
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "hxd exited: {}",
+            log()
+        );
+        assert!(std::time::Instant::now() < deadline, "no admin socket");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let added = hxd(&["account", "add", "zed", "--no-password"]);
+    assert!(added.status.success(), "{added:?}");
+    assert!(
+        hxd::store::lock(&dir.join("core.db")).unwrap().is_none(),
+        "held while serving"
+    );
+    let pid = server.0.id().to_string();
+    assert!(std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap()
+        .success());
+    assert!(server.0.wait().unwrap().success(), "{}", log());
+    assert!(!socket.exists(), "the socket's file outlived its server");
+    assert!(
+        hxd::store::lock(&dir.join("core.db")).unwrap().is_some(),
+        "the lock outlived it"
+    );
+    let shown = hxd(&["account", "show", "zed"]);
+    assert!(shown.status.success(), "{shown:?}");
+}
+
+/// A file put over an account on the store sets what an operator's edit
+/// can, and one setting anything more is refused whole, the account as
+/// it was, never applied in part.
+#[cfg(feature = "store-accounts")]
+#[test]
+fn a_file_put_over_an_account_setting_more_than_an_edit_can_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let config = pinned(dir);
+    let _ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
+    let alice = dir.join("accounts").join("alice.toml");
+    for more in [
+        "[extra]\ncan_detach = false\n",
+        "[identity]\nlogin = false\n",
+        "[identity]\nallow_self_link = false\n",
+        "[identity]\nreserve_name = true\n",
+    ] {
+        let put = hxd::put_account(&alice, format!("name = \"Al\"\npassword = \"pw\"\n{more}"));
+        assert!(put.is_err(), "{more}");
+        assert_eq!(
+            hxd::account_at(dir.join("accounts"), "alice").unwrap().name,
+            "alice"
+        );
+    }
+    hxd::put_account(&alice, "name = \"Al\"\npassword = \"pw\"\n").unwrap();
+    assert_eq!(
+        hxd::account_at(dir.join("accounts"), "alice").unwrap().name,
+        "Al"
+    );
+}
+
+/// A file put over an account on the store reaches the account's
+/// sessions whole: the name it gives, or its login where it names none,
+/// and the pronouns it sets or leaves out.
+#[cfg(feature = "store-accounts")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_put_over_an_account_reaches_its_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let config = pinned(dir);
+    let ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
+    let core = ctx.core.clone();
+    let ng_ctx = hxd::build_ng_ctx(&config, &ctx, None, None, None)
+        .unwrap()
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ng = listener.local_addr().unwrap();
+    tokio::spawn(hxd_ng_session::serve(listener, ng_ctx));
+    let (alice, _) = ng::Client::account(ng, "alice", "alice-pw", "alice")
+        .await
+        .unwrap();
+    let uid = alice.uid.unwrap() as u16;
+    let seen = || {
+        let a = core.session_account(uid).unwrap();
+        (a.name, a.pronouns)
+    };
+    let alice_file = dir.join("accounts").join("alice.toml");
+    let put = |text: &str| {
+        let (path, text) = (alice_file.clone(), text.to_owned());
+        tokio::task::spawn_blocking(move || hxd::put_account(path, text).unwrap())
+    };
+    put("name = \"Al\"\npassword = \"alice-pw\"\n[profile]\npronouns = \"she/her\"\n")
+        .await
+        .unwrap();
+    assert_eq!(seen(), ("Al".into(), Some("she/her".into())));
+    put("password = \"alice-pw\"\n").await.unwrap();
+    assert_eq!(seen(), ("alice".into(), None));
+}

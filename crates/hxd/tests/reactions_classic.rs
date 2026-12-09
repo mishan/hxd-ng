@@ -182,7 +182,7 @@ async fn start(dir: &Path, o: Opts<'_>) -> Server {
         ""
     };
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n{stores}{messaging}\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n{stores}{messaging}\
          [limits]\nspam_points = {}\nchat_lines = 0\nng_requests = 0\n\
          [rooms]\nenabled = {}\nfile = \"{d}/rooms.toml\"\nannounce = false\n\
          [structured_chat]\nenabled = {}\n{reactions}{}",

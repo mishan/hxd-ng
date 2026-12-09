@@ -631,7 +631,7 @@ async fn the_binary_gives_the_ng_frontend_the_same_banner() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display();
     let text = format!(
-        "[server]\nbind = \"127.0.0.1:0\"\n[paths]\naccounts = \"{d}/accounts\"\n\
+        "[server]\nbind = \"127.0.0.1:0\"\n[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\n\
          [banner]\nurl = \"https://hl.example/banner.jpg\"\n"
     );

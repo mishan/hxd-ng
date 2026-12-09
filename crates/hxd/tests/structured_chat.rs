@@ -72,7 +72,7 @@ async fn start(dir: &Path, extra: &str) -> Server {
     }
     std::fs::write(dir.join("rooms.toml"), "[[room]]\nname = \"lounge\"\n").unwrap();
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n\
          [limits]\nspam_points = 0\nchat_lines = 0\nng_requests = 0\n\
          [rooms]\nfile = \"{d}/rooms.toml\"\n{extra}"
     );

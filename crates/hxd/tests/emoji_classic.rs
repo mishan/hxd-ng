@@ -96,7 +96,7 @@ async fn start(emoji: &str) -> Server {
     std::fs::write(
         &path,
         format!(
-            "[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n[history]\n\
+            "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n[history]\n\
              [messaging]\nenabled = true\n[structured_chat]\nenabled = true\n\
              [limits]\nspam_points = 0\nchat_lines = 0\n[emoji]\n{emoji}"
         ),

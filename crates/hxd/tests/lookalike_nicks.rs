@@ -21,7 +21,7 @@ struct Server {
 async fn start(dir: &Path) -> Server {
     let d = dir.display();
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n[server]\nbot_suffix = \" [bot]\"\n\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[server]\nbot_suffix = \" [bot]\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\n"
     );
     let path = dir.join("hxd-ng.toml");

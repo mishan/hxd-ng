@@ -2598,11 +2598,19 @@ waits for the last.
        On the files the command is refused, as `link` is. With §11.2's
        and §13's rows on a login a delete still holds reconciled with
        5a-2 part 3's hold, which stays until slice 6.
-     - **Part 5**: `[store] path` in every test config, hxd-load's and
-       the Node harness's; the feature, which selects `build_ctx`'s
-       backend and has `main` start `admin::listen` with the lock
-       `store::hold` took, the socket gone before the lock; and a CI
-       job running the workspace with it.
+     - **Part 5** (built, on part 4): `[store] path` in every test
+       config, hxd-load's and the Node harness's; the feature, which
+       selects `build_ctx`'s backend and has `main` start
+       `admin::listen` with the lock `store::hold` took, the socket gone
+       before the lock on SIGTERM and on the stale view's exit alike;
+       and a CI job running the workspace with it. The suites that wrote
+       account files into a server they had started put them with
+       `hxd::put_account`, which on the store imports into that server,
+       or puts the file over an existing account, and read them back
+       with `hxd::account_at`; an assertion of a file's own text holds
+       on the files alone. Ignored on the store, each saying why: the
+       tests of SIGHUP's account reload, and of a core file found with
+       none named, which part 8 rewrites.
      - **Part 6**: the Node harness's `server.account()` through `hxd
        account import --if-absent` on the store, the cases that read
        account files or reload them on SIGHUP made backend-agnostic, an

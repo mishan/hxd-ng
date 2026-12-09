@@ -55,7 +55,7 @@ async fn start(dir: &Path) -> Server {
 async fn start_with(dir: &Path, server: &str) -> Server {
     let d = dir.display();
     let text = format!(
-        "[server]\n{server}\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n\
+        "[server]\n{server}\n[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n\
          [limits]\nchat_lines = 0\nspam_points = 0\nng_requests = 0\n"
     );
     let path = dir.join("hxd-ng.toml");
@@ -66,7 +66,7 @@ async fn start_with(dir: &Path, server: &str) -> Server {
         .unwrap()
         .unwrap();
     // An account that may detach, for the ng case's resume.
-    std::fs::write(
+    hxd::put_account(
         dir.join("accounts/sleepy.toml"),
         "name = \"sleepy\"\npassword = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\n",
     )
@@ -494,7 +494,7 @@ async fn a_reader_keeping_up_through_a_purge_is_kept_and_reads_the_rest_with_712
         ("erin", ""),
         ("carol", "disconnect_users = true\n"),
     ] {
-        std::fs::write(
+        hxd::put_account(
             td.path().join(format!("accounts/{login}.toml")),
             format!(
                 "name = \"{login}\"\npassword = \"pw\"\n[access]\nread_chat = true\n\

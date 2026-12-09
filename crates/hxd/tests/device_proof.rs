@@ -11,7 +11,6 @@ use std::sync::Arc;
 use hl_identity::{
     caps, cert, Card, DeviceCert, DeviceKey, DeviceProof, Fingerprint, IdentityKey, ServerChallenge,
 };
-use hxd_core::AuthBackend;
 use hxd_testclient::device::{get_device_challenge, prove_device};
 use hxd_testclient::legacy::{Client, Frame, Login};
 use hxd_testclient::ng;
@@ -112,7 +111,7 @@ async fn start(dir: &Path, identity: &str) -> Server {
     let accounts = dir.join("accounts");
     hxd_auth_file::FileAuth::bootstrap(&accounts).unwrap();
     let account = |login: &str, more: &str| {
-        std::fs::write(
+        hxd::put_account(
             accounts.join(format!("{login}.toml")),
             format!(
                 "name = \"{login}\"\npassword = \"pw\"\n[access]\nread_chat = true\n\
@@ -157,7 +156,7 @@ async fn start(dir: &Path, identity: &str) -> Server {
         .replace("{tls}", &t.to_string());
     // A case logs one account in more often than a person would.
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [limits]\nconnections_per_account = 0\nreconnect_seconds = 0\n\
          [ng]\nbind = \"{n}\"\n\
          [tls]\nbind = \"{t}\"\ncert = \"{d}/cert.pem\"\nkey = \"{d}/key.pem\"\n\
@@ -297,8 +296,7 @@ async fn challenge_and_prove(
 }
 
 fn linked_to(s: &Server, account: &str) -> Option<[u8; 32]> {
-    hxd_auth_file::FileAuth::new(s.accounts.clone())
-        .lookup(account)
+    hxd::account_at(&s.accounts, account)
         .unwrap()
         .identity
         .fingerprint
@@ -572,7 +570,7 @@ async fn a_proof_with_the_card_links_an_account_on_an_encrypted_session() {
     let s = start(dir.path(), "classic_hosts = [\"{plain}\", \"{tls}\"]").await;
     let unmanaging = person_with(2, "bob", Some(caps::LOGIN | caps::MESSAGE));
     // A guest account with a password, which still names no account.
-    std::fs::write(
+    hxd::put_account(
         s.accounts.join("guest.toml"),
         "name = \"guest\"\npassword = \"pw\"\n[access]\nread_chat = true\n",
     )
