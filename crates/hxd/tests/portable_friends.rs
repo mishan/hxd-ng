@@ -243,7 +243,7 @@ async fn configured_again(dir: &Path, every: Duration) -> Server {
     std::fs::write(
         &path,
         format!(
-            "[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"{ng}\"\n\
+            "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"{ng}\"\n\
              [inbox]\ndb = \"{d}/hx.db\"\n[messaging]\nenabled = true\n\
              [identity]\nkey = \"{d}/identity.key\"\nnext_key = \"{d}/identity.next\"\n\
              handovers = \"{d}/identity.handovers\"\nhosts = [\"{ng}\"]\n"

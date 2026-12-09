@@ -50,7 +50,7 @@ async fn start_with(dir: &Path, coalesce: bool, limits: &str) -> Server {
     std::fs::write(
         &path,
         format!(
-            "[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n\
+            "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n\
              [ng]\nbind = \"127.0.0.1:0\"\n[server]\ncoalesce = {coalesce}\n\
              [rooms]\nfile = \"{d}/rooms.toml\"\n[system]\n\
              [limits]\nconnections_per_addr = 0\nreconnect_seconds = 0\n{limits}\n"
@@ -81,7 +81,7 @@ async fn start_with(dir: &Path, coalesce: bool, limits: &str) -> Server {
                 format!("[identity]\nfingerprint = \"{fp}\"\n")
             })
             .unwrap_or_default();
-        std::fs::write(
+        hxd::put_account(
             dir.join(format!("accounts/{login}.toml")),
             format!("name = \"{login}\"\npassword = \"pw\"\n[access]\n{chat}{access}{identity}"),
         )

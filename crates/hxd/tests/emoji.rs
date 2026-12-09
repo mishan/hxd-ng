@@ -15,7 +15,7 @@ fn configured(dir: &Path, emoji: &str) -> hxd::Config {
     std::fs::write(
         &path,
         format!(
-            "[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n\
+            "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n\
              [emoji]\n{emoji}"
         ),
     )
@@ -572,6 +572,7 @@ fn sighup_has_the_running_binary_reread_what_hxd_emoji_wrote() {
             dir.join("hxd-ng.toml"),
             format!(
                 "[server]\nclassic = false\n[ng]\nbind = \"{ng}\"\n\
+                 [store]\npath = \"hx.db\"\n\
                  [paths]\naccounts = \"accounts\"\n[inbox]\ndb = \"hx.db\"\n\
                  [emoji]\nenabled = true\n"
             ),

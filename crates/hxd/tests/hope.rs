@@ -36,7 +36,7 @@ async fn start(dir: &Path, more: &str) -> Server {
         ("cafe", "caf\u{e9}"),
         ("ivan", CYRILLIC),
     ] {
-        std::fs::write(
+        hxd::put_account(
             accounts.join(format!("{login}.toml")),
             format!(
                 "name = \"{login}\"\npassword = \"{password}\"\n[access]\nsend_chat = true\n\
@@ -53,14 +53,16 @@ async fn start(dir: &Path, more: &str) -> Server {
     std::fs::create_dir(dir.join("files")).unwrap();
     std::fs::write(dir.join("files").join("notes.txt"), NOTES).unwrap();
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\nagreement = \"{d}/agreement.txt\"\n\
+        "[store]\npath = \"{d}/hx.db\"\n[paths]\naccounts = \"{d}/accounts\"\nagreement = \"{d}/agreement.txt\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\n\
          [files]\nroot = \"{d}/files\"\nbind = \"127.0.0.1:0\"\n\
          [banner]\nfile = \"{d}/banner.gif\"\n{more}\n"
     );
     let path = dir.join("hxd-ng.toml");
     std::fs::write(&path, &text).unwrap();
-    let config = hxd::Config::load(&path).unwrap();
+    let mut config = hxd::Config::load(&path).unwrap();
+    // Its own sections name `[hope]`, so the key's place is set here.
+    config.hope.secret_key = dir.join("hope.key");
     hxd::check_config(&config).unwrap();
     // As the binary builds them.
     let files = hxd::files::build(&config).unwrap();
@@ -296,7 +298,7 @@ async fn a_guest_account_with_a_password_is_throttled_by_hope_as_any_other() {
         "[limits]\nexempt = []\nlogin_failures = 2\nlogin_failure_seconds = 600\n",
     )
     .await;
-    std::fs::write(
+    hxd::put_account(
         dir.path().join("accounts/guest.toml"),
         "name = \"guest\"\npassword = \"gpw\"\n[access]\nread_chat = true\n",
     )
@@ -548,7 +550,7 @@ async fn no_password_reaches_a_bot_by_a_plain_login_hope_or_ng() {
     // bot, and one with a password written in by hand.
     for (login, text) in [("open", ""), ("relay", "password = \"pw\"\n")] {
         let path = dir.path().join(format!("accounts/{login}.toml"));
-        std::fs::write(path, format!("bot = true\n{text}")).unwrap();
+        hxd::put_account(path, format!("bot = true\n{text}")).unwrap();
     }
     for (account, password) in [("open", ""), ("relay", ""), ("relay", "pw")] {
         let login = Login::account("r", account, password);

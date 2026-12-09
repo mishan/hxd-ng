@@ -47,6 +47,10 @@ feeds = ["dep:hxd-feeds"]
 metrics = ["hxd-core/metrics", "dep:metrics", "dep:metrics-exporter-prometheus"]
 # `[server] coalesce` on by default (hxd-core's feature of the name).
 coalesce-default = ["hxd-core/coalesce-default"]
+# The accounts served from the core file, and the operator's admin socket
+# beside it (docs/proposals/account-store.md §17, 5c), until that is the
+# default.
+store-accounts = []
 # tokio-console. Needs `RUSTFLAGS="--cfg tokio_unstable"` as well, which
 # is why it is a feature of its own rather than part of `metrics`.
 console = ["dep:console-subscriber"]

@@ -1558,7 +1558,7 @@ async fn main() {
         };
         // Held while the server runs: an offline command that finds it
         // held knows a server has the store.
-        let _held = hxd::store::hold(&hxd::store::core_path(&config))?;
+        let held = hxd::store::hold(&hxd::store::core_path(&config))?;
         let mut ctx = build_ctx(
             &config,
             voice.as_ref(),
@@ -1566,6 +1566,14 @@ async fn main() {
             push.as_ref(),
             banner.clone(),
         )?;
+        // On the store, the socket's handle holds the lock, so its file is
+        // gone, and the acts it began are done, before the lock goes.
+        #[cfg(feature = "store-accounts")]
+        let config = std::sync::Arc::new(config);
+        #[cfg(feature = "store-accounts")]
+        let admin = hxd::admin::listen(config.clone(), ctx.core.clone(), held);
+        #[cfg(not(feature = "store-accounts"))]
+        let _held = held;
         // The reserved account takes its uid before any client can
         // connect: a period client needs a real uid on a private
         // message for a window to open, and needs it to still be there
@@ -1985,6 +1993,8 @@ async fn main() {
             let _ = writer.await;
             let _ = std::fs::remove_file(path);
         }
+        #[cfg(feature = "store-accounts")]
+        drop(admin);
         outcome
     }
     .await;

@@ -4736,6 +4736,7 @@ pub fn build_ng_ctx(
 
 /// Assemble the shared server context from a config: bootstrap the accounts
 /// directory, read the agreement file, wire the domain core and backend.
+/// With `store-accounts`, the accounts are [`build_ctx_on_store`]'s.
 pub fn build_ctx(
     config: &Config,
     voice: Option<&Voice>,
@@ -4743,7 +4744,8 @@ pub fn build_ctx(
     push: Option<&Push>,
     banner: Option<Arc<hxd_session::Banner>>,
 ) -> Result<ServerCtx, String> {
-    build_ctx_with(config, voice, files, push, banner, false)
+    let on_store = cfg!(feature = "store-accounts");
+    build_ctx_with(config, voice, files, push, banner, on_store)
 }
 
 /// [`build_ctx`], the accounts served from the core file and imported
@@ -5000,8 +5002,16 @@ fn build_ctx_with(
     }
 
     let emoji = core.emoji_policy().is_some();
+    let core = Arc::new(core);
+    if on_store {
+        let reserved = config.system.as_ref().map(|s| s.login.clone());
+        let accounts = std::path::absolute(&config.paths.accounts).map_err(|e| e.to_string())?;
+        let mut served = SERVED.lock().unwrap_or_else(|e| e.into_inner());
+        served.retain(|(_, c, _)| c.strong_count() > 0);
+        served.push((accounts, Arc::downgrade(&core), reserved));
+    }
     Ok(ServerCtx {
-        core: Arc::new(core),
+        core,
         auth,
         cfg: Arc::new(ServerConfig {
             name: config.server.name.clone(),
@@ -5043,6 +5053,103 @@ pub async fn view_stale(core: &Core) {
     let tell = told.clone();
     outbox.when_stale(Box::new(move || tell.notify_one()));
     told.notified().await;
+}
+
+/// The cores serving their accounts from the store, by the accounts
+/// directory each imported, for [`put_account`].
+type Served = Vec<(PathBuf, std::sync::Weak<Core>, Option<String>)>;
+static SERVED: std::sync::Mutex<Served> = std::sync::Mutex::new(Vec::new());
+
+/// An account file written where a running server takes its accounts
+/// from, as the tests write one into a server they started: on the
+/// files, the file; on the store, imported into the server that
+/// imported that directory, or put over the account it names, or
+/// written for one not started yet to import.
+#[doc(hidden)]
+pub fn put_account(path: impl AsRef<Path>, text: impl AsRef<str>) -> std::io::Result<()> {
+    let (path, text) = (path.as_ref(), text.as_ref());
+    let Some((core, reserved)) = served(path.parent().unwrap_or(Path::new(""))) else {
+        return std::fs::write(path, text);
+    };
+    let login = path.file_stem().unwrap_or_default().to_string_lossy();
+    let exists = core
+        .account_admin()
+        .is_ok_and(|a| a.read_account(&login).is_ok());
+    let put = match exists {
+        true => replace(&core, reserved.as_deref(), &login, text),
+        false => admin::import(&core, reserved.as_deref(), &login, text, false).map(drop),
+    };
+    put.map_err(std::io::Error::other)
+}
+
+/// The account `login` as the server taking its accounts from `dir`
+/// reads it: through that server on the store, from the directory on the
+/// files.
+#[doc(hidden)]
+pub fn account_at(dir: impl AsRef<Path>, login: &str) -> Result<hxd_core::Account, String> {
+    let dir = dir.as_ref();
+    match served(dir) {
+        Some((core, _)) => (core.account_admin().map_err(|e| e.to_string()))?
+            .read_account(login)
+            .map_err(|e| e.to_string()),
+        None => {
+            hxd_core::AuthBackend::lookup(&FileAuth::new(dir), login).map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// The running server on the store that imported the accounts directory
+/// `dir`, and its reserved login.
+fn served(dir: &Path) -> Option<(Arc<Core>, Option<String>)> {
+    let dir = std::path::absolute(dir).ok()?;
+    (SERVED.lock().unwrap_or_else(|e| e.into_inner()).iter())
+        .filter(|(d, _, _)| *d == dir)
+        .find_map(|(_, core, reserved)| Some((core.upgrade()?, reserved.clone())))
+}
+
+/// An existing account given a file's name, password, bot flag, roles,
+/// own access and pronouns, as a file written over it gave them; a file
+/// that sets anything else, or another link, is refused.
+fn replace(core: &Core, reserved: Option<&str>, login: &str, text: &str) -> Result<(), String> {
+    use hxd_core::account::resolve::{Role, Roles};
+    let admin = core.account_admin().map_err(|e| e.to_string())?;
+    let roles: Roles = admin.roles().iter().map(|r| Role::empty(&r.name)).collect();
+    let (found, _) = hxd_auth_file::import::one(login, text, &roles, reserved)
+        .map_err(|refused| refused.to_string())?;
+    let linked = admin.read_account(login).map_err(|e| e.to_string())?;
+    if linked.identity.fingerprint != found.fingerprint {
+        return Err(format!(
+            "{login}: a file put over an account changes no link"
+        ));
+    }
+    let row = &found.row;
+    let unkept = [row.identity_login, row.allow_self_link, row.reserve_name];
+    if !row.extra.is_empty() || unkept.iter().any(Option::is_some) {
+        return Err(format!(
+            "{login}: a file put over an account sets its name, password, bot flag, roles, \
+             access and pronouns alone, and this one sets more"
+        ));
+    }
+    let bits = |want: bool| {
+        (row.access.iter())
+            .filter(|(_, on)| **on == want)
+            .fold(hxd_core::access::AccessBits::empty(), |a, (b, _)| {
+                a.with(*b)
+            })
+    };
+    let edit = hxd_core::AccountEdit {
+        login: login.to_owned(),
+        name: row.name.clone(),
+        password: Some(found.password().unwrap_or_default().to_owned()),
+        bot: Some(row.bot),
+        overrides: Some((bits(true), bits(false))),
+        roles: vec![hxd_core::RoleChange::Set(row.roles.clone())],
+        ..Default::default()
+    };
+    let mode = hxd_core::admin::WriteMode::Modify;
+    (core.operator_account_write(&edit, mode)).map_err(|e| e.to_string())?;
+    (admin.write_pronouns(login, row.pronouns.as_deref())).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// `tokio::task::spawn_blocking`, with the pool's queue time and
@@ -5170,7 +5277,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().display();
         let text =
-            format!("[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n[news]\n");
+            format!("[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n[news]\n");
         let config: Config = toml::from_str(&text).unwrap();
         let news = config.news.as_ref().unwrap();
         let path = dir.path().join("news-guest.key");
@@ -5199,7 +5306,7 @@ mod tests {
         let d = dir.path().display();
         let path = dir.path().join("requests.key");
         let config: Config = toml::from_str(&format!(
-            "[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n\
+            "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n\
              [messaging]\nenabled = true\nrequest_secret = \"{}\"\n",
             path.display()
         ))
@@ -5224,7 +5331,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path().display();
         let config: Config = toml::from_str(&format!(
-            "[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n[messaging]\n"
+            "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n[messaging]\n"
         ))
         .unwrap();
         let path = dir.path().join("messaging-requests.key");

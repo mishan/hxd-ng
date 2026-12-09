@@ -117,7 +117,7 @@ async fn start_with(emoji: &str, sections: &str, limits: &str) -> Server {
     std::fs::write(
         &path,
         format!(
-            "[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n[history]\n\
+            "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[inbox]\ndb = \"{d}/hx.db\"\n[history]\n\
              [messaging]\nenabled = true\n[rooms]\nfile = \"{d}/rooms.toml\"\n\
              [ng]\nbind = \"127.0.0.1:0\"\n{sections}\n[emoji]\n{emoji}\n\
              [limits]\n{spam}chat_lines = 0\nng_requests = 0\n\

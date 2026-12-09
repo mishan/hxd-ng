@@ -90,13 +90,13 @@ async fn start(dir: &Path, o: Opts<'_>) -> Server {
     let accounts = dir.join("accounts");
     hxd_auth_file::FileAuth::bootstrap(&accounts).unwrap();
     for login in ["alice", "bob", "dave", "erin", "frank", "boss"] {
-        std::fs::write(
+        hxd::put_account(
             accounts.join(format!("{login}.toml")),
             format!("name = \"{login}\"\npassword = \"pw\"\n[access]\n{MEMBER}"),
         )
         .unwrap();
     }
-    std::fs::write(
+    hxd::put_account(
         accounts.join("carol.toml"),
         format!("name = \"carol\"\npassword = \"pw\"\n[access]\n{MEMBER}disconnect_users = true\n"),
     )
@@ -113,7 +113,7 @@ async fn start(dir: &Path, o: Opts<'_>) -> Server {
         sections += "[reactions]\nenabled = true\n";
     }
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n{sections}\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n{sections}\
          [limits]\nspam_points = {}\nchat_lines = 0\nng_requests = 0\n\
          [rooms]\nenabled = true\nfile = \"{d}/rooms.toml\"\nannounce = false\n\
          [structured_chat]\nenabled = {}\n{}",
@@ -911,7 +911,7 @@ async fn lines_by_id_are_answered_under_the_readers_own_checks() {
 async fn a_700_refusal_carries_its_reason_to_bit_18_alone() {
     let td = tempfile::tempdir().unwrap();
     let s = start_on(td.path()).await;
-    std::fs::write(
+    hxd::put_account(
         td.path().join("accounts/gina.toml"),
         "name = \"gina\"\npassword = \"pw\"\n[access]\nread_chat = true\nread_chat_history = false\n",
     )

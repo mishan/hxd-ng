@@ -61,7 +61,7 @@ async fn start(dir: &Path, limits: &str) -> Server {
 async fn start_exempting(dir: &Path, exempt: &str, limits: &str) -> Server {
     let d = dir.display();
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n\
          [limits]\nexempt = {exempt}\n{limits}\n"
     );
     let path = dir.join("hxd-ng.toml");
@@ -246,7 +246,7 @@ async fn an_exempt_address_is_not_limited() {
     let path = td.path().join("hxd-ng.toml");
     std::fs::write(
         &path,
-        format!("[paths]\naccounts = \"{d}/accounts\"\n[limits]\nconnections_per_addr = 1\n"),
+        format!("[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[limits]\nconnections_per_addr = 1\n"),
     )
     .unwrap();
     let config = hxd::Config::load(&path).unwrap();
@@ -267,7 +267,7 @@ async fn an_exempt_address_is_not_limited() {
 fn people(dir: &Path, n: usize) {
     let accounts = dir.join("accounts");
     for i in 0..n {
-        std::fs::write(
+        hxd::put_account(
             accounts.join(format!("person{i}.toml")),
             format!("name = \"Person {i}\"\npassword = \"pw\"\n[access]\nread_chat = true\n"),
         )
@@ -889,7 +889,7 @@ async fn an_account_past_its_news_posts_is_told_how_long_to_wait() {
     let td = tempfile::tempdir().unwrap();
     let accounts = td.path().join("accounts");
     std::fs::create_dir_all(&accounts).unwrap();
-    std::fs::write(
+    hxd::put_account(
         accounts.join("writer.toml"),
         "name = \"writer\"\npassword = \"pw\"\n[access]\nread_news = true\n\
          post_news = true\ncreate_categories = true\n",
@@ -990,7 +990,7 @@ async fn the_request_limit_survives_a_resume() {
     let td = tempfile::tempdir().unwrap();
     let accounts = td.path().join("accounts");
     std::fs::create_dir_all(&accounts).unwrap();
-    std::fs::write(
+    hxd::put_account(
         accounts.join("asker.toml"),
         "name = \"asker\"\npassword = \"pw\"\n[access]\nsend_chat = true\n",
     )
@@ -1047,7 +1047,7 @@ async fn requests_per_address_outlasts_a_restart() {
     let accounts = td.path().join("accounts");
     std::fs::create_dir_all(&accounts).unwrap();
     for login in ["alice", "bob", "dave", "erin"] {
-        std::fs::write(
+        hxd::put_account(
             accounts.join(format!("{login}.toml")),
             format!(
                 "name = \"{login}\"\npassword = \"pw\"\n[access]\nsend_msgs = true\n\

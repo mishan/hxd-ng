@@ -36,7 +36,7 @@ async fn start(dir: &Path, metrics: &str) -> Server {
 async fn start_with(dir: &Path, ng: &str, metrics: &str) -> Server {
     let d = dir.display();
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\n{ng}\n\
          {metrics}\n"
     );
@@ -332,7 +332,7 @@ async fn start_linked(
     std::fs::write(dir.join("cert.pem"), issued.cert.pem()).unwrap();
     std::fs::write(dir.join("key.pem"), issued.signing_key.serialize_pem()).unwrap();
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n[metrics]\n\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n[metrics]\n\
          [tls]\ncert = \"{d}/cert.pem\"\nkey = \"{d}/key.pem\"\n\
          [link]\ntag = \"{tag}\"\nkey = \"{d}/link.key\"\n{peer}\n"
     );

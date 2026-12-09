@@ -49,7 +49,7 @@ async fn start(dir: &Path, sections: &str, limits: &str) -> Server {
         &format!("[identity]\nhosts = [\"{ng_addr}\"]\n"),
     );
     let text = format!(
-        "[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n{sections}\n\
+        "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"127.0.0.1:0\"\n{sections}\n\
          [limits]\n{exempt}{limits}\n"
     );
     let path = dir.join("hxd-ng.toml");
@@ -57,7 +57,7 @@ async fn start(dir: &Path, sections: &str, limits: &str) -> Server {
     let config = hxd::Config::load(&path).unwrap();
     hxd::check_config(&config).unwrap();
     let ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
-    std::fs::write(
+    hxd::put_account(
         dir.join("accounts/alice.toml"),
         "name = \"Alice\"\npassword = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\n",
     )
@@ -638,7 +638,7 @@ async fn a_guesser_locks_out_the_login_it_guesses_and_not_its_neighbors() {
          connections_per_addr = 0\nreconnect_seconds = 0",
     )
     .await;
-    std::fs::write(
+    hxd::put_account(
         td.path().join("accounts/bob.toml"),
         "name = \"Bob\"\npassword = \"hunter2\"\n",
     )
@@ -690,7 +690,7 @@ async fn an_address_guessing_across_logins_is_held_to_its_ceiling() {
          connections_per_addr = 0\nreconnect_seconds = 0",
     )
     .await;
-    std::fs::write(
+    hxd::put_account(
         td.path().join("accounts/bob.toml"),
         "name = \"Bob\"\npassword = \"hunter2\"\n",
     )
