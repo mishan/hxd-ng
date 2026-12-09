@@ -1133,16 +1133,16 @@ password set meanwhile deletes that account's old secret in its
 transaction (a secret must never outlive its password) and seals no new
 one, so no reversible secret is made while HOPE is off. Turned on again,
 HOPE works for every account whose password was not changed meanwhile.
-`hxd hope clear` is how an operator drops them: through the socket or
-direct, under `account_writes`, it (1) writes a new key to the fixed name
-`<secret_key>.next` with `hl_private_file::create`, deleting a stale one
-first; (2) commits the delete of every row of `hope_secret` and the new
-`hope_key_id`, in one transaction; (3) renames `<secret_key>.next` over
-the old file's name, which removes the old key's directory entry; (4)
-asks for a WAL rewind (below). A start never adopts a key file whose id
-is not `store_meta`'s `hope_key_id`; before anything is sealed or opened
-it compares the two and tells the cases apart by what is on disk
-(`hxd::hope::open`):
+`hxd hope clear` is how an operator drops them: with the server stopped
+(§17, 5c), under `account_writes`, it (1) writes a new key to the fixed
+name `<secret_key>.next` with `hl_private_file::create`, deleting a
+stale one first; (2) commits the delete of every row of `hope_secret`
+and the new `hope_key_id`, in one transaction; (3) renames
+`<secret_key>.next` over the old file's name, which removes the old
+key's directory entry; (4) asks for a WAL rewind (below). A start never
+adopts a key file whose id is not `store_meta`'s `hope_key_id`; before
+anything is sealed or opened it compares the two and tells the cases
+apart by what is on disk (`hxd::hope::open`):
 
 - no `hope_key_id` recorded: no secret was ever sealed (the first seal
   records the id in its own transaction), so the key file, if any, is
@@ -1178,14 +1178,16 @@ part, a clear, an account's delete) runs with `ON`, and the database
 file keeps no old secret. The WAL keeps the old page until the log is
 rewound, and that is the checkpointer's alone (one checkpointer to a
 file, AGENTS.md; it rewinds only after a full passive pass and backs
-off when a reader's snapshot holds the log). So a running server's
-password change asks it for a rewind and records whether it happened
-(slice 5, with the wiring); `hxd hope clear`, run with the server
-stopped, closes the store, so its checkpointer is gone, and folds the
-log itself, retrying while a reader holds it up to a bound, and reports
-whether it did. The claim is "after a successful rewind, neither file
-holds the old secret". An old sealed secret is useless without its key,
-and `hope clear` rotates the key as well.
+off when a reader's snapshot holds the log). So a commit that may
+remove a secret owes the file's checkpointer a rewind, which it tries
+at its next pass whatever the log's size, and at each pass after until
+one goes through; a reader holding the log keeps it owed, never done,
+and the first refusal and the rewind are logged. `hxd hope clear`, run
+with the server stopped, closes the store, so its checkpointer is gone,
+and folds the log itself, retrying while a reader holds it up to a
+bound, and reports whether it did. The claim is "after a successful
+rewind, neither file holds the old secret". An old sealed secret is
+useless without its key, and `hope clear` rotates the key as well.
 
 `resolve` computes one MAC for each login per HOPE attempt, before any
 throttle can tell a guess from a probe; it walks only accounts with a
@@ -1530,7 +1532,8 @@ the server a wait.
 What grows is the mail purge, which today runs
 after `friend_writes` is dropped and now runs inside the commit that
 holds it, so a large mailbox stalls friend acts and sends for as long;
-it is measured with hxd-load once the store is the server's (5c), and
+it is measured with hxd-load against a build on the store (5c, part
+7), before the switch, and
 the gate decides the bound (a purge could be chunked into commits, each atomic, the account
 gone in the first, the rest owed as core jobs). A rotation's commit holds
 `rotations`, `friend_writes`, `ban_writes`, `flushing` and `pm_reacting`
@@ -2323,12 +2326,12 @@ waits for the last.
      `hope_key_id` is written by the stores alone, from the parts that
      seal and clear, so no `Meta` part names it. The key file and the
      start's cases are `hxd::hope::open`, unwired, and `hxd hope clear`
-     runs direct only, as the socket is slice 5's. `secure_delete =
-     FAST` proved to leave secrets in freed pages, so a commit that may
+     runs direct only, and stays so (5c). `secure_delete = FAST`
+     proved to leave secrets in freed pages, so a commit that may
      remove one runs with `ON` (§6.2). The rewind a running server's
-     password change asks of the checkpointer is slice 5's, with the
-     wiring; and its login path answers `Unopened` exactly as a wrong
-     password, logging the difference only, as with `Unreadable`.
+     password change asks of the checkpointer is 5c's part 1; and its
+     login path answers `Unopened` exactly as a wrong password, logging
+     the difference only, as with `Unreadable`.
 5. **Wired, with the socket.** Import at start, rename, meta; `Accounts`
    and the view serving the three traits; the admin socket and the lock;
    the CLI over them and direct; fixtures, the e2e harness, hxd-load and
@@ -2542,6 +2545,67 @@ waits for the last.
        directly, with no server, moves the mail and relationships; the
        news subscriptions and push devices, in stores of their own,
        follow at the account's next login, as after a claim that failed.
+   - **5c**, the switch: `build_ctx` on the store, behind a Cargo
+     feature (`hxd/store-accounts`, as `coalesce-default` is) until the
+     last part makes it the default, so CI runs the workspace, the Node
+     e2e suite and the image on the store before production does. Each
+     part before the last is reachable from the feature's build alone
+     and reverts alone.
+     - **Part 1** (built): the rewind of §6.2. A commit with a
+       `Password`, `ClearHopeSecrets` or `DeleteAccount` part that
+       succeeds owes the file's one checkpointer a rewind, a flag every
+       store on the file shares (`open_beside` takes its neighbor's), so
+       the accounts' commit connection asks it without a checkpointer of
+       its own; it is tried at the next pass however small the log, kept
+       owed while a reader holds the log, and cleared only by a rewind
+       that goes through. A log found non-empty at open, which a reader
+       may have kept from the last run's rewind, is owed one too.
+     - **Part 2**: a stale view after a panicked install ends the
+       server for its supervisor to restart, which rebuilds the view
+       from `load`; §5.3's rebuilding task is not built, unless needed
+       later. §5.3 and §13 are rewritten with it.
+     - **Part 3**: `[store] guest`; the import's hashing on every core
+       (§11.1, step 3); a direct-mode command on a core it created
+       bootstraps and latches it; and a distinct exit status for "the
+       import is due".
+     - **Part 4**: `account.import` over the socket and direct, with
+       `--if-absent` (`--replace` waits for slice 8), plaintext or no
+       password, §11.2's rules, hashed before `account_writes`, one
+       transaction; with §11.2's and §13's rows on a login a delete
+       still holds reconciled with 5a-2 part 3's hold, which stays
+       until slice 6.
+     - **Part 5**: `[store] path` in every test config, hxd-load's and
+       the Node harness's; the feature, which selects `build_ctx`'s
+       backend and has `main` start `admin::listen` with the lock
+       `store::hold` took, the socket gone before the lock; and a CI
+       job running the workspace with it.
+     - **Part 6**: the Node harness's `server.account()` through `hxd
+       account import --if-absent` on the store, the cases that read
+       account files or reload them on SIGHUP made backend-agnostic, an
+       upgrade from an accounts directory and the CLI over a real
+       binary's socket, and a CI job.
+     - **Part 7**: hxd-load against the feature's release build: the
+       login storm against the files' baseline, a spray of unknown
+       logins beside it, the verify bound, `resolve`'s cost at large
+       account counts, and a delete of a large mailbox for §9's purge
+       hold; whether the purge is chunked is decided from it.
+     - **Part 8**, the flip: the feature on by default; SIGHUP's account
+       and role reload gone; a direct command refusing while the import
+       is due (§11.1); the Docker entrypoint and smoke test of §12, the
+       entrypoint writing `[hope] secret_key` into the volume
+       explicitly; the docs of §19 that change; and the Upgrading note.
+
+     Decided by Misha for 5c: the feature before the flip; a rollback
+     is documented in the Upgrading note (stop the server, move
+     `accounts.imported` back to the accounts directory and the roles
+     file's `.imported` back to the roles file, start the older build;
+     whatever the store changed since is lost), export
+     staying slice 8's; a start refused for `[store] path` printing the
+     line to add is enough for an existing deployment; the entrypoint
+     names the HOPE key's path; a stale view exits the server (part 2);
+     `hxd hope clear` stays a command for a stopped server; the purge's
+     chunking is decided after part 7; and the suites that build
+     `FileAuth` by hand move to the store in slice 8.
 6. **Transactions for the account acts.** Link, unlink, create-linked
    and the login's claim as single core commits with their jobs (the
    delete's is 5a-2's, and its hold goes here), the live writes and
@@ -2555,7 +2619,8 @@ waits for the last.
    2b's.
 7. **Successors.** Anchors and rotations in the store; the move as one
    core commit with its jobs; the file's record phase goes.
-8. **Cleanup.** `FileAuth` deleted; `export`, `edit` and the round trip;
+8. **Cleanup.** `FileAuth` deleted, and the suites that build it by
+   hand moved onto the store; `export`, `edit` and the round trip;
    `hxd store jobs` and `forget-imported`; docs (§19), CHANGELOG with the
    Upgrading note.
 9. **Later, optional.** `hxd store split`, moving an existing server's
