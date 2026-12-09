@@ -897,6 +897,18 @@ fn ask(path: &Path, op: &Op, trusted: &[u32], core_id: Option<&str>) -> Asked {
 pub fn request(config: &Config, op: Op) -> Result<String, String> {
     use std::os::unix::fs::MetadataExt;
     let core = crate::store::core_path(config);
+    // A new install's first command makes the core as a first start
+    // would; one with something to import leaves that to the server.
+    if !core.exists() {
+        if crate::import::sources_present(config) {
+            return Err(import_due(&core));
+        }
+        crate::import::may_start(config)?;
+        if let Some(lock) = crate::store::lock(&core)?.filter(|_| !core.exists()) {
+            drop(crate::start_accounts(config, crate::import::Stop::Never)?);
+            return direct(config, &op, lock);
+        }
+    }
     let socket = socket_path(config);
     // This user, root, and the user the core file belongs to, which a
     // server run as its own user makes its directory and socket as.
@@ -944,12 +956,32 @@ pub fn request(config: &Config, op: Op) -> Result<String, String> {
     }
 }
 
+/// The exit status of a command that finds the import due, so a script
+/// can tell "start the server first" from a failure: `EX_TEMPFAIL`.
+pub const IMPORT_DUE: i32 = 75;
+
+/// How the answer that the import is due begins.
+pub const IMPORT_DUE_TEXT: &str = "the accounts are not imported yet";
+
+fn import_due(core: &Path) -> String {
+    format!(
+        "{IMPORT_DUE_TEXT}: start the server once to import them into {}, then run the \
+         command again",
+        core.display()
+    )
+}
+
 /// `op` made on the core file with no server, holding `_lock`: checked
 /// read-only first, so a file an older server may still run on is
 /// refused before anything migrates it.
 fn direct(config: &Config, op: &Op, _lock: std::fs::File) -> Result<String, String> {
     let path = crate::store::core_path(config);
     let peek = hxd_store_sqlite::peek(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // A command never imports: an older server may still serve the
+    // files (D10).
+    if !crate::accounts::in_store(config)? {
+        return Err(import_due(&path));
+    }
     if peek.version < hxd_store_sqlite::SCHEMA_VERSION {
         return Err(format!(
             "{} is at schema {}, older than this hxd's: start this hxd's server on it once, \

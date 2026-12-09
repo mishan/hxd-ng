@@ -439,27 +439,32 @@ fn a_start_stopped_before_its_renames_is_finished_without_importing_again() {
     assert!(dir.join("accounts").join("zed.toml").exists());
 }
 
-/// A new install makes the guest, once: a restart keeps it and makes no
-/// other, and imports nothing that turns up.
+/// A new install makes the guest, once, or with `[store] guest = false`
+/// none: a restart keeps what it made and makes no other, and imports
+/// nothing that turns up.
 #[test]
 fn a_new_install_makes_the_guest_once() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let config = pinned(dir);
-    let store = hxd::start_accounts(&config, Stop::Never).unwrap();
-    assert!(store.authenticate("", Proof::Plain(b"")).is_ok());
-    assert_eq!(store.list_accounts().unwrap().len(), 1);
-    assert!(!dir.join("accounts").exists() && !dir.join("accounts.imported").exists());
-    drop(store);
-    std::fs::create_dir(dir.join("accounts")).unwrap();
-    std::fs::write(
-        dir.join("accounts").join("alice.toml"),
-        "password = \"a\"\n",
-    )
-    .unwrap();
-    let store = hxd::start_accounts(&config, Stop::Never).unwrap();
-    assert_eq!(store.list_accounts().unwrap().len(), 1);
-    assert!(store.lookup("alice").is_err());
+    for guest in [None, Some(false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut config = pinned(dir);
+        config.store.guest = guest;
+        let made = usize::from(guest.is_none());
+        let store = hxd::start_accounts(&config, Stop::Never).unwrap();
+        assert_eq!(store.authenticate("", Proof::Plain(b"")).is_ok(), made == 1);
+        assert_eq!(store.list_accounts().unwrap().len(), made, "{guest:?}");
+        assert!(!dir.join("accounts").exists() && !dir.join("accounts.imported").exists());
+        drop(store);
+        std::fs::create_dir(dir.join("accounts")).unwrap();
+        std::fs::write(
+            dir.join("accounts").join("alice.toml"),
+            "password = \"a\"\n",
+        )
+        .unwrap();
+        let store = hxd::start_accounts(&config, Stop::Never).unwrap();
+        assert_eq!(store.list_accounts().unwrap().len(), made, "{guest:?}");
+        assert!(store.lookup("alice").is_err());
+    }
 }
 
 /// The accounts are served from the core file only where the config
@@ -796,6 +801,122 @@ fn core_files(dir: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
         .collect();
     found.sort();
     found
+}
+
+/// A command against a core no start has latched never imports (§11.1,
+/// D10): on a new install with nothing to import it makes the core as a
+/// first start would, with the guest or without it as `[store] guest`
+/// says, then makes its change; with a source to import, or on a core it
+/// did not make, it answers that the import is due, and where a first
+/// start would be refused it is refused before anything is made, so it
+/// changes nothing and an existing core is never latched as fresh.
+#[test]
+fn a_command_on_an_unlatched_core_makes_a_new_one_or_leaves_the_import_to_a_start() {
+    let add = || hxd::admin::Op::AccountAdd {
+        login: "op".into(),
+        name: None,
+        like: None,
+        access: None,
+        password: None,
+        bot: false,
+    };
+    let all = |dir: &Path| {
+        let mut found: Vec<_> = (std::fs::read_dir(dir).unwrap())
+            .map(|e| e.unwrap().path())
+            // The lock, and the sidecars a read-only look at a WAL file
+            // makes, holding nothing.
+            .filter(|p| {
+                let name = p.to_string_lossy();
+                let empty = p.metadata().is_ok_and(|m| m.len() == 0);
+                !(name.ends_with(".lock")
+                    || name.ends_with("-shm")
+                    || name.ends_with("-wal") && empty)
+            })
+            .map(|p| {
+                use std::hash::{Hash, Hasher};
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                if p.is_file() {
+                    std::fs::read(&p).unwrap().hash(&mut hash);
+                }
+                (
+                    p.file_name().unwrap().to_string_lossy().into_owned(),
+                    hash.finish(),
+                )
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    // (case, [store] guest, the logins made)
+    let made: &[(&str, Option<bool>, &[&str])] = &[
+        ("new", None, &["guest", "op"]),
+        ("new without a guest", Some(false), &["op"]),
+        ("new beside a successors file", None, &["guest", "op"]),
+    ];
+    for (case, guest, logins) in made {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let d = dir.display();
+        let mut config = match case.ends_with("successors file") {
+            true => {
+                std::fs::write(dir.join("successors"), "").unwrap();
+                config(
+                    dir,
+                    &format!(
+                        "[store]\npath = \"{d}/core.db\"\n[inbox]\ndb = \"{d}/core.db\"\n\
+                         [identity]\nsuccessors = \"{d}/successors\""
+                    ),
+                )
+            }
+            false => pinned(dir),
+        };
+        config.store.guest = *guest;
+        hxd::admin::request(&config, add()).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let store = hxd::start_accounts(&config, Stop::Never).unwrap();
+        let mut listed: Vec<_> = (store.list_accounts().unwrap().into_iter())
+            .map(|a| a.login)
+            .collect();
+        listed.sort();
+        assert_eq!(listed, *logins, "{case}");
+    }
+    // (case, answered that the import is due)
+    for (case, due) in [
+        ("an accounts directory", true),
+        ("a roles file", true),
+        ("a core it did not make", true),
+        ("no [store] path", false),
+        ("accounts imported into another core", false),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let config = match case {
+            "no [store] path" => config(dir, ""),
+            _ => pinned(dir),
+        };
+        match case {
+            "an accounts directory" => install(dir),
+            "a roles file" => std::fs::write(dir.join("roles.toml"), "").unwrap(),
+            "a core it did not make" => drop(
+                hxd_store_sqlite::SqliteStore::open(
+                    dir.join("core.db"),
+                    hxd_store_sqlite::Synchronous::Normal,
+                )
+                .unwrap(),
+            ),
+            "accounts imported into another core" => {
+                std::fs::create_dir(dir.join("accounts.imported")).unwrap()
+            }
+            _ => {}
+        }
+        let before = all(dir);
+        let refused = hxd::admin::request(&config, add()).unwrap_err();
+        assert_eq!(
+            refused.starts_with(hxd::admin::IMPORT_DUE_TEXT),
+            due,
+            "{case}: {refused}"
+        );
+        assert_eq!(all(dir), before, "{case}: changed");
+    }
 }
 
 /// The operator's commands that read the accounts read them where the

@@ -1972,6 +1972,9 @@ async fn main() {
 
     if let Err(e) = result {
         tracing::error!("{e}");
-        std::process::exit(1);
+        std::process::exit(match e.starts_with(hxd::admin::IMPORT_DUE_TEXT) {
+            true => hxd::admin::IMPORT_DUE,
+            false => 1,
+        });
     }
 }

@@ -25,6 +25,9 @@ pub struct StoreSection {
     /// The admin socket's path; `""` turns it off. Absent, `sock` in the
     /// directory `<core file>.admin`.
     pub admin_socket: Option<PathBuf>,
+    /// `false`: a new install is made with no guest account. Absent, it
+    /// has one.
+    pub guest: Option<bool>,
 }
 
 /// A store that may live in a file other than the core's.
