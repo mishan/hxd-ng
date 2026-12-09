@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 
@@ -29,7 +29,7 @@ import {
 import { fleet } from './harness/client.mjs';
 import { enrolledDevice, signingIdentity } from './harness/device.mjs';
 import { pngBlob } from './harness/png.mjs';
-import { startFailing, startServer } from './harness/server.mjs';
+import { hxdCommand, startFailing, startServer } from './harness/server.mjs';
 
 const account = (name, access) => `name = "${name}"
 password = "pw-${name}"
@@ -363,8 +363,8 @@ describe('threaded news', () => {
       return [await code(guest.conn.newsTimeline()), await code(guest.conn.newsSeenTimeline(0, 1))];
     };
     assert.deepEqual(await refusals(), ['access_denied', 'access_denied'], 'the guest the server bootstrapped reads no news');
-    const bootstrapped = readFileSync(join(server.dir, 'accounts', 'guest.toml'), 'utf8');
-    server.account('guest', `${bootstrapped}read_news = true\n`);
+    const given = hxdCommand(server, ['account', 'access', 'guest', 'read_news=on']);
+    assert.equal(given.status, 0, given.stderr);
     assert.deepEqual(await refusals(), ['no_mailbox', 'no_mailbox'], 'one that may read has nowhere to keep a follow');
   });
 

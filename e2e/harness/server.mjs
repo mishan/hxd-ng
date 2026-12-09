@@ -26,6 +26,12 @@ import { toToml } from './toml.mjs';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
+/** Whether the binary serves its accounts from the core file
+ *  (`HXD_E2E_STORE=1`, which `npm test` builds `hxd/store-accounts` for),
+ *  where they are imported over the admin socket rather than written into
+ *  a directory the server reads. */
+export const STORE = process.env.HXD_E2E_STORE === '1';
+
 function bin(name) {
   const path = join(REPO, 'target', 'release', name);
   if (!existsSync(path)) {
@@ -142,11 +148,21 @@ export class Server {
     return res.json();
   }
 
-  /** Write an account file the way an operator would, into the accounts
-   *  directory the server bootstrapped for itself. Picked up on the next
-   *  login — `FileAuth` reads the directory rather than caching it. */
+  /** Make an account the way an operator would: on the files, its file
+   *  written into the accounts directory the server bootstrapped for
+   *  itself, picked up on the next login, since `FileAuth` reads the
+   *  directory rather than caching it; on the store, the same file
+   *  imported with `hxd account import`, over the server's socket. */
   account(login, toml) {
-    writeFileSync(join(this.dir, 'accounts', `${login}.toml`), toml);
+    if (!STORE) {
+      writeFileSync(join(this.dir, 'accounts', `${login}.toml`), toml);
+      return;
+    }
+    const file = join(this.dir, 'import', `${login}.toml`);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, toml);
+    const r = hxdCommand(this, ['account', 'import', file]);
+    if (r.status !== 0) throw new Error(`hxd account import ${login}: ${r.stderr}`);
   }
 
   /** How to get this exact server back, with the wire trace on. The two
@@ -203,7 +219,7 @@ function baseConfig(ports, name) {
   };
 }
 
-function materialize({ config, ports, name, guest }) {
+function materialize({ config, ports, name, guest, beforehand = {} }) {
   const merged = { ...baseConfig(ports, name) };
   for (const [section, body] of Object.entries(config)) {
     merged[section] = body === undefined ? undefined : { ...(merged[section] ?? {}), ...body };
@@ -223,6 +239,12 @@ function materialize({ config, ports, name, guest }) {
   // directory ahead of the server: it is how `docs` says to turn guest
   // logins off, so it is worth being able to test.
   if (guest === false) mkdirSync(join(dir, 'accounts'), { recursive: true });
+  // Account files there before the first start, as an existing server's
+  // are, which also means no guest is made.
+  for (const [login, toml] of Object.entries(beforehand)) {
+    mkdirSync(join(dir, 'accounts'), { recursive: true });
+    writeFileSync(join(dir, 'accounts', `${login}.toml`), toml);
+  }
   writeFileSync(join(dir, 'hxd-ng.toml'), toToml(merged));
   // `merged.server.name` is what the readiness check compares against,
   // which is why a test is free to override it: the guard's job is to
@@ -251,16 +273,18 @@ function launch(dir) {
  * a whole section. A section set to `undefined` is removed, which is how
  * a test asks for a server without one.
  *
- * `accounts` is written before the server starts, so first-run bootstrap
- * and a hand-placed account file are exercised together.
+ * `accounts` are made once the server is up ([`Server#account`]), so
+ * first-run bootstrap and an operator's account are exercised together;
+ * `beforehand` are account files there before the first start, as an
+ * existing server's are.
  */
-export async function startServer({ config = {}, accounts = {}, guest = true } = {}) {
+export async function startServer({ config = {}, accounts = {}, guest = true, beforehand = {} } = {}) {
   let lastError;
   for (let attempt = 0; attempt < 4; attempt++) {
     const ports = await findBlock();
     const nonce = `hxd-e2e-${randomUUID().slice(0, 8)}`;
     const resolvedConfig = typeof config === 'function' ? config(ports) : config;
-    const { dir, merged } = materialize({ config: resolvedConfig, ports, name: nonce, guest });
+    const { dir, merged } = materialize({ config: resolvedConfig, ports, name: nonce, guest, beforehand });
     const server = new Server(launch(dir), dir, ports, merged, merged.server.name);
     try {
       await waitForDiscovery(server, 15_000);

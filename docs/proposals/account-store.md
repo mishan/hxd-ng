@@ -2135,7 +2135,8 @@ test.
   `accounts.rs`'s comment-keeping cases are deleted with the feature
   (M3).
 - **Node e2e**: the harness's `server.account(login, toml)` imports
-  through `hxd account import` (direct before start, the socket after);
+  through `hxd account import` over the running server's socket, and
+  files there before the first start are its import;
   new cases for upgrade from an accounts directory and for the round
   trip through a real binary.
 - **hxd-load**: `hxd-load accounts` keeps writing a TOML directory, which
@@ -2611,11 +2612,17 @@ waits for the last.
        on the files alone. Ignored on the store, each saying why: the
        tests of SIGHUP's account reload, and of a core file found with
        none named, which part 8 rewrites.
-     - **Part 6**: the Node harness's `server.account()` through `hxd
-       account import --if-absent` on the store, the cases that read
-       account files or reload them on SIGHUP made backend-agnostic, an
-       upgrade from an accounts directory and the CLI over a real
-       binary's socket, and a CI job.
+     - **Part 6** (built): with `HXD_E2E_STORE=1`, the Node suite on a
+       binary built with the feature, the harness's `server.account()`
+       through `hxd account import` over the socket (without
+       `--if-absent`, so a case that made one account twice would be
+       refused aloud); the cases that read account files or reloaded
+       them on SIGHUP read and write through `hxd account access` and
+       `show`, on both backends (`show` now names an account's
+       pronouns); an accounts directory there before the first start,
+       imported and set aside on the store, and an account the command
+       line makes beside a running server; and the e2e CI job's
+       matrix run on the store too, coalescing on and off.
      - **Part 7**: hxd-load against the feature's release build: the
        login storm against the files' baseline, a spray of unknown
        logins beside it, the verify bound, `resolve`'s cost at large

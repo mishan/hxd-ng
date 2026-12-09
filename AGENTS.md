@@ -989,6 +989,7 @@ cargo test --workspace --features hxd/store-accounts     # accounts on the store
 node --check tools/ng-client.mjs
 cd e2e && npm install && npm test   # needs a sibling ../hx-ng; CI pins it
 cd e2e && HXD_E2E_COALESCE=1 npm test
+cd e2e && HXD_E2E_STORE=1 npm test     # built with hxd/store-accounts
 docker build -t hxd-ng . && docker/smoke-test.sh hxd-ng
 HXD_TEST_UNIQUSH=... cargo test -p hxd-push-uniqush --test uniqush  # needs a uniqush; CI's uniqush job
 ```
