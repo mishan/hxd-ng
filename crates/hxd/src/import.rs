@@ -29,6 +29,9 @@ pub enum Stop {
     Never,
     /// The import committed, its sources not yet renamed.
     BeforeRenames,
+    /// Before any import: a command's start, which makes a new core and
+    /// never imports one (D10), answering that the import is due.
+    BeforeImport,
 }
 
 /// The accounts `core` holds, imported or made first if it holds none.
@@ -41,13 +44,7 @@ pub(crate) fn open(
     let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     // Before anything is imported or renamed, so a refusal leaves an
     // older build its accounts directory.
-    if config.store.path.is_none() {
-        return Err(format!(
-            "the accounts are kept in the core file, so it must be named, or a config that              moved it would start a server without them: add\n\n[store]\npath = {:?}\n\nto \
-             the config and start again",
-            path,
-        ));
-    }
+    named(config)?;
     let hasher = Arc::new(Hasher::new().map_err(|e| e.to_string())?);
     let (hope, lost) = match config.hope.enabled && config.server.classic {
         true => match crate::hope::open(&config.hope.secret_key, &*core)? {
@@ -71,7 +68,7 @@ pub(crate) fn open(
         }
         let origin = meta.get(crate::store::ORIGIN).map(Vec::as_slice);
         let created = origin == Some(crate::store::CREATED.as_bytes());
-        let tx = first(config, &core, created, &hasher, hope.as_ref())?;
+        let tx = first(config, &core, created, stop, &hasher, hope.as_ref())?;
         record = tx.parts.iter().find_map(|p| match p {
             TxPart::Meta(MetaKey::Imported, r) => Some(r.clone()),
             _ => None,
@@ -100,20 +97,14 @@ fn first(
     config: &Config,
     core: &SqliteStore,
     created: bool,
+    stop: Stop,
     hasher: &Hasher,
     hope: Option<&HopeSecrets>,
 ) -> Result<StoreTx, String> {
     let dir = &config.paths.accounts;
     let roles = &config.roles.file;
     let core_path = crate::store::core_path(config);
-    if aside(dir).exists() {
-        return Err(format!(
-            "{} holds no accounts, but {} does: the accounts were imported into another \
-             core file, which [store] path should name",
-            core_path.display(),
-            aside(dir).display()
-        ));
-    }
+    elsewhere(config)?;
     // Each source as found before it is read, and held to it after, so
     // what is recorded, and renamed aside, is what was imported.
     let sources: Vec<(String, PathBuf)> = [dir, roles]
@@ -121,7 +112,13 @@ fn first(
         .filter(|p| p.exists())
         .map(|p| Ok((digest(p)?, absolute(p)?)))
         .collect::<Result<_, String>>()?;
+    // Each source's presence is the decision itself, so none that turns
+    // up meanwhile is read by a command.
+    let due = || Err(import_due(&core_path));
     let mut tx = if dir.exists() {
+        if stop == Stop::BeforeImport {
+            return due();
+        }
         let src = Sources {
             accounts: dir,
             roles: Some(roles),
@@ -146,23 +143,22 @@ fn first(
         let guest: AccountFile = toml::from_str(hxd_auth_file::GUEST).map_err(|e| e.to_string())?;
         let mut parts = Vec::new();
         if roles.exists() {
+            if stop == Stop::BeforeImport {
+                return due();
+            }
             let defined = codec::load_roles(roles)?;
             parts.extend(defined.iter().cloned().map(TxPart::PutRole));
         }
-        parts.push(TxPart::CreateAccount(guest.row("guest"), SystemTime::now()));
+        if config.store.guest != Some(false) {
+            parts.push(TxPart::CreateAccount(guest.row("guest"), SystemTime::now()));
+        }
         parts.push(TxPart::Meta(MetaKey::Bootstrapped, b"1".to_vec()));
         StoreTx {
             expect: Vec::new(),
             parts,
         }
     } else {
-        return Err(format!(
-            "there is no accounts directory at {} to import, and {} was there before this \
-             build: it is not made a new server's. Restore the directory, or point [paths] \
-             accounts at it",
-            dir.display(),
-            core_path.display()
-        ));
+        return Err(adopted(config));
     };
     if !sources.is_empty() {
         let mut record = String::new();
@@ -179,6 +175,76 @@ fn first(
             .push(TxPart::Meta(MetaKey::Imported, record.into_bytes()));
     }
     Ok(tx)
+}
+
+/// What a command's start on a new install is refused for, decided
+/// before it makes anything: what a first start would refuse, so the
+/// command says what starting the server would not mend, then a source
+/// to import, then files a new install would not find.
+pub(crate) fn may_bootstrap(config: &Config) -> Result<(), String> {
+    named(config)?;
+    elsewhere(config)?;
+    if sources_present(config) {
+        return Err(import_due(&crate::store::core_path(config)));
+    }
+    match crate::store::Layout::resolve(config)?.created() {
+        true => Ok(()),
+        false => Err(adopted(config)),
+    }
+}
+
+/// The answer that the import is due.
+pub(crate) fn import_due(core: &Path) -> String {
+    format!(
+        "{}: start the server once to import them into {}, then run the command again",
+        crate::admin::IMPORT_DUE_TEXT,
+        core.display()
+    )
+}
+
+/// A first start on files a new install would not have, with no
+/// accounts directory to import.
+fn adopted(config: &Config) -> String {
+    format!(
+        "there is no accounts directory at {} to import, and {} was there before this \
+         build: it is not made a new server's. Restore the directory, or point [paths] \
+         accounts at it",
+        config.paths.accounts.display(),
+        crate::store::core_path(config).display()
+    )
+}
+
+fn named(config: &Config) -> Result<(), String> {
+    match config.store.path {
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "the accounts are kept in the core file, so it must be named, or a config that \
+             moved it would start a server without them: add\n\n[store]\npath = {:?}\n\nto \
+             the config and start again",
+            crate::store::core_path(config),
+        )),
+    }
+}
+
+fn elsewhere(config: &Config) -> Result<(), String> {
+    let dir = aside(&config.paths.accounts);
+    match dir.exists() {
+        false => Ok(()),
+        true => Err(format!(
+            "{} holds no accounts, but {} does: the accounts were imported into another \
+             core file, which [store] path should name",
+            crate::store::core_path(config).display(),
+            dir.display()
+        )),
+    }
+}
+
+/// Whether a source the import reads is there to read: the successors
+/// file is not one until the anchors move into the store (§17, slice 7).
+pub(crate) fn sources_present(config: &Config) -> bool {
+    [config.paths.accounts.as_path(), config.roles.file.as_path()]
+        .into_iter()
+        .any(|p| !p.as_os_str().is_empty() && p.exists())
 }
 
 /// Where an imported source is put aside.

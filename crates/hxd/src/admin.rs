@@ -898,26 +898,41 @@ pub fn request(config: &Config, op: Op) -> Result<String, String> {
     use std::os::unix::fs::MetadataExt;
     let core = crate::store::core_path(config);
     let socket = socket_path(config);
-    // This user, root, and the user the core file belongs to, which a
-    // server run as its own user makes its directory and socket as.
-    let owner = std::fs::metadata(&core).map_err(|e| format!("{}: {e}", core.display()))?;
-    let trusted = [own_uid(), 0, owner.uid()];
-    let core_id = core_id(config);
     let deadline = Instant::now() + WAIT;
     loop {
-        match (socket.as_deref()).map(|p| ask(p, &op, &trusted, core_id.as_deref())) {
-            Some(Asked::Answered(answer)) => return answer,
-            Some(Asked::Untrusted(why)) => return Err(format!("{why}: nothing was sent")),
-            Some(Asked::Lost(why)) => {
-                return Err(format!(
-                    "{why}: the change may or may not have been made; check with `hxd account \
-                     show` or `hxd role show` before trying again"
-                ))
+        // A new install's first command makes the core as a first start
+        // would, but imports nothing; one that finds the core being made
+        // waits for it as for a server starting.
+        if !core.exists() {
+            crate::import::may_bootstrap(config)?;
+            if let Some(lock) = crate::store::lock(&core)?.filter(|_| !core.exists()) {
+                drop(crate::start_accounts(
+                    config,
+                    crate::import::Stop::BeforeImport,
+                )?);
+                return direct(config, &op, lock);
             }
-            Some(Asked::Nobody) | None => {}
-        }
-        if let Some(lock) = crate::store::lock(&core)? {
-            return direct(config, &op, lock);
+        } else {
+            // This user, root, and the user the core file belongs to,
+            // which a server run as its own user makes its directory and
+            // socket as.
+            let owner = std::fs::metadata(&core).map_err(|e| format!("{}: {e}", core.display()))?;
+            let trusted = [own_uid(), 0, owner.uid()];
+            let core_id = core_id(config);
+            match (socket.as_deref()).map(|p| ask(p, &op, &trusted, core_id.as_deref())) {
+                Some(Asked::Answered(answer)) => return answer,
+                Some(Asked::Untrusted(why)) => return Err(format!("{why}: nothing was sent")),
+                Some(Asked::Lost(why)) => {
+                    return Err(format!(
+                        "{why}: the change may or may not have been made; check with `hxd \
+                         account show` or `hxd role show` before trying again"
+                    ))
+                }
+                Some(Asked::Nobody) | None => {}
+            }
+            if let Some(lock) = crate::store::lock(&core)? {
+                return direct(config, &op, lock);
+            }
         }
         if Instant::now() >= deadline {
             return Err(match &socket {
@@ -944,12 +959,24 @@ pub fn request(config: &Config, op: Op) -> Result<String, String> {
     }
 }
 
+/// The exit status of a command that finds the import due, so a script
+/// can tell "start the server first" from a failure: `EX_TEMPFAIL`.
+pub const IMPORT_DUE: i32 = 75;
+
+/// How the answer that the import is due begins.
+pub const IMPORT_DUE_TEXT: &str = "the accounts are not imported yet";
+
 /// `op` made on the core file with no server, holding `_lock`: checked
 /// read-only first, so a file an older server may still run on is
 /// refused before anything migrates it.
 fn direct(config: &Config, op: &Op, _lock: std::fs::File) -> Result<String, String> {
     let path = crate::store::core_path(config);
     let peek = hxd_store_sqlite::peek(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // A command never imports: an older server may still serve the
+    // files (D10).
+    if !crate::accounts::in_store(config)? {
+        return Err(crate::import::import_due(&path));
+    }
     if peek.version < hxd_store_sqlite::SCHEMA_VERSION {
         return Err(format!(
             "{} is at schema {}, older than this hxd's: start this hxd's server on it once, \

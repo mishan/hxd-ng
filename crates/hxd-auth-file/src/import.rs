@@ -14,6 +14,7 @@ use hl_identity::Fingerprint;
 use hxd_core::account::resolve::{AccountRow, Roles};
 use hxd_core::account_store::password::{self, HashError, Hasher, HopeSecrets};
 use hxd_core::account_store::{link, AnchorRow, RotationChange, StoreTx, TxPart};
+use hxd_core::accounts::verify_running;
 use hxd_core::inbox::Mailbox;
 use hxd_core::outbox::{JobSpec, StoreName};
 use hxd_core::relationships::{self, RelationshipStore, Report};
@@ -130,11 +131,14 @@ impl Import {
         hope: Option<&HopeSecrets>,
     ) -> Result<StoreTx, HashError> {
         let mut parts: Vec<TxPart> = self.roles.iter().cloned().map(TxPart::PutRole).collect();
-        for a in &self.accounts {
+        let hashed = bounded(&self.accounts, verify_running(), |a| {
+            (a.password.as_ref())
+                .map(|p| password::set(&a.row.login, p, hasher, hope))
+                .transpose()
+        })?;
+        for (a, hashed) in self.accounts.iter().zip(hashed) {
             parts.push(TxPart::CreateAccount(a.row.clone(), at));
-            if let Some(p) = &a.password {
-                parts.push(password::set(&a.row.login, p, hasher, hope)?);
-            }
+            parts.extend(hashed);
             if let Some(fp) = a.fingerprint {
                 parts.push(link::link(&a.row.login, fp));
             }
@@ -634,4 +638,73 @@ fn successors(
         });
     }
     (anchors, rotations)
+}
+
+/// `f` of each of `items`, in order, on at most `threads` threads at
+/// once: the import's hashing, held to what the login path verifies on,
+/// so an import beside a running server leaves it the rest of the cores.
+/// No item is begun once one has failed, and the first failure in order
+/// is the answer.
+fn bounded<T: Sync, R: Send, E: Send>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> Result<R, E> + Sync,
+) -> Result<Vec<R>, E> {
+    let mut log = |got| tracing::info!("import: {got} of {} hashed", items.len());
+    bounded_with(items, threads, f, &std::time::Instant::now, &mut log)
+}
+
+/// How often the import's progress is logged.
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`bounded`], telling `progress` how many are done each time
+/// [`PROGRESS_EVERY`] passes by `clock`, whether or not results arrive
+/// meanwhile.
+fn bounded_with<T: Sync, R: Send, E: Send>(
+    items: &[T],
+    threads: usize,
+    f: impl Fn(&T) -> Result<R, E> + Sync,
+    clock: &dyn Fn() -> std::time::Instant,
+    progress: &mut dyn FnMut(usize),
+) -> Result<Vec<R>, E> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let (tx, rx) = channel();
+    let mut out: Vec<Option<Result<R, E>>> = items.iter().map(|_| None).collect();
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, items.len().max(1)) {
+            let (tx, next, failed, f) = (tx.clone(), &next, &failed, &f);
+            s.spawn(move || {
+                while !failed.load(Ordering::SeqCst) {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(item) = items.get(i) else { break };
+                    let r = f(item);
+                    failed.fetch_or(r.is_err(), Ordering::SeqCst);
+                    if tx.send((i, r)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let (mut got, mut due) = (0, clock() + PROGRESS_EVERY);
+        loop {
+            let now = clock();
+            if now >= due {
+                progress(got);
+                due = now + PROGRESS_EVERY;
+            }
+            match rx.recv_timeout(due.saturating_duration_since(now)) {
+                Ok((i, r)) => {
+                    out[i] = Some(r);
+                    got += 1;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    // An item not begun follows the failure that stopped it.
+    out.into_iter().map_while(|r| r).collect()
 }

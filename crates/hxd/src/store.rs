@@ -25,6 +25,9 @@ pub struct StoreSection {
     /// The admin socket's path; `""` turns it off. Absent, `sock` in the
     /// directory `<core file>.admin`.
     pub admin_socket: Option<PathBuf>,
+    /// `false`: a new install is made with no guest account. Absent, it
+    /// has one.
+    pub guest: Option<bool>,
 }
 
 /// A store that may live in a file other than the core's.
@@ -162,6 +165,12 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Whether this is a new install's: none of the files it names was
+    /// there before.
+    pub fn created(&self) -> bool {
+        (self.due.iter()).any(|(k, v)| k == ORIGIN && v == CREATED)
+    }
+
     /// Resolve the layout, refusing a config that would put core data in
     /// a second file. Reads the files it names and writes none.
     pub fn resolve(config: &Config) -> Result<Layout, String> {

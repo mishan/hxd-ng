@@ -848,3 +848,72 @@ fn an_account_for_an_identity_is_made_under_the_same_logins_on_both_backends() {
     assert!(!made(&file));
     assert!(!made(&view));
 }
+
+/// The hashing runs on as many threads as it is given, never more, and
+/// answers in the order asked: the first of them wait until all are in
+/// at once, which one thread alone never reaches, and every item is
+/// hashed on one of that many threads.
+#[test]
+fn the_hashing_runs_on_its_threads_and_no_more() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for threads in [1, 2, 4] {
+        let (active, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let on = std::sync::Mutex::new(std::collections::HashSet::new());
+        let items: Vec<usize> = (0..threads * 8).collect();
+        let out = super::bounded(&items, threads, |&i| -> Result<_, ()> {
+            on.lock().unwrap().insert(std::thread::current().id());
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while i < threads && most.load(Ordering::SeqCst) < threads {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{threads}: never all at once"
+                );
+                std::thread::yield_now();
+            }
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(i * 2)
+        });
+        assert_eq!(out, Ok(items.iter().map(|i| i * 2).collect()));
+        assert_eq!(most.load(Ordering::SeqCst), threads, "{threads}");
+        assert_eq!(on.lock().unwrap().len(), threads, "{threads}: threads used");
+    }
+}
+
+/// No item is begun once one has failed, and the failure is the answer.
+#[test]
+fn the_hashing_stops_at_a_failure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let begun = AtomicUsize::new(0);
+    let items: Vec<usize> = (0..100).collect();
+    let out = super::bounded(&items, 1, |&i| {
+        begun.fetch_add(1, Ordering::SeqCst);
+        match i {
+            3 => Err(i),
+            _ => Ok(i),
+        }
+    });
+    assert_eq!(out, Err(3));
+    assert_eq!(begun.load(Ordering::SeqCst), 4);
+}
+
+/// Progress is told each time its interval passes, however steadily the
+/// results arrive: a clock that moves past it at every look tells it at
+/// every result.
+#[test]
+fn the_hashing_tells_its_progress_while_it_moves() {
+    let start = std::time::Instant::now();
+    let looks = std::sync::atomic::AtomicU32::new(0);
+    let clock = || {
+        start + 10 * super::PROGRESS_EVERY * looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    };
+    let mut told = Vec::new();
+    let items: Vec<usize> = (0..8).collect();
+    let out = super::bounded_with(&items, 1, |&i| Ok::<_, ()>(i), &clock, &mut |got| {
+        told.push(got)
+    });
+    assert_eq!(out, Ok(items.clone()));
+    assert!(told.len() >= items.len(), "told {told:?}");
+    assert!(told.windows(2).all(|w| w[0] <= w[1]), "told {told:?}");
+}

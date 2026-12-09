@@ -1603,7 +1603,8 @@ server is serving from, and that server holds no lock to stop it. A
 direct-mode CLI that finds `imported` unset refuses with "start the
 server once to import the accounts", with one exception: a store file
 this very command created, with no accounts directory, roles file,
-or successors file present to import, which
+or (from slice 7, which imports it) successors file present to import,
+which
 it may bootstrap and mark imported (the Docker entrypoint's fresh
 volume). The server takes the same latch only on the same terms, so a
 server started with its volume unmounted, or a command run from another
@@ -1621,8 +1622,10 @@ guest today, unless `[store] guest = false` (what the Docker image's
    exits non-zero, the message lists every refusal at once with file and
    line (never the line's text, which may hold a password, as
    `load_or_malformed` already avoids), and nothing has changed.
-3. Hash every password on all cores, outside any lock, logging progress
-   every few seconds (§13).
+3. Hash every password on as many threads as the login path verifies
+   on (half the cores, at most six), outside any lock, so an import
+   beside a running server leaves it the rest, logging progress every
+   few seconds (§13).
 4. One transaction: roles, accounts with their rows, hashes and (HOPE on)
    sealed secrets, the tombstones' purges, anchors, rotations and records,
    `Meta(imported)` with each source's path and a digest of its contents.
@@ -1834,7 +1837,9 @@ and they take no lock). Each reads the files until a start has recorded
 `imported` or `bootstrapped` in the core file, and the core file from
 then on, never a file restored where the sources were (§11.1); so on a
 server still built on the files (before 5c) they read the files as
-today:
+today. The account and role commands write the same way, the files
+until then and the store after, until 5c's switch, from which a command
+that finds the import due refuses as above:
 
 | Reader | Today | Then |
 |---|---|---|
@@ -1862,9 +1867,9 @@ fresh volume the command creates the core file, with every duty of a
 creation in §4.1's order, and on an upgraded one the store is already
 imported); with no password it does nothing, whatever the store holds.
 On a volume not yet upgraded the command refuses, as D10 has it, with
-an exit status of its own (`hxd` uses a distinct one for "the import is
-due"), which the entrypoint treats as "start the server first" and every
-other failure as fatal; the server then imports, and the admin is added
+an exit status of its own (75, `EX_TEMPFAIL`, which `hxd` uses for "the
+import is due" alone), which the entrypoint treats as "start the server
+first" and every other failure as fatal; the server then imports, and the admin is added
 at the next start, or by the operator.
 
 ---
@@ -2550,7 +2555,7 @@ waits for the last.
      e2e suite and the image on the store before production does. Each
      part before the last is reachable from the feature's build alone
      and reverts alone.
-     - **Part 1** (built): the rewind of §6.2. A commit with a
+     - **Part 1** (done): the rewind of §6.2. A commit with a
        `Password`, `ClearHopeSecrets` or `DeleteAccount` part that
        succeeds owes the file's one checkpointer a rewind, a flag every
        store on the file shares (`open_beside` takes its neighbor's), so
@@ -2563,10 +2568,20 @@ waits for the last.
        server for its supervisor to restart, which rebuilds the view
        from `load`; §5.3's rebuilding task is not built, unless needed
        later. §5.3 and §13 are rewritten with it.
-     - **Part 3**: `[store] guest`; the import's hashing on every core
-       (§11.1, step 3); a direct-mode command on a core it created
-       bootstraps and latches it; and a distinct exit status for "the
-       import is due".
+     - **Part 3** (built): `[store] guest`; the import's hashing on
+       the verify bound's threads (§11.1, step 3); and direct mode on
+       a core the command makes, which starts it as a server's first
+       start would, places and bootstraps it, then makes its change,
+       but never imports: a source found by the start itself is
+       answered as due. Before it makes anything, read-only, it refuses
+       what a first start would (no `[store] path`, accounts imported
+       into another core) ahead of a source to import, since starting
+       the server would not mend those, then a source (exit 75), then
+       files a new install would not find; a core it did not make that
+       no start has latched is answered as due too, and a core being
+       made under another's lock is waited for. The commands reach
+       direct mode on an unlatched core only from part 8, which routes
+       them there.
      - **Part 4**: `account.import` over the socket and direct, with
        `--if-absent` (`--replace` waits for slice 8), plaintext or no
        password, §11.2's rules, hashed before `account_writes`, one
