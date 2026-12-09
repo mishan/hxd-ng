@@ -1108,6 +1108,23 @@ fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
     let pw = dir.join("pw");
     let file = move || Password::File(pw.clone());
     let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let imports = dir.join("imports");
+    std::fs::create_dir_all(&imports).unwrap();
+    for (name, text) in [
+        ("ivy.toml", "name = \"Ivy\"\npassword = \"ivy-pw\"\nroles = [\"mods\"]\n[access]\nsend_chat = true\n".to_string()),
+        ("jo.toml", format!("[identity]\nfingerprint = \"{}\"\n", key(9))),
+        ("kit.toml", format!("password = \"kit-pw\"\n[identity]\nfingerprint = \"{}\"\n", key(7))),
+        ("bad.toml", "name = \"Bad\"\npassword = 4242424242\n".to_string()),
+        ("server.toml", "password = \"x\"\n".to_string()),
+        ("nope.txt", "password = \"x\"\n".to_string()),
+        ("guest.toml", format!("[identity]\nfingerprint = \"{}\"\n", key(10))),
+    ] {
+        std::fs::write(imports.join(name), text).unwrap();
+    }
+    let import = move |name: &str, if_absent| {
+        let path = imports.join(name);
+        Box::new(move |c: &hxd::Config| a::import(c, &path, if_absent)) as Box<Write>
+    };
     vec![
         (
             false,
@@ -1239,6 +1256,15 @@ fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
         (true, Box::new(|c| a::unlink(c, "frank"))),
         (true, Box::new(move |c| a::link(c, "gina", &key(7)))),
         (true, Box::new(|c| a::remove(c, "frank"))),
+        (true, import("ivy.toml", false)),
+        (false, import("ivy.toml", false)),
+        (true, import("ivy.toml", true)),
+        (true, import("jo.toml", false)),
+        (false, import("bad.toml", false)),
+        (false, import("server.toml", false)),
+        (false, import("nope.txt", false)),
+        (false, import("guest.toml", false)),
+        (false, import("kit.toml", false)),
     ]
 }
 
@@ -1246,13 +1272,17 @@ fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
 /// whether the changed password logs in.
 fn written(config: &hxd::Config) -> Vec<String> {
     let mut said = operator_reads(config);
-    for login in ["zed", "helper", "frank", "gina", "dave"] {
+    for login in ["zed", "helper", "frank", "gina", "dave", "ivy", "jo", "kit"] {
         said.push(format!("{:?}", hxd::accounts::show(config, login)));
     }
     let store = hxd::start_accounts(config, Stop::Never).unwrap();
     for login in ["zed", "helper"] {
         let told = store.authenticate(login, Proof::Plain(b"new-pw"));
         said.push(format!("{login}: {:?}", told.map(|a| a.login)));
+    }
+    {
+        let told = store.authenticate("ivy", Proof::Plain(b"ivy-pw"));
+        said.push(format!("ivy: {:?}", told.map(|a| a.login)));
     }
     said
 }
@@ -1308,11 +1338,80 @@ async fn the_operators_writes_answer_alike_over_the_socket_and_directly() {
             }
             said.push(answer);
         }
+        let quoted = format!("{said:?}").contains("4242424242");
+        assert!(!quoted, "a refusal quoted a password");
         drop(held);
         assert!(!dir.join("accounts").exists() && !dir.join("roles.toml").exists());
         answers.push((said, written(&config)));
     }
     assert_eq!(answers[0], answers[1]);
+}
+
+/// An import of a login, or of a key, whose deleted account's purge is
+/// still owed is refused busy, as any account made under either is
+/// until slice 6 (§17, 5a-2 part 3), and leaves nothing.
+#[test]
+fn an_import_of_a_login_or_key_a_delete_still_holds_is_refused_busy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = imported(dir, None);
+    // Directly, so its purge jobs wait for the next start's replay.
+    hxd::accounts::remove(&config, "carol").unwrap();
+    for (name, text) in [
+        ("carol.toml", "password = \"carol-pw\"\n".to_string()),
+        (
+            "lu.toml",
+            format!(
+                "password = \"lu-pw\"\n[identity]\nfingerprint = \"{}\"\n",
+                key(3)
+            ),
+        ),
+    ] {
+        let file = dir.join(name);
+        std::fs::write(&file, text).unwrap();
+        let before = rows(dir);
+        let refused = hxd::accounts::import(&config, &file, false).unwrap_err();
+        assert!(refused.contains("busy"), "{name}: {refused}");
+        assert_eq!(rows(dir), before, "{name}");
+    }
+}
+
+/// A command's start that meets a source it cannot read answers that
+/// the import is due, as for one it can: it reads none, digests none. A
+/// socket where the roles file is is there, and no one can read it.
+#[cfg(unix)]
+#[test]
+fn a_commands_start_beside_an_unreadable_source_answers_import_due() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = pinned(dir);
+    let roles = dir.join("roles.toml");
+    let _socket = std::os::unix::net::UnixListener::bind(&roles).unwrap();
+    assert!(std::fs::read(&roles).is_err(), "readable");
+    let refused = hxd::start_accounts(&config, Stop::BeforeImport).unwrap_err();
+    assert!(
+        refused.starts_with(hxd::admin::IMPORT_DUE_TEXT),
+        "{refused}"
+    );
+}
+
+/// The guest is shared, so a start's import refuses a guest file that
+/// links a key, as a link to the guest is refused.
+#[test]
+fn a_guest_file_linking_a_key_is_refused_at_the_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let guest = dir.join("accounts").join("guest.toml");
+    let text = std::fs::read_to_string(&guest).unwrap();
+    std::fs::write(
+        &guest,
+        format!("{text}[identity]\nfingerprint = \"{}\"\n", key(10)),
+    )
+    .unwrap();
+    let refused = hxd::start_accounts(&pinned(dir), Stop::Never).unwrap_err();
+    assert!(refused.contains("links no identity"), "{refused}");
+    assert!(dir.join("accounts").exists());
 }
 
 /// A write that finds a server holding the core file and no socket to

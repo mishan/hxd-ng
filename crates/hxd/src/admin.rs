@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hxd_core::access::bit;
+use hxd_core::account::resolve::{Role, Roles};
 use hxd_core::admin::WriteMode;
 use hxd_core::{AccountEdit, AdminError, Core, LinkOutcome, RoleChange, RoleEdit, UnlinkOutcome};
 use serde::{Deserialize, Serialize};
@@ -69,6 +70,13 @@ pub enum Op {
     AccountLink { login: String, fingerprint: String },
     #[serde(rename = "account.unlink")]
     AccountUnlink { login: String },
+    /// One account file of the old layout, `<login>.toml`, as its text.
+    #[serde(rename = "account.import")]
+    AccountImport {
+        login: String,
+        file: String,
+        if_absent: bool,
+    },
     #[serde(rename = "role.add")]
     RoleAdd {
         name: String,
@@ -279,6 +287,40 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                      `hxd account show {login}` says which"
                 )),
             }
+        }
+        Op::AccountImport {
+            login,
+            file,
+            if_absent,
+        } => {
+            let roles: Roles = admin.roles().iter().map(|r| Role::empty(&r.name)).collect();
+            let reserved = config.system.as_ref().map(|s| s.login.as_str());
+            let (found, report) = hxd_auth_file::import::one(login, file, &roles, reserved)
+                .map_err(|refused| format!("{login} was not imported:\n{refused}"))?;
+            let left = || format!("{login} has an account already; left as it is");
+            // Before the hash, which an account left as it is never needs;
+            // the commit asks again.
+            if *if_absent && admin.read_account(login).is_ok() {
+                return Ok(left());
+            }
+            let prepared = admin
+                .prepare_import(found.row.clone(), found.password(), found.fingerprint)
+                .map_err(|e| refused(login, e))?;
+            let made = (core.operator_account_import(prepared, *if_absent))
+                .map_err(|e| refused(login, e))?;
+            let report = report
+                .iter()
+                .map(|f| format!("\n  {f}"))
+                .collect::<String>();
+            // As every link claims what waited for its key, a new
+            // account's too.
+            if let (Some(a), Some(fp)) = (&made, found.fingerprint) {
+                core.inbox_claim(&a.login, &fp);
+            }
+            Ok(match made {
+                Some(a) => format!("imported {}{report}", describe(&a)),
+                None => left(),
+            })
         }
         Op::AccountUnlink { login } => {
             let linked = admin.read_account(login).map_err(|e| refused(login, e))?;
@@ -904,7 +946,11 @@ pub fn request(config: &Config, op: Op) -> Result<String, String> {
         // would, but imports nothing; one that finds the core being made
         // waits for it as for a server starting.
         if !core.exists() {
-            crate::import::may_bootstrap(config)?;
+            #[cfg(test)]
+            tests::before_the_bootstrap();
+            if let Some(refused) = bootstrap_refused(config, &core) {
+                return Err(refused);
+            }
             if let Some(lock) = crate::store::lock(&core)?.filter(|_| !core.exists()) {
                 drop(crate::start_accounts(
                     config,
@@ -959,6 +1005,15 @@ pub fn request(config: &Config, op: Op) -> Result<String, String> {
     }
 }
 
+/// Why a command may not make a new core, unless another has made one
+/// since the command looked, which the command then uses: a layout read
+/// after the core appeared names its own origin, not a new install's.
+fn bootstrap_refused(config: &Config, core: &Path) -> Option<String> {
+    crate::import::may_bootstrap(config)
+        .err()
+        .filter(|_| !core.exists())
+}
+
 /// The exit status of a command that finds the import due, so a script
 /// can tell "start the server first" from a failure: `EX_TEMPFAIL`.
 pub const IMPORT_DUE: i32 = 75;
@@ -1010,6 +1065,48 @@ mod tests {
     use hxd_core::{AccountEdit, Core, RoleChange, RoleEdit};
 
     use super::{run, Op};
+
+    /// A command that finds a core made after it looked for one uses it:
+    /// the layout it reads then is no longer a new install's, which would
+    /// otherwise refuse it.
+    #[test]
+    fn a_core_made_meanwhile_is_used_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let text = format!(
+            "[paths]\naccounts = {:?}\n[roles]\nfile = {:?}\n[hope]\nsecret_key = {:?}\n\
+             [store]\npath = {:?}\n",
+            d.join("accounts"),
+            d.join("roles.toml"),
+            d.join("hope.key"),
+            d.join("core.db"),
+        );
+        let config: crate::Config = toml::from_str(&text).unwrap();
+        let another: crate::Config = toml::from_str(&text).unwrap();
+        *BEFORE_THE_BOOTSTRAP.lock().unwrap() = Some(Box::new(move || {
+            drop(crate::start_accounts(&another, crate::import::Stop::Never).unwrap())
+        }));
+        let op = Op::AccountAdd {
+            login: "op".into(),
+            name: None,
+            like: None,
+            access: None,
+            password: None,
+            bot: false,
+        };
+        super::request(&config, op).unwrap();
+    }
+
+    static BEFORE_THE_BOOTSTRAP: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// What a test runs once a command has found no core, before it asks
+    /// whether it may make one.
+    pub(super) fn before_the_bootstrap() {
+        let hook = BEFORE_THE_BOOTSTRAP.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 
     /// The core, by its address, whose acts panic: one test's alone.
     pub(super) static PANIC_IN_ACT: Mutex<usize> = Mutex::new(0);

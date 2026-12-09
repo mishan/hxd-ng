@@ -30,7 +30,8 @@ use crate::outbox::{owed, Act, Job, JobKind, JobQueue, MailboxKey, Outbox, Store
 use crate::relationships::{Part, Report};
 use crate::{
     Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, AuthBackend, AuthError,
-    LinkCheck, LinkOutcome, Proof, RoleCheck, RoleEdit, RoleView, UnlinkOutcome, WriteCheck,
+    LinkCheck, LinkOutcome, PreparedImport, Proof, RoleCheck, RoleEdit, RoleView, UnlinkOutcome,
+    WriteCheck,
 };
 
 #[cfg(test)]
@@ -696,6 +697,70 @@ impl AccountAdmin for Accounts {
         check: LinkCheck<'_>,
     ) -> Result<LinkOutcome, AuthError> {
         self.link_by(login, fingerprint, check, true)
+    }
+
+    fn prepare_import(
+        &self,
+        row: AccountRow,
+        password: Option<&str>,
+        fingerprint: Option<[u8; 32]>,
+    ) -> Result<PreparedImport, AdminError> {
+        let password = (password.filter(|p| !p.is_empty()))
+            .map(|p| password::set(&row.login, p, &self.hasher, self.hope.as_ref()))
+            .transpose()
+            .map_err(|e| AdminError::Backend(e.to_string()))?;
+        Ok(PreparedImport {
+            row,
+            password,
+            fingerprint,
+        })
+    }
+
+    fn import_account(
+        &self,
+        prepared: PreparedImport,
+        if_absent: bool,
+    ) -> Result<Option<Account>, AdminError> {
+        let PreparedImport {
+            row,
+            password,
+            fingerprint,
+        } = prepared;
+        let login = row.login.clone();
+        if !valid_login(&login) || self.reserved.as_ref() == Some(&login) {
+            return Err(AdminError::InvalidLogin);
+        }
+        if let Some(why) = resolve::bot_refusal(&row, password.is_some(), fingerprint.is_some()) {
+            return Err(AdminError::BadBot(why));
+        }
+        let writing = self.writing().map_err(admin_failed)?;
+        let view = self.view();
+        if view.accounts.contains_key(&login) {
+            return match if_absent {
+                true => Ok(None),
+                false => Err(AdminError::Exists),
+            };
+        }
+        let keys = fingerprint.map(MailboxKey::Key);
+        for name in std::iter::once(MailboxKey::Login(login.clone())).chain(keys) {
+            self.not_held(name).map_err(admin_failed)?;
+        }
+        let mut expect = vec![Expect::Absent(login.clone())];
+        let mut parts = vec![TxPart::CreateAccount(row, SystemTime::now())];
+        parts.extend(password);
+        if let Some(fp) = fingerprint {
+            if let Some(other) = view.by_fp.get(&fp) {
+                return Err(AdminError::Backend(format!(
+                    "the identity is linked to {other} already"
+                )));
+            }
+            expect.push(Expect::Unlinked(fp));
+            parts.push(link::link(&login, fp));
+        }
+        (self.write(&writing, expect, parts))
+            .and_then(|()| self.resolved(&login))
+            .map(Some)
+            .map_err(admin_failed)
     }
 
     fn operator_unlink(

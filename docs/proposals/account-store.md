@@ -1676,7 +1676,7 @@ mailbox is keyed as before. A differential test checks it (§14).
 | Not `*.toml`, not a regular file, invalid login | not an account | ignore |
 | Successors: malformed line, non-UTF-8 bytes | skipped with a warning | the same |
 | Successors file unreadable (absent aside) | no anchor is loaded, and none written, for the run | refuse: imported empty, every anchor would be forgotten for good |
-| `find_or_create_linked`'s login choice | skips tombstoned logins | needs no skip: a login whose delete's jobs are queued may be taken, the new account queuing behind them |
+| `find_or_create_linked`'s login choice | skips tombstoned logins | after slice 6, needs no skip: a login whose delete's jobs are queued may be taken, the new account queuing behind them; until then the store passes a held login over, as the files pass a tombstone's (§17, 5a-2 part 3) |
 | Successors: a record whose rotation is not on file | dropped | the same |
 | Successors: a rotation pending | finished by the next tick | imported pending; finished by the first owed tick |
 | Successors: a record not yet kept | kept by a later finish | written to `identity_rotation` in the import |
@@ -1701,7 +1701,9 @@ leaves a password-less account), with §11.2's rules. Against a running
 server it is one socket request and one transaction. An existing login is
 refused unless `--replace`; `--if-absent` skips existing logins silently
 (what the Docker entrypoint's admin account needs). A `hope_sealed` whose
-key id is not the store's is dropped with a warning.
+key id is not the store's is dropped with a warning. 5c builds the one
+file of the old layout, `<login>.toml`, and `--if-absent`; the
+directory, `--replace` and `hope_sealed` come with export in slice 8.
 
 `hxd account edit <login>` exports the account without its secrets (no
 `password_hash`, no `hope_sealed`; a comment says whether it has a
@@ -1901,7 +1903,7 @@ at the next start, or by the operator.
 | A separate store restored from an older backup | Replay of every job above its marker, before it serves, takes again what deleted, claimed or rotated mailboxes it brought back; every such job came after every row the copy holds |
 | The core file restored from a backup older than a separate store | A store's `applied_through:<store>` above the core's highest issued job id, its `run_id:<store>` not in the core's `run_log` for it (§4.4, the lineage check), or a `core_id` not this core's, refuses the start: the core would issue those values again; the operator restores matching backups or runs `hxd store recreate` for that store. Copies from within one run pass these checks, so a core restored alone is restored with its stores or they are recreated, and a store restored alone comes from a copy taken since the core was last restored |
 | A crash during a start's stamping of run ids, once or at several starts in a row | Every id a store holds was logged first, so the next start accepts it and stamps it afresh (§4.4) |
-| An account made under a login whose delete's jobs are still queued | Made at once; its writes and mailbox-keyed reads queue behind the old purge, which takes only the old rows (§7.1) |
+| An account made under a login whose delete's jobs are still queued | After slice 6, made at once, its writes and mailbox-keyed reads queuing behind the old purge, which takes only the old rows (§7.1); until then refused busy while a purge job names the login (§17, 5a-2 part 3) |
 | The sections' resolution changes to another file (an `[inbox]` added or removed) | Cannot move the core: `[store] path` is required once anything is imported, and a fresh core while `<accounts path>.imported` exists refuses (§4.1) |
 | A separate store's file missing (a volume not mounted, a store lost) | The start is refused, naming it; `hxd store recreate <section>` on the operator's word (§4.4, C4) |
 | A replay that fails | The start is refused, naming the job; the store as the last applied job left it (§4.4) |
@@ -2582,12 +2584,19 @@ waits for the last.
        made under another's lock is waited for. The commands reach
        direct mode on an unlatched core only from part 8, which routes
        them there.
-     - **Part 4**: `account.import` over the socket and direct, with
-       `--if-absent` (`--replace` waits for slice 8), plaintext or no
-       password, §11.2's rules, hashed before `account_writes`, one
-       transaction; with §11.2's and §13's rows on a login a delete
-       still holds reconciled with 5a-2 part 3's hold, which stays
-       until slice 6.
+     - **Part 4** (built): `hxd account import <login>.toml
+       [--if-absent]`, the op `account.import` over the socket and
+       directly (`--replace` waits for slice 8), plaintext or no
+       password, the file held to §11.2's rules against the store's
+       roles, its password hashed before `account_writes` is taken,
+       and the account, its password and its link one transaction
+       under `friendships_linking` where it links a key. An existing
+       login is refused, or with `--if-absent` left as it is; a login
+       or key a delete still holds is refused busy; a refusal is whole
+       and names no password. A new account has no sessions to tell.
+       On the files the command is refused, as `link` is. With §11.2's
+       and §13's rows on a login a delete still holds reconciled with
+       5a-2 part 3's hold, which stays until slice 6.
      - **Part 5**: `[store] path` in every test config, hxd-load's and
        the Node harness's; the feature, which selects `build_ctx`'s
        backend and has `main` start `admin::listen` with the lock

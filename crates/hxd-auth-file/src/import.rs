@@ -80,6 +80,11 @@ impl Imported {
     pub fn has_password(&self) -> bool {
         self.password.is_some()
     }
+
+    /// The password as written, to be hashed.
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_deref()
+    }
 }
 
 impl fmt::Debug for Imported {
@@ -248,11 +253,15 @@ fn finding(file: &Path, line: Option<usize>, reason: impl Into<String>) -> Findi
 /// alone, never the text it stopped at.
 fn parse(path: &Path) -> Result<AccountFile, (Option<usize>, String)> {
     let text = std::fs::read_to_string(path).map_err(|e| (None, e.to_string()))?;
-    toml::from_str(&text).map_err(|e| {
+    parse_text(&text)
+}
+
+fn parse_text(text: &str) -> Result<AccountFile, (Option<usize>, String)> {
+    toml::from_str(text).map_err(|e| {
         let line = e.span().map(|s| text[..s.start].matches('\n').count() + 1);
         // A message about a value may quote it, and this one is a secret:
         // read as a table, however its key is spelled.
-        let table = toml::from_str::<toml::Table>(&text);
+        let table = toml::from_str::<toml::Table>(text);
         let secret = table.is_ok_and(|t| t.get("password").is_some_and(|p| !p.is_str()));
         match secret {
             true => (line, "password is not a string".to_owned()),
@@ -438,6 +447,36 @@ fn accounts(
     (accounts, deletes)
 }
 
+/// One account file's text, `<login>.toml` of the old layout, as `hxd
+/// account import` reads it: held to the rules a directory's file is
+/// (§11.2), its roles against `roles`, every refusal at once and none
+/// quoting the file's text.
+pub fn one(
+    login: &str,
+    text: &str,
+    roles: &Roles,
+    reserved: Option<&str>,
+) -> Result<(Imported, Vec<Finding>), Refused> {
+    let mut f = Findings::default();
+    let path = PathBuf::from(format!("{login}.toml"));
+    let reserved = reserved.is_some_and(|r| r.eq_ignore_ascii_case(login));
+    if !valid_login(login) || login != login.to_ascii_lowercase() || reserved {
+        f.refuse(&path, None, "not a login an account may have");
+        return Err(Refused(f.refused));
+    }
+    let imported = match parse_text(text) {
+        Ok(file) => account(login, &path, file, roles, &mut f),
+        Err((line, why)) => {
+            f.refuse(&path, line, why);
+            None
+        }
+    };
+    match imported {
+        Some(a) if f.refused.is_empty() => Ok((a, f.report)),
+        _ => Err(Refused(f.refused)),
+    }
+}
+
 /// The key a file links, where a lookup by key finds it: one spelled so
 /// that only a parse reads it reaches nothing.
 fn canonical(file: &AccountFile) -> Option<[u8; 32]> {
@@ -470,6 +509,14 @@ fn account(
             );
         }
         file.password = None;
+    }
+    // Shared by whoever logs in as it, so no one identity's.
+    if login == "guest" && file.identity.fingerprint.is_some() {
+        f.refuse(
+            path,
+            None,
+            "the guest account is shared, so it links no identity",
+        );
     }
     let fingerprint = canonical(&file);
     let parsed = file.fingerprint();

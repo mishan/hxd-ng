@@ -646,6 +646,14 @@ pub struct RoleView {
     pub extra: Vec<&'static str>,
 }
 
+/// An account an import makes, its password already hashed
+/// ([`AccountAdmin::prepare_import`]).
+pub struct PreparedImport {
+    pub row: resolve::AccountRow,
+    pub password: Option<crate::account_store::TxPart>,
+    pub fingerprint: Option<[u8; 32]>,
+}
+
 /// Why an account was not read, written or deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminError {
@@ -784,6 +792,30 @@ pub trait AccountAdmin: Send + Sync + 'static {
         Err(AuthError::Backend(
             "the operator links no identity here".into(),
         ))
+    }
+
+    /// An imported account made ready to commit: its password hashed,
+    /// which is the slow part, before any lock is taken.
+    fn prepare_import(
+        &self,
+        row: resolve::AccountRow,
+        password: Option<&str>,
+        fingerprint: Option<[u8; 32]>,
+    ) -> Result<PreparedImport, AdminError> {
+        let _ = (row, password, fingerprint);
+        Err(AdminError::Unsupported)
+    }
+
+    /// Make a prepared account, its password and its link in one commit:
+    /// `None` where the login has an account already and `if_absent`
+    /// leaves it as it is.
+    fn import_account(
+        &self,
+        prepared: PreparedImport,
+        if_absent: bool,
+    ) -> Result<Option<Account>, AdminError> {
+        let _ = (prepared, if_absent);
+        Err(AdminError::Unsupported)
     }
 
     /// The operator's unlink of `fingerprint`, as
