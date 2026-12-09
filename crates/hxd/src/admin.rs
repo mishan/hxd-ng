@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use hxd_core::access::bit;
 use hxd_core::admin::WriteMode;
-use hxd_core::{AccountEdit, AdminError, Core, RoleChange, RoleEdit};
+use hxd_core::{AccountEdit, AdminError, Core, LinkOutcome, RoleChange, RoleEdit, UnlinkOutcome};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -65,6 +65,10 @@ pub enum Op {
     AccountRoles { login: String, changes: Vec<String> },
     #[serde(rename = "account.rm")]
     AccountRm { login: String },
+    #[serde(rename = "account.link")]
+    AccountLink { login: String, fingerprint: String },
+    #[serde(rename = "account.unlink")]
+    AccountUnlink { login: String },
     #[serde(rename = "role.add")]
     RoleAdd {
         name: String,
@@ -248,6 +252,69 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                 "deleted {login}; its mail, subscriptions and devices go with it"
             ))
         }
+        // As a client's link and unlink are made, under the same holds,
+        // the account's mail following the key.
+        Op::AccountLink { login, fingerprint } => {
+            // Shared by whoever logs in as it, as a client's link refuses.
+            if login.is_empty() || login.eq_ignore_ascii_case("guest") {
+                return Err("the guest account is shared, so it links no identity".into());
+            }
+            let fp = crate::parse_fingerprint(fingerprint)?;
+            let shown = hl_identity::Fingerprint(fp);
+            let link = || admin.operator_link(login, &fp, &|| Ok(()));
+            match core
+                .friendships_linking(&fp, link)
+                .map_err(|e| linking(login, e))?
+            {
+                LinkOutcome::Linked(a) => {
+                    core.inbox_claim(&a.login, &fp);
+                    Ok(format!("{} is linked to {shown}", a.login))
+                }
+                LinkOutcome::Already(a) => Ok(format!("{} was linked to {shown} already", a.login)),
+                LinkOutcome::Taken(other) => {
+                    Err(format!("{shown} is linked to {} already", other.login))
+                }
+                LinkOutcome::Refused(_) => Err(format!(
+                    "{login} may not be linked: it has no password or links another identity; \
+                     `hxd account show {login}` says which"
+                )),
+            }
+        }
+        Op::AccountUnlink { login } => {
+            let linked = admin.read_account(login).map_err(|e| refused(login, e))?;
+            let fp = (linked.identity.fingerprint).ok_or(format!("{login} links no identity"))?;
+            let unlink = |owe: &dyn Fn() -> Result<(), hxd_core::inbox::StoreError>| {
+                // Under the hold: unlinked only while the key is still its.
+                match admin.read_account(login).map_err(|e| e.to_string()) {
+                    Ok(a) if a.identity.fingerprint == Some(fp) => {}
+                    Ok(_) => {
+                        let moved = "its link changed meanwhile, so nothing was unlinked";
+                        return Err(hxd_core::AuthError::Backend(moved.into()));
+                    }
+                    Err(e) => return Err(hxd_core::AuthError::Backend(e)),
+                }
+                let owe = || owe().map_err(|e| hxd_core::AuthError::Backend(e.to_string()));
+                admin.operator_unlink(&fp, &owe)
+            };
+            match core
+                .friendships_unlinking(&fp, unlink)
+                .map_err(|e| linking(login, e))?
+            {
+                UnlinkOutcome::Unlinked(a) => {
+                    core.inbox_unlinked(&a.login, &fp);
+                    Ok(format!(
+                        "{} no longer links {}",
+                        a.login,
+                        hl_identity::Fingerprint(fp)
+                    ))
+                }
+                UnlinkOutcome::NotLinked => Err(format!("{login} links no identity")),
+                UnlinkOutcome::WouldOrphan(_) => Err(format!(
+                    "{login} has no password, so nothing would log in to it unlinked: set one \
+                     with `hxd account passwd {login}` first"
+                )),
+            }
+        }
         Op::RoleAdd {
             name,
             title,
@@ -330,6 +397,13 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
             core.operator_role_delete(name).map_err(|e| e.to_string())?;
             Ok(format!("deleted role {name}; no account lists it any more"))
         }
+    }
+}
+
+fn linking(login: &str, e: hxd_core::AuthError) -> String {
+    match e {
+        hxd_core::AuthError::NoSuchAccount => format!("there is no account {login:?}"),
+        e => format!("{login}: {e}"),
     }
 }
 

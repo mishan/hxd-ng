@@ -210,6 +210,46 @@ fn purges_owed(store: &dyn AccountStore) -> Result<BTreeSet<MailboxKey>, StoreEr
 }
 
 impl Accounts {
+    /// A link of `login` to `fingerprint`, a client's held to whether the
+    /// account allows linking itself, the operator's not.
+    fn link_by(
+        &self,
+        login: &str,
+        fingerprint: &[u8; 32],
+        check: LinkCheck<'_>,
+        operator: bool,
+    ) -> Result<LinkOutcome, AuthError> {
+        let writing = self.writing().map_err(auth_failed)?;
+        let entry = self.entry(if login.is_empty() { "guest" } else { login });
+        let entry = entry.ok_or(AuthError::NoSuchAccount)?;
+        let account = entry.account.clone();
+        if account.identity.fingerprint == Some(*fingerprint) {
+            return Ok(LinkOutcome::Already(account));
+        }
+        // A password-less account has nothing to prove: the empty
+        // password, which reaches it, would hand it to whoever asked.
+        if !account.has_password
+            || account.identity.fingerprint.is_some()
+            || !(operator || account.identity.allow_self_link)
+        {
+            return Ok(LinkOutcome::Refused(account));
+        }
+        if let Some(other) = self.find_by_fingerprint(fingerprint)? {
+            return Ok(LinkOutcome::Taken(other));
+        }
+        (self.not_held(MailboxKey::Key(*fingerprint))).map_err(auth_failed)?;
+        check()?;
+        let login = &entry.stored.row.login;
+        let expect = vec![
+            Expect::Generation(login.clone(), entry.stored.generation),
+            Expect::Unlinked(*fingerprint),
+        ];
+        (self.write(&writing, expect, vec![link::link(login, *fingerprint)]))
+            .and_then(|()| self.resolved(login))
+            .map(LinkOutcome::Linked)
+            .map_err(auth_failed)
+    }
+
     /// The accounts `store` holds. At most `running` verifies run at once
     /// and `waiting` more wait; `hope` is given while HOPE is on and its
     /// key opens.
@@ -532,35 +572,7 @@ impl AuthBackend for Accounts {
         fingerprint: &[u8; 32],
         check: LinkCheck<'_>,
     ) -> Result<LinkOutcome, AuthError> {
-        let writing = self.writing().map_err(auth_failed)?;
-        let entry = self.entry(if login.is_empty() { "guest" } else { login });
-        let entry = entry.ok_or(AuthError::NoSuchAccount)?;
-        let account = entry.account.clone();
-        if account.identity.fingerprint == Some(*fingerprint) {
-            return Ok(LinkOutcome::Already(account));
-        }
-        // A password-less account has nothing to prove: the empty
-        // password, which reaches it, would hand it to whoever asked.
-        if !account.has_password
-            || account.identity.fingerprint.is_some()
-            || !account.identity.allow_self_link
-        {
-            return Ok(LinkOutcome::Refused(account));
-        }
-        if let Some(other) = self.find_by_fingerprint(fingerprint)? {
-            return Ok(LinkOutcome::Taken(other));
-        }
-        (self.not_held(MailboxKey::Key(*fingerprint))).map_err(auth_failed)?;
-        check()?;
-        let login = &entry.stored.row.login;
-        let expect = vec![
-            Expect::Generation(login.clone(), entry.stored.generation),
-            Expect::Unlinked(*fingerprint),
-        ];
-        (self.write(&writing, expect, vec![link::link(login, *fingerprint)]))
-            .and_then(|()| self.resolved(login))
-            .map(LinkOutcome::Linked)
-            .map_err(auth_failed)
+        self.link_by(login, fingerprint, check, false)
     }
 
     fn unlink_identity(
@@ -677,6 +689,23 @@ impl AuthBackend for Accounts {
 }
 
 impl AccountAdmin for Accounts {
+    fn operator_link(
+        &self,
+        login: &str,
+        fingerprint: &[u8; 32],
+        check: LinkCheck<'_>,
+    ) -> Result<LinkOutcome, AuthError> {
+        self.link_by(login, fingerprint, check, true)
+    }
+
+    fn operator_unlink(
+        &self,
+        fingerprint: &[u8; 32],
+        check: LinkCheck<'_>,
+    ) -> Result<UnlinkOutcome, AuthError> {
+        self.unlink_identity(fingerprint, check)
+    }
+
     fn read_account(&self, login: &str) -> Result<Account, AdminError> {
         let login = login.to_ascii_lowercase();
         if !valid_login(&login) {
