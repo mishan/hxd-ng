@@ -479,6 +479,25 @@ impl Core {
         self.account_delete_by(Editor::Session(uid), login)
     }
 
+    /// Make an imported account for the operator, `None` where the login
+    /// has one and `if_absent` leaves it be. One that links a key is made
+    /// under the friendships' hold, as a link is; a new account has no
+    /// session to tell.
+    pub fn operator_account_import(
+        &self,
+        prepared: crate::account::PreparedImport,
+        if_absent: bool,
+    ) -> Result<Option<Account>, AdminError> {
+        let admin = self.admin.as_deref().ok_or(AdminError::Unsupported)?;
+        match prepared.fingerprint {
+            Some(fp) => self.friendships_linking(&fp, || admin.import_account(prepared, if_absent)),
+            None => {
+                let _writing = self.begin_account_write();
+                admin.import_account(prepared, if_absent)
+            }
+        }
+    }
+
     /// [`Core::account_delete`] for the operator.
     pub fn operator_account_delete(&self, login: &str) -> Result<(), AdminError> {
         self.account_delete_by(Editor::Operator, login)

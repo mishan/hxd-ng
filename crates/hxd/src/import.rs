@@ -107,9 +107,10 @@ fn first(
     elsewhere(config)?;
     // Each source as found before it is read, and held to it after, so
     // what is recorded, and renamed aside, is what was imported.
+    // A command's start reads no source, so it digests none either.
     let sources: Vec<(String, PathBuf)> = [dir, roles]
         .into_iter()
-        .filter(|p| p.exists())
+        .filter(|p| stop != Stop::BeforeImport && p.exists())
         .map(|p| Ok((digest(p)?, absolute(p)?)))
         .collect::<Result<_, String>>()?;
     // Each source's presence is the decision itself, so none that turns

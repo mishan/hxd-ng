@@ -360,6 +360,11 @@ enum Command {
     AccountUnlink {
         login: String,
     },
+    /// `account import <login>.toml [--if-absent]`.
+    AccountImport {
+        path: PathBuf,
+        if_absent: bool,
+    },
     AccountRoles {
         login: String,
         changes: Vec<String>,
@@ -442,6 +447,7 @@ hxd [--config …] account access <login> KEY=on|off…\n  \
 hxd [--config …] account rm <login>\n  \
 hxd [--config …] account link <login> <fingerprint>\n  \
 hxd [--config …] account unlink <login>\n  \
+hxd [--config …] account import <login>.toml [--if-absent]\n  \
 hxd [--config …] account roles <login> [+ROLE|-ROLE…]\n  \
 hxd [--config …] role list\n  \
 hxd [--config …] role show <name>\n  \
@@ -578,6 +584,7 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
     let mut add = None;
     let mut since = None;
     let mut no_block = false;
+    let mut if_absent = false;
     let mut all = false;
     let mut kind = None;
     let mut to = None;
@@ -703,6 +710,7 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
             "--no-password" => no_password = true,
             "--bot" => bot = true,
             "--no-block" => no_block = true,
+            "--if-absent" => if_absent = true,
             "--replace" => replace = true,
             "--from" => from = Some(PathBuf::from(args.next().ok_or("--from needs a path")?)),
             "--next" => next = Some(PathBuf::from(args.next().ok_or("--next needs a path")?)),
@@ -793,6 +801,9 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
     }
     if no_block && !matches!(words[..], ["media", "revoke", _]) {
         return Err("--no-block belongs to `media revoke`".to_string());
+    }
+    if if_absent && !matches!(words[..], ["account", "import", _]) {
+        return Err("--if-absent belongs to `account import`".to_string());
     }
     if all && !matches!(words[..], ["reports"] | ["ban", "list"]) {
         return Err("--all belongs to `reports` and `ban list`".to_string());
@@ -1088,6 +1099,10 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
         ["account", "link", login, fingerprint] => Command::AccountLink {
             login: login.to_string(),
             fingerprint: fingerprint.to_string(),
+        },
+        ["account", "import", path] => Command::AccountImport {
+            path: PathBuf::from(path),
+            if_absent,
         },
         ["account", "unlink", login] => Command::AccountUnlink {
             login: login.to_string(),
@@ -1420,6 +1435,10 @@ async fn main() {
             }
             Command::AccountLink { login, fingerprint } => {
                 println!("{}", hxd::accounts::link(&config, login, fingerprint)?);
+                return Ok(());
+            }
+            Command::AccountImport { path, if_absent } => {
+                println!("{}", hxd::accounts::import(&config, path, *if_absent)?);
                 return Ok(());
             }
             Command::AccountUnlink { login } => {
