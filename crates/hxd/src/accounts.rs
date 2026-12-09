@@ -497,6 +497,12 @@ pub fn unlink(config: &Config, login: &str) -> Result<String, String> {
 const FILES_LINK: &str = "while the accounts are files, an identity is linked by its own \
     client, or by `[identity] fingerprint` in the account's file";
 
+/// The longest account file `hxd account import` takes, the same over
+/// the admin socket and directly: one at it fits a socket request even
+/// escaped to six bytes a byte, as a control character is in JSON.
+pub const MAX_IMPORT_FILE: u64 = 8 * 1024;
+const _: () = assert!(6 * MAX_IMPORT_FILE + 4096 <= crate::admin::MAX_REQUEST);
+
 /// `hxd account import <login>.toml [--if-absent]`: one account file of
 /// the old layout, named for its login, made an account of the store.
 pub fn import(config: &Config, path: &std::path::Path, if_absent: bool) -> Result<String, String> {
@@ -507,14 +513,22 @@ pub fn import(config: &Config, path: &std::path::Path, if_absent: bool) -> Resul
                 .into(),
         );
     }
+    use std::io::Read;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     let login = (path.extension().is_some_and(|e| e == "toml"))
         .then(|| path.file_stem()?.to_str())
         .flatten()
-        .ok_or_else(|| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            format!("{name}: not a <login>.toml file")
-        })?;
-    let file = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        .ok_or_else(|| format!("{name}: not a <login>.toml file"))?;
+    let mut file = Vec::new();
+    (std::fs::File::open(path))
+        .and_then(|f| f.take(MAX_IMPORT_FILE + 1).read_to_end(&mut file))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if file.len() as u64 > MAX_IMPORT_FILE {
+        return Err(format!(
+            "{name}: longer than {MAX_IMPORT_FILE} bytes, which no account file is"
+        ));
+    }
+    let file = String::from_utf8(file).map_err(|_| format!("{name}: not UTF-8 text"))?;
     let (login, if_absent) = (login.into(), if_absent);
     crate::admin::request(
         config,

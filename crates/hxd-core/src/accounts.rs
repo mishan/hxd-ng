@@ -722,7 +722,7 @@ impl AccountAdmin for Accounts {
         if_absent: bool,
     ) -> Result<Option<Account>, AdminError> {
         let PreparedImport {
-            row,
+            mut row,
             password,
             fingerprint,
         } = prepared;
@@ -741,6 +741,9 @@ impl AccountAdmin for Accounts {
                 false => Err(AdminError::Exists),
             };
         }
+        // A role deleted while the password hashed is dropped, as one
+        // missing when the file was read is; the caller reports either.
+        row.roles.retain(|r| view.stored_roles.contains_key(r));
         let keys = fingerprint.map(MailboxKey::Key);
         for name in std::iter::once(MailboxKey::Login(login.clone())).chain(keys) {
             self.not_held(name).map_err(admin_failed)?;

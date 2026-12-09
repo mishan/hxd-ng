@@ -1118,6 +1118,8 @@ fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
         ("server.toml", "password = \"x\"\n".to_string()),
         ("nope.txt", "password = \"x\"\n".to_string()),
         ("guest.toml", format!("[identity]\nfingerprint = \"{}\"\n", key(10))),
+        // Past a socket request, so neither path may take it.
+        ("big.toml", format!("# {}\npassword = \"big-pw\"\n", "x".repeat(70_000))),
     ] {
         std::fs::write(imports.join(name), text).unwrap();
     }
@@ -1265,6 +1267,7 @@ fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
         (false, import("nope.txt", false)),
         (false, import("guest.toml", false)),
         (false, import("kit.toml", false)),
+        (false, import("big.toml", false)),
     ]
 }
 
@@ -1282,6 +1285,7 @@ fn written(config: &hxd::Config) -> Vec<String> {
     }
     {
         let told = store.authenticate("ivy", Proof::Plain(b"ivy-pw"));
+        assert_eq!(told.as_ref().map(|a| a.login.as_str()).ok(), Some("ivy"));
         said.push(format!("ivy: {:?}", told.map(|a| a.login)));
     }
     said

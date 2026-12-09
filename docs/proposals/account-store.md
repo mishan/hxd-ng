@@ -1702,7 +1702,8 @@ server it is one socket request and one transaction. An existing login is
 refused unless `--replace`; `--if-absent` skips existing logins silently
 (what the Docker entrypoint's admin account needs). A `hope_sealed` whose
 key id is not the store's is dropped with a warning. 5c builds the one
-file of the old layout, `<login>.toml`, and `--if-absent`; the
+file of the old layout, `<login>.toml`, of at most 8 KiB on either path
+so that one always fits a socket request, and `--if-absent`; the
 directory, `--replace` and `hope_sealed` come with export in slice 8.
 
 `hxd account edit <login>` exports the account without its secrets (no
