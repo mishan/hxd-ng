@@ -2043,3 +2043,42 @@ fn a_file_put_over_an_account_setting_more_than_an_edit_can_is_refused() {
         "Al"
     );
 }
+
+/// A file put over an account on the store reaches the account's
+/// sessions whole: the name it gives, or its login where it names none,
+/// and the pronouns it sets or leaves out.
+#[cfg(feature = "store-accounts")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_put_over_an_account_reaches_its_sessions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let config = pinned(dir);
+    let ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
+    let core = ctx.core.clone();
+    let ng_ctx = hxd::build_ng_ctx(&config, &ctx, None, None, None)
+        .unwrap()
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ng = listener.local_addr().unwrap();
+    tokio::spawn(hxd_ng_session::serve(listener, ng_ctx));
+    let (alice, _) = ng::Client::account(ng, "alice", "alice-pw", "alice")
+        .await
+        .unwrap();
+    let uid = alice.uid.unwrap() as u16;
+    let seen = || {
+        let a = core.session_account(uid).unwrap();
+        (a.name, a.pronouns)
+    };
+    let alice_file = dir.join("accounts").join("alice.toml");
+    let put = |text: &str| {
+        let (path, text) = (alice_file.clone(), text.to_owned());
+        tokio::task::spawn_blocking(move || hxd::put_account(path, text).unwrap())
+    };
+    put("name = \"Al\"\npassword = \"alice-pw\"\n[profile]\npronouns = \"she/her\"\n")
+        .await
+        .unwrap();
+    assert_eq!(seen(), ("Al".into(), Some("she/her".into())));
+    put("password = \"alice-pw\"\n").await.unwrap();
+    assert_eq!(seen(), ("alice".into(), None));
+}

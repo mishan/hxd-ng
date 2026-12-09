@@ -5139,7 +5139,8 @@ fn replace(core: &Core, reserved: Option<&str>, login: &str, text: &str) -> Resu
     };
     let edit = hxd_core::AccountEdit {
         login: login.to_owned(),
-        name: row.name.clone(),
+        // A file naming no one names its login, as the files read it.
+        name: Some(row.name.clone().unwrap_or_else(|| login.to_owned())),
         password: Some(found.password().unwrap_or_default().to_owned()),
         bot: Some(row.bot),
         overrides: Some((bits(true), bits(false))),
@@ -5148,7 +5149,7 @@ fn replace(core: &Core, reserved: Option<&str>, login: &str, text: &str) -> Resu
     };
     let mode = hxd_core::admin::WriteMode::Modify;
     (core.operator_account_write(&edit, mode)).map_err(|e| e.to_string())?;
-    (admin.write_pronouns(login, row.pronouns.as_deref())).map_err(|e| e.to_string())?;
+    (core.operator_pronouns(login, row.pronouns.as_deref())).map_err(|e| e.to_string())?;
     Ok(())
 }
 
