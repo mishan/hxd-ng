@@ -879,44 +879,106 @@ fn a_command_on_an_unlatched_core_makes_a_new_one_or_leaves_the_import_to_a_star
         listed.sort();
         assert_eq!(listed, *logins, "{case}");
     }
-    // (case, answered that the import is due)
-    for (case, due) in [
-        ("an accounts directory", true),
-        ("a roles file", true),
-        ("a core it did not make", true),
-        ("no [store] path", false),
-        ("accounts imported into another core", false),
+    // Every way a command on an unlatched core is refused, each before it
+    // makes or changes anything: (case, what is there, the refusal).
+    let due = hxd::admin::IMPORT_DUE_TEXT;
+    let unnamed = "must be named";
+    let elsewhere = "imported into another";
+    for (case, there, refusal) in [
+        ("an accounts directory", &["accounts"][..], due),
+        ("a roles file", &["roles"], due),
+        ("a core it did not make", &["core"], due),
+        ("no [store] path", &["unnamed"], unnamed),
+        (
+            "no [store] path, a source",
+            &["unnamed", "accounts"],
+            unnamed,
+        ),
+        ("accounts imported elsewhere", &["aside"], elsewhere),
+        (
+            "imported elsewhere, a source",
+            &["aside", "accounts"],
+            elsewhere,
+        ),
+        ("a store from before", &["history"], "before this build"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let config = match case {
-            "no [store] path" => config(dir, ""),
-            _ => pinned(dir),
-        };
-        match case {
-            "an accounts directory" => install(dir),
-            "a roles file" => std::fs::write(dir.join("roles.toml"), "").unwrap(),
-            "a core it did not make" => drop(
-                hxd_store_sqlite::SqliteStore::open(
-                    dir.join("core.db"),
-                    hxd_store_sqlite::Synchronous::Normal,
-                )
-                .unwrap(),
-            ),
-            "accounts imported into another core" => {
-                std::fs::create_dir(dir.join("accounts.imported")).unwrap()
+        let d = dir.display();
+        let has = |what| there.contains(&what);
+        let sections = match (has("unnamed"), has("history")) {
+            (true, _) => String::new(),
+            (false, true) => {
+                format!("[store]\npath = \"{d}/core.db\"\n[history]\ndb = \"{d}/history.db\"")
             }
-            _ => {}
+            (false, false) => {
+                format!("[store]\npath = \"{d}/core.db\"\n[inbox]\ndb = \"{d}/core.db\"")
+            }
+        };
+        let config = config(dir, &sections);
+        let sqlite = |name: &str| {
+            let at = dir.join(name);
+            drop(
+                hxd_store_sqlite::SqliteStore::open(at, hxd_store_sqlite::Synchronous::Normal)
+                    .unwrap(),
+            )
+        };
+        if has("accounts") {
+            install(dir);
+        }
+        if has("roles") {
+            std::fs::write(dir.join("roles.toml"), "").unwrap();
+        }
+        if has("core") {
+            sqlite("core.db");
+        }
+        if has("history") {
+            sqlite("history.db");
+        }
+        if has("aside") {
+            std::fs::create_dir(dir.join("accounts.imported")).unwrap();
         }
         let before = all(dir);
         let refused = hxd::admin::request(&config, add()).unwrap_err();
-        assert_eq!(
-            refused.starts_with(hxd::admin::IMPORT_DUE_TEXT),
-            due,
-            "{case}: {refused}"
-        );
+        assert!(refused.contains(refusal), "{case}: {refused}");
         assert_eq!(all(dir), before, "{case}: changed");
     }
+
+    // A command's start imports nothing, whatever turns up once the
+    // checks are made: the start itself answers that the import is due.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = pinned(dir);
+    install(dir);
+    let refused = hxd::start_accounts(&config, Stop::BeforeImport).unwrap_err();
+    assert!(refused.starts_with(due), "{refused}");
+    assert!(dir.join("accounts").exists() && !dir.join("accounts.imported").exists());
+}
+
+/// A command that finds another making the core, holding its lock,
+/// waits for it as for a server starting, and goes on once it lets go.
+#[test]
+fn a_command_waits_for_a_core_being_made() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = pinned(dir);
+    let making = hxd::store::lock(&dir.join("core.db")).unwrap().unwrap();
+    let op = hxd::admin::Op::AccountAdd {
+        login: "op".into(),
+        name: None,
+        like: None,
+        access: None,
+        password: None,
+        bot: false,
+    };
+    let asking = std::thread::spawn(move || hxd::admin::request(&config, op));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(
+        !asking.is_finished(),
+        "gave up while the core was being made"
+    );
+    drop(making);
+    asking.join().unwrap().unwrap();
 }
 
 /// The operator's commands that read the accounts read them where the

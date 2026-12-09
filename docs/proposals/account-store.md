@@ -2572,10 +2572,16 @@ waits for the last.
        the verify bound's threads (§11.1, step 3); and direct mode on
        a core the command makes, which starts it as a server's first
        start would, places and bootstraps it, then makes its change,
-       while a command that finds a source to import, or a core it
-       did not make that no start has latched, writes nothing and
-       exits 75. The commands reach direct mode on an unlatched core
-       only from part 8, which routes them there.
+       but never imports: a source found by the start itself is
+       answered as due. Before it makes anything, read-only, it refuses
+       what a first start would (no `[store] path`, accounts imported
+       into another core) ahead of a source to import, since starting
+       the server would not mend those, then a source (exit 75), then
+       files a new install would not find; a core it did not make that
+       no start has latched is answered as due too, and a core being
+       made under another's lock is waited for. The commands reach
+       direct mode on an unlatched core only from part 8, which routes
+       them there.
      - **Part 4**: `account.import` over the socket and direct, with
        `--if-absent` (`--replace` waits for slice 8), plaintext or no
        password, §11.2's rules, hashed before `account_writes`, one

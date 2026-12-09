@@ -29,6 +29,9 @@ pub enum Stop {
     Never,
     /// The import committed, its sources not yet renamed.
     BeforeRenames,
+    /// Before any import: a command's start, which makes a new core and
+    /// never imports one (D10), answering that the import is due.
+    BeforeImport,
 }
 
 /// The accounts `core` holds, imported or made first if it holds none.
@@ -65,7 +68,7 @@ pub(crate) fn open(
         }
         let origin = meta.get(crate::store::ORIGIN).map(Vec::as_slice);
         let created = origin == Some(crate::store::CREATED.as_bytes());
-        let tx = first(config, &core, created, &hasher, hope.as_ref())?;
+        let tx = first(config, &core, created, stop, &hasher, hope.as_ref())?;
         record = tx.parts.iter().find_map(|p| match p {
             TxPart::Meta(MetaKey::Imported, r) => Some(r.clone()),
             _ => None,
@@ -94,6 +97,7 @@ fn first(
     config: &Config,
     core: &SqliteStore,
     created: bool,
+    stop: Stop,
     hasher: &Hasher,
     hope: Option<&HopeSecrets>,
 ) -> Result<StoreTx, String> {
@@ -108,7 +112,13 @@ fn first(
         .filter(|p| p.exists())
         .map(|p| Ok((digest(p)?, absolute(p)?)))
         .collect::<Result<_, String>>()?;
+    // Each source's presence is the decision itself, so none that turns
+    // up meanwhile is read by a command.
+    let due = || Err(import_due(&core_path));
     let mut tx = if dir.exists() {
+        if stop == Stop::BeforeImport {
+            return due();
+        }
         let src = Sources {
             accounts: dir,
             roles: Some(roles),
@@ -133,6 +143,9 @@ fn first(
         let guest: AccountFile = toml::from_str(hxd_auth_file::GUEST).map_err(|e| e.to_string())?;
         let mut parts = Vec::new();
         if roles.exists() {
+            if stop == Stop::BeforeImport {
+                return due();
+            }
             let defined = codec::load_roles(roles)?;
             parts.extend(defined.iter().cloned().map(TxPart::PutRole));
         }
@@ -145,13 +158,7 @@ fn first(
             parts,
         }
     } else {
-        return Err(format!(
-            "there is no accounts directory at {} to import, and {} was there before this \
-             build: it is not made a new server's. Restore the directory, or point [paths] \
-             accounts at it",
-            dir.display(),
-            core_path.display()
-        ));
+        return Err(adopted(config));
     };
     if !sources.is_empty() {
         let mut record = String::new();
@@ -170,11 +177,41 @@ fn first(
     Ok(tx)
 }
 
-/// What refuses a first start, checked before a command makes a core
-/// that would then be left unlatched.
-pub(crate) fn may_start(config: &Config) -> Result<(), String> {
+/// What a command's start on a new install is refused for, decided
+/// before it makes anything: what a first start would refuse, so the
+/// command says what starting the server would not mend, then a source
+/// to import, then files a new install would not find.
+pub(crate) fn may_bootstrap(config: &Config) -> Result<(), String> {
     named(config)?;
-    elsewhere(config)
+    elsewhere(config)?;
+    if sources_present(config) {
+        return Err(import_due(&crate::store::core_path(config)));
+    }
+    match crate::store::Layout::resolve(config)?.created() {
+        true => Ok(()),
+        false => Err(adopted(config)),
+    }
+}
+
+/// The answer that the import is due.
+pub(crate) fn import_due(core: &Path) -> String {
+    format!(
+        "{}: start the server once to import them into {}, then run the command again",
+        crate::admin::IMPORT_DUE_TEXT,
+        core.display()
+    )
+}
+
+/// A first start on files a new install would not have, with no
+/// accounts directory to import.
+fn adopted(config: &Config) -> String {
+    format!(
+        "there is no accounts directory at {} to import, and {} was there before this \
+         build: it is not made a new server's. Restore the directory, or point [paths] \
+         accounts at it",
+        config.paths.accounts.display(),
+        crate::store::core_path(config).display()
+    )
 }
 
 fn named(config: &Config) -> Result<(), String> {

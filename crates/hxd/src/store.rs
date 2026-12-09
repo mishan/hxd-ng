@@ -165,6 +165,12 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Whether this is a new install's: none of the files it names was
+    /// there before.
+    pub fn created(&self) -> bool {
+        (self.due.iter()).any(|(k, v)| k == ORIGIN && v == CREATED)
+    }
+
     /// Resolve the layout, refusing a config that would put core data in
     /// a second file. Reads the files it names and writes none.
     pub fn resolve(config: &Config) -> Result<Layout, String> {
