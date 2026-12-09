@@ -90,6 +90,7 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
     let end = start + ctx.duration();
     let every = Duration::from_secs_f64(s.ramp_every);
     let senders = send_until(ctx, senders, start, end);
+    let spray = spray(ctx, start, end);
     let mut tasks = Vec::new();
     let mut due = start;
     let mut i = 0usize;
@@ -175,6 +176,9 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
     }
     for t in tasks {
         let _ = t.await;
+    }
+    if let Some(spray) = spray {
+        let _ = spray.await;
     }
     for t in senders {
         let m = t.await.expect("a sender task does not panic");
@@ -597,6 +601,41 @@ fn send_until(
         .collect()
 }
 
+/// `unknown_rate` logins a second to accounts that do not exist, from
+/// `start` to `end`, each timed from when it was due to its refusal; one
+/// that logs in is an error.
+fn spray(ctx: &Arc<Ctx>, start: Duration, end: Duration) -> Option<JoinHandle<()>> {
+    let rate = ctx.scenario.login_storm.unknown_rate;
+    let ng = ctx.scenario.target.ng?;
+    (rate > 0.0).then(|| {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let mut tries = Vec::new();
+            for seq in 0.. {
+                let due = start + Duration::from_secs_f64(seq as f64 / rate);
+                if due >= end {
+                    break;
+                }
+                let ctx = ctx.clone();
+                tries.push(tokio::spawn(async move {
+                    tokio::time::sleep_until((ctx.t0 + due).into()).await;
+                    let login = format!("nobody-{}-{seq}", ctx.run);
+                    let nick = ctx.nick('U', seq);
+                    match hxd_testclient::ng::Client::account(ng, &login, "wrong", &nick).await {
+                        Ok(_) => ctx.stats.error("login.unknown", "logged in"),
+                        Err(_) => ctx
+                            .stats
+                            .record("login.unknown", ctx.t0.elapsed().saturating_sub(due)),
+                    }
+                }));
+            }
+            for t in tries {
+                let _ = t.await;
+            }
+        })
+    })
+}
+
 /// The tag every waiting message carries, unique to the run.
 fn waiting(ctx: &Ctx) -> String {
     format!("{} waiting", ctx.run)
@@ -604,7 +643,7 @@ fn waiting(ctx: &Ctx) -> String {
 
 /// Read and drop what a sender is sent until `at`: the storm's joins and
 /// parts, which a sender that stopped reading would be dropped for.
-async fn drain_until(m: &mut Member, at: Instant) -> Result<(), hxd_testclient::Error> {
+pub(crate) async fn drain_until(m: &mut Member, at: Instant) -> Result<(), hxd_testclient::Error> {
     let Conn::Ng(c) = &mut m.conn else {
         unreachable!("senders are ng");
     };
@@ -619,7 +658,7 @@ async fn drain_until(m: &mut Member, at: Instant) -> Result<(), hxd_testclient::
 }
 
 /// A private message to account `j`, answered.
-async fn send(ctx: &Ctx, m: &mut Member, j: usize, text: &str) -> Result<(), String> {
+pub(crate) async fn send(ctx: &Ctx, m: &mut Member, j: usize, text: &str) -> Result<(), String> {
     let Conn::Ng(c) = &mut m.conn else {
         unreachable!("senders are ng");
     };

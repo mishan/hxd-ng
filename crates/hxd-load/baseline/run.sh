@@ -17,6 +17,10 @@
 #   HARNESS_CPUS   taskset list for the harness (the other half)
 #   ACCOUNTS       how many churn accounts to write first, for a scenario
 #                  that logs in to them (password "pw", admin "mod")
+#   STORE          1 when hxd serves its accounts from the core file
+#                  (built with hxd/store-accounts): the accounts, and a
+#                  guest, are written before it starts, for it to import
+#   MAX_QUEUED     the inbox's max_queued (1000), for mail waiting
 #   AFTER          scrape the server's session and memory gauges this many
 #                  times, ten seconds apart, once the run is over
 set -u
@@ -37,6 +41,10 @@ cat > "$D/hxd-ng.toml" <<CFG
 bind = "127.0.0.1:15500"
 [paths]
 accounts = "$D/accounts"
+[store]
+path = "$D/server.db"
+[hope]
+secret_key = "$D/hope.key"
 [ng]
 bind = "127.0.0.1:15700"
 max_detached_per_addr = 1024
@@ -46,21 +54,34 @@ spam_points = 0
 ng_requests = 0
 news_posts = 0
 reconnect_seconds = 0
+login_failures = 0
+login_failures_per_addr = 0
 [inbox]
 db = "$D/server.db"
 sync = "$SYNC"
+max_sent_per_day = 0
+max_queued = ${MAX_QUEUED:-1000}
+max_sent_bytes_per_day = 0
 [history]
 [news]
 [metrics]
 CFG
+accounts() {
+    [ -n "${ACCOUNTS:-}" ] || return 0
+    "$BIN/hxd-load" accounts "$D/accounts" --prefix churn --count "$ACCOUNTS" \
+        --password pw --admin mod > /dev/null
+}
+if [ "${STORE:-}" = 1 ]; then
+    accounts
+    mkdir -p "$D/accounts"
+    printf 'name = "guest"\n[access]\nread_chat = true\nsend_chat = true\nsend_msgs = true\nget_user_info = true\nuse_any_name = true\n' \
+        > "$D/accounts/guest.toml"
+fi
 ulimit -n "$(ulimit -Hn)"
 taskset -c "$SERVER_CPUS" "$BIN/hxd" --config "$D/hxd-ng.toml" > "$D/hxd.log" 2>&1 &
 PID=$!
 for _ in $(seq 50); do curl -sf -o /dev/null 127.0.0.1:15700/metrics && break; sleep 0.1; done
-if [ -n "${ACCOUNTS:-}" ]; then
-    "$BIN/hxd-load" accounts "$D/accounts" --prefix churn --count "$ACCOUNTS" \
-        --password pw --admin mod > /dev/null
-fi
+[ "${STORE:-}" = 1 ] || accounts
 cpu() { awk '{ print $14 + $15 }' "/proc/$PID/stat"; }
 before=$(cpu)
 sed "s#@LOG@#$D/hxd.log#" "$SCEN" > "$D/scenario.toml"

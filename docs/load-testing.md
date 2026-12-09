@@ -159,6 +159,27 @@ on a server that shows every device, where `grouped = false` holds
 each to one join a device. `login-storm-persons.toml` is the two-device
 storm.
 
+With `unknown_rate`, logins a second to accounts that do not exist,
+from the ng port, run beside the storm throughout, each timed from when
+it was due to its refusal (`login.unknown`; one that logs in is an
+error). On a server keeping hashed passwords each spends a dummy verify
+beside the real ones. The server's `[limits] login_failures` and
+`login_failures_per_addr` should be 0, or the spray locks the harness's
+one address out.
+
+### Account purge (`purge`)
+
+`senders` ng sessions of `[target] admin` leave `mail` private messages
+waiting for the first of `[target] accounts`, then send `msg_rate` a
+second, together, to the others, each timed from when it was due. At
+`delete_at` seconds another session of the admin deletes the first
+account over the ng wire (`purge.delete`), and each send due while the
+delete was under way is reported apart (`purge.sent_during`): the
+delete purges the mailbox under the locks a send takes, so those sends
+wait for it. The admin needs `delete_users` (`hxd-load accounts --admin`
+gives it), and the server an `[inbox]` with `max_sent_per_day` at 0 and
+`max_queued` above `mail`. `purge.toml` is one.
+
 ### Public chat (`chat`)
 
 `readers_*` and `talkers_*` on each wire, joined before the first line
@@ -313,6 +334,13 @@ neither runs on the other's SMT siblings. Around each run it records the
 server's CPU seconds and peak memory from `/proc`, and the harness's
 CPU time, since a harness that is out of CPU is measuring itself. The
 reports go to `out/`, one JSON and one summary per run.
+
+`baseline/store.sh` runs a login storm to accounts, the same storm with
+a spray of unknown logins, and purges of a mailbox of each size, on a
+build without and a build with `hxd/store-accounts`, back to back and
+each repeated (`BIN_FILES`, `BIN_STORE`, `REPEAT`, `MAILS`); `run.sh`
+with `STORE=1` writes the accounts, and a guest, before such a server
+starts, for it to import.
 
 Two cautions for reading them. The numbers belong to the host: compare
 a run with one from the same machine and storage, never across. And

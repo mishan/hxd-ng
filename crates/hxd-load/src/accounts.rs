@@ -47,7 +47,8 @@ pub fn write(
             admin.to_owned(),
             user(
                 admin,
-                "disconnect_users = true\ncant_be_disconnected = true\nsend_msgs = true\n",
+                "disconnect_users = true\ncant_be_disconnected = true\nsend_msgs = true\n\
+                 delete_users = true\n",
             ),
         ));
     }

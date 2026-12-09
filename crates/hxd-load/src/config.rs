@@ -48,6 +48,7 @@ pub struct Scenario {
     pub requests: Requests,
     pub moderation: Moderation,
     pub reactions: Reactions,
+    pub purge: Purge,
 }
 
 impl Scenario {
@@ -175,6 +176,7 @@ impl Scenario {
             // The moderator, and the victims on the linked servers.
             Kind::Moderation => true,
             Kind::Reactions => self.reactions.readers_legacy + self.reactions.stalled_legacy > 0,
+            Kind::Purge => false,
         };
         let needs_ng = match self.run.scenario {
             Kind::LoginStorm => {
@@ -191,7 +193,7 @@ impl Scenario {
             Kind::SlowPeer => self.chat.readers_ng + self.chat.talkers_ng > 0,
             Kind::Requests => self.requests.requesters_ng > 0,
             Kind::Moderation => self.chat.readers_ng + self.chat.talkers_ng > 0,
-            Kind::Reactions => true,
+            Kind::Reactions | Kind::Purge => true,
         };
         if !self.target.linked.is_empty() {
             self.check_linked(needs_legacy, needs_ng)?;
@@ -210,6 +212,23 @@ impl Scenario {
         }
         if self.run.scenario == Kind::Reactions {
             self.reactions.check(self.target.accounts.as_ref())?;
+        }
+        if self.run.scenario == Kind::Purge {
+            let p = &self.purge;
+            let accounts = self.target.accounts.as_ref().map_or(0, |a| a.count);
+            if accounts < 2 || self.target.admin.is_none() || p.senders == 0 {
+                return Err(
+                    "[purge] needs [target] accounts of two or more, admin and senders".into(),
+                );
+            }
+            if !(p.msg_rate > 0.0 && p.msg_rate.is_finite())
+                || !(p.delete_at >= 0.0 && p.delete_at < self.run.duration)
+            {
+                return Err("[purge] msg_rate is positive, and delete_at within the run".into());
+            }
+        }
+        if !(self.login_storm.unknown_rate >= 0.0 && self.login_storm.unknown_rate.is_finite()) {
+            return Err("[login_storm] unknown_rate is not negative".into());
         }
         if needs_legacy && self.target.legacy.is_none() {
             return Err(
@@ -581,6 +600,34 @@ pub enum Kind {
     Moderation,
     /// R-1: a reaction storm on the room's recent lines, from the ng wire.
     Reactions,
+    /// P-1: an account with a large mailbox deleted while others send.
+    Purge,
+}
+
+/// `[purge]`: `mail` messages waiting for the first of `[target]
+/// accounts`, sent by `senders` sessions of `[target] admin`, who then
+/// send `msg_rate` a second to the other accounts throughout the run;
+/// at `delete_at` seconds a session of the admin deletes the first
+/// account over the ng wire, and every send due while the delete is
+/// under way is timed apart (`purge.sent_during`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Purge {
+    pub mail: usize,
+    pub senders: usize,
+    pub msg_rate: f64,
+    pub delete_at: f64,
+}
+
+impl Default for Purge {
+    fn default() -> Self {
+        Purge {
+            mail: 1000,
+            senders: 2,
+            msg_rate: 50.0,
+            delete_at: 3.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -871,6 +918,13 @@ pub struct LoginStorm {
     /// there must hear each arrival join once, not once a device
     /// (`login.person_joins`).
     pub grouped: bool,
+    /// Logins a second to accounts that do not exist, from the ng port,
+    /// throughout the storm: each is refused, timed from when it was due
+    /// (`login.unknown`), and spends the server a dummy verify beside the
+    /// storm's real ones. The server's `[limits] login_failures` and
+    /// `login_failures_per_addr` should be 0, or the spray locks the
+    /// harness's address out.
+    pub unknown_rate: f64,
 }
 
 impl Default for LoginStorm {
@@ -893,6 +947,7 @@ impl Default for LoginStorm {
             senders: 4,
             devices: 1,
             grouped: false,
+            unknown_rate: 0.0,
         }
     }
 }
@@ -1005,7 +1060,7 @@ mod tests {
             Scenario::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             seen += 1;
         }
-        assert_eq!(seen, 14);
+        assert_eq!(seen, 15);
     }
 
     #[test]

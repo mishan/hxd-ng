@@ -24,7 +24,7 @@ async fn start(dir: &Path, ng: &str) -> Server {
     // account's reconnect rate either.
     let text = format!(
         "[limits]\nchat_lines = 0\nspam_points = 0\nng_requests = 0\nnews_posts = 0\n\
-         reconnect_seconds = 0\n\
+         reconnect_seconds = 0\nlogin_failures = 0\nlogin_failures_per_addr = 0\n\
          [store]\npath = \"{d}/messages.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\n{ng}\n"
     );
@@ -167,8 +167,16 @@ async fn a_login_storm_hears_the_mail_waiting_for_it_while_more_is_sent() {
     s.login_storm.mail = 2;
     s.login_storm.msg_rate = 20.0;
     s.login_storm.senders = 2;
+    // Logins to no account beside it, each refused.
+    s.login_storm.unknown_rate = 10.0;
     let report = hxd_load::run(s).await.unwrap();
     assert_clean(&report);
+    let unknown = &report.ops["login.unknown"];
+    assert!(
+        unknown.count > 0 && unknown.errors.is_empty(),
+        "{}",
+        report.summary()
+    );
     let logins: u64 = ["login.legacy", "login.ng"]
         .iter()
         .map(|op| report.ops.get(*op).map_or(0, |o| o.count))
@@ -456,7 +464,7 @@ async fn start_linked_with(
     std::fs::write(dir.join("key.pem"), issued.signing_key.serialize_pem()).unwrap();
     let text = format!(
         "[limits]\nchat_lines = 0\nspam_points = 0\nng_requests = 0\nnews_posts = 0\n\
-         reconnect_seconds = 0\n\
+         reconnect_seconds = 0\nlogin_failures = 0\nlogin_failures_per_addr = 0\n\
          [store]\npath = \"{d}/messages.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n\
          [ng]\nbind = \"127.0.0.1:0\"\nmax_detached_per_addr = 16\n\
          [tls]\ncert = \"{d}/cert.pem\"\nkey = \"{d}/key.pem\"\n\
@@ -996,4 +1004,48 @@ async fn a_hub_fans_its_rooms_lines_out_to_every_leaf() {
     assert_eq!(report.checks["chat.all_heard"].held, 10 * 2);
     assert_eq!(report.checks["roster.agrees"].held, 10);
     assert!(report.ops["chat.delivery.cross"].count > 0);
+}
+
+/// An account with mail waiting deleted while others send: the delete is
+/// made and answered, every send is answered, and the report times the
+/// sends the delete held apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purge_deletes_an_account_with_mail_while_others_send() {
+    let td = tempfile::tempdir().unwrap();
+    let d = td.path().display();
+    let inbox =
+        format!("[inbox]\ndb = \"{d}/messages.db\"\nmax_sent_per_day = 0\nmax_queued = 100\n");
+    let server = start(td.path(), &inbox).await;
+    let accounts = Accounts {
+        prefix: "held".into(),
+        count: 4,
+        password: "load-test".into(),
+    };
+    put_accounts(
+        &td.path().join("accounts"),
+        &accounts.prefix,
+        accounts.count,
+        &accounts.password,
+        Some("sender"),
+        false,
+    )
+    .unwrap();
+    let mut s = scenario(&server, Kind::Purge, 2.0);
+    s.target.accounts = Some(accounts);
+    s.target.admin = Some(Account {
+        login: "sender".into(),
+        password: "load-test".into(),
+    });
+    s.purge.mail = 40;
+    s.purge.msg_rate = 20.0;
+    s.purge.delete_at = 0.5;
+    let report = hxd_load::run(s).await.unwrap();
+    assert_clean(&report);
+    let delete = &report.ops["purge.delete"];
+    assert!(
+        delete.count == 1 && delete.errors.is_empty(),
+        "{}",
+        report.summary()
+    );
+    assert!(report.ops["purge.sent"].count > 0, "{}", report.summary());
 }
