@@ -14,6 +14,8 @@
 #               with a spray of 200 from each count of source addresses
 #               ("1 8 256 4096"), the limits as they ship (LIMITS=shipped)
 set -u
+# A failed run fails the sweep, after the rest have run.
+failed=0
 here=$(cd "$(dirname "$0")" && pwd)
 WORK=${WORK:-work}
 mkdir -p "$WORK"
@@ -78,11 +80,11 @@ S
             [ "$side" = store ] && bin=$BIN_STORE store=1
             for n in $SOURCES; do
                 BIN=$bin STORE=$store ACCOUNTS=200 LIMITS=shipped \
-                    "$here/run.sh" "$side-spray-$n-$i" "$WORK/spray-$n.toml"
+                    "$here/run.sh" "$side-spray-$n-$i" "$WORK/spray-$n.toml" || failed=1
             done
         done
     done
-    exit 0
+    exit "$failed"
 fi
 storm storm 0
 storm storm-spray 200
@@ -92,11 +94,12 @@ for i in $(seq "${REPEAT:-3}"); do
         bin=$BIN_FILES store=
         [ "$side" = store ] && bin=$BIN_STORE store=1
         for s in storm storm-spray; do
-            BIN=$bin STORE=$store ACCOUNTS=200 "$here/run.sh" "$side-$s-$i" "$WORK/$s.toml"
+            BIN=$bin STORE=$store ACCOUNTS=200 "$here/run.sh" "$side-$s-$i" "$WORK/$s.toml" || failed=1
         done
         for mail in ${MAILS:-1000 10000 50000}; do
             BIN=$bin STORE=$store ACCOUNTS=200 MAX_QUEUED=$((mail + 1000)) \
-                "$here/run.sh" "$side-purge-$mail-$i" "$WORK/purge-$mail.toml"
+                "$here/run.sh" "$side-purge-$mail-$i" "$WORK/purge-$mail.toml" || failed=1
         done
     done
 done
+exit "$failed"
