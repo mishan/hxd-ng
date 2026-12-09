@@ -206,6 +206,51 @@ fn job_tx(of: &str) -> StoreTx {
     }
 }
 
+/// Whatever leaves the view behind, a step that panics or an install
+/// abandoned, tells whoever waits on the outbox going stale once,
+/// however many installs end so after it, and one that asks after it is
+/// told at once; an install that finishes tells nobody.
+#[test]
+fn going_stale_is_told_once_however_it_happens() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    type End = fn(Pending);
+    let ways: [(&str, End); 3] = [
+        ("installed", |p| p.install(|_| {})),
+        ("panicked", |p| {
+            let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                p.install(|_| panic!("in the step"))
+            }));
+            assert!(died.is_err());
+        }),
+        ("abandoned", drop),
+    ];
+    for (way, end) in ways {
+        let core = core();
+        let (outbox, _w) = outbox(Arc::new(Recorder::default()));
+        let told = Arc::new(AtomicUsize::new(0));
+        let count = told.clone();
+        outbox.when_stale(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        // Twice, the second on an outbox already stale.
+        end(outbox.commit(&*core, &job_tx("a")).unwrap());
+        end(outbox.commit(&*core, &job_tx("b")).unwrap());
+        let stale = way != "installed";
+        assert_eq!(outbox.is_stale(), stale, "{way}");
+        assert_eq!(told.load(Ordering::SeqCst), usize::from(stale), "{way}");
+        let late = Arc::new(AtomicUsize::new(0));
+        let count = late.clone();
+        outbox.when_stale(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(
+            late.load(Ordering::SeqCst),
+            usize::from(stale),
+            "{way}: late"
+        );
+    }
+}
+
 #[test]
 fn installs_go_in_commit_order_and_an_abandoned_one_holds_nobody() {
     let core = core();

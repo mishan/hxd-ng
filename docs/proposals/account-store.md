@@ -827,9 +827,9 @@ account and role rows `account_writes`, anchors and a rotation's
 acceptance `anchor_writes` (§9), a rotation's pending-to-moved
 `rotations`, and a link's key `friend_writes` beside `account_writes`. Under its lock the view is the database for those
 rows, so an unmet expectation is a bug or a hand edit: the act is
-refused, logged at error, and the view marked stale, so it is rebuilt
-from `load` and the sessions reconciled against it (below, §5.3) before
-the next login, act or write reads it. Every expectation a part's own decision depends on is in its
+refused, logged at error, and the view marked stale, so the server
+exits and its next start builds the view from `load` (below, §5.3)
+before any login, act or write reads it. Every expectation a part's own decision depends on is in its
 commit; a drop owed by an unlink, for one, carries `Expect::Unlinked` of
 its key, so "linked again" is checked inside the drop's transaction
 without the store knowing the rule.
@@ -993,16 +993,15 @@ the view stale. A panic in step 4 happens under the roster lock, which
 is a `TimedMutex` that passes poison on, and today's callers
 `roster.lock().unwrap()`; so step 4 is kept to code that does not panic
 on a session's state (today's `apply_accounts`, the session endings and
-the enqueue, which allocates and pushes), and the rebuild, the one path
-that must run after such a panic, takes the roster through the poisoned
-guard's `into_inner` rather than `unwrap`. The rebuild stands in for the
-panicked install: it enqueues the pending jobs that may not have been
-queued, in id order (one enqueued twice is skipped by its store's
-marker), and only then advances the commit sequence, so the installs
-behind it keep their order. While the view is stale, a login and every separate-store write
-and every mailbox-keyed read are refused as busy, and an
-account write waits; a task rebuilds it from `load` (never under the
-roster lock) and reconciles the sessions against it as a restart would.
+the enqueue, which allocates and pushes). The panicked or abandoned
+install's jobs are still queued in its turn, and the commit sequence
+advanced, so the installs behind it keep their order. From the mark on,
+a login, an account write, every separate-store write and every
+mailbox-keyed read are refused as busy, and the server exits with a
+failure status for its supervisor to restart it: the start's `load` and
+replay make the view whole, as after a crash, and its sessions are gone
+with the process. A rebuild in place may come later, if restarts ever
+matter.
 
 ### 5.4 One reader, one writer
 
@@ -1888,7 +1887,7 @@ at the next start, or by the operator.
 | A request whose client hung up | Completed; the client is told the outcome is unknown |
 | Stale socket file | Removed by the server under the lock |
 | HOPE key missing or wrong | §6.2's table; no new key while secrets name another |
-| An unmet expectation | The act is refused, logged at error, the view marked stale and rebuilt, and the sessions reconciled against it, as after a panicked install (§5.3; C11) |
+| An unmet expectation | The act is refused, logged at error, the view marked stale, and the server exits for its supervisor to restart it, as after a panicked install (§5.3; C11) |
 | A large accounts directory | Hashing is the cost (tens of milliseconds an account at the starting parameters): parallel across cores, progress logged; the transaction itself is quick. A container health check may need a longer start period; the Upgrading note says so |
 | `[store] path` names a file other than the one holding core rows | Start refused, naming both (§4.1); nothing moves |
 | Crash between a core commit and its install | The jobs are in the core commit; the next start's replay applies them before any live write |
@@ -1911,7 +1910,7 @@ at the next start, or by the operator.
 | Two servers on one file | The second does not get the lock |
 | A CLI run before restarting onto a new binary, an older server still up | The older server holds no lock; the CLI does not import (D10) and refuses while there is something to import |
 | A rotation's acceptance or an anchor whose commit fails | Kept in the view's unwritten set and retried from the owed tick (D11); lost by a restart, logged |
-| A panic in an install after its commit | The view is marked stale and rebuilt from `load` before the next read (§5.3) |
+| A panic in an install after its commit | The view is marked stale, every login and write refused as busy, and the server exits with a failure status; the next start builds the view from `load` (§5.3) |
 | The admin socket cannot be made | Logged; the server runs; the CLI says the server holds the store but has no socket |
 | A delete or rotation racing a device registration, a subscription or an avatar from the doomed session | Decided before the install, the write is queued before the job and taken by it; decided after, it finds its session ended (§7.3) |
 | A filesystem without working `flock` (some network mounts) | Unsupported, as SQLite's own locking is there; the docs say so |
@@ -2206,7 +2205,7 @@ waits for the last.
      own planner, standing in for the acts: invariant 13's check
      against real acts lands in slice 6, when they write jobs. While an
      install is abandoned the outbox is stale and refuses live writes
-     and mailbox-keyed reads as busy until the view is rebuilt.
+     and mailbox-keyed reads as busy until the server exits (5c).
    - **2c** (done): the start-time checks of §4.4 "A store that is not what it
      was", the lineage check's run ids and `run_log`, the placement
      marker of "A section added later", and `hxd store recreate`. Built
