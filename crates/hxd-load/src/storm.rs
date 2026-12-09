@@ -621,11 +621,17 @@ fn spray(ctx: &Arc<Ctx>, start: Duration, end: Duration) -> Option<JoinHandle<()
                     tokio::time::sleep_until((ctx.t0 + due).into()).await;
                     let login = format!("nobody-{}-{seq}", ctx.run);
                     let nick = ctx.nick('U', seq);
-                    match hxd_testclient::ng::Client::account(ng, &login, "wrong", &nick).await {
-                        Ok(_) => ctx.stats.error("login.unknown", "logged in"),
-                        Err(_) => ctx
+                    // A busy refusal comes before the password is
+                    // checked, so it is tried again, as any login is.
+                    let tried = crate::member::retry_busy(&ctx, || {
+                        hxd_testclient::ng::Client::account(ng, &login, "wrong", &nick)
+                    })
+                    .await;
+                    match unknown_refused(tried.map(drop)) {
+                        Ok(()) => ctx
                             .stats
                             .record("login.unknown", ctx.t0.elapsed().saturating_sub(due)),
+                        Err(e) => ctx.stats.error("login.unknown", &e),
                     }
                 }));
             }
@@ -634,6 +640,17 @@ fn spray(ctx: &Arc<Ctx>, start: Duration, end: Duration) -> Option<JoinHandle<()
             }
         })
     })
+}
+
+/// Whether a login to no account was answered as one: refused as a
+/// failed login, after the server checked its password, and not as busy
+/// or by a connection that never got that far.
+fn unknown_refused(tried: Result<(), hxd_testclient::Error>) -> Result<(), String> {
+    match tried {
+        Err(hxd_testclient::Error::Refused { code, .. }) if code == "login_failed" => Ok(()),
+        Ok(()) => Err("logged in".into()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The tag every waiting message carries, unique to the run.
@@ -775,4 +792,33 @@ async fn watch_joins(
         )
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use hxd_testclient::Error;
+
+    use super::unknown_refused;
+
+    /// Only a refusal as a failed login is a login to no account answered
+    /// as one; a busy refusal, a dropped connection and a timeout never
+    /// reached the password, and a login that went through is wrong.
+    #[test]
+    fn only_a_failed_login_counts_as_an_unknown_login_refused() {
+        let refused = |code: &str| {
+            Err(Error::Refused {
+                code: code.into(),
+                text: String::new(),
+            })
+        };
+        assert_eq!(unknown_refused(refused("login_failed")), Ok(()));
+        for tried in [
+            refused("rate_limited"),
+            Err(Error::Timeout),
+            Err(Error::Closed),
+            Ok(()),
+        ] {
+            assert!(unknown_refused(tried).is_err());
+        }
+    }
 }

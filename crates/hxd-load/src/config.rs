@@ -230,6 +230,12 @@ impl Scenario {
         if !(self.login_storm.unknown_rate >= 0.0 && self.login_storm.unknown_rate.is_finite()) {
             return Err("[login_storm] unknown_rate is not negative".into());
         }
+        if self.login_storm.unknown_rate > 0.0 && self.target.ng.is_none() {
+            return Err(
+                "[login_storm] unknown_rate sprays from the ng port, and [target] names none"
+                    .into(),
+            );
+        }
         if needs_legacy && self.target.legacy.is_none() {
             return Err(
                 "this scenario has legacy clients but [target] names no legacy port".into(),
@@ -1061,6 +1067,21 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 15);
+    }
+
+    /// A spray of unknown logins needs the ng port it sprays from; at
+    /// rate 0 a storm needs no ng port at all.
+    #[test]
+    fn a_spray_needs_an_ng_port() {
+        let base = "[run]\nscenario = \"login_storm\"\n[login_storm]\nng = 0\n";
+        for (target, rate, ok) in [
+            ("legacy = \"127.0.0.1:1\"", 0.0, true),
+            ("legacy = \"127.0.0.1:1\"", 5.0, false),
+            ("legacy = \"127.0.0.1:1\"\nng = \"127.0.0.1:2\"", 5.0, true),
+        ] {
+            let text = format!("[target]\n{target}\n{base}unknown_rate = {rate}\n");
+            assert_eq!(Scenario::parse(&text).is_ok(), ok, "{text}");
+        }
     }
 
     #[test]

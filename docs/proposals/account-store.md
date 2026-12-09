@@ -1064,10 +1064,11 @@ is old. And dummy verifies share the verify bound with real ones: a
 spray of unknown logins from many addresses, each under its own
 throttle, can queue real logins behind it. `logins_in_flight` already
 refuses past capacity rather than queuing. Measured (5c part 7,
-below): a spray halves the storm the store takes, and gets no bound of
-its own, since one would let a refusal's time tell an unknown login
-from a known one; the failed-login limits of `[limits]`, per address
-and per login, are what hold a spray back.
+below): a spray of 200 a second, about what six verifies at once take,
+leaves a storm of password logins nothing, and gets no bound of its
+own, since one would let a refusal's time tell an unknown login from a
+known one; the failed-login limits of `[limits]`, per address and per
+login, are what hold a spray back.
 
 The parameters are m = 19 MiB, t = 2, p = 1, a 16-byte random salt and
 a 32-byte output. Measured with `hxd-core`'s `password_cost` example (a
@@ -2643,8 +2644,9 @@ waits for the last.
        | Storm, 200 accounts, 100 a second rising by 50 every 5 s: knee | none past 650 a second (p99 under 11 ms) | 200 a second |
        | Storm at 100 to 150 a second: login p99 | 3.7 to 5 ms | 20 to 26 ms |
        | Storm, logins given up (busy past 14.5 s) | 0 | 9,543 to 9,928 of 19,346 to 19,480 |
-       | Storm with 200 unknown logins a second: knee | none | 150 a second |
-       | That spray's refusals: p99 | 3.1 to 3.2 ms | 180 to 216 ms |
+       | Storm with 200 unknown logins a second: knee | p99 under 13 ms throughout | the first step, 100 a second |
+       | That spray answered as a failed login | all 12,000, p99 2.6 to 2.8 ms | 4,688 to 4,703 of 12,000, p50 786 to 790 ms; the rest gave up busy |
+       | The storm's logins beside it: p50 | 2.1 to 4.1 ms | 1,442 to 1,468 ms |
        | Purge, delete of 1,000 / 10,000 / 25,000 / 50,000 messages | 4 to 5 / 30 to 36 / 73 to 78 / 173 to 180 ms | 5 to 7 / 31 to 32 / 73 to 80 / 163 to 179 ms |
        | Purge, a send due during the 50,000's delete: max | 170 to 176 ms | 164 to 180 ms |
 
@@ -2654,9 +2656,15 @@ waits for the last.
        files compare plaintext and never come near. That is the price
        of hashed passwords, and `logins_in_flight` keeps it a refusal,
        never a queue (the server's memory stayed under 900 MB). A spray
-       of unknown logins spends a dummy verify each, by design, so it
-       halves what a storm may take; its refusals wait behind real
-       logins, as indistinguishable timing wants. The purge's hold is
+       of unknown logins spends a dummy verify each, by design, so the
+       two share the one bound: 200 unknown logins a second are already
+       what it takes, and a storm beside them is past its knee from its
+       first step. An earlier run counted a spray's busy refusals,
+       answered before any password is checked, as its answers, and so
+       found its refusals fast (p99 180 to 216 ms) and the knee at 150
+       a second; retried as a client retries them, the knee does not
+       stand. Its refusals wait behind real logins, as
+       indistinguishable timing wants. The purge's hold is
        linear and the same on both backends, so the switch adds no
        stall; at the default `max_queued` of 200, with read mail kept
        besides, a mailbox holds thousands at most, a hold of tens of

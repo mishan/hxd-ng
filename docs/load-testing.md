@@ -161,8 +161,10 @@ storm.
 
 With `unknown_rate`, logins a second to accounts that do not exist,
 from the ng port, run beside the storm throughout, each timed from when
-it was due to its refusal (`login.unknown`; one that logs in is an
-error). On a server keeping hashed passwords each spends a dummy verify
+it was due to its refusal as a failed login (`login.unknown`). A busy
+refusal, which comes before any password is checked, is retried as any
+login is; anything else, a login that goes through included, is an
+error. On a server keeping hashed passwords each spends a dummy verify
 beside the real ones. The server's `[limits] login_failures` and
 `login_failures_per_addr` should be 0, or the spray locks the harness's
 one address out.

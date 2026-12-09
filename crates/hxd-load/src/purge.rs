@@ -97,7 +97,11 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
         })
         .collect();
     let at = start + Duration::from_secs_f64(p.delete_at);
-    tokio::time::sleep_until((ctx.t0 + at).into()).await;
+    // Read meanwhile, as a client does, or past the server's ping
+    // deadline it would be dropped before its turn.
+    drain_until(&mut deleter, ctx.t0 + at)
+        .await
+        .map_err(|e| format!("the deleter: {e}"))?;
     let Conn::Ng(c) = &mut deleter.conn else {
         unreachable!("the deleter is ng");
     };
@@ -106,7 +110,10 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
         .request("account_delete", json!({ "login": victim }))
         .await;
     let ended = ctx.t0.elapsed();
-    ctx.stats.record("purge.delete", ended - began);
+    match &deleted {
+        Ok(_) => ctx.stats.record("purge.delete", ended - began),
+        Err(e) => ctx.stats.error("purge.delete", &e.to_string()),
+    }
     // Answered, and gone: its login no longer logs in.
     let ng = ctx.scenario.target.ng.expect("checked by the scenario");
     let nick = ctx.nick('V', 0);

@@ -161,7 +161,11 @@ describe('pronouns on a server that shows none', () => {
     assert.ok(!dana.conn.caps.includes(CAP_PRONOUNS), JSON.stringify(dana.conn.caps));
     assert.equal(dana.conn.self.pronouns, undefined);
     assert.equal((await refusal(dana.conn.setPronouns('they/them')))?.code, 'not_available');
-    const shown = () => hxdCommand(server, ['account', 'show', 'dana']).stdout;
+    const shown = () => {
+      const r = hxdCommand(server, ['account', 'show', 'dana']);
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
+    };
     assert.match(shown(), /pronouns: they\/them/, 'kept, though not shown');
     assert.deepEqual(await dana.conn.setPronouns(null), {});
     assert.doesNotMatch(shown(), /pronouns/);
