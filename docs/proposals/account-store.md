@@ -2558,7 +2558,8 @@ waits for the last.
        the accounts' commit connection asks it without a checkpointer of
        its own; it is tried at the next pass however small the log, kept
        owed while a reader holds the log, and cleared only by a rewind
-       that goes through.
+       that goes through. A log found non-empty at open, which a reader
+       may have kept from the last run's rewind, is owed one too.
      - **Part 2**: a stale view after a panicked install ends the
        server for its supervisor to restart, which rebuilds the view
        from `load`; §5.3's rebuilding task is not built, unless needed
@@ -2596,8 +2597,9 @@ waits for the last.
 
      Decided by Misha for 5c: the feature before the flip; a rollback
      is documented in the Upgrading note (stop the server, move
-     `accounts.imported` back to the accounts directory, start the
-     older build; whatever the store changed since is lost), export
+     `accounts.imported` back to the accounts directory and the roles
+     file's `.imported` back to the roles file, start the older build;
+     whatever the store changed since is lost), export
      staying slice 8's; a start refused for `[store] path` printing the
      line to add is enough for an existing deployment; the entrypoint
      names the HOPE key's path; a stale view exits the server (part 2);

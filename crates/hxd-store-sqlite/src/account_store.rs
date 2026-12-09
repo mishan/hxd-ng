@@ -285,10 +285,14 @@ mod tests {
     /// holding the log keeps the rewind owed, never reported done, until
     /// it lets go; and a commit that removes none, or fails, owes none.
     ///
-    /// A reader holds the log from before the secret is set until after it
-    /// is removed, so the frame that set it is still in the log when the
-    /// removal lands, as it is wherever no rewind came between the two: a
-    /// passive pass leaves it there, and only the rewind takes it out.
+    /// Each removal is run twice. Once with a reader holding the log from
+    /// before the secret is set until after it is removed, so the frame
+    /// that set it is still in the log when the removal lands, as it is
+    /// wherever no rewind came between the two: a passive pass leaves it
+    /// there, and only the rewind takes it out. And once with the seed's
+    /// rewind done first, so the rewind that follows is the removal's own.
+    /// Last, a rewind a reader refused at close is made after the next
+    /// open.
     #[test]
     fn a_removed_secret_is_rewound_out_of_the_log_while_the_store_runs() {
         use hxd_core::account::resolve::AccountRow;
@@ -321,6 +325,30 @@ mod tests {
             expect: vec![],
             parts: vec![part],
         };
+        let read_from = |path: &std::path::Path| {
+            let r = rusqlite::Connection::open(path).unwrap();
+            r.execute_batch("BEGIN").unwrap();
+            let _: i64 = (r.query_row("SELECT count(*) FROM account", [], |r| r.get(0))).unwrap();
+            r
+        };
+        let seed = || {
+            let key = HopeKey::from_bytes([7; 32]);
+            let mut parts = Vec::new();
+            for i in 0..3 {
+                let login = format!("u{i}");
+                let row = AccountRow {
+                    login: login.clone(),
+                    ..AccountRow::default()
+                };
+                let sealed = SealedSecret::from_stored(key.id().to_vec(), vec![0; 12], marker(i));
+                parts.push(TxPart::CreateAccount(row, std::time::UNIX_EPOCH));
+                parts.push(password::set_for_test(&login, "$x", Some(sealed)));
+            }
+            StoreTx {
+                expect: vec![],
+                parts,
+            }
+        };
         let cases: Vec<(&str, StoreTx, bool)> = vec![
             // (case, commit, removes u0's secret)
             ("a password change", u0(vec![]), true),
@@ -341,37 +369,20 @@ mod tests {
                 false,
             ),
         ];
-        for (case, tx, removes) in cases {
+        // A removal is run with the log held, for the bytes it leaves, and
+        // free, for the rewind it asks for itself once the seed's is done.
+        let runs = cases.into_iter().flat_map(|(case, tx, removes)| {
+            let held_too = removes.then(|| (case, tx.clone(), removes, true));
+            held_too.into_iter().chain([(case, tx, removes, false)])
+        });
+        for (case, tx, removes, held_log) in runs {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("core.db");
             let main = SqliteStore::open(&path, Synchronous::Normal).unwrap();
             let commits = SqliteStore::open_for_commits(&path, Synchronous::Normal, &main).unwrap();
             assert!(main.checkpoints() && !commits.checkpoints(), "{case}");
-            let reader = removes.then(|| {
-                let r = rusqlite::Connection::open(&path).unwrap();
-                r.execute_batch("BEGIN").unwrap();
-                let _: i64 =
-                    (r.query_row("SELECT count(*) FROM account", [], |r| r.get(0))).unwrap();
-                r
-            });
-            let key = HopeKey::from_bytes([7; 32]);
-            let mut parts = Vec::new();
-            for i in 0..3 {
-                let login = format!("u{i}");
-                let row = AccountRow {
-                    login: login.clone(),
-                    ..AccountRow::default()
-                };
-                let sealed = SealedSecret::from_stored(key.id().to_vec(), vec![0; 12], marker(i));
-                parts.push(TxPart::CreateAccount(row, std::time::UNIX_EPOCH));
-                parts.push(password::set_for_test(&login, "$x", Some(sealed)));
-            }
-            commits
-                .commit(&StoreTx {
-                    expect: vec![],
-                    parts,
-                })
-                .unwrap();
+            let reader = held_log.then(|| read_from(&path));
+            commits.commit(&seed()).unwrap();
             if reader.is_none() {
                 until(&format!("{case}: the seed's rewind"), &|| {
                     main.rewinds() > 0 && !main.rewind_owed()
@@ -379,19 +390,21 @@ mod tests {
             }
             let before = main.rewinds();
             let refused = commits.commit(&tx).is_err();
-            match reader {
-                Some(r) => {
-                    std::thread::sleep(3 * crate::CHECKPOINT_EVERY);
-                    assert!(
-                        main.rewind_owed(),
-                        "{case}: a held log's rewind reported done"
-                    );
-                    assert_eq!(main.rewinds(), before, "{case}");
-                    assert!(
-                        held(dir.path(), "core.db-wal") > 0,
-                        "{case}: the log never held the secret"
-                    );
-                    r.execute_batch("COMMIT").unwrap();
+            if let Some(r) = reader {
+                std::thread::sleep(3 * crate::CHECKPOINT_EVERY);
+                assert!(
+                    main.rewind_owed(),
+                    "{case}: a held log's rewind reported done"
+                );
+                assert_eq!(main.rewinds(), before, "{case}");
+                assert!(
+                    held(dir.path(), "core.db-wal") > 0,
+                    "{case}: the log never held the secret"
+                );
+                r.execute_batch("COMMIT").unwrap();
+            }
+            match removes {
+                true => {
                     until(&format!("{case}: never rewound"), &|| {
                         main.rewinds() > before && !main.rewind_owed()
                     });
@@ -403,7 +416,7 @@ mod tests {
                         );
                     }
                 }
-                None => {
+                false => {
                     assert_eq!(refused, case.ends_with("refused"), "{case}");
                     std::thread::sleep(3 * crate::CHECKPOINT_EVERY);
                     assert!(!main.rewind_owed(), "{case}");
@@ -414,6 +427,28 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // A rewind refused as the store closes is owed by the next open,
+        // however small the log it finds.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.db");
+        let main = SqliteStore::open(&path, Synchronous::Normal).unwrap();
+        let reader = read_from(&path);
+        main.commit(&seed()).unwrap();
+        main.commit(&u0(vec![])).unwrap();
+        drop(main);
+        assert!(
+            held(dir.path(), "core.db-wal") > 0,
+            "closed while held, the log keeps the secret"
+        );
+        let main = SqliteStore::open(&path, Synchronous::Normal).unwrap();
+        reader.execute_batch("COMMIT").unwrap();
+        until("a log left at close never rewound", &|| {
+            main.rewinds() > 0 && !main.rewind_owed()
+        });
+        for file in ["core.db", "core.db-wal"] {
+            assert_eq!(held(dir.path(), file), 0, "{file} kept the secret");
         }
     }
 

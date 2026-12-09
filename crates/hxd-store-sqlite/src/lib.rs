@@ -1536,6 +1536,8 @@ impl Checkpointer {
             refusals: refusals.clone(),
             owed,
             owed_refused: false,
+            #[cfg(test)]
+            before_take: None,
         };
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
@@ -1574,6 +1576,9 @@ struct CheckpointState {
     owed: Arc<AtomicBool>,
     /// The owed rewind's refusal is logged, so the next is not.
     owed_refused: bool,
+    /// What a test runs between a pass's read of `owed` and its take.
+    #[cfg(test)]
+    before_take: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// What one pass of the checkpointer did.
@@ -1648,8 +1653,8 @@ fn checkpoint(conn: &Connection, state: &mut CheckpointState) -> Pass {
         hxd_core::instrument::checkpoint_busy(&state.db);
         if owed && !std::mem::replace(&mut state.owed_refused, true) {
             tracing::warn!(
-                "sqlite checkpoint: a reader keeps {}'s log from being rewound, so it still \
-                 holds a removed password secret; retried until it is",
+                "sqlite checkpoint: a reader keeps {}'s log from being rewound, so it may \
+                 still hold a removed password secret; retried until it is",
                 state.db
             );
         }
@@ -1662,9 +1667,14 @@ fn checkpoint(conn: &Connection, state: &mut CheckpointState) -> Pass {
         return Pass::Passive;
     }
     let took = hxd_core::instrument::Timer::start();
-    // Taken before the rewind, so a secret removed after it began is owed
-    // the next one.
-    state.owed.store(false, Ordering::SeqCst);
+    #[cfg(test)]
+    if let Some(f) = state.before_take.take() {
+        f();
+    }
+    // Taken, not cleared, before the rewind: a request since the read
+    // above is put back if the rewind fails, and one made after it began
+    // is owed the next.
+    let owed = state.owed.swap(false, Ordering::SeqCst);
     match wal("TRUNCATE") {
         Ok((false, ..)) => {
             if owed {
@@ -1848,6 +1858,11 @@ impl SqliteStore {
             });
         }
         let path = path.as_ref();
+        // A log an earlier run could not rewind may hold a removed secret,
+        // and below the threshold nothing else would rewind it.
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        let left = std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0);
         let conn = Connection::open(path).map_err(StoreError::new)?;
         // A write should wait for a concurrent one rather than failing the
         // send; five seconds is far longer than any statement here takes,
@@ -1883,7 +1898,7 @@ impl SqliteStore {
         migrate(&conn, meta, sequences)?;
         // The checkpoints move off this connection (`Checkpointer`), and
         // off every connection but one checkpointer's on the file.
-        let rewind = Arc::<AtomicBool>::default();
+        let rewind = Arc::new(AtomicBool::new(left));
         let checkpointer = if mode.eq_ignore_ascii_case("wal") {
             conn.pragma_update(None, "wal_autocheckpoint", 0)
                 .map_err(StoreError::new)?;
@@ -4885,6 +4900,7 @@ mod tests {
             refusals: Default::default(),
             owed: Default::default(),
             owed_refused: false,
+            before_take: None,
         };
         assert_eq!(checkpoint(&conn, &mut state), Pass::Collided);
         assert_eq!(state.rewind_after, None);
@@ -4892,6 +4908,46 @@ mod tests {
         other.join().unwrap();
         // With the other checkpoint gone, a pass runs as ever.
         assert_ne!(checkpoint(&conn, &mut state), Pass::Collided);
+    }
+
+    /// A rewind asked for after a pass read the request and before it
+    /// tried the rewind is still owed when that rewind fails.
+    #[test]
+    fn a_rewind_asked_for_during_a_failed_one_stays_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE t(x); INSERT INTO t VALUES (1);",
+            )
+            .unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(REWIND_WAIT).unwrap();
+        let owed = Arc::new(AtomicBool::new(false));
+        let holding = Arc::new(std::sync::Mutex::new(None));
+        let (asked, held) = (owed.clone(), holding.clone());
+        let mut state = CheckpointState {
+            db: "server.db".into(),
+            rewind_pages: 0,
+            rewind_after: None,
+            rewinds: Default::default(),
+            refusals: Default::default(),
+            owed: owed.clone(),
+            owed_refused: false,
+            before_take: Some(Box::new(move || {
+                asked.store(true, Ordering::SeqCst);
+                // Another writer holding the file fails the rewind.
+                let other = Connection::open(&path).unwrap();
+                other.execute_batch("BEGIN IMMEDIATE").unwrap();
+                *held.lock().unwrap() = Some(other);
+            })),
+        };
+        assert_eq!(checkpoint(&conn, &mut state), Pass::RewindBusy);
+        assert!(owed.load(Ordering::SeqCst), "the request was lost");
+        drop(holding);
+        drop(writer);
     }
 
     /// A store opened beside another on its file leaves the checkpoints
