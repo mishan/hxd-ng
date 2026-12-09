@@ -21,6 +21,9 @@
 #                  (built with hxd/store-accounts): the accounts, and a
 #                  guest, are written before it starts, for it to import
 #   MAX_QUEUED     the inbox's max_queued (1000), for mail waiting
+#   LIMITS         "shipped": the connection and failed-login limits as
+#                  they ship, with 127.0.0.1, where the harness's own
+#                  clients come from, exempt, and no other address
 #   AFTER          scrape the server's session and memory gauges this many
 #                  times, ten seconds apart, once the run is over
 set -u
@@ -34,6 +37,10 @@ half() {
 }
 SERVER_CPUS=${SERVER_CPUS:-$(half 0)}
 HARNESS_CPUS=${HARNESS_CPUS:-$(half 1)}
+LIMITS_KEYS='reconnect_seconds = 0
+login_failures = 0
+login_failures_per_addr = 0'
+[ "${LIMITS:-}" = shipped ] && LIMITS_KEYS='exempt = ["127.0.0.1"]'
 D=$WORK/$NAME
 mkdir -p "$OUT" && rm -rf "$D" && mkdir -p "$D" && D=$(cd "$D" && pwd)
 cat > "$D/hxd-ng.toml" <<CFG
@@ -53,9 +60,7 @@ chat_lines = 0
 spam_points = 0
 ng_requests = 0
 news_posts = 0
-reconnect_seconds = 0
-login_failures = 0
-login_failures_per_addr = 0
+$LIMITS_KEYS
 [inbox]
 db = "$D/server.db"
 sync = "$SYNC"

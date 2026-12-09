@@ -117,12 +117,21 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
     // Answered, and gone: its login no longer logs in.
     let ng = ctx.scenario.target.ng.expect("checked by the scenario");
     let nick = ctx.nick('V', 0);
-    let after = hxd_testclient::ng::Client::account(ng, &victim, &accounts.password, &nick);
-    let gone = after.await.is_err();
+    // A login answered as failed, not one that never got an answer.
+    let probe = crate::member::retry_busy(ctx, || {
+        hxd_testclient::ng::Client::account(ng, &victim, &accounts.password, &nick)
+    })
+    .await;
+    let gone = crate::storm::unknown_refused(probe.map(drop));
     ctx.checks
-        .check("purge.deleted", deleted.is_ok() && gone, || {
-            format!("answered {deleted:?}; its login refused: {gone}")
+        .check("purge.deleted", deleted.is_ok() && gone.is_ok(), || {
+            format!("answered {deleted:?}; its login after: {gone:?}")
         });
+    // Gone before the senders are waited for, which can take longer than
+    // the server waits for an unread session's pong.
+    if let Err(e) = deleter.leave().await {
+        ctx.stats.error("leave", &e.to_string());
+    }
 
     for t in tasks {
         let (m, sent) = t.await.expect("a sending task does not panic");
@@ -136,9 +145,6 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
         if let Err(e) = m.leave().await {
             ctx.stats.error("leave", &e.to_string());
         }
-    }
-    if let Err(e) = deleter.leave().await {
-        ctx.stats.error("leave", &e.to_string());
     }
     Ok(json!({ "mail": p.mail, "delete_ms": (ended - began).as_secs_f64() * 1000.0 }))
 }

@@ -621,12 +621,13 @@ fn spray(ctx: &Arc<Ctx>, start: Duration, end: Duration) -> Option<JoinHandle<()
                     tokio::time::sleep_until((ctx.t0 + due).into()).await;
                     let login = format!("nobody-{}-{seq}", ctx.run);
                     let nick = ctx.nick('U', seq);
+                    let sources = ctx.scenario.login_storm.unknown_sources;
+                    let from = (sources > 0).then(|| source(seq % sources));
                     // A busy refusal comes before the password is
                     // checked, so it is tried again, as any login is.
-                    let tried = crate::member::retry_busy(&ctx, || {
-                        hxd_testclient::ng::Client::account(ng, &login, "wrong", &nick)
-                    })
-                    .await;
+                    let tried =
+                        crate::member::retry_busy(&ctx, || login_from(ng, from, &login, &nick))
+                            .await;
                     match unknown_refused(tried.map(drop)) {
                         Ok(()) => ctx
                             .stats
@@ -645,12 +646,40 @@ fn spray(ctx: &Arc<Ctx>, start: Duration, end: Duration) -> Option<JoinHandle<()
 /// Whether a login to no account was answered as one: refused as a
 /// failed login, after the server checked its password, and not as busy
 /// or by a connection that never got that far.
-fn unknown_refused(tried: Result<(), hxd_testclient::Error>) -> Result<(), String> {
+pub(crate) fn unknown_refused(tried: Result<(), hxd_testclient::Error>) -> Result<(), String> {
     match tried {
         Err(hxd_testclient::Error::Refused { code, .. }) if code == "login_failed" => Ok(()),
         Ok(()) => Err("logged in".into()),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// Spray source `k`: an address of the loopback network of its own, so
+/// that the server holds each to its own limits.
+fn source(k: usize) -> std::net::IpAddr {
+    let n = 1 + k as u32;
+    std::net::Ipv4Addr::new(127, 1, (n >> 8) as u8, n as u8).into()
+}
+
+/// A login over ng with a wrong password, from `from` where given, else
+/// from the harness's own address.
+async fn login_from(
+    ng: std::net::SocketAddr,
+    from: Option<std::net::IpAddr>,
+    login: &str,
+    nick: &str,
+) -> Result<(), hxd_testclient::Error> {
+    use hxd_testclient::{ng::Client, Error};
+    let Some(from) = from else {
+        return Client::account(ng, login, "wrong", nick).await.map(drop);
+    };
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind((from, 0).into())?;
+    let tcp = (tokio::time::timeout(Duration::from_secs(10), socket.connect(ng)).await)
+        .map_err(|_| Error::Timeout)??;
+    let mut c = Client::over(Box::new(tcp), &format!("ws://{ng}/ng")).await?;
+    let params = json!({ "login": login, "password": "wrong", "nick": nick });
+    c.login(params).await.map(drop)
 }
 
 /// The tag every waiting message carries, unique to the run.

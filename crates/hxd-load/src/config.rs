@@ -236,6 +236,10 @@ impl Scenario {
                     .into(),
             );
         }
+        let loopback = (self.target.ng).is_some_and(|a| a.ip() == std::net::Ipv4Addr::LOCALHOST);
+        if self.login_storm.unknown_sources > 0 && !loopback {
+            return Err("[login_storm] unknown_sources needs [target] ng on 127.0.0.1".into());
+        }
         if needs_legacy && self.target.legacy.is_none() {
             return Err(
                 "this scenario has legacy clients but [target] names no legacy port".into(),
@@ -931,6 +935,11 @@ pub struct LoginStorm {
     /// `login_failures_per_addr` should be 0, or the spray locks the
     /// harness's address out.
     pub unknown_rate: f64,
+    /// The spray's source addresses, each of the loopback network and so
+    /// held by the server to its own limits, the spray spread across
+    /// them in turn; 0 sends it from the harness's own address. Needs
+    /// `[target] ng` on 127.0.0.1.
+    pub unknown_sources: usize,
 }
 
 impl Default for LoginStorm {
@@ -954,6 +963,7 @@ impl Default for LoginStorm {
             devices: 1,
             grouped: false,
             unknown_rate: 0.0,
+            unknown_sources: 0,
         }
     }
 }
@@ -1074,12 +1084,33 @@ mod tests {
     #[test]
     fn a_spray_needs_an_ng_port() {
         let base = "[run]\nscenario = \"login_storm\"\n[login_storm]\nng = 0\n";
-        for (target, rate, ok) in [
-            ("legacy = \"127.0.0.1:1\"", 0.0, true),
-            ("legacy = \"127.0.0.1:1\"", 5.0, false),
-            ("legacy = \"127.0.0.1:1\"\nng = \"127.0.0.1:2\"", 5.0, true),
+        // (target, unknown_rate, unknown_sources, valid)
+        for (target, rate, sources, ok) in [
+            ("legacy = \"127.0.0.1:1\"", 0.0, 0, true),
+            ("legacy = \"127.0.0.1:1\"", 5.0, 0, false),
+            (
+                "legacy = \"127.0.0.1:1\"\nng = \"127.0.0.1:2\"",
+                5.0,
+                0,
+                true,
+            ),
+            // Sources of the loopback network reach a server there alone.
+            (
+                "legacy = \"127.0.0.1:1\"\nng = \"127.0.0.1:2\"",
+                5.0,
+                8,
+                true,
+            ),
+            (
+                "legacy = \"127.0.0.1:1\"\nng = \"192.0.2.1:2\"",
+                5.0,
+                8,
+                false,
+            ),
         ] {
-            let text = format!("[target]\n{target}\n{base}unknown_rate = {rate}\n");
+            let text = format!(
+                "[target]\n{target}\n{base}unknown_rate = {rate}\nunknown_sources = {sources}\n"
+            );
             assert_eq!(Scenario::parse(&text).is_ok(), ok, "{text}");
         }
     }

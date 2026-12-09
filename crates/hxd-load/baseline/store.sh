@@ -10,6 +10,9 @@
 #   BIN_STORE   the same, built with hxd/store-accounts too
 #   REPEAT      how many times each pair runs (3)
 #   MAILS       the mailbox sizes deleted ("1000 10000 50000")
+#   SOURCES     with it, instead: a steady storm of 50 logins a second
+#               with a spray of 200 from each count of source addresses
+#               ("1 8 256 4096"), the limits as they ship (LIMITS=shipped)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 WORK=${WORK:-work}
@@ -51,6 +54,36 @@ msg_rate = 200
 delete_at = 3
 S
 }
+if [ -n "${SOURCES:-}" ]; then
+    for n in $SOURCES; do
+        cat > "$WORK/spray-$n.toml" <<S
+$target
+[run]
+scenario = "login_storm"
+duration = 60
+[login_storm]
+accounts = true
+rate = 50
+ramp_step = 0
+ramp_every = 60
+linger = 1.0
+max_in_flight = 20000
+unknown_rate = 200
+unknown_sources = $n
+S
+    done
+    for i in $(seq "${REPEAT:-3}"); do
+        for side in files store; do
+            bin=$BIN_FILES store=
+            [ "$side" = store ] && bin=$BIN_STORE store=1
+            for n in $SOURCES; do
+                BIN=$bin STORE=$store ACCOUNTS=200 LIMITS=shipped \
+                    "$here/run.sh" "$side-spray-$n-$i" "$WORK/spray-$n.toml"
+            done
+        done
+    done
+    exit 0
+fi
 storm storm 0
 storm storm-spray 200
 for mail in ${MAILS:-1000 10000 50000}; do purge "$mail"; done

@@ -1067,8 +1067,10 @@ refuses past capacity rather than queuing. Measured (5c part 7,
 below): a spray of 200 a second, about what six verifies at once take,
 leaves a storm of password logins nothing, and gets no bound of its
 own, since one would let a refusal's time tell an unknown login from a
-known one; the failed-login limits of `[limits]`, per address and per
-login, are what hold a spray back.
+known one; the limits of `[limits]` as they ship, per address on the
+ng port and on failed logins, are what hold a spray back: they hold one
+from a few addresses to a trickle, and one from a few hundred reaches
+the store's verifies (§17, 5c part 7).
 
 The parameters are m = 19 MiB, t = 2, p = 1, a 16-byte random salt and
 a 32-byte output. Measured with `hxd-core`'s `password_cost` example (a
@@ -2664,7 +2666,34 @@ waits for the last.
        found its refusals fast (p99 180 to 216 ms) and the knee at 150
        a second; retried as a client retries them, the knee does not
        stand. Its refusals wait behind real logins, as
-       indistinguishable timing wants. The purge's hold is
+       indistinguishable timing wants.
+
+       Those runs lifted the failed-login and connection limits. With
+       them as they ship, and 127.0.0.1, where the storm's people come
+       from, exempt while the spray's addresses are not, a steady storm
+       of 50 password logins a second beside 200 unknown logins a second
+       from each count of addresses (`unknown_sources`, the loopback
+       network's), three runs of each, the build host's load 4 to 7:
+
+       | Spray from | Spray reaching a verify (of 12,000) | Real logins, files: p50 / p99 | Real logins, store: p50 / p99 |
+       |---|---|---|---|
+       | 1 address | 34 | 2.8 to 3 / 3.7 to 5.2 ms | 15 to 16.5 / 17.7 to 21.6 ms |
+       | 8 | 272 | 2.8 to 3.2 / 3.6 to 6.1 ms | 15.4 to 16.1 / 22.8 to 23.6 ms |
+       | 256 | files 8,672; store 6,726 to 6,945 | 3 to 3.2 / 3.7 to 5.2 ms | 134 to 150 ms / 0.8 to 1.3 s |
+       | 4,096 | files 12,000; store 8,935 to 9,273 | 3 to 3.1 / 3.7 to 4.2 ms | 225 to 301 ms / 11.4 s, 12 to 24 given up |
+
+       Every spray login that reached no verify was answered 429 at the
+       ng port's upgrade, by its per-address connection limit; each
+       address got about 34 failed logins a minute through. So from a
+       handful of addresses the limits leave the store as untouched as
+       the files, whose plaintext compare no spray reaches at all; from
+       a few hundred addresses, about what it takes for 34 a minute
+       each to fill the verifies a storm leaves, real logins wait a
+       second, and from thousands, eleven, some giving up. The exposure
+       the switch adds is real, but it takes an attacker with hundreds
+       of addresses sending as fast as the limits let each one, which
+       modest traffic does not bring; what to do about it is decided
+       from these numbers. The purge's hold is
        linear and the same on both backends, so the switch adds no
        stall; at the default `max_queued` of 200, with read mail kept
        besides, a mailbox holds thousands at most, a hold of tens of

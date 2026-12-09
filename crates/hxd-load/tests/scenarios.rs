@@ -169,6 +169,7 @@ async fn a_login_storm_hears_the_mail_waiting_for_it_while_more_is_sent() {
     s.login_storm.senders = 2;
     // Logins to no account beside it, each refused.
     s.login_storm.unknown_rate = 10.0;
+    s.login_storm.unknown_sources = 4;
     let report = hxd_load::run(s).await.unwrap();
     assert_clean(&report);
     let unknown = &report.ops["login.unknown"];

@@ -167,7 +167,10 @@ login is; anything else, a login that goes through included, is an
 error. On a server keeping hashed passwords each spends a dummy verify
 beside the real ones. The server's `[limits] login_failures` and
 `login_failures_per_addr` should be 0, or the spray locks the harness's
-one address out.
+one address out; or, with `unknown_sources`, the spray comes from that
+many addresses of the loopback network in turn, each held to the
+server's limits as they ship, which is what a spray from many places
+meets (`[target] ng` on 127.0.0.1).
 
 ### Account purge (`purge`)
 
@@ -342,7 +345,10 @@ a spray of unknown logins, and purges of a mailbox of each size, on a
 build without and a build with `hxd/store-accounts`, back to back and
 each repeated (`BIN_FILES`, `BIN_STORE`, `REPEAT`, `MAILS`); `run.sh`
 with `STORE=1` writes the accounts, and a guest, before such a server
-starts, for it to import.
+starts, for it to import. With `SOURCES`, `store.sh` instead runs a
+steady storm beside a spray from each count of source addresses, with
+`run.sh`'s `LIMITS=shipped`: the limits as they ship, the harness's own
+address exempt and the spray's not.
 
 Two cautions for reading them. The numbers belong to the host: compare
 a run with one from the same machine and storage, never across. And
