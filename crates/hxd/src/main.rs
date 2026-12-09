@@ -1918,6 +1918,7 @@ async fn main() {
 
         let link_hub = hub.clone();
         let rooms = ctx.core.clone();
+        let watched = ctx.core.clone();
         if let (Some((listener, _)), Some(tls)) = (tls_listener, tls.as_ref()) {
             tokio::spawn(hxd_session::serve_tls_with_peers(
                 listener,
@@ -1943,6 +1944,11 @@ async fn main() {
                 tracing::info!("shutting down");
                 Ok(())
             }
+            // Every login and write is refused from the mark on; a start
+            // builds the view whole again.
+            () = hxd::view_stale(&watched) => Err(
+                "stopping for a restart: the accounts' view is behind their store".to_string()
+            ),
         };
         if let Some(tracker) = tracker {
             tracker.shutdown().await;

@@ -36,6 +36,8 @@ pub struct Outbox {
     install: RwLock<()>,
     queues: BTreeMap<StoreName, Arc<dyn JobQueue>>,
     stale: AtomicBool,
+    /// Told once the outbox is stale: the binary's exit (§5.3).
+    when_stale: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
     /// Each store's highest job with none pending at or below it, where
     /// [`Outbox::requeue`] reads from: a done job is never pending again.
     requeued_through: Mutex<BTreeMap<StoreName, i64>>,
@@ -94,6 +96,7 @@ impl Outbox {
             install: RwLock::new(()),
             queues,
             stale: AtomicBool::new(false),
+            when_stale: Mutex::default(),
             requeued_through: Mutex::default(),
             #[cfg(any(test, feature = "test-support"))]
             no_threads: AtomicBool::new(false),
@@ -217,6 +220,32 @@ impl Outbox {
         self.stale.load(Ordering::SeqCst)
     }
 
+    /// Call `f` once the outbox is stale, at once if it is already. It
+    /// may be called under the install lock, so it must take no lock an
+    /// install or a live write holds.
+    pub fn when_stale(&self, f: Box<dyn Fn() + Send + Sync>) {
+        let mut hooks = self.when_stale.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_stale() {
+            f();
+        }
+        hooks.push(f);
+    }
+
+    /// The view left behind the store by the install of commit `seq`.
+    fn mark_stale(&self, seq: u64, how: &str) {
+        let hooks = self.when_stale.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stale.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tracing::error!(
+            "the accounts' view is behind their store: the install of commit {seq} {how}; \
+             every login and write is refused from now on"
+        );
+        for f in hooks.iter() {
+            f();
+        }
+    }
+
     /// How many commits have taken a place in the sequence.
     pub fn places_taken(&self) -> u64 {
         self.next.load(Ordering::SeqCst) - 1
@@ -337,7 +366,7 @@ impl Pending {
         // against what a panicking step left half made.
         let stepped = catch_unwind(AssertUnwindSafe(|| step(&self.committed)));
         if stepped.is_err() {
-            self.outbox.stale.store(true, Ordering::SeqCst);
+            self.outbox.mark_stale(self.seq, "panicked");
         }
         self.outbox.enqueue(&self.jobs);
         self.installed = true;
@@ -355,7 +384,7 @@ impl Drop for Pending {
         if self.installed {
             return;
         }
-        self.outbox.stale.store(true, Ordering::SeqCst);
+        self.outbox.mark_stale(self.seq, "was abandoned");
         let jobs = std::mem::take(&mut self.jobs);
         let mut turns = self.outbox.turns();
         if turns.last + 1 < self.seq {

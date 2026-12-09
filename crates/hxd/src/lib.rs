@@ -5032,6 +5032,19 @@ fn build_ctx_with(
     })
 }
 
+/// Done once an install has left the accounts' view behind their store
+/// (`docs/proposals/account-store.md` §5.3), when the server exits for
+/// its supervisor to restart it; never on the files, which have no view.
+pub async fn view_stale(core: &Core) {
+    let Some(outbox) = core.job_outbox() else {
+        return std::future::pending().await;
+    };
+    let told = Arc::new(tokio::sync::Notify::new());
+    let tell = told.clone();
+    outbox.when_stale(Box::new(move || tell.notify_one()));
+    told.notified().await;
+}
+
 /// `tokio::task::spawn_blocking`, with the pool's queue time and
 /// occupancy reported under `what` (`hxd_core::instrument::blocking`).
 pub(crate) fn spawn_blocking<R: Send + 'static>(

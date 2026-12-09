@@ -530,6 +530,40 @@ fn an_import_waits_for_a_usable_hope_key() {
     assert!(store.authenticate("alice", Proof::Keyed(&check)).is_ok());
 }
 
+/// An install that leaves the accounts' view behind their store stops
+/// the server (§5.3): `view_stale`, which `hxd` exits on, is done, and a
+/// login is refused as busy meanwhile.
+#[tokio::test]
+async fn a_view_left_behind_its_store_stops_the_server() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let config = pinned(dir);
+    let ctx = hxd::build_ctx_on_store(&config, None, None, None, None).unwrap();
+    let alice = || ctx.auth.authenticate("alice", Proof::Plain(b"alice-pw"));
+    alice().unwrap();
+    let stopping = hxd::view_stale(&ctx.core);
+    tokio::pin!(stopping);
+    tokio::select! {
+        biased;
+        () = &mut stopping => panic!("stopped with the view whole"),
+        () = std::future::ready(()) => {}
+    }
+    // An install abandoned after its commit.
+    let core = hxd_store_sqlite::SqliteStore::open(
+        dir.join("core.db"),
+        hxd_store_sqlite::Synchronous::Normal,
+    )
+    .unwrap();
+    let outbox = ctx.core.job_outbox().unwrap();
+    drop((outbox.commit(&core, &Default::default())).unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(10), stopping)
+        .await
+        .expect("the server goes on with its view behind its store");
+    let refused = alice().unwrap_err();
+    assert!(refused.to_string().contains("busy"), "{refused}");
+}
+
 /// On the store the separate stores' jobs have writers: a job in the
 /// core that no install queued, written here by hand, is queued by the
 /// owed tick and applied to its store, which takes what it names and
