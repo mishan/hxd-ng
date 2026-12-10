@@ -3,8 +3,12 @@
 Status: built, 2026-10 — the classic wire's user editor, the ng
 `accounts` family and `hxd account`. Not built: an account rename, the
 1.8 batch editor (348 List Users, 349 Update User), and the per-account
-`[extra]` and `[identity]` settings over either wire, which stay the
-operator's to edit in the file.
+`[extra]` and `[identity]` settings over either wire: the operator sets
+`[extra]` with `hxd account extra`, and `[identity]`'s `login`,
+`allow_self_link` and `reserve_name` stay as the import found them until
+`hxd account edit` (account-store.md §17, slice 8). An account file is
+read only by the first start's import; after it, every change goes
+through these editors and `hxd account` and `hxd role`.
 
 An account is kept in the core file (`hxd_core::accounts`), imported
 at the first start from the accounts directory of files
@@ -52,10 +56,9 @@ either the access bitmap or the account's own keys (roles.md §7.2);
 what it leaves out stays as it was. A new account takes its login as
 its name, no password, and what its roles grant.
 
-The file backend rewrites only the keys an edit's bits change, with
-`toml_edit`, so an operator's comments, `[extra]` and `[identity]`
-survive any number of edits from any client. A set bit with no name goes
-to `raw_bits`. Bit 56 (`read_chat_history`) with no key follows
+The store writes only the keys an edit's bits change, so the account's
+`[extra]` and `[identity]` survive any number of edits from any client. A
+set bit with no name is kept by its number. Bit 56 (`read_chat_history`) with no key follows
 `read_chat` (access-bits.md), so it is written out only where it parts
 from it, and an account that never named it goes on following it. A
 bit the account's roles give is written only as `false`, while it is
@@ -66,19 +69,19 @@ bit and raw denial the edit leaves out goes.
 `[profile]` is the user's own, and no editor on either wire touches it:
 an account's pronouns are set by its user (system-account.md §3), or by
 the operator, who takes them down with `hxd account set <login>
-pronouns=`; `[extra]
-pronouns = false`, in the file an account is imported from, hides them
+pronouns=`; `hxd account extra <login> pronouns=off` hides them
 instead.
 
 Passwords are capped at 31 characters on every path, since a classic
 login cuts its password there and a longer one could never be typed on
-that wire. The file holds a recoverable secret, as it always has
-(`hxd_core::account`).
+that wire. The store keeps an Argon2id hash of each, and, while HOPE is
+on, the password sealed under `[hope] secret_key` for its proofs
+(hope.md §2).
 
 ## 3. A change reaches the account's sessions
 
 Every session logged in as the account is brought up to date as the
-edit lands: what it may do, the server-local policy its account file
+edit lands: what it may do, the server-local policy its account
 derives (`can_detach`, `inbox`, `moderate`, …), its administrator color,
 and — for an account that may not choose its own name — its nick. The
 roster changes first, so the domain's own checks see the new access at
@@ -234,6 +237,7 @@ hxd account bot <login> off (--password-stdin | --password-file F | --no-passwor
 hxd account access <login> KEY=on|off…
 hxd account roles <login> [+ROLE|-ROLE…]
 hxd account set <login> name=N|pronouns=P
+hxd account extra <login> KEY=on|off…
 hxd account rm <login>
 
 hxd role list
@@ -251,7 +255,8 @@ start has imported an accounts directory, the writes refuse and exit
 75, and `list` and `show` read the files. With no core file they refuse,
 naming the path they looked at, unless `--init` asks for a new one.
 `set` changes an account's `name` or `pronouns` (empty takes them away),
-one of the two at a time, and `hxd role set` a role's `title`, `color`
+one of the two at a time, `extra` its own `[extra]` keys (on or off,
+whatever its roles grant), and `hxd role set` a role's `title`, `color`
 (empty clears it) or `position`; an unknown key refuses the whole
 command. A password never
 goes on the command line, where `ps` shows it to everyone on the host.

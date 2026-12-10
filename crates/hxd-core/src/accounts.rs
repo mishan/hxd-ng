@@ -833,6 +833,7 @@ impl AccountAdmin for Accounts {
         if let Some(bot) = edit.bot {
             row.bot = bot;
         }
+        row.extra.extend(edit.extra.iter().cloned());
         row.roles = resolve::edit_roles(row.roles, &edit.roles, &view.roles)?;
         let access = (edit.access)
             .map(|sent| resolve::merge_shown(sent, edit.shown, existing))

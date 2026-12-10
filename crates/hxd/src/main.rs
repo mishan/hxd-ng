@@ -388,6 +388,11 @@ enum Command {
     RoleRm {
         name: String,
     },
+    /// `account extra <login> KEY=on|off…`.
+    AccountExtra {
+        login: String,
+        changes: Vec<String>,
+    },
     /// `account set <login> KEY=VALUE…`.
     AccountSet {
         login: String,
@@ -457,6 +462,7 @@ hxd [--config …] account unlink <login>\n  \
 hxd [--config …] account import <login>.toml [--if-absent]\n  \
 hxd [--config …] account roles <login> [+ROLE|-ROLE…]\n  \
 hxd [--config …] account set <login> name=N|pronouns=P…\n  \
+hxd [--config …] account extra <login> KEY=on|off…\n  \
 hxd [--config …] role list\n  \
 hxd [--config …] role show <name>\n  \
 hxd [--config …] role add <name> [--title T] [--color 0xRRGGBB] [--position N]\n    \
@@ -544,7 +550,7 @@ logged in as the account at once, or directly with none running. A\n\
 server's first start imports an accounts directory; until then these\n\
 commands refuse, exiting 75. With no core file they refuse too, unless\n\
 --init asks for a new one. `set` changes an account's name or pronouns\n\
-(empty takes them away). `add` takes its access from --access (the\n\
+(empty takes them away), and `extra` its own [extra] keys. `add` takes its access from --access (the\n\
 [access] keys of docs/access-bits.md), or from the account --like\n\
 names; a password never goes on the command line. `rm` takes the\n\
 account's mail with it. `roles` adds (+) or takes (-) the roles an\n\
@@ -1151,6 +1157,12 @@ fn parse_args() -> Result<(PathBuf, Command, bool), String> {
         ["role", "rm", name] => Command::RoleRm {
             name: name.to_string(),
         },
+        ["account", "extra", login, ref changes @ ..] if !changes.is_empty() => {
+            Command::AccountExtra {
+                login: login.to_string(),
+                changes: changes.iter().map(|c| c.to_string()).collect(),
+            }
+        }
         ["account", "set", login, ref changes @ ..] if !changes.is_empty() => Command::AccountSet {
             login: login.to_string(),
             changes: changes.iter().map(|c| c.to_string()).collect(),
@@ -1516,6 +1528,10 @@ async fn main() {
             }
             Command::RoleRm { name } => {
                 println!("{}", hxd::roles::remove(&config, name)?);
+                return Ok(());
+            }
+            Command::AccountExtra { login, changes } => {
+                println!("{}", hxd::accounts::set_extra(&config, login, changes)?);
                 return Ok(());
             }
             Command::AccountSet { login, changes } => {

@@ -17,9 +17,11 @@
 #   HARNESS_CPUS   taskset list for the harness (the other half)
 #   ACCOUNTS       how many churn accounts to write first, for a scenario
 #                  that logs in to them (password "pw", admin "mod")
-#   STORE          1 when hxd serves its accounts from the core file, as
-#                  every build since the switch does: the accounts, and a
-#                  guest, are written before it starts, for it to import
+#   STORE          1 (the default) for a build that serves its accounts
+#                  from the core file, as every build since the switch
+#                  does: the accounts, and a guest, are written before it
+#                  starts, for it to import; 0 for an older build on the
+#                  files, which reads them once it runs
 #   MAX_QUEUED     the inbox's max_queued (1000), for mail waiting
 #   LIMITS         "shipped": the connection and failed-login limits as
 #                  they ship, with 127.0.0.1, where the harness's own
@@ -76,7 +78,8 @@ accounts() {
     "$BIN/hxd-load" accounts "$D/accounts" --prefix churn --count "$ACCOUNTS" \
         --password pw --admin mod > /dev/null
 }
-if [ "${STORE:-}" = 1 ]; then
+STORE=${STORE:-1}
+if [ "$STORE" = 1 ]; then
     accounts
     mkdir -p "$D/accounts"
     printf 'name = "guest"\n[access]\nread_chat = true\nsend_chat = true\nsend_msgs = true\nget_user_info = true\nuse_any_name = true\n' \
@@ -86,7 +89,7 @@ ulimit -n "$(ulimit -Hn)"
 taskset -c "$SERVER_CPUS" "$BIN/hxd" --config "$D/hxd-ng.toml" > "$D/hxd.log" 2>&1 &
 PID=$!
 for _ in $(seq 50); do curl -sf -o /dev/null 127.0.0.1:15700/metrics && break; sleep 0.1; done
-[ "${STORE:-}" = 1 ] || accounts
+[ "$STORE" = 1 ] || accounts
 cpu() { awk '{ print $14 + $15 }' "/proc/$PID/stat"; }
 before=$(cpu)
 sed "s#@LOG@#$D/hxd.log#" "$SCEN" > "$D/scenario.toml"

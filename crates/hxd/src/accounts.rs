@@ -279,6 +279,13 @@ pub fn set_access(config: &Config, login: &str, changes: &[String]) -> Result<St
     crate::admin::request(config, Op::AccountAccess { login, changes })
 }
 
+/// `hxd account extra <login> KEY=on|off…`: the account's own `[extra]`
+/// keys, each as named, whatever its roles grant.
+pub fn set_extra(config: &Config, login: &str, changes: &[String]) -> Result<String, String> {
+    let (login, changes) = (login.into(), changes.to_vec());
+    crate::admin::request(config, Op::AccountExtra { login, changes })
+}
+
 /// `hxd account set <login> KEY=VALUE…`: its name or pronouns.
 pub fn set(config: &Config, login: &str, changes: &[String]) -> Result<String, String> {
     let (login, changes) = (login.into(), changes.to_vec());

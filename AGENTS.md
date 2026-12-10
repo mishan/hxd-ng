@@ -227,8 +227,8 @@ someone who was not in the room.
 
 **The access bitmap is shared wire vocabulary; don't squat on bits.**
 Reserved bits stay reserved (fogWraith allocates upward from 55).
-Server-local policy that never crosses the wire goes in the account files'
-`[extra]` section instead (`can_detach`, `set_subject`).
+Server-local policy that never crosses the wire goes in an account's
+`[extra]` keys instead (`can_detach`, `set_subject`; `hxd account extra`).
 
 **Session-token trust is `(uid, serial)`.** uids recycle; serials never.
 Tokens are CSPRNG bytes stored as SHA-256, compared in constant time. The

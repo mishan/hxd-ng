@@ -486,6 +486,20 @@ async fn a_login_finding_the_password_checks_full_is_told_busy_on_both_wires() {
     people(td.path(), 2 * TRIES + 1);
     // Many more checks than the verifier takes, each taken again as soon
     // as it is done, so a login finds no place but by a narrow chance.
+    // Stopped and joined however the test ends, so a failure leaves no
+    // thread spending password checks under the tests after it.
+    struct Fillers(
+        Arc<std::sync::atomic::AtomicBool>,
+        Vec<std::thread::JoinHandle<()>>,
+    );
+    impl Drop for Fillers {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            for f in self.1.drain(..) {
+                let _ = f.join();
+            }
+        }
+    }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fillers: Vec<_> = (0..4 * (hxd_core::accounts::verify_running() + 1))
         .map(|_| {
@@ -498,6 +512,7 @@ async fn a_login_finding_the_password_checks_full_is_told_busy_on_both_wires() {
             })
         })
         .collect();
+    let fillers = Fillers(stop, fillers);
     let (mut classic, mut ng) = (false, false);
     for i in 0..TRIES {
         match classic_person(server.legacy, &format!("person{i}")).await {
@@ -518,10 +533,7 @@ async fn a_login_finding_the_password_checks_full_is_told_busy_on_both_wires() {
             break;
         }
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    for f in fillers {
-        f.join().unwrap();
-    }
+    drop(fillers);
     assert!(
         classic && ng,
         "a busy refusal on each wire: {classic}, {ng}"

@@ -743,6 +743,12 @@ impl AccountAdmin for FileAuth {
             }
             None => {}
         }
+        for (key, on) in &edit.extra {
+            let table = doc["extra"].or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+            let table =
+                (table.as_table_like_mut()).ok_or_else(|| failed(&"extra is not a table"))?;
+            table.insert(key, toml_edit::value(*on));
+        }
         let listed = existing.as_ref().map_or_else(Vec::new, |a| a.roles.clone());
         let listed = resolution::edit_roles(listed, &edit.roles, &roles)?;
         if !edit.roles.is_empty() {

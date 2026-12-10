@@ -77,7 +77,7 @@ S
     done
     for i in $(seq "${REPEAT:-3}"); do
         for side in files store; do
-            bin=$BIN_FILES store=
+            bin=$BIN_FILES store=0
             [ "$side" = store ] && bin=$BIN_STORE store=1
             for n in $SOURCES; do
                 BIN=$bin STORE=$store ACCOUNTS=200 LIMITS=shipped \
@@ -92,7 +92,7 @@ storm storm-spray 200
 for mail in ${MAILS:-1000 10000 50000}; do purge "$mail"; done
 for i in $(seq "${REPEAT:-3}"); do
     for side in files store; do
-        bin=$BIN_FILES store=
+        bin=$BIN_FILES store=0
         [ "$side" = store ] && bin=$BIN_STORE store=1
         for s in storm storm-spray; do
             BIN=$bin STORE=$store ACCOUNTS=200 "$here/run.sh" "$side-$s-$i" "$WORK/$s.toml" || failed=1

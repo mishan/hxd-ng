@@ -596,6 +596,8 @@ pub struct AccountEdit {
     pub overrides: Option<(AccessBits, AccessBits)>,
     /// Roles to give or take away, by name (`docs/roles.md` §5).
     pub roles: Vec<RoleChange>,
+    /// `[extra]` keys set as named, each the account's own.
+    pub extra: Vec<(String, bool)>,
 }
 
 /// One role given to an account, or taken from it.

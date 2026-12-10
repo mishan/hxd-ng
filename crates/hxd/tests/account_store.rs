@@ -1322,11 +1322,27 @@ fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
             false,
             Box::new(move |c| r::set(c, "ghost", &s(&["title=X"]))),
         ),
+        (
+            true,
+            Box::new(move |c| a::set_extra(c, "zed", &s(&["can_detach=off", "set_subject=on"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| a::set_extra(c, "zed", &s(&["can_detach=off", "nope=on"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| a::set_extra(c, "zed", &s(&["can_detach=maybe"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| a::set_extra(c, "nobody", &s(&["can_detach=off"]))),
+        ),
     ]
 }
 
-/// `account set` and `role set` change what they name and nothing else,
-/// and refuse a key they do not know, changing nothing.
+/// `account set`, `account extra` and `role set` change what they name
+/// and nothing else, and refuse a key they do not know, changing nothing.
 #[test]
 fn the_operators_settings_change_what_they_name() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1350,6 +1366,17 @@ fn the_operators_settings_change_what_they_name() {
     );
     hxd::accounts::set(&config, "alice", &s(&["pronouns="])).unwrap();
     assert!(!alice(&config).contains("pronouns:"));
+    let was = alice(&config);
+    hxd::accounts::set_extra(&config, "alice", &s(&["can_detach=off", "set_subject=on"])).unwrap();
+    let now = alice(&config);
+    assert!(
+        now.contains("extra.can_detach=false") && now.contains("extra.set_subject=true"),
+        "{now}"
+    );
+    let refused = hxd::accounts::set_extra(&config, "alice", &s(&["can_detach=on", "nope=on"]));
+    assert!(refused.is_err());
+    assert_eq!(alice(&config), now);
+    assert_ne!(was, now);
 
     let mods = |c: &hxd::Config| hxd::roles::show(c, "mods").unwrap();
     let was = mods(&config);

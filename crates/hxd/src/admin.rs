@@ -92,6 +92,8 @@ pub enum Op {
     RoleExtra { name: String, changes: Vec<String> },
     #[serde(rename = "role.rm")]
     RoleRm { name: String },
+    #[serde(rename = "account.extra")]
+    AccountExtra { login: String, changes: Vec<String> },
     /// `key=value` changes: `name`, `pronouns`.
     #[serde(rename = "account.set")]
     AccountSet { login: String, changes: Vec<String> },
@@ -413,6 +415,23 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                 .operator_role_update(name, edit)
                 .map_err(role_refused(name))?;
             Ok(crate::roles::describe_view(admin, &made))
+        }
+        Op::AccountExtra { login, changes } => {
+            let extra = (changes.iter())
+                .map(|change| {
+                    let (key, on) = parse_change(change)?;
+                    match hxd_core::account::resolve::ACCOUNT_EXTRA_KEYS.contains(&key) {
+                        true => Ok((key.to_string(), on)),
+                        false => Err(format!("no account [extra] key {key:?}")),
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let account = modify(AccountEdit {
+                login: login.clone(),
+                extra,
+                ..Default::default()
+            })?;
+            Ok(describe(&account))
         }
         Op::AccountSet { login, changes } => {
             let (mut name, mut pronouns) = (None, None);

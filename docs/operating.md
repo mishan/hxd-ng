@@ -270,6 +270,7 @@ hxd account passwd alice --password-file pw.txt
 hxd account access alice upload_files=on send_media=off
 hxd account roles alice +moderators -regulars
 hxd account set alice name=Alice    # or pronouns=…; empty takes them away
+hxd account extra alice can_detach=off set_subject=on
 hxd account rm alice
 ```
 
@@ -643,8 +644,8 @@ hxd registrar unlock alice                    # both kinds; or --kind passphrase
 ## The inbox
 
 An account has an inbox if it has a password or a linked identity — either is
-proof of one person, where a bare `guest` login is shared. `[extra] inbox` in
-the account file overrides it either way.
+proof of one person, where a bare `guest` login is shared. The account's
+`[extra] inbox` (`hxd account extra`) overrides it either way.
 
 A plain guest can send to whoever is on the roster and cannot queue
 anything: it has no account, so nothing can be blocked, and a sender that
@@ -821,10 +822,8 @@ row says otherwise; each is whatever its key names.
 | The TLS key and certificate | `[tls] key`, `cert` | A CA's pair is issued again. A self-signed one is not: every client that pinned it warns. |
 | The file area | `[files] root` | The files, and in `.hxd-state` their Finder metadata, resource forks and partial uploads. |
 
-The keys and account files are created owner-only; keep their copies
-the same way. An edit writes an account file loosened by hand back
-owner-only. The roles file and a self-signed certificate are written
-owner-only too. The two secrets and the `[identity]`, `[registrar]`
+The keys are created owner-only; keep their copies the same way. A
+self-signed certificate is written owner-only too. The two secrets and the `[identity]`, `[registrar]`
 and `[link]` keys are still used when restored readable by group or
 others, with a warning naming the file and its mode. The `[hope]` key
 is not: HOPE logins are refused, with an error naming the file and its
@@ -1589,7 +1588,7 @@ max_frames = 50           # frames in an animated emoji, 16 to 150
 
 Absent means no images: the legacy wire never confirms capability bit 3
 and the ng wire never offers the `media` cap or its HTTP routes. The
-send permission is off in every account file that does not name it —
+send permission is off for every account that does not name it —
 including the bootstrap guest — because an image is the one thing a
 stranger can put on everyone else's screen. See
 [inline-media.md](inline-media.md).
@@ -1768,7 +1767,8 @@ idle_timeout = 60             # a download whose receiver stops reading, either 
 ```
 
 Listing and Get Info are the account's `[extra] file_list` and
-`file_getinfo`, which are on unless the account file turns them off, as on
+`file_getinfo`, which are on unless the account turns them off (`hxd
+account extra`), as on
 mhxd; downloading needs `download_files`. A download ends with the session that
 asked for it, and an HTXF transfer must come from the address of a direct
 control connection.
@@ -2036,8 +2036,8 @@ envelope_fetches_per_address = 30 # an hour
 ### `[moderation]`
 
 Always on. The audit trail, the reports and the bans are kept in the core
-file ([`[store]`](#store)). Who moderates is `[extra] moderate`
-in the account file, which defaults to the kick bit (`disconnect_users`).
+file ([`[store]`](#store)). Who moderates is the account's `[extra]
+moderate` (`hxd account extra`), which defaults to the kick bit (`disconnect_users`).
 The section is optional. See [moderation.md](moderation.md).
 
 ```toml

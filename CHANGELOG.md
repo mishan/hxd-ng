@@ -23,7 +23,10 @@ as AGENTS.md's "Releasing" describes it.
   (Argon2id) and, while HOPE is on with `[server] classic`, sealed under
   `[hope] secret_key`, then renames the directory `accounts.imported` and the roles file
   `<file>.imported`; nothing reads them again. An import that cannot
-  finish refuses the start, names the file, and changes nothing. A
+  finish refuses the start and names the file, leaving the accounts and
+  their source files as they were; the start has already migrated the
+  core file and placed the store files, so going back still needs the
+  backup. A
   `guest.toml` that links an identity (`[identity] fingerprint`) blocks
   the import until that line is removed, since the guest is shared. To
   roll back: stop the server, delete each store file's current `-wal`
@@ -34,7 +37,9 @@ as AGENTS.md's "Releasing" describes it.
   change.
 
 - SIGHUP no longer reloads accounts or roles, and an account or roles
-  file edited by hand is not read. `hxd account` and `hxd role` write
+  file edited by hand is not read: the files are read only by the
+  first start's import, and every change after it goes through `hxd
+  account` and `hxd role`. `hxd account` and `hxd role` write
   the store, over the running server's admin socket (`[store]
   admin_socket`, by default `sock` in a directory `<core file>.admin`),
   which applies an edit to everyone logged in at once, or directly with
@@ -44,7 +49,8 @@ as AGENTS.md's "Releasing" describes it.
   `--init` asks them to make a new one there. New: `hxd account link
   <login> <fingerprint>`, `hxd account unlink <login>`, `hxd account
   import <login>.toml [--if-absent]`, `hxd account set <login>
-  name=...|pronouns=...` and `hxd role set <name> title=... color=...
+  name=...|pronouns=...`, `hxd account extra <login> KEY=on|off...` (an
+  account's own `[extra]` keys, such as `can_detach`) and `hxd role set <name> title=... color=...
   position=...`; `hxd account
   show` now prints an account's pronouns. Deleting an account takes its
   mail, news subscriptions, avatar and push devices with it.
