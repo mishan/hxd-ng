@@ -229,7 +229,7 @@ async fn a_scrape_counts_a_persons_devices_as_sessions_and_as_one_row() {
     let server = start_with(td.path(), "[server]\ncoalesce = true\n", "[metrics]").await;
     // A password login of an account linked to an identity is that
     // person's: `[7; 32]`, as an account file spells it.
-    std::fs::write(
+    hxd::put_account(
         td.path().join("accounts/alice.toml"),
         "name = \"alice\"\npassword = \"pw\"\n[access]\nread_chat = true\n\
          [identity]\nfingerprint = \"0w3ge1r70w3ge1r70w3ge1r70w3ge1r70w3ge1r70w3ge1r70w3g\"\n",

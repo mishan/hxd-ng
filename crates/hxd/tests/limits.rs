@@ -31,6 +31,7 @@ struct Server {
     /// The TLS port's certificate, for the client's trust store.
     cert: CertificateDer<'static>,
     core: Arc<hxd_core::Core>,
+    auth: Arc<dyn hxd_core::AuthBackend>,
     serving: [tokio::task::JoinHandle<()>; 3],
 }
 
@@ -86,6 +87,7 @@ async fn start_exempting(dir: &Path, exempt: &str, limits: &str) -> Server {
         tls: secure.local_addr().unwrap(),
         cert: issued.cert.der().clone(),
         core: ctx.core.clone(),
+        auth: ctx.auth.clone(),
         serving: [
             tokio::spawn(hxd_session::serve(legacy, ctx.clone())),
             tokio::spawn(hxd_session::serve_tls(secure, ctx, tls)),
@@ -466,6 +468,76 @@ async fn an_account_logging_in_too_often_is_told_to_wait_on_both_wires() {
     classic_person(server.legacy, "person1")
         .await
         .expect("another account");
+}
+
+/// A login that finds every password check taken, as one beside the
+/// identity endpoints' checks can, is refused as busy on both wires, as
+/// one past `logins_in_flight` is, never as a server error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_finding_the_password_checks_full_is_told_busy_on_both_wires() {
+    let td = tempfile::tempdir().unwrap();
+    let server = start_exempting(
+        td.path(),
+        "[\"127.0.0.0/8\", \"::1\"]",
+        "[server]\nlogins_in_flight = 1",
+    )
+    .await;
+    const TRIES: usize = 40;
+    people(td.path(), 2 * TRIES + 1);
+    // Many more checks than the verifier takes, each taken again as soon
+    // as it is done, so a login finds no place but by a narrow chance.
+    // Stopped and joined however the test ends, so a failure leaves no
+    // thread spending password checks under the tests after it.
+    struct Fillers(
+        Arc<std::sync::atomic::AtomicBool>,
+        Vec<std::thread::JoinHandle<()>>,
+    );
+    impl Drop for Fillers {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            for f in self.1.drain(..) {
+                let _ = f.join();
+            }
+        }
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fillers: Vec<_> = (0..4 * (hxd_core::accounts::verify_running() + 1))
+        .map(|_| {
+            let (auth, stop) = (server.auth.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let proof = hxd_core::Proof::Plain(b"pw");
+                    let _ = auth.authenticate(&format!("person{}", 2 * TRIES), proof);
+                }
+            })
+        })
+        .collect();
+    let fillers = Fillers(stop, fillers);
+    let (mut classic, mut ng) = (false, false);
+    for i in 0..TRIES {
+        match classic_person(server.legacy, &format!("person{i}")).await {
+            Err(text) if text.contains("busy") => classic = true,
+            Err(text) => panic!("classic: {text}"),
+            Ok(_) => {}
+        }
+        let (_ws, reply) = ng_person(server.ng, &format!("person{}", TRIES + i)).await;
+        match reply["error"]["code"].as_str() {
+            Some("rate_limited") => {
+                assert!(reply["error"]["retry_after"].as_u64().is_some(), "{reply}");
+                ng = true;
+            }
+            Some(_) => panic!("ng: {reply}"),
+            None => {}
+        }
+        if classic && ng {
+            break;
+        }
+    }
+    drop(fillers);
+    assert!(
+        classic && ng,
+        "a busy refusal on each wire: {classic}, {ng}"
+    );
 }
 
 // --- Flooding ----------------------------------------------------------

@@ -1,11 +1,9 @@
 /**
  * Accounts as an operator keeps them, on the real binary: a directory of
- * account files there before the first start, and the command line
- * beside a running server. On the store (`HXD_E2E_STORE=1`) the first
- * start imports the directory and sets it aside, and a command reaches
- * the server over its admin socket; on the files the server reads the
- * directory and a command writes into it. Either way the accounts are
- * the server's at once.
+ * account files there before the first start, which that start imports
+ * and sets aside, and the command line beside a running server, which
+ * reaches it over its admin socket. Either way the accounts are the
+ * server's at once.
  */
 
 import assert from 'node:assert/strict';
@@ -14,7 +12,7 @@ import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 
 import { fleet } from './harness/client.mjs';
-import { STORE, hxdCommand, startServer } from './harness/server.mjs';
+import { hxdCommand, startServer } from './harness/server.mjs';
 
 const KIM = 'name = "Kim"\npassword = "pw-kim"\n[access]\nread_chat = true\nsend_chat = true\n';
 
@@ -27,12 +25,12 @@ describe('accounts', () => {
     await server?.stop();
   });
 
-  test('an accounts directory there before the first start logs in, imported and set aside on the store', async () => {
+  test('an accounts directory there before the first start logs in, imported and set aside', async () => {
     server = await startServer({ beforehand: { kim: KIM } });
     const kim = await crew.connect({ login: 'kim', password: 'pw-kim', nick: 'Kim' });
     assert.equal(kim.conn.self.nick, 'Kim');
-    assert.equal(existsSync(join(server.dir, 'accounts.imported', 'kim.toml')), STORE);
-    assert.equal(existsSync(join(server.dir, 'accounts', 'kim.toml')), !STORE);
+    assert.ok(existsSync(join(server.dir, 'accounts.imported', 'kim.toml')));
+    assert.ok(!existsSync(join(server.dir, 'accounts', 'kim.toml')));
   });
 
   test('an account the command line makes beside the running server logs in at once', async () => {
@@ -43,8 +41,8 @@ describe('accounts', () => {
     // Shown by its name, the login, as an account that may use no other.
     const lee = await crew.connect({ login: 'lee', password: 'pw-lee', nick: 'Lee' });
     assert.equal(lee.conn.self.nick, 'lee');
-    // On the store the command was answered over the server's socket.
-    assert.equal(existsSync(join(server.dir, 'hxd-ng.db.admin', 'sock')), STORE);
+    // The command was answered over the server's socket.
+    assert.ok(existsSync(join(server.dir, 'hxd-ng.db.admin', 'sock')));
     const shown = hxdCommand(server, ['account', 'show', 'lee']);
     assert.match(shown.stdout, /^lee\n {2}name: lee\n {2}password: set\n/);
   });

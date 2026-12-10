@@ -26,12 +26,6 @@ import { toToml } from './toml.mjs';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-/** Whether the binary serves its accounts from the core file
- *  (`HXD_E2E_STORE=1`, which `npm test` builds `hxd/store-accounts` for),
- *  where they are imported over the admin socket rather than written into
- *  a directory the server reads. */
-export const STORE = process.env.HXD_E2E_STORE === '1';
-
 function bin(name) {
   const path = join(REPO, 'target', 'release', name);
   if (!existsSync(path)) {
@@ -148,16 +142,9 @@ export class Server {
     return res.json();
   }
 
-  /** Make an account the way an operator would: on the files, its file
-   *  written into the accounts directory the server bootstrapped for
-   *  itself, picked up on the next login, since `FileAuth` reads the
-   *  directory rather than caching it; on the store, the same file
-   *  imported with `hxd account import`, over the server's socket. */
+  /** Make an account the way an operator would: its file imported with
+   *  `hxd account import`, over the server's socket. */
   account(login, toml) {
-    if (!STORE) {
-      writeFileSync(join(this.dir, 'accounts', `${login}.toml`), toml);
-      return;
-    }
     const file = join(this.dir, 'import', `${login}.toml`);
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, toml);
@@ -228,17 +215,9 @@ function materialize({ config, ports, name, guest, beforehand = {} }) {
   // sections resolve it to without one, the inbox's, else history's, else
   // news's, else `hxd-ng.db` beside the accounts.
   const core = merged.inbox?.db ?? merged.history?.db ?? merged.news?.db ?? 'hxd-ng.db';
-  merged.store = { path: core, ...merged.store };
+  // `guest: false` is how the docs say to start a server with no guest.
+  merged.store = { path: core, ...(guest === false && { guest: false }), ...merged.store };
   const dir = mkdtempSync(join(tmpdir(), 'hxd-e2e-'));
-  // The accounts directory is deliberately left for the server to make.
-  // `FileAuth::bootstrap` returns early if it already exists, so a
-  // harness that helpfully creates it first produces a server with no
-  // guest account — which is real behavior (an operator with an existing
-  // directory does not get one silently added), and was worth an hour to
-  // rediscover. `guest: false` asks for exactly that, by making the
-  // directory ahead of the server: it is how `docs` says to turn guest
-  // logins off, so it is worth being able to test.
-  if (guest === false) mkdirSync(join(dir, 'accounts'), { recursive: true });
   // Account files there before the first start, as an existing server's
   // are, which also means no guest is made.
   for (const [login, toml] of Object.entries(beforehand)) {

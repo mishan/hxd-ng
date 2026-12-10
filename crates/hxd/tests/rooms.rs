@@ -44,7 +44,14 @@ async fn start_with_core(dir: &Path) -> (SocketAddr, Arc<Core>) {
         account(login, "");
     }
     account("dave", "[extra]\nset_subject = true\n");
-    account("boss", "[extra]\nmanage_rooms = true\nset_subject = true\n");
+    std::fs::write(
+        accounts.join("boss.toml"),
+        format!(
+            "name = \"boss\"\npassword = \"pw\"\nroles = [\"managers\"]\n[access]\n{MEMBER}\
+             [extra]\nset_subject = true\n"
+        ),
+    )
+    .unwrap();
     // The kick bit makes a moderator.
     account("carol", "disconnect_users = true\n");
     account("ed", "read_users = true\nmodify_users = true\n");
@@ -66,7 +73,13 @@ async fn start_with_core(dir: &Path) -> (SocketAddr, Arc<Core>) {
     )
     .unwrap();
     let roles = dir.join("roles.toml");
-    std::fs::write(&roles, "[role.staff]\ntitle = \"Staff\"\n[role.helpers]\n").unwrap();
+    std::fs::write(
+        &roles,
+        "[role.staff]\ntitle = \"Staff\"\n[role.helpers]\n\
+         [role.managers]\nextra = { manage_rooms = true }\n\
+         [role.readers]\naccess = { read_chat = true }\n",
+    )
+    .unwrap();
 
     let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
     let auth = Arc::new(
@@ -622,6 +635,11 @@ async fn resync_catches_up_per_room() {
     assert_eq!(joined[0]["last_id"], page["lines"][1]["id"]);
 }
 
+/// An operator's command, as the admin socket runs it.
+fn operator(core: &Core, op: hxd::admin::Op) {
+    hxd::admin::run(core, &hxd::Config::default(), &op).unwrap();
+}
+
 /// What an operator does beside the server reaches the rooms-aware: an
 /// account that loses what let it in is parted, saying why, and loses the
 /// room; one no longer a manager is shown the room without its gates;
@@ -640,18 +658,12 @@ async fn an_operators_edits_reach_the_rooms_aware() {
     ok(&mut alice, "room_join", json!({ "room": staff })).await;
     ok(&mut eve, "rooms", json!({})).await;
 
-    let accounts = td.path().join("accounts");
-    std::fs::write(
-        accounts.join("alice.toml"),
-        "name = \"alice\"\npassword = \"pw\"\n[access]\nsend_chat = true\n",
-    )
-    .unwrap();
-    std::fs::write(
-        accounts.join("boss.toml"),
-        format!("name = \"boss\"\npassword = \"pw\"\n[access]\n{MEMBER}"),
-    )
-    .unwrap();
-    core.reload_accounts();
+    let changes = ["read_chat=off", "read_chat_history=off", "voice_chat=off"];
+    let changes = changes.map(String::from).to_vec();
+    let login = "alice".to_string();
+    operator(&core, hxd::admin::Op::AccountAccess { login, changes });
+    let (login, changes) = ("boss".to_string(), vec!["-managers".to_string()]);
+    operator(&core, hxd::admin::Op::AccountRoles { login, changes });
     let heard: Vec<(String, Value)> = sent(&mut alice)
         .await
         .into_iter()
@@ -715,13 +727,25 @@ async fn an_operators_edits_reach_the_rooms_aware() {
     }
 }
 
-/// One reload that takes a room from several members at once: each is
-/// told once that it was parted and nothing of the others, and the
-/// member who stays hears one part for each.
+/// One operator's edit that takes a room from several members at once,
+/// a role they read by losing read chat: each is told once that it was
+/// parted and nothing of the others, and the member who stays hears one
+/// part for each.
 #[tokio::test]
-async fn a_reload_parting_many_tells_each_of_them_once() {
+async fn an_edit_parting_many_tells_each_of_them_once() {
     let td = tempfile::tempdir().unwrap();
     let (addr, core) = start_with_core(td.path()).await;
+    let accounts = td.path().join("accounts");
+    for who in ["alice", "bob", "eve"] {
+        std::fs::write(
+            accounts.join(format!("{who}.toml")),
+            format!(
+                "name = \"{who}\"\npassword = \"pw\"\nroles = [\"readers\"]\n[access]\n\
+                 send_chat = true\nread_chat_history = true\n"
+            ),
+        )
+        .unwrap();
+    }
     let (mut boss, _) = login(addr, "boss").await;
     let lounge = create(&mut boss, json!({ "name": "lounge" })).await;
     let mut losing = Vec::new();
@@ -736,15 +760,8 @@ async fn a_reload_parting_many_tells_each_of_them_once() {
         sent(c).await;
     }
 
-    let accounts = td.path().join("accounts");
-    for who in ["alice", "bob", "eve"] {
-        std::fs::write(
-            accounts.join(format!("{who}.toml")),
-            format!("name = \"{who}\"\npassword = \"pw\"\n[access]\nsend_chat = true\n"),
-        )
-        .unwrap();
-    }
-    core.reload_accounts();
+    let (name, changes) = ("readers".to_string(), vec!["read_chat=off".to_string()]);
+    operator(&core, hxd::admin::Op::RoleAccess { name, changes });
     let parts = |events: Vec<hxd_testclient::ng::Event>| -> Vec<Value> {
         events
             .into_iter()

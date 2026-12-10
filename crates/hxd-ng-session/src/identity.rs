@@ -327,6 +327,8 @@ pub enum AuthRefused {
     },
     /// The auth backend failed; logged, not shown.
     Backend,
+    /// Every password check was taken: answered as busy, and not a guess.
+    Busy,
     /// A device proof's `time` is outside `clock_skew`, which the classic
     /// wire tells apart so that the user can fix the clock.
     ClockSkew,
@@ -352,6 +354,7 @@ impl AuthRefused {
             AuthRefused::Banned => "banned",
             AuthRefused::Rotated { .. } => "rotated",
             AuthRefused::Backend => "server_error",
+            AuthRefused::Busy => "rate_limited",
         }
     }
 
@@ -369,6 +372,7 @@ impl AuthRefused {
             AuthRefused::AlreadyLinked | AuthRefused::WouldOrphan | AuthRefused::NotLinked => 409,
             AuthRefused::WrongHost => 421,
             AuthRefused::Backend => 500,
+            AuthRefused::Busy => 429,
             _ => 401,
         }
     }
@@ -1231,6 +1235,7 @@ impl IdentityState {
                 Err(AuthError::NoSuchAccount | AuthError::BadProof) => {
                     return Err(AuthRefused::LoginFailed)
                 }
+                Err(AuthError::Busy) => return Err(AuthRefused::Busy),
                 Err(AuthError::Backend(e)) => {
                     tracing::warn!("auth backend failure: {e}");
                     return Err(AuthRefused::Backend);
@@ -1796,6 +1801,7 @@ impl IdentityState {
             Err(AuthError::NoSuchAccount | AuthError::BadProof) => {
                 return Err(AuthRefused::LoginFailed)
             }
+            Err(AuthError::Busy) => return Err(AuthRefused::Busy),
             Err(AuthError::Backend(e)) => {
                 tracing::warn!("auth backend failure: {e}");
                 return Err(AuthRefused::Backend);
@@ -3293,6 +3299,10 @@ mod tests {
     impl AuthBackend for MemAuth {
         fn authenticate(&self, login: &str, proof: Proof<'_>) -> Result<Account, AuthError> {
             let login = if login.is_empty() { "guest" } else { login };
+            // As a full verifier answers.
+            if login == "busy" {
+                return Err(AuthError::Busy);
+            }
             let a = self.lookup(login)?;
             // Same rule the file backend enforces (§8.3): no password
             // plus a linked identity means the key is the credential.
@@ -5473,6 +5483,28 @@ mod tests {
         assert_eq!(guest, AuthRefused::GuestLink);
         assert_eq!(guest.code(), AuthRefused::LoginFailed.code());
         assert_eq!(guest.status(), AuthRefused::LoginFailed.status());
+        // A password check with no place free is the server's busy
+        // answer, at link and at auth alike, never a server error.
+        let busy = st.link(&ident, "busy", b"pw").unwrap_err();
+        assert_eq!(
+            (busy, busy.code(), busy.status()),
+            (AuthRefused::Busy, "rate_limited", 429)
+        );
+        let proof = proof_for(&st, &dev2);
+        let busy = st.auth_with_proof(
+            &card2,
+            &cert2,
+            &proof,
+            Some(TEST_HOST),
+            AuthRequest {
+                classic: Some(ClassicLogin {
+                    login: "busy",
+                    password: b"pw",
+                }),
+                ..Default::default()
+            },
+        );
+        assert_eq!(busy.unwrap_err(), AuthRefused::Busy);
 
         // Link after auth, then a password-less account can't be unlinked.
         assert_eq!(st.link(&ident, "alice", b"pw").unwrap().login, "alice");

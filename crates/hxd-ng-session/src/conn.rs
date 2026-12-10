@@ -751,6 +751,15 @@ async fn handle_login(
             .await;
             return None;
         }
+        Err(Refused::Auth(AuthError::Busy)) => {
+            info!(login = %p.login, "ng login refused: too many password checks at once");
+            let _ = send_frame(
+                ws_tx,
+                Message::Text(reply_err_retry(req.id, "rate_limited", "Server busy.", 1)),
+            )
+            .await;
+            return None;
+        }
         Err(Refused::Auth(AuthError::Backend(e))) => {
             warn!("auth backend failure: {e}");
             let _ = send_frame(

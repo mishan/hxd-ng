@@ -92,6 +92,14 @@ pub enum Op {
     RoleExtra { name: String, changes: Vec<String> },
     #[serde(rename = "role.rm")]
     RoleRm { name: String },
+    #[serde(rename = "account.extra")]
+    AccountExtra { login: String, changes: Vec<String> },
+    /// `key=value` changes: `name`, `pronouns`.
+    #[serde(rename = "account.set")]
+    AccountSet { login: String, changes: Vec<String> },
+    /// `key=value` changes: `title`, `color`, `position`.
+    #[serde(rename = "role.set")]
+    RoleSet { name: String, changes: Vec<String> },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -408,6 +416,81 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                 .map_err(role_refused(name))?;
             Ok(crate::roles::describe_view(admin, &made))
         }
+        Op::AccountExtra { login, changes } => {
+            let extra = (changes.iter())
+                .map(|change| {
+                    let (key, on) = parse_change(change)?;
+                    match hxd_core::account::resolve::ACCOUNT_EXTRA_KEYS.contains(&key) {
+                        true => Ok((key.to_string(), on)),
+                        false => Err(format!("no account [extra] key {key:?}")),
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let account = modify(AccountEdit {
+                login: login.clone(),
+                extra,
+                ..Default::default()
+            })?;
+            Ok(describe(&account))
+        }
+        Op::AccountSet { login, changes } => {
+            let (mut name, mut pronouns) = (None, None);
+            for (key, value) in settings(changes)? {
+                match key {
+                    "name" => name = Some(value.to_string()),
+                    "pronouns" if value.is_empty() || hxd_core::pronouns::valid(value) => {
+                        pronouns = Some((!value.is_empty()).then_some(value))
+                    }
+                    "pronouns" => {
+                        return Err(format!(
+                            "{value:?} is not pronouns: 1 to {} characters",
+                            hxd_core::pronouns::MAX_CHARS
+                        ))
+                    }
+                    _ => return Err(format!("no account setting {key:?}: name or pronouns")),
+                }
+            }
+            // Two writes: one at a time, so a refused one changes nothing.
+            if name.is_some() && pronouns.is_some() {
+                return Err("set the name and the pronouns one at a time".into());
+            }
+            if name.is_some() {
+                modify(AccountEdit {
+                    login: login.clone(),
+                    name,
+                    ..Default::default()
+                })?;
+            }
+            if let Some(pronouns) = pronouns {
+                (core.operator_pronouns(login, pronouns)).map_err(|e| refused(login, e))?;
+            }
+            let account = admin.read_account(login).map_err(|e| refused(login, e))?;
+            Ok(describe(&account))
+        }
+        Op::RoleSet { name, changes } => {
+            let mut edit = RoleEdit {
+                name: name.clone(),
+                ..Default::default()
+            };
+            for (key, value) in settings(changes)? {
+                match key {
+                    "title" => edit.title = Some(value.to_string()),
+                    "color" if value.is_empty() => edit.color = Some(None),
+                    "color" => edit.color = Some(Some(crate::roles::parse_color(value)?)),
+                    "position" => {
+                        let n = value
+                            .parse()
+                            .map_err(|_| format!("{value:?} is not a number"))?;
+                        edit.position = Some(n)
+                    }
+                    _ => return Err(format!("no role setting {key:?}: title, color or position")),
+                }
+            }
+            let made = core
+                .operator_role_update(name, |_| edit.clone())
+                .map_err(role_refused(name))?;
+            Ok(crate::roles::describe_view(admin, &made))
+        }
         Op::RoleRm { name } => {
             crate::roles::removable(config, name)?;
             role(name)?;
@@ -415,6 +498,13 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
             Ok(format!("deleted role {name}; no account lists it any more"))
         }
     }
+}
+
+/// `key=value` changes, each refused whole unless every one parses.
+fn settings(changes: &[String]) -> Result<Vec<(&str, &str)>, String> {
+    (changes.iter())
+        .map(|c| (c.split_once('=')).ok_or_else(|| format!("{c:?} is not key=value")))
+        .collect()
 }
 
 fn linking(login: &str, e: hxd_core::AuthError) -> String {
@@ -917,21 +1007,18 @@ pub fn request(config: &Config, op: Op) -> Result<String, String> {
     let socket = socket_path(config);
     let deadline = Instant::now() + WAIT;
     loop {
-        // A new install's first command makes the core as a first start
-        // would, but imports nothing; one that finds the core being made
-        // waits for it as for a server starting.
+        // No core is made but by [`init`]: a command run where the config's
+        // relative paths name no server's would otherwise make one there,
+        // and the server would never see the change. One that finds the
+        // core being made waits for it as for a server starting.
         if !core.exists() {
             #[cfg(test)]
             tests::before_the_bootstrap();
             if let Some(refused) = bootstrap_refused(config, &core) {
                 return Err(refused);
             }
-            if let Some(lock) = crate::store::lock(&core)?.filter(|_| !core.exists()) {
-                drop(crate::start_accounts(
-                    config,
-                    crate::import::Stop::BeforeImport,
-                )?);
-                return direct(config, &op, lock);
+            if crate::store::lock(&core)?.is_some() && !core.exists() {
+                return Err(no_core(&core));
             }
         } else {
             // This user, root, and the user the core file belongs to,
@@ -1030,6 +1117,36 @@ fn bootstrap_refused(config: &Config, core: &Path) -> Option<String> {
     crate::import::may_bootstrap(config)
         .err()
         .filter(|_| !core.exists())
+}
+
+/// Make a new install's core, as its first start would but importing
+/// nothing, where there is none: what `--init` asks before a command.
+/// One being made under another's lock is left to it.
+pub fn init(config: &Config) -> Result<(), String> {
+    let core = crate::store::core_path(config);
+    if core.exists() {
+        return Ok(());
+    }
+    if let Some(refused) = bootstrap_refused(config, &core) {
+        return Err(refused);
+    }
+    if let Some(lock) = crate::store::lock(&core)?.filter(|_| !core.exists()) {
+        drop(crate::start_accounts(
+            config,
+            crate::import::Stop::BeforeImport,
+        )?);
+        drop(lock);
+    }
+    Ok(())
+}
+
+fn no_core(core: &Path) -> String {
+    let shown = std::path::absolute(core).unwrap_or_else(|_| core.to_owned());
+    format!(
+        "there is no core file at {}: start the server once to make it, or pass --init to \
+         make a new one there",
+        shown.display()
+    )
 }
 
 /// The exit status of a command that finds the import due, so a script

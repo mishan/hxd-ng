@@ -1022,122 +1022,6 @@ async fn an_ng_administrator_keeps_accounts_and_its_target_hears() {
     assert!(!server.file("eve").exists());
 }
 
-#[tokio::test]
-#[cfg_attr(
-    feature = "store-accounts",
-    ignore = "SIGHUP's account reload, which the store does without: part 8 removes it, and this test with it"
-)]
-async fn the_command_line_keeps_accounts_and_a_reload_reaches_their_sessions() {
-    let td = tempfile::tempdir().unwrap();
-    let d = td.path().display();
-    let path = td.path().join("hxd-ng.toml");
-    std::fs::write(&path, format!("[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n")).unwrap();
-    let config = hxd::Config::load(&path).unwrap();
-    let ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
-    let core = ctx.core.clone();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(hxd_session::serve(listener, ctx));
-
-    let secret = td.path().join("secret");
-    std::fs::write(&secret, "first\n").unwrap();
-    let password = hxd::accounts::Password::File(secret.clone());
-    let added = hxd::accounts::add(
-        &config,
-        "frank",
-        Some("Frank".into()),
-        Some("guest"),
-        None,
-        &password,
-        false,
-    )
-    .unwrap();
-    assert!(added.contains("password: set"), "{added}");
-    assert!(hxd::accounts::list(&config).unwrap().contains("frank"));
-    assert!(hxd::accounts::add(&config, "frank", None, None, None, &password, false).is_err());
-    assert!(hxd::accounts::add(&config, "@mods", None, None, None, &password, false).is_err());
-    let none = hxd::accounts::Password::None;
-    let relay = hxd::accounts::add(&config, "relay", None, None, None, &none, true).unwrap();
-    assert!(relay.contains("password: none\n  bot: yes"), "{relay}");
-    assert!(hxd::accounts::passwd(&config, "relay", &password).is_err());
-    assert!(hxd::accounts::set_bot(&config, "frank", true, &none).is_err());
-    hxd::accounts::set_bot(&config, "relay", false, &password).unwrap();
-    let unbotted = hxd::accounts::show(&config, "relay").unwrap();
-    assert!(
-        unbotted.contains("password: set") && !unbotted.contains("bot:"),
-        "{unbotted}"
-    );
-
-    std::fs::write(&secret, "second").unwrap();
-    hxd::accounts::passwd(&config, "frank", &password).unwrap();
-    let mut frank = legacy::Client::login_at(addr, &Login::account("f", "frank", "second"))
-        .await
-        .unwrap();
-
-    // An edit made beside the running server reaches Frank on SIGHUP.
-    let shown = hxd::accounts::set_access(
-        &config,
-        "frank",
-        &["send_chat=off".into(), "read_chat_history=off".into()],
-    )
-    .unwrap();
-    assert!(!shown.contains("send_chat"), "{shown}");
-    assert!(!shown.contains("read_chat_history"), "{shown}");
-    assert!(hxd::accounts::set_access(&config, "frank", &["flying=on".into()]).is_err());
-    assert_eq!(core.reload_accounts(), (1, 0));
-    let told = frank
-        .recv_where(|f| {
-            f.ty == push::SELFINFO
-                && f.bytes(tag::ACCESS).is_some_and(|a| {
-                    !AccessBits::from_wire(a.try_into().unwrap()).has(bit::SEND_CHAT)
-                })
-        })
-        .await;
-    assert!(told.is_ok(), "{told:?}");
-    // History that follows read-chat goes with it.
-    std::fs::write(
-        td.path().join("accounts/gus.toml"),
-        "password = \"pw\"\n[access]\nread_chat = true\n",
-    )
-    .unwrap();
-    let shown = hxd::accounts::set_access(&config, "gus", &["read_chat=off".into()]).unwrap();
-    assert!(!shown.contains("read_chat"), "{shown}");
-    // History set apart from read-chat stays apart unless named.
-    std::fs::write(
-        td.path().join("accounts/hal.toml"),
-        "password = \"pw\"\n[access]\nread_chat = false\nread_chat_history = false\n",
-    )
-    .unwrap();
-    let shown = hxd::accounts::set_access(&config, "hal", &["read_chat=on".into()]).unwrap();
-    assert!(
-        shown.contains("read_chat") && !shown.contains("read_chat_history"),
-        "{shown}"
-    );
-
-    // An account with an identity is purged by its fingerprint, which
-    // nothing can say once its file is gone.
-    let fp = "6htgz65xb7yfs53dmhdanfmk7fgn995n1571rjnz8a36a1fks5z0";
-    std::fs::write(
-        td.path().join("accounts/ida.toml"),
-        format!("password = \"pw\"\n[identity]\nfingerprint = \"{fp}\"\n"),
-    )
-    .unwrap();
-    let said = hxd::accounts::remove(&config, "ida").unwrap();
-    assert!(
-        said.contains(&format!("hxd inbox purge ida --fingerprint {fp}")),
-        "{said}"
-    );
-
-    hxd::accounts::remove(&config, "frank").unwrap();
-    assert_eq!(core.reload_accounts(), (0, 1));
-    let closed = loop {
-        if let Err(e) = frank.recv().await {
-            break e;
-        }
-    };
-    assert!(matches!(closed, Error::Closed), "{closed:?}");
-}
-
 /// Does `f` carry self-info whose access has `b` as `on`?
 fn self_access(f: &legacy::Frame, b: u8, on: bool) -> bool {
     f.ty == push::SELFINFO
@@ -1145,8 +1029,8 @@ fn self_access(f: &legacy::Frame, b: u8, on: bool) -> bool {
             .is_some_and(|a| AccessBits::from_wire(a.try_into().unwrap()).has(b) == on)
 }
 
-#[tokio::test]
-async fn a_role_grants_its_holders_and_an_edit_reaches_them_on_reload() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_grants_its_holders_and_an_edit_reaches_them() {
     let td = tempfile::tempdir().unwrap();
     let d = td.path().display();
     let path = td.path().join("hxd-ng.toml");
@@ -1170,11 +1054,22 @@ async fn a_role_grants_its_holders_and_an_edit_reaches_them_on_reload() {
         "[role.staff]\naccess = { get_user_info = true }\n",
     )
     .unwrap();
+    let lock = hxd::store::hold(&td.path().join("hx.db")).unwrap();
     let ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
-    let core = ctx.core.clone();
+    let config = Arc::new(config);
+    let _socket = hxd::admin::listen(config.clone(), ctx.core.clone(), lock);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(hxd_session::serve(listener, ctx));
+    // The operator's commands, over the server's admin socket.
+    let op = |f: fn(&hxd::Config) -> Result<String, String>| {
+        let config = config.clone();
+        async move {
+            tokio::task::spawn_blocking(move || f(&config))
+                .await
+                .unwrap()
+        }
+    };
 
     let mut rita = legacy::Client::login_at(addr, &Login::account("r", "rita", "pw"))
         .await
@@ -1184,88 +1079,63 @@ async fn a_role_grants_its_holders_and_an_edit_reaches_them_on_reload() {
         .await;
     assert!(told.is_ok(), "{told:?}");
 
-    // SIGHUP's reload, which the store does without: part 8 removes it,
-    // and what follows with it.
-    if cfg!(feature = "store-accounts") {
-        return;
-    }
-    hxd::roles::set_access(&config, "staff", &["send_chat=on".into()]).unwrap();
-    assert_eq!(core.reload_accounts(), (1, 0));
+    op(|c| hxd::roles::set_access(c, "staff", &["send_chat=on".into()]))
+        .await
+        .unwrap();
     let told = rita
         .recv_where(|f| self_access(f, bit::SEND_CHAT, true))
         .await;
     assert!(told.is_ok(), "{told:?}");
 
     // The account's own `false` withholds what the role grants.
-    hxd::accounts::set_access(&config, "rita", &["send_chat=off".into()]).unwrap();
-    assert_eq!(core.reload_accounts(), (1, 0));
+    op(|c| hxd::accounts::set_access(c, "rita", &["send_chat=off".into()]))
+        .await
+        .unwrap();
     let told = rita
         .recv_where(|f| self_access(f, bit::SEND_CHAT, false))
         .await;
     assert!(told.is_ok(), "{told:?}");
 
-    // A key set by name is not outvoted by the same bit's number, and
-    // the old name for history is renamed rather than doubled.
-    write(
-        &td.path().join("accounts"),
-        "uma",
-        "password = \"pw\"\n[access]\nchat_history = true\nraw_bits = [57]\n",
-    );
-    let shown = hxd::accounts::set_access(
-        &config,
-        "uma",
-        &["send_media=off".into(), "read_chat_history=off".into()],
-    )
+    let added = op(|c| {
+        let password = hxd::accounts::Password::None;
+        hxd::accounts::add(c, "sam", None, Some("rita"), None, &password, false)
+    })
+    .await
     .unwrap();
-    assert!(
-        !shown.contains("send_media") && !shown.contains("history"),
-        "{shown}"
-    );
-    let file = std::fs::read_to_string(td.path().join("accounts/uma.toml")).unwrap();
-    assert!(
-        !file.contains("raw_bits") && !file.contains("\nchat_history"),
-        "{file}"
-    );
-
-    // A roles file broken meanwhile leaves the roles as they were.
-    std::fs::write(td.path().join("roles.toml"), "[role.staff]\nkind = \"x\"\n").unwrap();
-    assert!(hxd::build_ctx(&config, None, None, None, None).is_err());
-    assert_eq!(core.reload_accounts(), (1, 0));
-    let told = rita.recv_type(push::SELFINFO).await.unwrap();
-    assert!(self_access(&told, bit::GET_USER_INFO, true));
-    std::fs::write(td.path().join("roles.toml"), "").unwrap();
-    hxd::roles::add(&config, "staff", None, None, None, Some("get_user_info")).unwrap();
-    let password = hxd::accounts::Password::None;
-    let added =
-        hxd::accounts::add(&config, "sam", None, Some("rita"), None, &password, false).unwrap();
     assert!(added.contains("roles: staff"), "{added}");
-    hxd::roles::add(&config, "bots", None, None, None, None).unwrap();
-    let bot = hxd::accounts::add(&config, "relay2", None, None, None, &password, true).unwrap();
+    op(|c| hxd::roles::add(c, "bots", None, None, None, None))
+        .await
+        .unwrap();
+    let bot = op(|c| {
+        let password = hxd::accounts::Password::None;
+        hxd::accounts::add(c, "relay2", None, None, None, &password, true)
+    })
+    .await
+    .unwrap();
     assert!(bot.contains("roles: bots"), "{bot}");
 
     // Not while a room's gate names it; then taken out of the accounts
     // listing it, and with it what it granted.
     let rooms = td.path().join("rooms.toml");
     std::fs::write(&rooms, "[[room]]\nname = \"den\"\nread = [\"@staff\"]\n").unwrap();
-    let refused = hxd::roles::remove(&config, "staff").unwrap_err();
+    let refused = op(|c| hxd::roles::remove(c, "staff")).await.unwrap_err();
     assert!(refused.contains("#den"), "{refused}");
     std::fs::write(&rooms, "").unwrap();
-    let said = hxd::roles::remove(&config, "staff").unwrap();
-    assert!(said.contains("2 accounts"), "{said}");
-    assert!(
-        !std::fs::read_to_string(td.path().join("accounts/rita.toml"))
-            .unwrap()
-            .contains("staff")
-    );
-    assert!(hxd::roles::remove(&config, "everyone").is_err());
-    assert_eq!(core.reload_accounts(), (1, 0));
+    let said = op(|c| hxd::roles::remove(c, "staff")).await.unwrap();
+    assert!(said.starts_with("deleted role staff"), "{said}");
+    let accounts = td.path().join("accounts");
+    assert!(hxd::account_at(&accounts, "rita").unwrap().roles.is_empty());
+    assert!(op(|c| hxd::roles::remove(c, "everyone")).await.is_err());
     let told = rita
         .recv_where(|f| self_access(f, bit::GET_USER_INFO, false))
         .await;
     assert!(told.is_ok(), "{told:?}");
-    let shown = hxd::accounts::set_roles(&config, "rita", &[]).unwrap();
+    let shown = op(|c| hxd::accounts::set_roles(c, "rita", &[]))
+        .await
+        .unwrap();
     assert!(!shown.contains("roles:"), "{shown}");
-    assert!(hxd::accounts::set_roles(&config, "rita", &["+staff".into()]).is_err());
+    let refused = op(|c| hxd::accounts::set_roles(c, "rita", &["+staff".into()])).await;
+    assert!(refused.is_err());
 }
 
 #[tokio::test]
@@ -1321,16 +1191,9 @@ async fn a_classic_save_keeps_the_bits_above_its_editor() {
         boss.call(ACCOUNT_MODIFY, &user("tess", None, "", sent))
             .await
             .unwrap();
-        let mut expected = tess.replace("send_chat = true", "send_chat = false");
         let mut access = opened.without(bit::SEND_CHAT);
         if tier >= 41 {
-            expected = expected.replace("raw_bits = [41]\n", "");
             access = access.without(41);
-        }
-        // The store keeps no text; the access read back below holds on both.
-        if !cfg!(feature = "store-accounts") {
-            let saved = std::fs::read_to_string(dir.join("tess.toml")).unwrap();
-            assert_eq!(saved, expected, "version {version}");
         }
         let reread = boss.call(ACCOUNT_READ, &read).await.unwrap();
         assert_eq!(

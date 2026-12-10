@@ -58,16 +58,19 @@ with `HXD_MODE=relay` (docker.md, "Relay mode").
 ### Running it
 
 ```sh
+[ -e hxd-ng.toml ] || printf '[store]\npath = "hxd-ng.db"\n' > hxd-ng.toml
 cargo run --bin hxd                                  # listens on 0.0.0.0:5500
 cargo run --bin hxd -- --config /path/to/hxd-ng.toml
 ```
 
 The config is `hxd-ng.toml` in the working directory unless `--config`
 names another, and every relative path in it is relative to the working
-directory. Every key is optional, and a server with no config file at all
-is a working legacy-only server; a file that does not parse refuses the
-start rather than half-configuring one. The first run creates
-`accounts/` (mode 0700) with a guest account.
+directory. Every key is optional but `[store] path`, the core file
+([`[store]`](#store)): a config naming none refuses the start and prints
+the line to add. With that alone it is a working legacy-only server; a
+file that does not parse refuses the start rather than half-configuring
+one. The first run makes a guest account in the core file, unless
+`[store] guest = false`.
 
 ```sh
 HXD_DEBUG=proto cargo run --bin hxd     # comma-separated categories, or `all`
@@ -242,16 +245,19 @@ client makes. A v3 tracker listing carries the TLS port
 
 ### Accounts
 
-An account is one TOML file in `[paths] accounts`: an `[access]` table
-of named permission bits, an `[extra]` table of server-local policy that
-never crosses the wire, and an `[identity]` table linking it to a key.
-Every bit, key and switch — what each one gates, which of them this
-server enforces today, and which numbers are reserved — is in
-[access-bits.md](access-bits.md). First run writes a `guest.toml` with
-the bits a stranger can be trusted with; delete it to turn guests off.
+An account is kept in the core file ([`[store]`](#store)): its named
+permission bits, its server-local policy that never crosses the wire
+(`[extra]`), and the key it links. Every bit, key and switch — what each
+one gates, which of them this server enforces today, and which numbers
+are reserved — is in [access-bits.md](access-bits.md). The first run
+makes a guest account with the bits a stranger can be trusted with;
+`[store] guest = false` leaves it out. A server from before keeps its accounts as one TOML file
+each in `[paths] accounts`: its first start imports them, with the
+roles file, and renames both `.imported` (the Upgrading note in
+CHANGELOG.md says how to go back).
 
-`hxd account` edits the directory, keeping each file's comments, and
-works with the server down
+`hxd account` edits them over the running server's admin socket, or
+directly with the server down
 ([account-admin.md](account-admin.md) §6):
 
 ```sh
@@ -263,25 +269,24 @@ hxd account add alice --like guest --password-stdin < pw.txt
 hxd account passwd alice --password-file pw.txt
 hxd account access alice upload_files=on send_media=off
 hxd account roles alice +moderators -regulars
+hxd account set alice name=Alice    # or pronouns=…; empty takes them away
+hxd account extra alice can_detach=off set_subject=on
 hxd account rm alice
 ```
 
 A password never goes on the command line. A running server applies an
-edit, or a hand edit, to whoever is logged in as the account on SIGHUP,
-and ends the sessions of an account removed; a new login sees it at
-once. Administrators can do the same from a 1.5 client's user editor or
-an ng client.
-
-Deleting an account leaves its mail, news subscriptions and push devices
-behind for whoever registers that login next, so take them with it:
-
-```sh
-hxd inbox purge alice                     # while accounts/alice.toml exists
-hxd inbox purge alice --fingerprint <fp>  # after it is gone: the value from
-                                          # its [identity] table, which
-                                          # `hxd account rm` prints
-hxd inbox purge alice --dry-run           # how much would go
-```
+edit to whoever is logged in as the account at once, and ends the
+sessions of an account removed; SIGHUP reads no account. Until the first
+start has imported an accounts directory, the commands that write refuse
+and exit 75: start the server once, then run them again. With no core
+file at all they refuse and print the path they looked at, since a
+command run where the config's relative paths name some other directory
+would make a store the server never reads; `--init` asks for a new one
+there, as a first start would make it, the guest included unless
+`[store] guest = false`. Administrators
+can do the same from a 1.5 client's user editor or an ng client.
+Deleting an account takes its mail, news subscriptions and push devices
+with it.
 
 ### Roles
 
@@ -298,11 +303,12 @@ hxd role add moderators --title Moderators --color 0x2e8b57 --position 20 \
     --access disconnect_users,get_user_info
 hxd role access moderators get_user_info=off   # a role only grants: off takes it out
 hxd role extra moderators moderate=on
+hxd role set moderators title=Mods color=0x2e8b57 position=20   # color= clears it
 hxd role rm moderators                         # out of every account first
 ```
 
-A running server applies a role edit to every session on SIGHUP. With
-no roles file there are no roles.
+A running server applies a role edit to every session at once. The
+roles file is read only by the first start's import.
 
 ### Curated rooms
 
@@ -638,8 +644,8 @@ hxd registrar unlock alice                    # both kinds; or --kind passphrase
 ## The inbox
 
 An account has an inbox if it has a password or a linked identity — either is
-proof of one person, where a bare `guest` login is shared. `[extra] inbox` in
-the account file overrides it either way.
+proof of one person, where a bare `guest` login is shared. The account's
+`[extra] inbox` (`hxd account extra`) overrides it either way.
 
 A plain guest can send to whoever is on the roster and cannot queue
 anything: it has no account, so nothing can be blocked, and a sender that
@@ -796,10 +802,8 @@ row says otherwise; each is whatever its key names.
 | File | Key | Losing it |
 |---|---|---|
 | The config file | `--config` | Every setting, and `[identity] revoked_identities` and `revoked_devices`, which `hxd identity revoke` writes there: revoked keys log in again. |
-| `accounts/` | `[paths] accounts` | Every account, its password and its identity link. |
-| `roles.toml` | `[roles] file` | Every grant the roles gave; accounts keep listing roles that no longer grant anything. |
 | `rooms.toml` | `[rooms] file` | Every room, its gates and topic; their lines stay in the database with no room to read them in. |
-| The core file, with its `-wal` | `[store] path` | Private messages and relationships, the moderation trail, reports and bans, the emoji catalog, the registrars' records the server has fetched, and where each store below was placed: without it, a start places them again. Copy it, and each below, with the server stopped, or as one filesystem snapshot of them all ([below](#backups)). |
+| The core file, with its `-wal` | `[store] path` | Every account, its password and its identity link, and the roles; private messages and relationships, the moderation trail, reports and bans, the emoji catalog, the registrars' records the server has fetched, and where each store below was placed: without it, a start places them again. Copy it, and each below, with the server stopped, or as one filesystem snapshot of them all ([below](#backups)). |
 | The stores' SQLite files, each with its `-wal`, beside the core on a new install | `[history] db`, `[news] db`, `[avatars] db`, `[push] db` | Chat history, news, avatars and push devices, each where its section's file, or the core file, says. |
 | `news-guest.key`, beside the news database | `[news] guest_secret` | The guests' articles already kept are counted against no address. |
 | `messaging-requests.key`, beside the inbox database | `[messaging] request_secret` | Every address's count of requests sent today starts again, no guest is held by its address any more, and approving a guest no longer releases what it had waiting. |
@@ -818,10 +822,8 @@ row says otherwise; each is whatever its key names.
 | The TLS key and certificate | `[tls] key`, `cert` | A CA's pair is issued again. A self-signed one is not: every client that pinned it warns. |
 | The file area | `[files] root` | The files, and in `.hxd-state` their Finder metadata, resource forks and partial uploads. |
 
-The keys and account files are created owner-only; keep their copies
-the same way. An edit writes an account file loosened by hand back
-owner-only. The roles file and a self-signed certificate are written
-owner-only too. The two secrets and the `[identity]`, `[registrar]`
+The keys are created owner-only; keep their copies the same way. A
+self-signed certificate is written owner-only too. The two secrets and the `[identity]`, `[registrar]`
 and `[link]` keys are still used when restored readable by group or
 others, with a warning naming the file and its mode. The `[hope]` key
 is not: HOPE logins are refused, with an error naming the file and its
@@ -899,7 +901,6 @@ other key takes a restart.
 | `[identity] revoked_identities`, `revoked_devices`, from the config file | Sessions a newly revoked key holds, connected or detached, end | Lists unchanged |
 | `[identity] next_key` and `handovers` | Challenges commit to the successor `hxd identity successor` made, and discovery serves the handovers; a handover's new key takes a restart | Commitment and handovers unchanged |
 | Bans, from the database `hxd ban` writes | Sessions a new ban refuses end | Bans unchanged |
-| The account files of everyone logged in, and the roles file | Each session is told what its account now resolves to; the sessions of a removed account end | An account file that cannot be read is skipped; a roles file that does not load leaves the roles unchanged |
 | `[rooms] file` | New rooms are announced and given ids; an archived or removed room, or a narrowed gate, parts whom it no longer admits | Rooms unchanged |
 | `[registrar] reserved` and its invites file | The reserved names are set again (account logins need no reload: each registration asks for them); new invite codes are imported | Logged; a config that does not load changes neither, and `[registrar]` taken out of the file stays on until a restart |
 | `[tls] cert` and `key` | The next handshake uses the new pair; nobody is dropped | Certificate in use unchanged |
@@ -1141,25 +1142,27 @@ when it is not on the server's host ([load-testing.md](load-testing.md)).
 
 ```toml
 [paths]
-accounts = "accounts"
+accounts = "accounts"           # a server from before's; its first start imports it
 # agreement = "agreement.txt"   # e.g.; UTF-8 text shown at login. Absent, none
 ```
 
 ### `[store]`
 
-The core file: one SQLite file holding the bans, the moderation trail
-and reports, the emoji catalog, the registrars' records the server has
-fetched and, with `[inbox]`, the relationships and the inbox. Every
-server has one.
+The core file: one SQLite file holding the accounts and roles, the
+bans, the moderation trail and reports, the emoji catalog, the
+registrars' records the server has fetched and, with `[inbox]`, the
+relationships and the inbox. Every server has one, and names it: a
+config that moved it would start a server without its accounts.
 
 ```toml
 [store]
-# path = "/var/lib/hxd/hxd-ng.db"  # e.g.; absent, [inbox] db, else [history] db,
-                                   # else [news] db, else hxd-ng.db in the
-                                   # directory that holds [paths] accounts
+path = "/var/lib/hxd/hxd-ng.db"    # required: absent, the start is refused
+                                   # with the line to add
 # sync = "full"                    # e.g.; absent, [inbox] sync, else "normal"
 # admin_socket = ""                # e.g.; absent, <core file>.admin/sock;
                                    # "" turns it off
+# guest = false                    # e.g.; read by a new install's first
+                                   # start alone, which then makes no guest
 ```
 
 Core data is never moved between files, so a start is refused, naming
@@ -1187,8 +1190,7 @@ it. The lock needs a
 Unix system, and a filesystem whose `flock` works, as SQLite's own
 locking does; elsewhere the server refuses to start.
 
-Once the accounts are kept in the core file, `hxd account` and `hxd role`
-write them through the running server's admin socket, so its sessions
+`hxd account` and `hxd role` write the accounts through the running server's admin socket, so its sessions
 are told at once, and directly, holding the lock, when no server runs;
 never directly while a server holds it. The socket is made in a
 directory of its own that only the server's user may enter; an existing
@@ -1197,9 +1199,7 @@ user and root alone, and the commands send nothing to a socket in a
 directory others may enter or served by another user. A socket that
 cannot be made is logged and the server runs without it; the commands
 then say so. A stopping server finishes the requests it began before it
-lets go of the core file. Until a release serves
-the accounts from the core file, they edit the accounts directory as
-before.
+lets go of the core file.
 
 ### `[roles]`
 
@@ -1588,7 +1588,7 @@ max_frames = 50           # frames in an animated emoji, 16 to 150
 
 Absent means no images: the legacy wire never confirms capability bit 3
 and the ng wire never offers the `media` cap or its HTTP routes. The
-send permission is off in every account file that does not name it —
+send permission is off for every account that does not name it —
 including the bootstrap guest — because an image is the one thing a
 stranger can put on everyone else's screen. See
 [inline-media.md](inline-media.md).
@@ -1767,7 +1767,8 @@ idle_timeout = 60             # a download whose receiver stops reading, either 
 ```
 
 Listing and Get Info are the account's `[extra] file_list` and
-`file_getinfo`, which are on unless the account file turns them off, as on
+`file_getinfo`, which are on unless the account turns them off (`hxd
+account extra`), as on
 mhxd; downloading needs `download_files`. A download ends with the session that
 asked for it, and an HTXF transfer must come from the address of a direct
 control connection.
@@ -2035,8 +2036,8 @@ envelope_fetches_per_address = 30 # an hour
 ### `[moderation]`
 
 Always on. The audit trail, the reports and the bans are kept in the core
-file ([`[store]`](#store)). Who moderates is `[extra] moderate`
-in the account file, which defaults to the kick bit (`disconnect_users`).
+file ([`[store]`](#store)). Who moderates is the account's `[extra]
+moderate` (`hxd account extra`), which defaults to the kick bit (`disconnect_users`).
 The section is optional. See [moderation.md](moderation.md).
 
 ```toml
@@ -2189,8 +2190,7 @@ secret_key = "hope-secret.key"  # created on first need, mode 0600
 
 HOPE checks a proof made from the password itself, which no hash can
 answer, so while HOPE is on the account store keeps each password
-sealed under `secret_key` (not yet: accounts are in `accounts/` until
-the store is wired). Turning HOPE off keeps the secrets and seals no
+sealed under `secret_key`. Turning HOPE off keeps the secrets and seals no
 new one. `hxd hope clear`, with the server stopped, deletes every
 secret and replaces the key, then folds the database's log; each
 account logs in over HOPE again once its password is next set, and a

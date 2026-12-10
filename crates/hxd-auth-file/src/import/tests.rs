@@ -693,6 +693,7 @@ fn write() -> impl Strategy<Value = super::differential::Write> {
                     overrides: overrides
                         .map(|(g, d)| (g, hxd_core::AccessBits::from_raw(d.raw() & !g.raw()))),
                     roles,
+                    extra: Vec::new(),
                 })
             },
         );

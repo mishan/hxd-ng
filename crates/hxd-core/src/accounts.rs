@@ -431,6 +431,7 @@ impl Accounts {
                 tracing::warn!(login, "a stored password hash this build does not verify");
                 false
             }
+            Err(VerifyError::Busy) => return Err(AuthError::Busy),
             Err(e) => return Err(AuthError::Backend(e.to_string())),
         };
         let entry = entry.ok_or(AuthError::NoSuchAccount)?;
@@ -832,6 +833,7 @@ impl AccountAdmin for Accounts {
         if let Some(bot) = edit.bot {
             row.bot = bot;
         }
+        row.extra.extend(edit.extra.iter().cloned());
         row.roles = resolve::edit_roles(row.roles, &edit.roles, &view.roles)?;
         let access = (edit.access)
             .map(|sent| resolve::merge_shown(sent, edit.shown, existing))

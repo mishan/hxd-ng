@@ -61,7 +61,7 @@ layout under `/srv/hxd-ng`:
 
 | On the host | In the container | What | Mounted |
 |---|---|---|---|
-| `/srv/hxd-ng/data` | `/var/lib/hxd-ng` | All state: accounts, the rooms file, the SQLite store, news blobs, the identity, VAPID and self-signed TLS keys, the secret guests' news is counted under, the one requests' addresses are counted under, and a registrar's keys and its envelope secret. | Always, or the named volume instead. |
+| `/srv/hxd-ng/data` | `/var/lib/hxd-ng` | All state: the SQLite store, which holds the accounts, the HOPE key their passwords are sealed under, kept apart from it, the rooms file, news blobs, the identity, VAPID and self-signed TLS keys, the secret guests' news is counted under, the one requests' addresses are counted under, and a registrar's keys and its envelope secret. | Always, or the named volume instead. |
 | `/srv/hxd-ng/etc` | `/etc/hxd-ng` | A config file of the operator's own. | Only for [a mounted config](#configuration). |
 | `/srv/hxd-ng/tls` | `/etc/hxd-ng/tls`, read-only | A certificate and key from a CA. | Only for [TLS certificates](#tls-certificates). |
 | `/srv/hxd-ng/files` | `/srv/files` | The file area, with `HXD_FILES_ROOT=/srv/files`. | Only for files. |
@@ -193,7 +193,7 @@ For anything the variables don't reach, there are two ways out:
   every key. hxd's own defaults apply to what it leaves out, and those
   are not the container's: `[ng]` binds `127.0.0.1:5700` unless the file
   says otherwise, which nothing outside the container can reach, so set
-  `bind = "0.0.0.0:5700"` there. Keep `[rooms] file` relative, or under
+  `bind = "0.0.0.0:5700"` there, and it must name `[store] path`. Keep `[rooms] file` relative, or under
   `/var/lib/hxd-ng`: the server writes room ids and topics to it, so it
   belongs with the rest of the state.
 
@@ -251,20 +251,23 @@ is off (`HXD_VIDEO` without voice, say) is reported and ignored.
 
 | Variable | |
 |---|---|
-| `HXD_ADMIN_LOGIN` | Writes `accounts/<login>.toml` with every access bit, on the first start that sees it. Logins are case-insensitive, so the file is named in lower case. |
-| `HXD_ADMIN_PASSWORD` | Its password. Needed only by the start that writes the file. |
+| `HXD_ADMIN_LOGIN` | Makes the account, with every access bit, on the first start that does not find it. Logins are case-insensitive, so it is made in lower case. |
+| `HXD_ADMIN_PASSWORD` | Its password. Needed only by the start that makes the account. |
 | `HXD_ADMIN_PASSWORD_FILE` | Or read the password from a file — a Docker or Swarm secret. |
-| `HXD_GUEST` | `on`: a fresh volume gets the guest account, as hxd gives one on its own. `off` leaves guests out. Read only while the accounts directory does not exist yet. |
+| `HXD_GUEST` | `on`: a fresh volume gets the guest account, as hxd gives one on its own. `off` leaves guests out (`[store] guest = false`). Read only by a fresh volume's first start. |
 
-The account is written once and never touched again, so a password
-changed in the file stays changed, and once the file exists the password
-variable can be removed. Other accounts are TOML files in
-`/var/lib/hxd-ng/accounts` ([access-bits.md](access-bits.md)); edit them
-with `docker exec -it hxd-ng sh` or from the volume. hxd reads them at
-each login, so there is nothing to restart. Roles, which accounts list
-by name ([roles.md](roles.md)), are `/var/lib/hxd-ng/roles.toml`,
-edited with `docker exec hxd-ng hxd-entrypoint role …`; a running server applies a
-role edit to everyone logged in on SIGHUP (`docker kill -s HUP hxd-ng`). Rooms
+The account is made once and never touched again, so a password changed
+since stays changed, and once it exists the password variable can be
+removed. The entry point imports it with `hxd account import --init`
+(making a fresh volume's store) from a file in the volume it removes
+however the import ends. On a volume from
+before the account store, whose accounts directory the server's first
+start imports, the admin is made at the start after that one.
+
+Accounts and roles ([access-bits.md](access-bits.md),
+[roles.md](roles.md)) are kept in the SQLite store, edited with `docker
+exec hxd-ng hxd-entrypoint account …` and `hxd-entrypoint role …`; a
+running server applies an edit to everyone logged in at once. Rooms
 ([chat-rooms.md](chat-rooms.md)) are `/var/lib/hxd-ng/rooms.toml`, edited
 the same way with `hxd-entrypoint room …` and applied on SIGHUP.
 
@@ -445,8 +448,10 @@ What to know before running it:
 
 ## State and backups
 
-Everything lives in `/var/lib/hxd-ng`: the accounts, the SQLite store,
-the news attachment blobs, and the identity and VAPID keys. The keys
+Everything lives in `/var/lib/hxd-ng`: the SQLite store, which holds the
+accounts; the HOPE key their passwords are sealed under
+(`hope-secret.key`), kept apart from the store so a copy of one alone
+opens none; the news attachment blobs; and the identity and VAPID keys. The keys
 cannot be regenerated without every client noticing, so back up the
 whole volume, not just the database.
 

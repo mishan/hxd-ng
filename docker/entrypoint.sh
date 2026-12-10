@@ -211,6 +211,9 @@ generate() {
     echo "[hope]"
     if on HXD_HOPE on; then echo "enabled = true"; else echo "enabled = false"; fi
     if on HXD_HOPE_REQUIRE_CIPHER off; then echo "require_cipher = true"; fi
+    # Where it has always been, the working directory, named so a move of
+    # that cannot strand the passwords sealed under it.
+    echo "secret_key = \"$DATA/hope-secret.key\""
     echo
     echo "[paths]"
     echo "accounts = \"$DATA/accounts\""
@@ -287,6 +290,8 @@ generate() {
     echo
     echo "[store]"
     echo "path = $db"
+    # Read only by the first start of a volume with no accounts to import.
+    if ! on HXD_GUEST on; then echo "guest = false"; fi
     if on HXD_INBOX on; then
         echo
         echo "[inbox]"
@@ -515,43 +520,8 @@ generate() {
     fi
 }
 
-# A fresh volume's accounts directory, before hxd sees it. hxd bootstraps
-# the guest account only into a directory that does not exist yet, so
-# leaving guests out is creating it empty, and writing the admin into it
-# means writing the guest too. That copy mirrors FileAuth::bootstrap's
-# text because no hxd subcommand bootstraps without serving; keep the two
-# in step.
-first_start() {
-    accounts=$DATA/accounts
-    [ ! -e "$accounts" ] || return 0
-    if on HXD_GUEST on; then
-        [ -n "${HXD_ADMIN_LOGIN:-}" ] || return 0
-        (umask 077 && mkdir "$accounts")
-        (umask 077 && cat >"$accounts/guest.toml") <<'EOF'
-# Default guest account, created on first run. Delete this file
-# to disable guest logins.
-name = "guest"
-
-[access]
-read_chat = true
-read_chat_history = true
-send_chat = true
-create_pchats = true
-send_msgs = true
-get_user_info = true
-use_any_name = true
-# Guests may not post images. Uncomment to let them, and
-# read docs/inline-media.md first — this is the one bit
-# that lets a stranger put a picture on everyone's screen.
-# send_media = true
-EOF
-    else
-        (umask 077 && mkdir "$accounts")
-    fi
-}
-
-# An account with every named bit, written once and never overwritten, so
-# a fresh volume has someone who can administer it. Once it exists the
+# An account with every named bit, made once and never overwritten, so a
+# fresh volume has someone who can administer it. Once it exists the
 # password is not read, so the variables holding it can go.
 admin() {
     login=$HXD_ADMIN_LOGIN
@@ -559,27 +529,25 @@ admin() {
         .* | *[!A-Za-z0-9_.@-]*) die "HXD_ADMIN_LOGIN $login: letters, digits and _ - . @ only" ;;
     esac
     [ ${#login} -le 31 ] || die "HXD_ADMIN_LOGIN is longer than 31 characters"
-    # FileAuth folds a login to lower case before it looks for the file.
     login=$(printf '%s' "$login" | tr '[:upper:]' '[:lower:]')
-    accounts=$DATA/accounts
-    [ ! -e "$accounts/$login.toml" ] || return 0
+    ! hxd --config "$config" account show "$login" >/dev/null 2>&1 || return 0
 
     if [ -n "${HXD_ADMIN_PASSWORD_FILE:-}" ]; then
         password=$(cat "$HXD_ADMIN_PASSWORD_FILE")
     else
         password=${HXD_ADMIN_PASSWORD:-}
     fi
-    [ -n "$password" ] || die "HXD_ADMIN_LOGIN needs HXD_ADMIN_PASSWORD or HXD_ADMIN_PASSWORD_FILE on the start that writes accounts/$login.toml"
+    [ -n "$password" ] || die "HXD_ADMIN_LOGIN needs HXD_ADMIN_PASSWORD or HXD_ADMIN_PASSWORD_FILE on the start that makes $login"
     case $password in
         *'
 '*) die "the admin password may not contain a newline" ;;
     esac
 
-    first_start
-    umask 077
+    # The account file `hxd account import` reads, gone however this ends.
+    dir=$(umask 077 && mktemp -d "$DATA/.admin.XXXXXX")
+    trap 'rm -rf "$dir"' EXIT
+    trap 'exit 1' HUP INT TERM
     {
-        echo "# Written by hxd-entrypoint from HXD_ADMIN_LOGIN on first start;"
-        echo "# the variables are not read again once this file exists."
         kv name "$HXD_ADMIN_LOGIN"
         kv password "$password"
         echo
@@ -595,8 +563,18 @@ admin() {
             read_chat_history send_media video_chat screen_share; do
             echo "$bit = true"
         done
-    } >"$accounts/$login.toml"
-    echo "hxd-entrypoint: wrote account $login" >&2
+    } >"$dir/$login.toml"
+    status=0
+    hxd --config "$config" account import "$dir/$login.toml" --if-absent --init >&2 || status=$?
+    rm -rf "$dir"
+    trap - EXIT HUP INT TERM
+    case $status in
+        0) echo "hxd-entrypoint: made account $login" >&2 ;;
+        # The accounts directory of a volume from before is imported by the
+        # server's first start, this one; the admin waits for the next.
+        75) echo "hxd-entrypoint: $login is made at the next start, once this one has imported the accounts" >&2 ;;
+        *) die "could not make account $login" ;;
+    esac
 }
 
 # hlrelay's flags from HXD_RELAY_* variables, then the container's own,
@@ -699,17 +677,13 @@ else
     case $words in
         " identity revoke"*) die "identity revoke edits the config file, and this one is written from HXD_* variables at every start. List the fingerprint in HXD_REVOKED_IDENTITIES, or HXD_REVOKED_DEVICES for one device, and recreate the container" ;;
     esac
-    if [ -n "${HXD_ADMIN_LOGIN:-}" ]; then
-        admin
-    else
-        first_start
-    fi
     tmp=$(mktemp "$GENERATED.XXXXXX")
     trap 'rm -f "$tmp"' EXIT
     generate >"$tmp"
     mv -f "$tmp" "$GENERATED"
     trap - EXIT
     config=$GENERATED
+    [ -z "${HXD_ADMIN_LOGIN:-}" ] || admin
 fi
 
 exec hxd --config "$config" "$@"

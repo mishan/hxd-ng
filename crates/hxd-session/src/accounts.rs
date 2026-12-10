@@ -114,6 +114,7 @@ pub(crate) fn transaction(
         shown,
         overrides: None,
         roles: Vec::new(),
+        extra: Vec::new(),
     };
     let mode = if ty == ACCOUNT_CREATE {
         WriteMode::Create

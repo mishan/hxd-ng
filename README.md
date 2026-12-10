@@ -148,14 +148,15 @@ From a checkout, with a Rust toolchain and cmake
 ([docs/operating.md](docs/operating.md#build-prerequisites)):
 
 ```sh
+[ -e hxd-ng.toml ] || printf '[store]\npath = "hxd-ng.db"\n' > hxd-ng.toml
 cargo run --bin hxd                                  # listens on 0.0.0.0:5500
 cargo run --bin hxd -- --config /path/to/hxd-ng.toml
 ```
 
-Every config key is optional, and a server with no config file at all is a
-working legacy-only server. The first run creates `accounts/` (mode 0700)
-with a guest account; add more as TOML files in that directory, or with
-`hxd account add`.
+Every config key is optional but `[store] path`, the file the accounts
+and the rest of the server's state are kept in: with that alone it is a
+working legacy-only server. The first run makes a guest account there;
+add more with `hxd account add`.
 
 **Say hello.** Point [GtkHx](https://github.com/mishan/gtkhx), or any
 other Hotline client, at `127.0.0.1:5500`. For the ng wire, give the

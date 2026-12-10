@@ -48,7 +48,8 @@ Where it goes:
   into a second bitmap.
 
 Granting, in an account file (`hxd-auth-file`, one TOML file per
-account):
+account) as the first start imports it; after that, `hxd account
+access` sets the same keys:
 
 ```toml
 [access]

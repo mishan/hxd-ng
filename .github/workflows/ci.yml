@@ -94,22 +94,6 @@ jobs:
       - name: Tests with coalesce on
         run: cargo test --workspace --features hxd/coalesce-default
 
-  # Every suite again with the accounts served from the core file, which
-  # they must pass before it can become the default (the account store's
-  # 5c). A job of its own, as coalesce's is.
-  rust-store:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: store
-      - name: Clippy with the accounts on the store
-        run: cargo clippy --workspace --all-targets --features hxd/store-accounts -- -D warnings
-      - name: Tests with the accounts on the store
-        run: cargo test --workspace --features hxd/store-accounts
-
   # The uniqush gateway against a real uniqush-push and Valkey
   # (docs/push-notifications.md §9 P3): what the Rust suites' mock would
   # only be agreeing with itself about. uniqush takes its token from its
@@ -207,9 +191,6 @@ jobs:
       fail-fast: false
       matrix:
         coalesce: ["off", "on"]
-        # The accounts on the store (`hxd/store-accounts`), which every
-        # case must pass before it can become the default.
-        store: ["off", "on"]
     steps:
       - uses: actions/checkout@v4
 
@@ -251,4 +232,3 @@ jobs:
         working-directory: e2e
         env:
           HXD_E2E_COALESCE: ${{ matrix.coalesce == 'on' && '1' || '0' }}
-          HXD_E2E_STORE: ${{ matrix.store == 'on' && '1' || '' }}

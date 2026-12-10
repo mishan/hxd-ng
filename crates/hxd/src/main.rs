@@ -63,9 +63,8 @@ fn init_tracing() {
 /// do it. `systemctl reload` sends exactly this. It also re-reads
 /// `[tls]`'s certificate and key from the paths the server started with,
 /// so a renewal reaches the next handshake without dropping a session,
-/// `[banner]`'s file, which the next client to agree is shown, the
-/// account files of everyone logged in, the rooms file, and the emoji
-/// catalog.
+/// `[banner]`'s file, which the next client to agree is shown, the rooms
+/// file, and the emoji catalog.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn reload_on_hangup(
@@ -117,14 +116,6 @@ async fn reload_on_hangup(
         // new ban now refuses.
         core.reload_bans();
         tracing::info!("SIGHUP: bans reloaded");
-        // What `hxd account` or a hand edit changed meanwhile.
-        let accounts = core.clone();
-        match tokio::task::spawn_blocking(move || accounts.reload_accounts()).await {
-            Ok((told, ended)) => {
-                tracing::info!("SIGHUP: accounts reloaded; {told} sessions told, {ended} ended")
-            }
-            Err(e) => tracing::error!("SIGHUP: account reload failed: {e}"),
-        }
         // What `hxd room` or a hand edit changed meanwhile.
         if core.rooms_enabled() {
             let rooms = core.clone();
@@ -397,6 +388,21 @@ enum Command {
     RoleRm {
         name: String,
     },
+    /// `account extra <login> KEY=on|off…`.
+    AccountExtra {
+        login: String,
+        changes: Vec<String>,
+    },
+    /// `account set <login> KEY=VALUE…`.
+    AccountSet {
+        login: String,
+        changes: Vec<String>,
+    },
+    /// `role set <name> KEY=VALUE…`.
+    RoleSet {
+        name: String,
+        changes: Vec<String>,
+    },
     LinkStatus,
     LinkSuspend {
         peer: String,
@@ -455,11 +461,14 @@ hxd [--config …] account link <login> <fingerprint>\n  \
 hxd [--config …] account unlink <login>\n  \
 hxd [--config …] account import <login>.toml [--if-absent]\n  \
 hxd [--config …] account roles <login> [+ROLE|-ROLE…]\n  \
+hxd [--config …] account set <login> name=N|pronouns=P…\n  \
+hxd [--config …] account extra <login> KEY=on|off…\n  \
 hxd [--config …] role list\n  \
 hxd [--config …] role show <name>\n  \
 hxd [--config …] role add <name> [--title T] [--color 0xRRGGBB] [--position N]\n    \
 [--access KEY,…]\n  \
 hxd [--config …] role access|extra <name> KEY=on|off…\n  \
+hxd [--config …] role set <name> title=T|color=0xRRGGBB|position=N…\n  \
 hxd [--config …] role rm <name>\n  \
 hxd [--config …] link status\n  \
 hxd [--config …] link suspend|resume <peer>\n  \
@@ -535,20 +544,23 @@ ends one and every row the same act placed. A running server applies\n\
 either on SIGHUP, ending the sessions a new ban refuses. Bans this\n\
 server asked linked servers for are listed as `n#ID`; `ban lift nID`\n\
 asks the user's home server to lift one, sent on SIGHUP.\n\n\
-`account` edits the accounts directory, keeping each file's comments.\n\
-`add` takes its access from --access (the [access] keys of\n\
-docs/access-bits.md), or from the account --like names; a password\n\
-never goes on the command line. `rm` leaves the account's mail for\n\
-`inbox purge`. A running server applies an edit to whoever is logged\n\
-in as the account on SIGHUP, ending the sessions of one removed; a\n\
-new login sees it at once. `roles` adds (+) or takes (-) the roles an\n\
+`account` edits the accounts in the core file ([store] path): through a\n\
+running server's admin socket, which applies an edit to whoever is\n\
+logged in as the account at once, or directly with none running. A\n\
+server's first start imports an accounts directory; until then these\n\
+commands refuse, exiting 75. With no core file they refuse too, unless\n\
+--init asks for a new one. `set` changes an account's name or pronouns\n\
+(empty takes them away), and `extra` its own [extra] keys. `add` takes its access from --access (the\n\
+[access] keys of docs/access-bits.md), or from the account --like\n\
+names; a password never goes on the command line. `rm` takes the\n\
+account's mail with it. `roles` adds (+) or takes (-) the roles an\n\
 account lists, and `access` sets the account's own keys, which win over\n\
 its roles either way.\n\n\
-`role` edits the [roles] file, keeping its comments: a role grants its\n\
-access and extra keys to every account listing it, and `everyone` to\n\
-every account, the guest included. Off takes a key out of a role, which\n\
-only grants. `rm` takes the role out of every account first. A running\n\
-server applies a role edit to every session on SIGHUP.\n\n\
+`role` edits the roles the same way: a role grants its access and extra\n\
+keys to every account listing it, and `everyone` to every account, the\n\
+guest included. Off takes a key out of a role, which only grants. `rm`\n\
+takes the role out of every account first. `set` changes a role's\n\
+title, color (empty clears it) or position.\n\n\
 `room` edits the rooms file ([rooms] file), keeping its comments:\n\
 `create <name>` with --topic, --read and --post (logins, comma-separated;\n\
 an empty list leaves it to the access bits), --position, --max-lines and\n\
@@ -577,7 +589,7 @@ server a new key, and so a new server ID: every peer must then be given\n\
 the new key, and bans this server asked of linked servers can no longer\n\
 be lifted, so lift the ones that should be first.";
 
-fn parse_args() -> Result<(PathBuf, Command), String> {
+fn parse_args() -> Result<(PathBuf, Command, bool), String> {
     let mut config = PathBuf::from("hxd-ng.toml");
     let mut rest = Vec::new();
     let mut fingerprint = None;
@@ -591,6 +603,7 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
     let mut since = None;
     let mut no_block = false;
     let mut if_absent = false;
+    let mut init = false;
     let mut all = false;
     let mut kind = None;
     let mut to = None;
@@ -717,6 +730,7 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
             "--bot" => bot = true,
             "--no-block" => no_block = true,
             "--if-absent" => if_absent = true,
+            "--init" => init = true,
             "--replace" => replace = true,
             "--from" => from = Some(PathBuf::from(args.next().ok_or("--from needs a path")?)),
             "--next" => next = Some(PathBuf::from(args.next().ok_or("--next needs a path")?)),
@@ -811,6 +825,9 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
     if if_absent && !matches!(words[..], ["account", "import", _]) {
         return Err("--if-absent belongs to `account import`".to_string());
     }
+    if init && !matches!(words.first(), Some(&"account" | &"role")) {
+        return Err("--init belongs to `account` and `role`".to_string());
+    }
     if all && !matches!(words[..], ["reports"] | ["ban", "list"]) {
         return Err("--all belongs to `reports` and `ban list`".to_string());
     }
@@ -898,10 +915,10 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
         return Err("--fingerprint and --dry-run belong to `inbox purge`".to_string());
     }
     match rest.split_first().map(|(w, r)| (w.as_str(), r)) {
-        Some(("room", words)) => return Ok((config, Command::Room(words.to_vec()))),
-        Some(("emoji", words)) => return Ok((config, Command::Emoji(words.to_vec()))),
-        Some(("store", words)) => return Ok((config, Command::Store(words.to_vec()))),
-        Some(("hope", words)) => return Ok((config, Command::Hope(words.to_vec()))),
+        Some(("room", words)) => return Ok((config, Command::Room(words.to_vec()), false)),
+        Some(("emoji", words)) => return Ok((config, Command::Emoji(words.to_vec()), false)),
+        Some(("store", words)) => return Ok((config, Command::Store(words.to_vec()), false)),
+        Some(("hope", words)) => return Ok((config, Command::Hope(words.to_vec()), false)),
         _ => {}
     }
     // `purge` shares `--fingerprint` and `--dry-run` with `inbox purge`,
@@ -923,6 +940,7 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
                 reason,
                 dry_run,
             },
+            false,
         ));
     }
     let command = match words[..] {
@@ -1139,6 +1157,20 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
         ["role", "rm", name] => Command::RoleRm {
             name: name.to_string(),
         },
+        ["account", "extra", login, ref changes @ ..] if !changes.is_empty() => {
+            Command::AccountExtra {
+                login: login.to_string(),
+                changes: changes.iter().map(|c| c.to_string()).collect(),
+            }
+        }
+        ["account", "set", login, ref changes @ ..] if !changes.is_empty() => Command::AccountSet {
+            login: login.to_string(),
+            changes: changes.iter().map(|c| c.to_string()).collect(),
+        },
+        ["role", "set", name, ref changes @ ..] if !changes.is_empty() => Command::RoleSet {
+            name: name.to_string(),
+            changes: changes.iter().map(|c| c.to_string()).collect(),
+        },
         ["link", "status"] => Command::LinkStatus,
         ["link", verb @ ("suspend" | "resume"), peer] => Command::LinkSuspend {
             peer: peer.to_string(),
@@ -1159,7 +1191,7 @@ fn parse_args() -> Result<(PathBuf, Command), String> {
         },
         _ => return Err(USAGE.to_string()),
     };
-    Ok((config, command))
+    Ok((config, command, init))
 }
 
 #[tokio::main]
@@ -1167,7 +1199,7 @@ async fn main() {
     init_tracing();
 
     let result = async {
-        let (config_path, command) = parse_args()?;
+        let (config_path, command, init) = parse_args()?;
         // Another registrar's business, not this server's: no config.
         if let Command::RegistrarInspect { target } = &command {
             let target = target.clone();
@@ -1179,6 +1211,9 @@ async fn main() {
         }
         let config = Config::load(&config_path)?;
         hxd::check_config(&config)?;
+        if init {
+            hxd::admin::init(&config)?;
+        }
         if let Command::FriendsRetire { days, dry_run } = &command {
             let found = hxd::friends_retire(&config, *days, *dry_run)?;
             for line in &found {
@@ -1495,6 +1530,18 @@ async fn main() {
                 println!("{}", hxd::roles::remove(&config, name)?);
                 return Ok(());
             }
+            Command::AccountExtra { login, changes } => {
+                println!("{}", hxd::accounts::set_extra(&config, login, changes)?);
+                return Ok(());
+            }
+            Command::AccountSet { login, changes } => {
+                println!("{}", hxd::accounts::set(&config, login, changes)?);
+                return Ok(());
+            }
+            Command::RoleSet { name, changes } => {
+                println!("{}", hxd::roles::set(&config, name, changes)?);
+                return Ok(());
+            }
             Command::Emoji(args) => {
                 println!("{}", hxd::emoji::command(&config, args)?);
                 return Ok(());
@@ -1577,12 +1624,8 @@ async fn main() {
         )?;
         // On the store, the socket's handle holds the lock, so its file is
         // gone, and the acts it began are done, before the lock goes.
-        #[cfg(feature = "store-accounts")]
         let config = std::sync::Arc::new(config);
-        #[cfg(feature = "store-accounts")]
         let admin = hxd::admin::listen(config.clone(), ctx.core.clone(), held);
-        #[cfg(not(feature = "store-accounts"))]
-        let _held = held;
         // The reserved account takes its uid before any client can
         // connect: a period client needs a real uid on a private
         // message for a window to open, and needs it to still be there
@@ -2002,7 +2045,6 @@ async fn main() {
             let _ = writer.await;
             let _ = std::fs::remove_file(path);
         }
-        #[cfg(feature = "store-accounts")]
         drop(admin);
         outcome
     }

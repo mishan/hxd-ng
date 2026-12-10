@@ -30,13 +30,6 @@ impl Server {
         self.core.system_uid().unwrap()
     }
 
-    /// The account's file, whose comments an edit keeps: on the files
-    /// alone, as the store keeps no text.
-    fn file(&self, login: &str) -> Option<String> {
-        let path = self.accounts.join(format!("{login}.toml"));
-        (!cfg!(feature = "store-accounts")).then(|| std::fs::read_to_string(path).unwrap())
-    }
-
     fn pronouns(&self, login: &str) -> Option<String> {
         hxd::account_at(&self.accounts, login).unwrap().pronouns
     }
@@ -224,13 +217,6 @@ async fn pronouns_set_with_the_system_account_show_where_the_encoding_keeps_them
         b"ok: \x8el/ella"
     );
     assert_eq!(s.pronouns("alice").as_deref(), Some("\u{e9}l/ella"));
-    if let Some(text) = s.file("alice") {
-        assert!(text.starts_with("# alice's account\n"), "{text}");
-        assert!(
-            text.contains("[profile]\npronouns = \"\u{e9}l/ella\""),
-            "{text}"
-        );
-    }
     assert!(info(&mut bob, alice_uid)
         .await
         .starts_with(b"    name: alice\rpronouns: \x8el/ella\r   login: -\r"));
@@ -268,7 +254,7 @@ async fn a_value_is_refused_whole_and_only_a_change_made_waits_its_turn() {
     let td = tempfile::tempdir().unwrap();
     let s = started(td.path()).await;
     let mut alice = login(&s, "alice", None).await;
-    let before = (s.file("alice"), s.pronouns("alice"));
+    let before = s.pronouns("alice");
     let long = format!(
         "/pronouns {}",
         "a".repeat(hxd_core::pronouns::MAX_CHARS + 1)
@@ -285,7 +271,7 @@ async fn a_value_is_refused_whole_and_only_a_change_made_waits_its_turn() {
             "{text:?}: {answer}"
         );
     }
-    assert_eq!((s.file("alice"), s.pronouns("alice")), before);
+    assert_eq!(s.pronouns("alice"), before);
 
     // Space before the value and a line ending after it are the
     // message's, not the value's, as for every command.
@@ -415,9 +401,6 @@ async fn account_editors_leave_the_users_pronouns_as_they_are() {
         (alice.name.as_str(), alice.pronouns.as_deref()),
         ("Al", Some("she/her"))
     );
-    if let Some(text) = s.file("alice") {
-        assert!(text.contains("[profile]\npronouns = \"she/her\""), "{text}");
-    }
     assert!(info(&mut admin, alice_uid)
         .await
         .windows(18)
@@ -512,27 +495,6 @@ async fn pronouns_set_on_either_wire_show_on_the_other() {
         .unwrap();
     assert!(changed.data["user"].get("pronouns").is_none());
 
-    // SIGHUP's reload, which the store does without: part 8 removes it,
-    // and what follows with it.
-    if cfg!(feature = "store-accounts") {
-        return;
-    }
-    // An operator's edit, applied by a reload, is told the same way.
-    unread(&mut dave).await;
-    let path = s.accounts.join("dave.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, text.replace("he/him", "xe/xem")).unwrap();
-    s.core.reload_accounts();
-    let changed = watcher
-        .event_where("user_changed", |d| {
-            d["user"]["uid"] == dave_uid && d["user"]["pronouns"] == "xe/xem"
-        })
-        .await
-        .unwrap();
-    assert_eq!(changed.data["user"]["nick"], "dave");
-    // A row's change alone: dave's own session is told no account
-    // change.
-    assert!(!unread(&mut dave).await.contains(&push::SELFINFO));
     let synced = watcher.sync().await.unwrap();
     assert_eq!(told(&mut watcher, dave_uid), 0);
     let users = synced["users"].as_array().unwrap();
@@ -598,30 +560,4 @@ async fn the_pronouns_request_is_refused_as_the_command_is() {
         .request("pronouns", json!({ "pronouns": "she/her" }))
         .await;
     assert_eq!(refused(r), "not_available");
-}
-
-#[tokio::test]
-#[cfg_attr(
-    feature = "store-accounts",
-    ignore = "SIGHUP's account reload, which the store does without: part 8 removes it, and this test with it"
-)]
-async fn a_reload_that_recolors_a_role_with_the_pronouns_still_tells_self_info() {
-    let td = tempfile::tempdir().unwrap();
-    let s = started(td.path()).await;
-    let roles = td.path().join("roles.toml");
-    std::fs::write(&roles, "[role.crew]\ncolor = 0x112233\n").unwrap();
-    let path = s.accounts.join("dave.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("roles = [\"crew\"]\n{text}")).unwrap();
-    s.core.reload_accounts();
-    let mut dave = login(&s, "dave", None).await;
-    unread(&mut dave).await;
-
-    // The role's color is a classic client's to redraw, whatever else
-    // the reload changed.
-    std::fs::write(&roles, "[role.crew]\ncolor = 0x445566\n").unwrap();
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("{text}[profile]\npronouns = \"xe/xem\"\n")).unwrap();
-    s.core.reload_accounts();
-    assert!(unread(&mut dave).await.contains(&push::SELFINFO));
 }

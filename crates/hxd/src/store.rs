@@ -16,9 +16,11 @@ use crate::{database_path, Config, InboxSync};
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreSection {
-    /// The core file. Absent, the file the sections resolve to: `[inbox]
-    /// db`, else `[history] db`, else `[news] db`, else `hxd-ng.db` in
-    /// the directory that holds `[paths] accounts`.
+    /// The core file, which a server requires named (D16). Absent, the
+    /// file the sections resolve to, which the commands read and a start
+    /// names in its refusal: `[inbox] db`, else `[history] db`, else
+    /// `[news] db`, else `hxd-ng.db` in the directory that holds `[paths]
+    /// accounts`.
     pub path: Option<PathBuf>,
     /// The core file's `synchronous`. Absent, `[inbox] sync`.
     pub sync: Option<InboxSync>,

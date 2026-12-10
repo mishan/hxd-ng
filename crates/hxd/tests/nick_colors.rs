@@ -332,21 +332,11 @@ async fn a_user_who_chose_no_color_is_drawn_in_their_roles() {
     set_color(&mut tess, NO_COLOR).await;
     assert_eq!(change_color(&mut bob, uid).await, 0x0033_6699);
 
-    // SIGHUP's reload, which the store does without: part 8 removes it,
-    // and what follows with it.
-    if cfg!(feature = "store-accounts") {
-        return;
-    }
-    // Recolored by hand and reloaded: no row is sent for it, a list
-    // shows it, and the ng client is told how roles look now.
-    std::fs::write(
-        td.path().join("roles.toml"),
-        "[role.staff]\nposition = 10\ncolor = 0x445566\n\
-         [role.crew]\nposition = 5\ncolor = 0x112233\n\
-         [role.plain]\nposition = 20\n",
-    )
-    .unwrap();
-    server.core.reload_accounts();
+    // Recolored by the operator: no row is sent for it, a list shows it,
+    // and the ng client is told how roles look now.
+    let (name, changes) = ("staff".to_string(), vec!["color=0x445566".to_string()]);
+    let op = hxd::admin::Op::RoleSet { name, changes };
+    hxd::admin::run(&server.core, &hxd::Config::default(), &op).unwrap();
     watcher
         .event_where("roles_changed", |d| {
             d["list"]

@@ -40,7 +40,7 @@ its title.
 
 ```sh
 cargo build --workspace
-cargo run --bin hxd           # config: hxd-ng.toml (all keys optional)
+cargo run --bin hxd           # config: hxd-ng.toml (every key optional but [store] path)
 ```
 
 The [hx-libs](https://github.com/mishan/hx-libs) workspace provides
@@ -85,7 +85,7 @@ been exercised on newer toolchains; CI runs stable.
 | `hxd-testclient` | Scripted clients for the server's own tests: the classic wire over TCP or TLS, framed with the pinned `hxproto` rather than the server's framer and read through a buffer so a timeout cannot cut a frame, with the instant messaging extension's requests built and replies read by `hxproto`'s own (`messaging.rs`), and the ng wire with every event's seq checked as it arrives. Both keep what arrives while they wait for something else. Shared by `hxd-load` and the e2e suites. |
 | `hxd-load` | The load harness (`docs/load-testing.md`): scenarios from TOML — the login storm, public chat, the slow consumer, churn — open-loop, timed from when each thing was due, with the server's invariants checked under load and a JSON report. `hxd-load accounts` writes the accounts churn logs in to. Its `tests/` run each scenario small against a real server. |
 | `hlrelay` | A relay (`docs/hotline-ng-auth.md` §10.2, `docs/relay.md`): discovery, `/trtp` and `/htxf` in front of a classic server that has never heard of Hotline-ng, each socket copied to a TCP connection of its own. Knows nothing about the bytes it carries and does not authenticate. |
-| `hxd` | The binary: config, wiring, the core file and where each store is placed beside it, the one resolver of every store's path, the start's checks of each separate store against the core file, its replay and run ids, the lock a running server holds, and `hxd store recreate` (`store.rs`), the HOPE secrets' key file and `hxd hope clear` (`hope.rs`), the ng sweeper task, the voice media pump, the news feed poller (`feeds.rs`), `HXD_DEBUG` tracing, the operator's commands (`hxd account` in `accounts.rs`, `hxd role` in `roles.rs`, `hxd ban` and the rest of moderation in `moderation.rs`, `hxd link` in `link.rs`, `hxd room` and the rooms file in `rooms.rs`, `hxd emoji` in `emoji.rs`, the accounts' import at a core file's first start in `import.rs`, `hxd identity successor` and `handover` and the files the server key's handovers are served from in `handover.rs`), the classic wire's device proof checked by the ng port's identity state (`device.rs`), and behind the `metrics` feature the recorder `GET /metrics` renders (`metrics.rs`, `docs/metrics.md`). Its `tests/` hold the e2e suites. |
+| `hxd` | The binary: config, wiring, the core file and where each store is placed beside it, the one resolver of every store's path, the start's checks of each separate store against the core file, its replay and run ids, the lock a running server holds, and `hxd store recreate` (`store.rs`), the HOPE secrets' key file and `hxd hope clear` (`hope.rs`), the ng sweeper task, the voice media pump, the news feed poller (`feeds.rs`), `HXD_DEBUG` tracing, the operator's commands (`hxd account` in `accounts.rs`, `hxd role` in `roles.rs`, both through the running server's admin socket or direct to the core file in `admin.rs`, `hxd ban` and the rest of moderation in `moderation.rs`, `hxd link` in `link.rs`, `hxd room` and the rooms file in `rooms.rs`, `hxd emoji` in `emoji.rs`, the accounts' import at a core file's first start in `import.rs`, which renames the accounts directory and the roles file `.imported` (SIGHUP reads neither), `hxd identity successor` and `handover` and the files the server key's handovers are served from in `handover.rs`), the classic wire's device proof checked by the ng port's identity state (`device.rs`), and behind the `metrics` feature the recorder `GET /metrics` renders (`metrics.rs`, `docs/metrics.md`). Its `tests/` hold the e2e suites. |
 
 `tools/ng-client.mjs` is an interactive ng test client (Node 22+, or
 `npm install` in tools/ for the `ws` fallback) — `/drop` exercises
@@ -227,8 +227,8 @@ someone who was not in the room.
 
 **The access bitmap is shared wire vocabulary; don't squat on bits.**
 Reserved bits stay reserved (fogWraith allocates upward from 55).
-Server-local policy that never crosses the wire goes in the account files'
-`[extra]` section instead (`can_detach`, `set_subject`).
+Server-local policy that never crosses the wire goes in an account's
+`[extra]` keys instead (`can_detach`, `set_subject`; `hxd account extra`).
 
 **Session-token trust is `(uid, serial)`.** uids recycle; serials never.
 Tokens are CSPRNG bytes stored as SHA-256, compared in constant time. The
@@ -383,8 +383,10 @@ Three layers, all `cargo test --workspace`:
   every read answered as the files answered it and every account
   logging in on both wires and by HOPE as before, every refusal told
   alike, a refused import changing nothing, a start stopped before its
-  renames finished by the next, a new install's guest made once, and
-  `[store] path` required once the accounts are in it; cases of
+  renames finished by the next, a new install's guest made once,
+  `[store] path` required once the accounts are in it, and every
+  operator's write before the import refused as due and writing no file;
+  cases of
   `accounts.rs`, `identity.rs` and `portable_friends.rs` that write
   accounts run again on it, in each file's `on_store`),
   `accounts.rs` (the 1.5 user editor and the ng `accounts` family: each
@@ -392,8 +394,8 @@ Three layers, all `cargo test --workspace`:
   touch, an edit keeping the file's comments, a change reaching the
   account's sessions on both wires, `[extra]` policy no edit may give
   away, the classic editor leaving the bits above its tier as they
-  were, `hxd account` applied by a reload, a role's grants reaching
-  its holders at login and an `hxd role` edit reaching them on reload,
+  were, a role's grants reaching its holders at login and an `hxd
+  role` or `hxd account` edit reaching them over the admin socket,
   a role given with `/role` only by someone holding what it grants and
   reaching its holder on both wires and in Get User Info, a classic
   save leaving a role changed while the editor was open as it is, and
@@ -792,7 +794,8 @@ Three layers, all `cargo test --workspace`:
   told how long to wait, and the request limit answering `rate_limited`
   and then serving again, and still refusing after a resume; and Get
   Emoji's burst, then `RateLimited`, then its rate, never charged spam
-  points),
+  points; and a login finding every password check taken refused busy
+  on both wires),
   `http_limits.rs`
   (the ng port's own counts: plain HTTP and a WebSocket past an
   address's connections closed unanswered, the ceiling on everyone's
@@ -937,7 +940,8 @@ Three layers, all `cargo test --workspace`:
   <target>`.
 - **End-to-end, out of process**, in `e2e/` — `cd e2e && npm test`.
   These start the *binary*: a real config file `hxd` parses itself, a
-  real directory it bootstraps into, real sockets. That is a layer the
+  real directory it bootstraps into, real sockets, and its accounts
+  made with `hxd account import` over the admin socket. That is a layer the
   suites above, `ng_only.rs` aside, deliberately do not reach, since they
   build `Core` / `ServerCtx` / `NgCtx` by hand — so `Config::load`,
   `check_config`, the feature-gated section errors, the ng sweeper and
@@ -984,12 +988,9 @@ cargo test --workspace
 cargo test --workspace --features hxd/metrics --lib
 cargo test -p hxd --features metrics --test metrics
 cargo test --workspace --features hxd/coalesce-default   # [server] coalesce on
-cargo clippy --workspace --all-targets --features hxd/store-accounts -- -D warnings
-cargo test --workspace --features hxd/store-accounts     # accounts on the store
 node --check tools/ng-client.mjs
 cd e2e && npm install && npm test   # needs a sibling ../hx-ng; CI pins it
 cd e2e && HXD_E2E_COALESCE=1 npm test
-cd e2e && HXD_E2E_STORE=1 npm test     # built with hxd/store-accounts
 docker build -t hxd-ng . && docker/smoke-test.sh hxd-ng
 HXD_TEST_UNIQUSH=... cargo test -p hxd-push-uniqush --test uniqush  # needs a uniqush; CI's uniqush job
 ```
