@@ -207,6 +207,9 @@ jobs:
       fail-fast: false
       matrix:
         coalesce: ["off", "on"]
+        # The accounts on the store (`hxd/store-accounts`), which every
+        # case must pass before it can become the default.
+        store: ["off", "on"]
     steps:
       - uses: actions/checkout@v4
 
@@ -248,3 +251,4 @@ jobs:
         working-directory: e2e
         env:
           HXD_E2E_COALESCE: ${{ matrix.coalesce == 'on' && '1' || '0' }}
+          HXD_E2E_STORE: ${{ matrix.store == 'on' && '1' || '' }}

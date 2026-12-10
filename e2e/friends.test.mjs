@@ -16,7 +16,7 @@ import { after, before, describe, test } from 'node:test';
 
 import { fleet } from './harness/client.mjs';
 import { hdr, legacyFleet, tag, toText } from './harness/legacy.mjs';
-import { startFailing, startServer } from './harness/server.mjs';
+import { hxdCommand, startFailing, startServer } from './harness/server.mjs';
 
 const account = (name, messaging = true) => `name = "${name}"
 password = "pw-${name}"
@@ -55,15 +55,6 @@ const code = (pending) =>
   );
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function logged(server, pattern, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (server.lines.some((l) => pattern.test(l))) return;
-    await sleep(25);
-  }
-  assert.fail(`the server never logged ${pattern}\n${server.log()}`);
-}
 
 /** `a` and `b` friends, as two clients make them. */
 async function befriend(a, b) {
@@ -460,9 +451,8 @@ describe('instant messaging', () => {
     assert.equal(before.conn.messaging.takes_part, false);
     assert.equal(await code(before.conn.findUser('alice')), 'access_denied');
 
-    server.account('wes', account('wes'));
-    server.proc.kill('SIGHUP');
-    await logged(server, /SIGHUP: accounts reloaded/);
+    const given = hxdCommand(server, ['account', 'access', 'wes', 'messaging=on']);
+    assert.equal(given.status, 0, given.stderr);
     assert.equal(await code(before.conn.findUser('alice')), 'access_denied');
 
     const after = await login('wes');

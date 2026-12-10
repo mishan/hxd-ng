@@ -1,0 +1,20 @@
+# P-1: an account with a large mailbox deleted while others send. The
+# delete purges the mailbox under the locks a send takes; the sends due
+# while it runs are timed apart (purge.sent_during).
+
+[target]
+legacy = "127.0.0.1:5500"
+ng = "127.0.0.1:5700"
+metrics = true
+accounts = { prefix = "churn", count = 200, password = "pw" }
+admin = { login = "mod", password = "pw" }
+
+[run]
+scenario = "purge"
+duration = 10
+
+[purge]
+mail = 10000
+senders = 4
+msg_rate = 200
+delete_at = 3

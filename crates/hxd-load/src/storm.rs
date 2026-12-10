@@ -90,6 +90,7 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
     let end = start + ctx.duration();
     let every = Duration::from_secs_f64(s.ramp_every);
     let senders = send_until(ctx, senders, start, end);
+    let spray = spray(ctx, start, end);
     let mut tasks = Vec::new();
     let mut due = start;
     let mut i = 0usize;
@@ -175,6 +176,9 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
     }
     for t in tasks {
         let _ = t.await;
+    }
+    if let Some(spray) = spray {
+        let _ = spray.await;
     }
     for t in senders {
         let m = t.await.expect("a sender task does not panic");
@@ -597,6 +601,87 @@ fn send_until(
         .collect()
 }
 
+/// `unknown_rate` logins a second to accounts that do not exist, from
+/// `start` to `end`, each timed from when it was due to its refusal; one
+/// that logs in is an error.
+fn spray(ctx: &Arc<Ctx>, start: Duration, end: Duration) -> Option<JoinHandle<()>> {
+    let rate = ctx.scenario.login_storm.unknown_rate;
+    let ng = ctx.scenario.target.ng?;
+    (rate > 0.0).then(|| {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let mut tries = Vec::new();
+            for seq in 0.. {
+                let due = start + Duration::from_secs_f64(seq as f64 / rate);
+                if due >= end {
+                    break;
+                }
+                let ctx = ctx.clone();
+                tries.push(tokio::spawn(async move {
+                    tokio::time::sleep_until((ctx.t0 + due).into()).await;
+                    let login = format!("nobody-{}-{seq}", ctx.run);
+                    let nick = ctx.nick('U', seq);
+                    let sources = ctx.scenario.login_storm.unknown_sources;
+                    let from = (sources > 0).then(|| source(seq % sources));
+                    // A busy refusal comes before the password is
+                    // checked, so it is tried again, as any login is.
+                    let tried =
+                        crate::member::retry_busy(&ctx, || login_from(ng, from, &login, &nick))
+                            .await;
+                    match unknown_refused(tried.map(drop)) {
+                        Ok(()) => ctx
+                            .stats
+                            .record("login.unknown", ctx.t0.elapsed().saturating_sub(due)),
+                        Err(e) => ctx.stats.error("login.unknown", &e),
+                    }
+                }));
+            }
+            for t in tries {
+                let _ = t.await;
+            }
+        })
+    })
+}
+
+/// Whether a login to no account was answered as one: refused as a
+/// failed login, after the server checked its password, and not as busy
+/// or by a connection that never got that far.
+pub(crate) fn unknown_refused(tried: Result<(), hxd_testclient::Error>) -> Result<(), String> {
+    match tried {
+        Err(hxd_testclient::Error::Refused { code, .. }) if code == "login_failed" => Ok(()),
+        Ok(()) => Err("logged in".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Spray source `k`: an address of the loopback network of its own, so
+/// that the server holds each to its own limits.
+fn source(k: usize) -> std::net::IpAddr {
+    let n = 1 + k as u32;
+    std::net::Ipv4Addr::new(127, 1, (n >> 8) as u8, n as u8).into()
+}
+
+/// A login over ng with a wrong password, from `from` where given, else
+/// from the harness's own address.
+async fn login_from(
+    ng: std::net::SocketAddr,
+    from: Option<std::net::IpAddr>,
+    login: &str,
+    nick: &str,
+) -> Result<(), hxd_testclient::Error> {
+    use hxd_testclient::{ng::Client, Error};
+    let Some(from) = from else {
+        return Client::account(ng, login, "wrong", nick).await.map(drop);
+    };
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.bind((from, 0).into())?;
+    let tcp = (tokio::time::timeout(Duration::from_secs(10), socket.connect(ng)).await)
+        .map_err(|_| Error::Timeout)??;
+    let mut c = Client::over(Box::new(tcp), &format!("ws://{ng}/ng")).await?;
+    let params = json!({ "login": login, "password": "wrong", "nick": nick });
+    c.login(params).await.map(drop)
+}
+
 /// The tag every waiting message carries, unique to the run.
 fn waiting(ctx: &Ctx) -> String {
     format!("{} waiting", ctx.run)
@@ -604,7 +689,7 @@ fn waiting(ctx: &Ctx) -> String {
 
 /// Read and drop what a sender is sent until `at`: the storm's joins and
 /// parts, which a sender that stopped reading would be dropped for.
-async fn drain_until(m: &mut Member, at: Instant) -> Result<(), hxd_testclient::Error> {
+pub(crate) async fn drain_until(m: &mut Member, at: Instant) -> Result<(), hxd_testclient::Error> {
     let Conn::Ng(c) = &mut m.conn else {
         unreachable!("senders are ng");
     };
@@ -619,7 +704,7 @@ async fn drain_until(m: &mut Member, at: Instant) -> Result<(), hxd_testclient::
 }
 
 /// A private message to account `j`, answered.
-async fn send(ctx: &Ctx, m: &mut Member, j: usize, text: &str) -> Result<(), String> {
+pub(crate) async fn send(ctx: &Ctx, m: &mut Member, j: usize, text: &str) -> Result<(), String> {
     let Conn::Ng(c) = &mut m.conn else {
         unreachable!("senders are ng");
     };
@@ -736,4 +821,33 @@ async fn watch_joins(
         )
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use hxd_testclient::Error;
+
+    use super::unknown_refused;
+
+    /// Only a refusal as a failed login is a login to no account answered
+    /// as one; a busy refusal, a dropped connection and a timeout never
+    /// reached the password, and a login that went through is wrong.
+    #[test]
+    fn only_a_failed_login_counts_as_an_unknown_login_refused() {
+        let refused = |code: &str| {
+            Err(Error::Refused {
+                code: code.into(),
+                text: String::new(),
+            })
+        };
+        assert_eq!(unknown_refused(refused("login_failed")), Ok(()));
+        for tried in [
+            refused("rate_limited"),
+            Err(Error::Timeout),
+            Err(Error::Closed),
+            Ok(()),
+        ] {
+            assert!(unknown_refused(tried).is_err());
+        }
+    }
 }

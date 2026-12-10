@@ -1063,9 +1063,14 @@ until its next login rehashes it (question 2), which says it exists and
 is old. And dummy verifies share the verify bound with real ones: a
 spray of unknown logins from many addresses, each under its own
 throttle, can queue real logins behind it. `logins_in_flight` already
-refuses past capacity rather than queuing; slice 5 measures a spray
-beside a storm and reports whether a bound of its own is
-needed.
+refuses past capacity rather than queuing. Measured (5c part 7,
+below): a spray of 200 a second, about what six verifies at once take,
+leaves a storm of password logins nothing, and gets no bound of its
+own, since one would let a refusal's time tell an unknown login from a
+known one; the limits of `[limits]` as they ship, per address on the
+ng port and on failed logins, are what hold a spray back: they hold one
+from a few addresses to a trickle, and one from a few hundred reaches
+the store's verifies (§17, 5c part 7).
 
 The parameters are m = 19 MiB, t = 2, p = 1, a 16-byte random salt and
 a 32-byte output. Measured with `hxd-core`'s `password_cost` example (a
@@ -1077,10 +1082,8 @@ parallelism there) reach no more, take 110 ms each and hold about 460
 MiB; 96 asked for at once under a bound of 24 hold no more than 24 do.
 The bound is therefore memory and latency, not throughput, and slice 5
 sizes it from these numbers and the login storm, likely well below the
-available parallelism. hxd-load's login storm against password accounts
-with `logins_in_flight` at its default, p50/p99 login time and busy
-refusals against today's baseline, and a spray of unknown logins beside
-it, are measured when slice 5 wires the store.
+available parallelism. 5a set it to half the available parallelism,
+at most six; 5c part 7 measured it in the server (§17).
 
 Verifies run on the blocking pool (`password::Verifier`), at most
 `running` at once, separate from `logins_in_flight`, so the memory a
@@ -1197,7 +1200,9 @@ measured at the account counts §8 allows (`hxd-session`'s
 account with HMAC-SHA256 or HMAC-SHA1 and 0.5 with HMAC-MD5, so 2-5
 ms an attempt at ten thousand accounts and 21-49 ms at a hundred
 thousand, all of it on the connection's task before any throttle: at
-the larger counts a cost for slice 5 to keep off the executor threads. An account with a
+the larger counts a cost on the connection's task, to move to the
+blocking pool where a server holds that many (measured again in 5c
+part 7). An account with a
 password and no secret is therefore not found by `resolve`, and its HOPE
 login reads exactly as an unknown login's: a dummy open, refused, charged
 as an unknown login's guess. Which accounts are in that state is logged
@@ -1531,10 +1536,13 @@ the server a wait.
 What grows is the mail purge, which today runs
 after `friend_writes` is dropped and now runs inside the commit that
 holds it, so a large mailbox stalls friend acts and sends for as long;
-it is measured with hxd-load against a build on the store (5c, part
-7), before the switch, and
-the gate decides the bound (a purge could be chunked into commits, each atomic, the account
-gone in the first, the rest owed as core jobs). A rotation's commit holds
+measured (§17, 5c part 7), the purge holds about 3.5 ms per thousand
+messages on the store, and the files' delete stalls sends for as long,
+so the store adds no stall a server has not had. No chunking before the
+switch: a purge could be chunked into commits, each atomic, the account
+gone in the first, the rest owed as core jobs, once a mailbox past
+about 25,000 messages, whose purge would hold sends past 100 ms, is a
+mailbox a server keeps. A rotation's commit holds
 `rotations`, `friend_writes`, `ban_writes`, `flushing` and `pm_reacting`
 for the core moves alone, under `account_writes`, which #511 has it hold
 from start to end; its
@@ -2135,7 +2143,8 @@ test.
   `accounts.rs`'s comment-keeping cases are deleted with the feature
   (M3).
 - **Node e2e**: the harness's `server.account(login, toml)` imports
-  through `hxd account import` (direct before start, the socket after);
+  through `hxd account import` over the running server's socket, and
+  files there before the first start are its import;
   new cases for upgrade from an accounts directory and for the round
   trip through a real binary.
 - **hxd-load**: `hxd-load accounts` keeps writing a TOML directory, which
@@ -2611,16 +2620,94 @@ waits for the last.
        on the files alone. Ignored on the store, each saying why: the
        tests of SIGHUP's account reload, and of a core file found with
        none named, which part 8 rewrites.
-     - **Part 6**: the Node harness's `server.account()` through `hxd
-       account import --if-absent` on the store, the cases that read
-       account files or reload them on SIGHUP made backend-agnostic, an
-       upgrade from an accounts directory and the CLI over a real
-       binary's socket, and a CI job.
-     - **Part 7**: hxd-load against the feature's release build: the
-       login storm against the files' baseline, a spray of unknown
-       logins beside it, the verify bound, `resolve`'s cost at large
-       account counts, and a delete of a large mailbox for §9's purge
-       hold; whether the purge is chunked is decided from it.
+     - **Part 6** (built): with `HXD_E2E_STORE=1`, the Node suite on a
+       binary built with the feature, the harness's `server.account()`
+       through `hxd account import` over the socket (without
+       `--if-absent`, so a case that made one account twice would be
+       refused aloud); the cases that read account files or reloaded
+       them on SIGHUP read and write through `hxd account access` and
+       `show`, on both backends (`show` now names an account's
+       pronouns); an accounts directory there before the first start,
+       imported and set aside on the store, and an account the command
+       line makes beside a running server; and the e2e CI job's
+       matrix run on the store too, coalescing on and off.
+     - **Part 7** (built): hxd-load against a release build with
+       `metrics`, on the files and with the feature, back to back
+       (`baseline/store.sh`): `[login_storm] unknown_rate`, a spray of
+       logins to no account beside a storm, and the `purge` scenario,
+       an account with a large mailbox deleted while others send. On
+       the build host, a 12-core, 24-thread desktop CPU shared with
+       other work (load 6 to 7 at the start, 1.5 at the end), server
+       and harness pinned to halves of the cores by `run.sh`, each run
+       three times; the spread is the range of the three.
+
+       | Run | Files | Store |
+       |---|---|---|
+       | Storm, 200 accounts, 100 a second rising by 50 every 5 s: knee | none past 650 a second (p99 under 11 ms) | 200 a second |
+       | Storm at 100 to 150 a second: login p99 | 3.7 to 5 ms | 20 to 26 ms |
+       | Storm, logins given up (busy past 14.5 s) | 0 | 9,543 to 9,928 of 19,346 to 19,480 |
+       | Storm with 200 unknown logins a second: knee | p99 under 13 ms throughout | the first step, 100 a second |
+       | That spray answered as a failed login | all 12,000, p99 2.6 to 2.8 ms | 4,688 to 4,703 of 12,000, p50 786 to 790 ms; the rest gave up busy |
+       | The storm's logins beside it: p50 | 2.1 to 4.1 ms | 1,442 to 1,468 ms |
+       | Purge, delete of 1,000 / 10,000 / 25,000 / 50,000 messages | 4 to 5 / 30 to 36 / 73 to 78 / 173 to 180 ms | 5 to 7 / 31 to 32 / 73 to 80 / 163 to 179 ms |
+       | Purge, a send due during the 50,000's delete: max | 170 to 176 ms | 164 to 180 ms |
+
+       What they mean. The store's logins are bound by argon2: six
+       verifies at once take about 200 a second, as §6.1's benchmark
+       found, and past it a storm is refused busy and gives up; the
+       files compare plaintext and never come near. That is the price
+       of hashed passwords, and `logins_in_flight` keeps it a refusal,
+       never a queue (the server's memory stayed under 900 MB). A spray
+       of unknown logins spends a dummy verify each, by design, so the
+       two share the one bound: 200 unknown logins a second are already
+       what it takes, and a storm beside them is past its knee from its
+       first step. An earlier run counted a spray's busy refusals,
+       answered before any password is checked, as its answers, and so
+       found its refusals fast (p99 180 to 216 ms) and the knee at 150
+       a second; retried as a client retries them, the knee does not
+       stand. Its refusals wait behind real logins, as
+       indistinguishable timing wants.
+
+       Those runs lifted the failed-login and connection limits. With
+       them as they ship, and 127.0.0.1, where the storm's people come
+       from, exempt while the spray's addresses are not, a steady storm
+       of 50 password logins a second beside 200 unknown logins a second
+       from each count of addresses (`unknown_sources`, the loopback
+       network's), three runs of each, the build host's load 4 to 7:
+
+       | Spray from | Spray reaching a verify (of 12,000) | Real logins, files: p50 / p99 | Real logins, store: p50 / p99 |
+       |---|---|---|---|
+       | 1 address | 34 | 2.8 to 3 / 3.7 to 5.2 ms | 15 to 16.5 / 17.7 to 21.6 ms |
+       | 8 | 272 | 2.8 to 3.2 / 3.6 to 6.1 ms | 15.4 to 16.1 / 22.8 to 23.6 ms |
+       | 256 | files 8,672; store 6,726 to 6,945 | 3 to 3.2 / 3.7 to 5.2 ms | 134 to 150 ms / 0.8 to 1.3 s |
+       | 4,096 | files 12,000; store 8,935 to 9,273 | 3 to 3.1 / 3.7 to 4.2 ms | 225 to 301 ms / 11.4 s, 12 to 24 given up |
+
+       Every spray login that reached no verify was answered 429 at the
+       ng port's upgrade, by its per-address connection limit; each
+       address got about 34 failed logins a minute through. So from a
+       handful of addresses the limits leave the store as untouched as
+       the files, whose plaintext compare no spray reaches at all; from
+       a few hundred addresses, about what it takes for 34 a minute
+       each to fill the verifies a storm leaves, real logins wait a
+       second, and from thousands, eleven, some giving up. The exposure
+       the switch adds is real, but it takes an attacker with hundreds
+       of addresses sending as fast as the limits let each one, which
+       modest traffic does not bring; what to do about it is decided
+       from these numbers. The purge's hold is
+       linear and the same on both backends, so the switch adds no
+       stall; at the default `max_queued` of 200, with read mail kept
+       besides, a mailbox holds thousands at most, a hold of tens of
+       milliseconds, under the 100 ms threshold judged by: a send held
+       longer than that is one a person notices, and 25,000 messages
+       is where the purge reaches it. `resolve` (§6.2), run on its own
+       three times: 0.18 to 0.2 microseconds an account with SHA-1,
+       0.45 to 0.47 with MD5, so 45 ms an attempt at 100,000 accounts,
+       as 4b found; still on the connection's task, which part 8 or
+       later moves to the blocking pool if a server holds that many.
+       One number looks wrong and is not this part's: filling a
+       mailbox grows faster than its size, 6.5 s for 10,000 messages,
+       35 s for 25,000 and 140 s for 50,000, on both backends, as if
+       each stored message cost a count of the mailbox.
      - **Part 8**, the flip: the feature on by default; SIGHUP's account
        and role reload gone; a direct command refusing while the import
        is due (§11.1); the Docker entrypoint and smoke test of §12, the
@@ -2728,8 +2815,8 @@ Flags on decisions made before this design:
 - **D7 drops dangling role names** where M3 says the model is unchanged;
   the alternative is no foreign key and a dangling name kept.
 - **The mail purge's hold.** A delete purges mail inside the commit
-  that holds `friend_writes` (§9); measured at 5c, once hxd-load
-  reaches the store.
+  that holds `friend_writes` (§9); measured at 5c part 7: linear, about
+  3.5 ms a thousand messages, the same as the files', and not chunked.
 - **Existing gap, out of scope.** An article's authorship is keyed by
   login for an account with no link, and a delete leaves it, so a later
   account of that login reads as the author; out of scope (question 13).

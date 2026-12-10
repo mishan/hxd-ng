@@ -188,6 +188,9 @@ pub(crate) fn describe(a: &Account) -> String {
     if !a.roles.is_empty() {
         out += &format!("  roles: {}\n", a.roles.join(" "));
     }
+    if let Some(pronouns) = &a.pronouns {
+        out += &format!("  pronouns: {pronouns}\n");
+    }
     out += &format!("  access: {}", names.join(" "));
     if !raw.is_empty() {
         out += &format!("\n  raw_bits: {raw:?}");

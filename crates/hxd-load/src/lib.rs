@@ -38,6 +38,7 @@ pub mod ledger;
 pub mod member;
 pub mod moderation;
 pub mod proxy;
+pub mod purge;
 pub mod reactions;
 pub mod report;
 pub mod requests;
@@ -188,6 +189,7 @@ pub async fn run_on(
         Kind::Requests => requests::run(&ctx, proxy.as_ref()).await?,
         Kind::Moderation => moderation::run(&ctx).await?,
         Kind::Reactions => reactions::run(&ctx).await?,
+        Kind::Purge => purge::run(&ctx).await?,
     };
 
     // Everyone this run brought has left; every roster should say so.

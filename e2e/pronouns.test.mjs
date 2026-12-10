@@ -11,15 +11,13 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 
 import { CAP_PRONOUNS, pronounsValid } from '@hotline-ng/client';
 
 import { fleet } from './harness/client.mjs';
 import { hdr, legacyFleet, req, tag, toText } from './harness/legacy.mjs';
-import { startServer } from './harness/server.mjs';
+import { hxdCommand, startServer } from './harness/server.mjs';
 
 const account = (name, more = '') => `name = "${name}"
 password = "pw"
@@ -163,7 +161,13 @@ describe('pronouns on a server that shows none', () => {
     assert.ok(!dana.conn.caps.includes(CAP_PRONOUNS), JSON.stringify(dana.conn.caps));
     assert.equal(dana.conn.self.pronouns, undefined);
     assert.equal((await refusal(dana.conn.setPronouns('they/them')))?.code, 'not_available');
+    const shown = () => {
+      const r = hxdCommand(server, ['account', 'show', 'dana']);
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout;
+    };
+    assert.match(shown(), /pronouns: they\/them/, 'kept, though not shown');
     assert.deepEqual(await dana.conn.setPronouns(null), {});
-    assert.doesNotMatch(readFileSync(join(server.dir, 'accounts', 'dana.toml'), 'utf8'), /pronouns/);
+    assert.doesNotMatch(shown(), /pronouns/);
   });
 });
