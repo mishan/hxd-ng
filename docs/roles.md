@@ -77,8 +77,9 @@ every moderator. KDX had account *classes* for this; Discord has
   `file_list`, `file_getinfo`, `attach_news`, `moderate` and
   `can_spam`. Account writes are taken one at a time, and
   `apply_account` copies the backend's `Account` onto every session of
-  it and sends `AccountChanged` (§3 there). SIGHUP applies edits made
-  outside the server (`Core::reload_accounts`).
+  it and sends `AccountChanged` (§3 there). `hxd account` and `hxd
+  role` reach a running server over its admin socket and are applied
+  the same way.
 - The frontends gate on their own copy of the account, fed by
   `AccountChanged`.
 - The classic editor (350–353) reads and writes an 8-byte bitmap, and
@@ -117,10 +118,12 @@ a gate (§10).
 
 ### 2.3 Where roles live
 
-One file, `[roles] file` (default `roles.toml`, in the working
-directory like every relative path in the config),
-edited through `toml_edit` so comments survive, like account files and
-the rooms file:
+In the core file, with the accounts (account-store.md §11), edited by
+`hxd role` and ng administrators. A server from before kept them in one
+file, `[roles] file` (default `roles.toml`, in the working directory
+like every relative path in the config), which its first start imports
+and renames `.imported`; this is that file's form, and an account
+file's, as the import reads them:
 
 ```toml
 # Roles on this server. hxd role and ng administrators edit this file.
@@ -162,8 +165,9 @@ send_media = false      # an override: regulars may, Alice may not
 - **A name in `roles` that no role has** is a startup warning and
   grants nothing, like an unknown access key. A restriction's name
   there is the same warning: restrictions are applied, not held (§9).
-- **A roles file that does not parse** is a startup error, and on a
-  reload leaves the roles as they were and logs why. A server that came
+- **A roles file that does not parse** is a startup error, refusing the
+  first start's import (the roles are kept in the core file after it,
+  account-store.md §11). A server that came
   up without its roles would come up without every restriction's
   definition, and a mute that silently lifts at a restart is worse than
   a server that will not start. A file naming an access key that does
@@ -174,12 +178,9 @@ send_media = false      # an override: regulars may, Alice may not
 - **`false` in a role means nothing**, so `hxd role access … KEY=off`
   removes the key rather than writing it.
 - **Writes are serialized** under the account-write lock, held from
-  the file write through telling the last holder, as an account edit
-  holds it. The file is written whole and renamed into place. `hxd
-  role` writes it beside a running server without the lock: the server
-  reads the file as it is on disk just before changing it, so an edit
-  made since is kept, and it is what new logins resolve with from then
-  on. Sessions already logged in are given a hand edit by SIGHUP.
+  the store's commit through telling the last holder, as an account
+  edit holds it. `hxd role` beside a running server writes through it,
+  over the admin socket.
 
 ## 3. Resolving an account
 
@@ -259,10 +260,10 @@ its writer's byte budget like any other burst. A role's color
 reaches classic clients as each holder's next 301 or login, not as a
 burst of its own.
 
-`hxd role` edits the file, as `hxd account` does an account's, and the
-operator sends SIGHUP (`systemctl reload`); `Core::reload_accounts`
-then reads the roles again and re-resolves every session, keeping its
-mask. A hand edit of the roles file is followed by the same signal.
+`hxd role` edits the roles, as `hxd account` does an account, over a
+running server's admin socket; the server re-resolves every session at
+once, keeping its mask. The roles file is read only by the first
+start's import, so a hand edit of it after that changes nothing.
 
 ## 5. Who may
 
@@ -954,15 +955,13 @@ the room. Both should exist.
   as overrides.
 - **`hxd role`**: `list`, `show <name>`, `add <name> [--title …]
   [--color …] [--position n] [--access KEY,…]`, `access <name>
-  KEY=on|off…`, `extra <name> KEY=on|off…`, `rm <name>`. Against the
-  files directly, so they work with the server down. A running server
-  applies them on SIGHUP. `rm` checks §5's delete rule against the
+  KEY=on|off…`, `extra <name> KEY=on|off…`, `rm <name>`. Over a
+  running server's admin socket, or directly against the core file with
+  the server down. `rm` checks §5's delete rule against the
   rooms file and, where the news store can be opened, the news gates,
   and refuses when it cannot tell; until news gates are built (G8) only
-  the rooms file is checked. It takes the name out of the account files
-  first, so a removal cut short can be run again. `hxd account access`
-  sets the file's own keys, and writes `false` only where something
-  else grants the bit.
+  the rooms file is checked. It takes the name out of every account in
+  the same commit. `hxd account access` sets the account's own keys.
 - **Server links.** Roles do not cross. A ghost has none, and its home
   server decides what it may do.
 - **Tests.** `crates/hxd/tests/accounts.rs` grows the role cases

@@ -69,6 +69,7 @@ fn answer(r: &Result<Account, AuthError>) -> &'static str {
         Err(AuthError::NoSuchAccount) => "no such account",
         Err(AuthError::BadProof) => "wrong password",
         Err(AuthError::Backend(_)) => "backend",
+        Err(AuthError::Busy) => "busy",
     }
 }
 

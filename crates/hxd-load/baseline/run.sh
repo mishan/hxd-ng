@@ -17,8 +17,8 @@
 #   HARNESS_CPUS   taskset list for the harness (the other half)
 #   ACCOUNTS       how many churn accounts to write first, for a scenario
 #                  that logs in to them (password "pw", admin "mod")
-#   STORE          1 when hxd serves its accounts from the core file
-#                  (built with hxd/store-accounts): the accounts, and a
+#   STORE          1 when hxd serves its accounts from the core file, as
+#                  every build since the switch does: the accounts, and a
 #                  guest, are written before it starts, for it to import
 #   MAX_QUEUED     the inbox's max_queued (1000), for mail waiting
 #   LIMITS         "shipped": the connection and failed-login limits as

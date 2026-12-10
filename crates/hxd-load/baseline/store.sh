@@ -6,8 +6,9 @@
 # mailbox of each size while others send. Environment as for run.sh,
 # and:
 #
-#   BIN_FILES   hxd (with metrics) and hxd-load, built on the files
-#   BIN_STORE   the same, built with hxd/store-accounts too
+#   BIN_FILES   hxd (with metrics) and hxd-load, built from before the
+#               switch to the store, which served the files
+#   BIN_STORE   the same, built since
 #   REPEAT      how many times each pair runs (3)
 #   MAILS       the mailbox sizes deleted ("1000 10000 50000")
 #   SOURCES     with it, instead: a steady storm of 50 logins a second

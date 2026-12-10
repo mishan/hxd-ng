@@ -2212,6 +2212,9 @@ async fn read_json(req: Request<Incoming>, within: Duration) -> Option<Value> {
 }
 
 fn refused(e: AuthRefused) -> Resp {
+    if e == AuthRefused::Busy {
+        return slow_down(Duration::from_secs(1), "server busy");
+    }
     let mut body = json!({ "error": e.code(), "text": match e {
             AuthRefused::BadCard => "the user card did not verify",
             AuthRefused::BadCert => "the device certificate did not verify or is not valid now",
@@ -2239,7 +2242,7 @@ fn refused(e: AuthRefused) -> Resp {
             AuthRefused::NotLinked => "this identity has no linked account here",
             AuthRefused::Banned => "banned from this server",
             AuthRefused::Rotated { .. } => "this identity has rotated to another key",
-            AuthRefused::Backend => "server error",
+            AuthRefused::Backend | AuthRefused::Busy => "server error",
         } });
     match e {
         AuthRefused::Rotated { successor } => body["successor"] = json!(successor.to_string()),
@@ -2308,6 +2311,13 @@ impl From<&TransportIdentity> for IdentityTag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_refusal_says_when_to_try_again() {
+        let resp = refused(AuthRefused::Busy);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()[RETRY_AFTER], "1");
+    }
 
     #[test]
     fn the_ports_48_count_is_held_beside_each_64s() {

@@ -2397,7 +2397,7 @@ waits for the last.
      own spelling and order. The successors file is neither read nor renamed: the
      server reads it until slice 7, which imports it. The import hashes
      serially. The differential check now asks `Accounts` itself.
-     `build_ctx_on_store` builds a server this way for the tests;
+     `build_ctx_on_store` built a server this way for the tests;
      `build_ctx` stays on `FileAuth` until 5c.
    - **5a-2**: the account writes through `Accounts::commit` and the
      install of §5.3, in three parts, built and tested, not yet the
@@ -2436,7 +2436,7 @@ waits for the last.
        (`hxd::accounts_on_store`).
      - **Part 2** (built): the outbox's writers running for jobs alone,
        on the store (`Core::with_job_writers`, from
-       `build_ctx_on_store`): a thread each for news, avatars and push,
+       `build_ctx`): a thread each for news, avatars and push,
        and history's jobs as desk ops, each posted where its job is
        queued, so it lands in order with the desk's live ops. Live
        writes stay on their paths until slice 6, and so does the desk
@@ -2563,7 +2563,7 @@ waits for the last.
        follow at the account's next login, as after a claim that failed.
    - **5c**, the switch: `build_ctx` on the store, behind a Cargo
      feature (`hxd/store-accounts`, as `coalesce-default` is) until the
-     last part makes it the default, so CI runs the workspace, the Node
+     last part, which removes it, so CI runs the workspace, the Node
      e2e suite and the image on the store before production does. Each
      part before the last is reachable from the feature's build alone
      and reverts alone.
@@ -2576,10 +2576,10 @@ waits for the last.
        owed while a reader holds the log, and cleared only by a rewind
        that goes through. A log found non-empty at open, which a reader
        may have kept from the last run's rewind, is owed one too.
-     - **Part 2**: a stale view after a panicked install ends the
-       server for its supervisor to restart, which rebuilds the view
-       from `load`; §5.3's rebuilding task is not built, unless needed
-       later. §5.3 and §13 are rewritten with it.
+     - **Part 2** (built): a stale view after a panicked install ends
+       the server for its supervisor to restart, which rebuilds the view
+       from `load`, in place of §5.3's rebuilding task. §5.3 and §13 are
+       rewritten with it.
      - **Part 3** (built): `[store] guest`; the import's hashing on
        the verify bound's threads (§11.1, step 3); and direct mode on
        a core the command makes, which starts it as a server's first
@@ -2708,11 +2708,32 @@ waits for the last.
        mailbox grows faster than its size, 6.5 s for 10,000 messages,
        35 s for 25,000 and 140 s for 50,000, on both backends, as if
        each stored message cost a count of the mailbox.
-     - **Part 8**, the flip: the feature on by default; SIGHUP's account
-       and role reload gone; a direct command refusing while the import
-       is due (§11.1); the Docker entrypoint and smoke test of §12, the
-       entrypoint writing `[hope] secret_key` into the volume
-       explicitly; the docs of §19 that change; and the Upgrading note.
+     - **Part 8** (built), the flip: the feature gone, every build on
+       the store, `[store] path` refused absent before any file is made;
+       SIGHUP's account and role reload gone; `hxd account` and `hxd
+       role`'s writes always through `admin::request`, so one before
+       the import is refused as due (§11.1, exit 75) and never writes
+       the files; the Docker entrypoint and smoke test of §12, the
+       entrypoint naming `[hope] secret_key` in the volume, writing
+       `[store] guest = false` for `HXD_GUEST=off` and importing the
+       admin from a file a trap removes, an import due left to the
+       server's start and the admin made at the next; the docs of §19
+       that change; and the Upgrading note. Where the build says more:
+       a full verifier answers a login `AuthError::Busy`, refused as
+       busy on both wires as `logins_in_flight` is, and at the identity
+       endpoints' password checks as 429, where it was a server error;
+       a command makes no core unless `--init` asks (`admin::init`), so
+       one run where the config's relative paths name another directory
+       is refused, naming the path, rather than making a store the
+       server never reads; and `account.set` (`name`, `pronouns`, one at
+       a time) and `role.set` (`title`, `color`, `position`) give the
+       operator what the account and roles files were edited by hand
+       for. Of part 5's ignored tests, the SIGHUP reloads
+       are gone with it, the core file found with none named is now
+       the start's refusal, and one whose premise was a core the
+       sections moved is gone; the tails skipped on the store are gone
+       but one, an `hxd role` and `hxd account` edit reaching a role's
+       holder, now over the admin socket.
 
      Decided by Misha for 5c: the feature before the flip; a rollback
      is documented in the Upgrading note (stop the server, move

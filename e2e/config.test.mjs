@@ -145,10 +145,7 @@ describe('config', () => {
     assert.match(output, /grase|unknown field/);
   });
 
-  test('deleting guest.toml is how guest logins are turned off', async () => {
-    // The comment `FileAuth::bootstrap` writes into the file it creates
-    // says exactly this, and an accounts directory that already exists
-    // is left alone — the same code path an operator takes.
+  test('[store] guest = false starts a new server with no guest', async () => {
     await withServer({ guest: false }, async (_server, crew) => {
       const { error } = await crew.refused({ nick: 'Nobody' });
       assert.equal(error.wire?.code, 'login_failed');

@@ -418,6 +418,9 @@ pub enum AuthError {
     /// The backend itself failed (I/O, parse). The string is for the log,
     /// not the client.
     Backend(String),
+    /// Too many password checks at once: refused as the server's busy
+    /// answer, which a client retries, not as a failure.
+    Busy,
 }
 
 impl std::fmt::Display for AuthError {
@@ -426,6 +429,7 @@ impl std::fmt::Display for AuthError {
             AuthError::NoSuchAccount => write!(f, "no such account"),
             AuthError::BadProof => write!(f, "wrong password"),
             AuthError::Backend(e) => write!(f, "auth backend error: {e}"),
+            AuthError::Busy => write!(f, "too many password checks at once"),
         }
     }
 }

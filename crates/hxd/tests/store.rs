@@ -1,16 +1,13 @@
 //! The core file (`docs/proposals/account-store.md` §4.1), as the binary
-//! resolves it from a real config file: made beside the accounts on a
-//! server whose config names no database, and a start refused when core
-//! data sits in a file that config no longer makes the core.
+//! resolves it from a real config file: a start refused when the config
+//! names none, and when core data sits in a file that config no longer
+//! makes the core.
 
 use std::io::Read;
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
-
-use hxd_testclient::ng;
-use tokio::net::TcpStream;
 
 /// Killed when the test ends, however it ends.
 struct Server(Child);
@@ -45,31 +42,31 @@ fn free_port() -> SocketAddr {
         .unwrap()
 }
 
-#[tokio::test]
-#[cfg_attr(
-    feature = "store-accounts",
-    ignore = "the core file found with none named, which the store refuses: part 8 makes [store] path required, and rewrites this test"
-)]
-async fn a_server_naming_no_database_keeps_its_core_file_beside_the_accounts() {
+/// A config naming no core file is refused before anything is made, with
+/// the line to add: the accounts are kept there, and a section moved
+/// later must not take them with it (D16).
+#[test]
+fn a_server_naming_no_core_file_is_refused_with_the_line_to_add() {
     let dir = tempfile::tempdir().unwrap();
-    let _server = serve(dir.path(), "").unwrap();
-    let text = std::fs::read_to_string(dir.path().join("hxd-ng.toml")).unwrap();
-    let ng: SocketAddr = (text.lines())
-        .find_map(|l| l.strip_prefix("bind = \""))
-        .and_then(|l| l.strip_suffix('"'))
-        .unwrap()
-        .parse()
+    let mut server = Server(spawn(dir.path(), free_port(), "", Stdio::piped()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = server.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "hxd started");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut said = String::new();
+    (server.0.stderr.take().unwrap())
+        .read_to_string(&mut said)
         .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(ng).await.is_err() {
-        assert!(tokio::time::Instant::now() < deadline, "hxd never listened");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    ng::Client::guest(ng, "Probe").await.unwrap();
-    let meta = hxd_store_sqlite::peek(&dir.path().join("hxd-ng.db"))
-        .unwrap()
-        .meta;
-    assert_eq!(meta.get("core_origin").map(String::as_str), Some("created"));
+    assert!(!status.success(), "{said}");
+    assert!(
+        said.contains("[store]\npath = \"") && said.contains("hxd-ng.db"),
+        "{said}"
+    );
+    assert!(!dir.path().join("hxd-ng.db").exists(), "nothing made");
 }
 
 #[tokio::test]
@@ -81,7 +78,7 @@ async fn a_start_is_refused_while_core_data_is_in_another_file() {
         .unwrap()
         .execute_batch("INSERT INTO media_block VALUES (x'00', 0, 'op');")
         .unwrap();
-    let config = "[inbox]\ndb = \"mail.db\"\n";
+    let config = "[store]\npath = \"mail.db\"\n[inbox]\ndb = \"mail.db\"\n";
     let mut server = Server(spawn(dir.path(), free_port(), config, Stdio::piped()));
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let status = loop {
@@ -107,25 +104,6 @@ async fn a_start_is_refused_while_core_data_is_in_another_file() {
     assert!(!dir.path().join("mail.db").exists(), "nothing made");
 }
 
-/// A core whose only rows are its own record, as a first start with no
-/// section leaves it, is still the core: a section naming a file later
-/// does not make that file the core in its place.
-#[test]
-#[cfg_attr(
-    feature = "store-accounts",
-    ignore = "the core file found with none named, which the store refuses: part 8 makes [store] path required, and rewrites this test"
-)]
-fn a_core_holding_only_its_record_is_not_moved_by_a_section_naming_a_file() {
-    let dir = tempfile::tempdir().unwrap();
-    start(dir.path(), "").unwrap();
-    assert!(meta(dir.path(), CORE).contains_key("core_origin"));
-    refused(
-        start(dir.path(), "[news]\ndb = \"@/news.db\"\n"),
-        &["hxd-ng.db holds core data", "news.db"],
-    );
-    assert!(!dir.path().join("news.db").exists(), "nothing made");
-}
-
 // --- A store that is not what it was (§4.4) ------------------------------
 
 use std::collections::BTreeMap;
@@ -144,20 +122,17 @@ fn write_config(dir: &Path, sections: &str) {
     let d = dir.display();
     // The store requires the core file named: the one the sections name;
     // and a server from before had an accounts directory to import.
-    if cfg!(feature = "store-accounts") && !dir.join("accounts.imported").exists() {
+    if !dir.join("accounts.imported").exists() {
         std::fs::create_dir_all(dir.join("accounts")).unwrap();
     }
-    let sections = match (
-        cfg!(feature = "store-accounts"),
-        sections.contains("[store]"),
-    ) {
-        (true, false) => {
+    let sections = match sections.contains("[store]") {
+        false => {
             let inbox = (sections.split_once("[inbox]\ndb = "))
                 .and_then(|(_, rest)| rest.lines().next())
                 .unwrap_or("\"@/hxd-ng.db\"");
             format!("[store]\npath = {inbox}\n{sections}")
         }
-        _ => sections.to_owned(),
+        true => sections.to_owned(),
     };
     std::fs::write(
         dir.join("hxd-ng.toml"),

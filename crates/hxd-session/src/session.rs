@@ -2250,6 +2250,9 @@ async fn hope_steps(
     }
 }
 
+/// A login refused for the server's load rather than its credentials.
+const BUSY: &str = "The server is busy. Try again in a moment.";
+
 /// Wait for the LOGIN transaction and run the login flow. `None` = close.
 /// `place` is the connection's place in its address's count, moved to
 /// its account's if the login is a person's.
@@ -2346,7 +2349,7 @@ async fn login_phase(
     // Past the logins the server takes at once, refused at once with a
     // reason the client shows, rather than queued behind the others.
     let Some(mut permit) = ctx.core.admit_login(Some(peer.ip())) else {
-        reply_error(tx, f.trans, "The server is busy. Try again in a moment.");
+        reply_error(tx, f.trans, BUSY);
         return None;
     };
 
@@ -2475,6 +2478,11 @@ async fn login_phase(
         Err(LoginRefused::Banned(hit)) => {
             info!(login = %String::from_utf8_lossy(&req.login), ban = hit.id, "tunnelled login refused: banned");
             reply_error(tx, f.trans, &banned_text(&hit.reason));
+            return None;
+        }
+        Err(LoginRefused::Auth(AuthError::Busy)) => {
+            info!("login refused: too many password checks at once");
+            reply_error(tx, f.trans, BUSY);
             return None;
         }
         Err(LoginRefused::Auth(AuthError::Backend(e))) => {

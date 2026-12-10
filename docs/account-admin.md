@@ -6,8 +6,9 @@ Status: built, 2026-10 — the classic wire's user editor, the ng
 `[extra]` and `[identity]` settings over either wire, which stay the
 operator's to edit in the file.
 
-An account is a file in the accounts directory (`hxd-auth-file`). This
-document is how it is changed without a shell on the host: from a
+An account is kept in the core file (`hxd_core::accounts`), imported
+at the first start from the accounts directory of files
+(`hxd-auth-file`) an earlier server kept. This document is how it is changed without a shell on the host: from a
 classic client's user editor, from an ng client, and from the command
 line beside a running server. All three write through one backend
 trait, `AccountAdmin`, and the two wires through one domain API,
@@ -62,11 +63,12 @@ unset; set, it has no key and goes on following the roles (roles.md
 §6.1). Own keys are written as sent instead: every access key, raw
 bit and raw denial the edit leaves out goes.
 
-`[profile]` is the user's own, and no edit touches it: an account's
-pronouns are written there by the server when its user sets them
-(system-account.md §3), and by nobody else. An operator who must take
-them down edits the file and sends SIGHUP; `[extra] pronouns = false`
-hides them instead.
+`[profile]` is the user's own, and no editor on either wire touches it:
+an account's pronouns are set by its user (system-account.md §3), or by
+the operator, who takes them down with `hxd account set <login>
+pronouns=`; `[extra]
+pronouns = false`, in the file an account is imported from, hides them
+instead.
 
 Passwords are capped at 31 characters on every path, since a classic
 login cuts its password there and a longer one could never be typed on
@@ -86,7 +88,7 @@ client is sent `account_changed` (§5.4). Either frontend handles what it
 was sent before the next request, so a request that follows a change is
 judged by the account as it now is.
 
-Account writes are taken one at a time, from the file through telling
+Account writes are taken one at a time, from the store through telling
 the sessions, so two edits cannot reach the sessions in the opposite
 order from the file. A login that read its account before an edit began
 and joined the roster after the edit told it is caught too: each write
@@ -95,15 +97,14 @@ moved by the time the session is on the roster the account is read
 again and applied — or, if it is gone, the login is refused.
 
 Deleting an account disconnects every session logged in as it but the
-deleter's own (mhxd's `kick_transients`, on by default there). Its mail
-is left for `hxd inbox purge` — with `--fingerprint` for an account that
-linked an identity, which `hxd account rm` prints, since nothing can say
-it once the file is gone.
+deleter's own (mhxd's `kick_transients`, on by default there). Its
+mail, news subscriptions and push devices go with it (account-store.md
+§4.4).
 
-An edit made outside the server — `hxd account`, or a hand edit — is
-applied the same way on SIGHUP (`Core::reload_accounts`): every session
-is told what its account says now, and the sessions of an account that
-is gone are disconnected. A new login sees any edit at once.
+`hxd account` and `hxd role` beside a running server reach it over its
+admin socket, and their edits are applied the same way. SIGHUP reads no
+account or role: an account file written by hand is read only by the
+first start's import.
 
 ## 4. The classic wire
 
@@ -232,6 +233,7 @@ hxd account bot <login> on
 hxd account bot <login> off (--password-stdin | --password-file F | --no-password)
 hxd account access <login> KEY=on|off…
 hxd account roles <login> [+ROLE|-ROLE…]
+hxd account set <login> name=N|pronouns=P
 hxd account rm <login>
 
 hxd role list
@@ -239,11 +241,19 @@ hxd role show <name>
 hxd role add <name> [--title T] [--color 0xRRGGBB] [--position N] [--access KEY,…]
 hxd role access <name> KEY=on|off…
 hxd role extra <name> KEY=on|off…
+hxd role set <name> title=T|color=0xRRGGBB|position=N…
 hxd role rm <name>
 ```
 
-Against the accounts directory directly, so they work with the server
-down; a running server applies them on SIGHUP (§3). A password never
+Over a running server's admin socket, which applies them at once (§3),
+or directly against the core file with the server down. Until a first
+start has imported an accounts directory, the writes refuse and exit
+75, and `list` and `show` read the files. With no core file they refuse,
+naming the path they looked at, unless `--init` asks for a new one.
+`set` changes an account's `name` or `pronouns` (empty takes them away),
+one of the two at a time, and `hxd role set` a role's `title`, `color`
+(empty clears it) or `position`; an unknown key refuses the whole
+command. A password never
 goes on the command line, where `ps` shows it to everyone on the host.
 `add` takes its access from `--access`, from the account `--like` names
 (the guest account is the usual template), or what `everyone` gives;
@@ -255,19 +265,14 @@ it, so no editor gives it either, `bot on` refuses an account that
 has one or is the guest, `bot off` asks where its password comes from
 as `add` does, and `add` gives it the role `bots` when the roles file
 has one. A session already logged in as an account made a bot ends as
-soon as the server reads the change. `access` sets the file's own keys, which win over its roles either way,
-writing `off` only where something else grants the bit, and leaves
-history as the file has it — following `read_chat`, or set apart from
+soon as the change is made. `access` sets the account's own keys, which win over its roles either way,
+and leaves history as the account has it — following `read_chat`, or set apart from
 it — unless the same command names `read_chat_history`. `roles` adds or
 takes the roles an account lists; with no changes it shows them, and
-`show` prints the roles apart from the file's own keys.
+`show` prints the roles apart from the account's own keys, and its
+pronouns.
 
-`hxd role` edits the roles file (roles.md §2.3) the same way, and a
-running server reads it again on SIGHUP with the accounts, telling
-every session what its account now resolves to. A role only grants, so
-`off` takes a key out of it. `rm` refuses `everyone`, and takes the role
-out of every account file listing it before the roles file.
-
-The command line and the server do not hold one lock between them, so
-an edit made while the server links an identity to the same account can
-lose one of the two; edit accounts while nobody is linking.
+`hxd role` edits the roles (roles.md §2.3) the same way, telling every
+session what its account now resolves to. A role only grants, so `off`
+takes a key out of it. `rm` refuses `everyone`, and takes the role out
+of every account listing it.

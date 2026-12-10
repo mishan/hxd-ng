@@ -431,6 +431,7 @@ impl Accounts {
                 tracing::warn!(login, "a stored password hash this build does not verify");
                 false
             }
+            Err(VerifyError::Busy) => return Err(AuthError::Busy),
             Err(e) => return Err(AuthError::Backend(e.to_string())),
         };
         let entry = entry.ok_or(AuthError::NoSuchAccount)?;

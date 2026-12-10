@@ -7,7 +7,12 @@
 # port, and once more with HXD_CLASSIC=off, healthy on the ng port
 # alone. A fresh volume without HXD_IDENTITY_HOSTS starts with identity
 # off, and the first server's volume, which holds an identity key, is
-# refused without them. What CI runs before it publishes anything, and
+# refused without them. The accounts: the admin a fresh volume is given,
+# the guest given or left out, and a volume from before the account
+# store, whose accounts directory its first start imports and sets
+# aside, the admin made at the start after; and a command that makes a
+# store only when --init asks. What CI runs before it
+# publishes anything, and
 # runnable as it is against a local build:
 #
 #   docker build -t hxd-ng . && docker/smoke-test.sh hxd-ng
@@ -19,6 +24,8 @@ relay=$name-relay
 ngonly=$name-ng-only
 upgrade=$name-upgrade
 fresh=$name-fresh
+old=$name-old
+init=$name-init
 
 fail() {
     echo "smoke-test: $*" >&2
@@ -43,6 +50,9 @@ cleanup() {
     docker rm -f -v "$ngonly" >/dev/null 2>&1 || true
     docker rm -f "$upgrade" >/dev/null 2>&1 || true
     docker rm -f -v "$fresh" >/dev/null 2>&1 || true
+    docker rm -f "$old" >/dev/null 2>&1 || true
+    docker volume rm -f "$old" >/dev/null 2>&1 || true
+    docker volume rm -f "$init" >/dev/null 2>&1 || true
     docker rm -f "$name" >/dev/null 2>&1 || true
     docker volume rm -f "$name" >/dev/null 2>&1 || true
     docker network rm "$name" >/dev/null 2>&1 || true
@@ -124,9 +134,19 @@ docker exec "$name" grep -qx 'coalesce = true' /run/hxd-ng/hxd-ng.toml ||
 docker exec "$name" grep -qx 'unlinked_retention_days = 30' /run/hxd-ng/hxd-ng.toml ||
     fail "HXD_MESSAGING_UNLINKED_RETENTION_DAYS wrote no unlinked_retention_days"
 
-# The login is folded the way FileAuth folds it.
-docker exec "$name" test -f /var/lib/hxd-ng/accounts/admin.toml ||
-    fail "no accounts/admin.toml"
+# The admin is made in the store, its login folded to lower case, and
+# the file it was imported from is gone; the HOPE key is in the volume.
+shown=$(docker exec "$name" hxd-entrypoint account show admin) ||
+    fail "no account admin"
+case $shown in
+    *modify_users*) ;;
+    *) fail "the admin cannot edit accounts: $shown" ;;
+esac
+leftover=$(docker exec "$name" find /var/lib/hxd-ng -maxdepth 1 -name '.admin.*')
+[ -z "$leftover" ] || fail "the admin's account file was left behind: $leftover"
+docker exec "$name" grep -qx 'secret_key = "/var/lib/hxd-ng/hope-secret.key"' \
+    /run/hxd-ng/hxd-ng.toml || fail "the HOPE key's path is not named"
+docker exec "$name" test -f /var/lib/hxd-ng/hope-secret.key || fail "no HOPE key in the volume"
 
 # The entry point hands `emoji` to hxd, which finds the catalog.
 docker exec "$name" hxd-entrypoint emoji list >/dev/null ||
@@ -183,7 +203,7 @@ docker exec "$relay" bash -c "$health" ||
 # port. Asked every second here, rather than waiting out the interval.
 docker run -d --name "$ngonly" --health-interval 1s \
     -p 127.0.0.1::5700 \
-    -e HXD_CLASSIC=off -e HXD_NAME=smoke-ng-only -e HXD_IDENTITY_HOSTS=localhost \
+    -e HXD_CLASSIC=off -e HXD_NAME=smoke-ng-only -e HXD_IDENTITY_HOSTS=localhost -e HXD_GUEST=off \
     "$image" >/dev/null
 ngport=$(docker port "$ngonly" 5700/tcp | head -n1)
 state=
@@ -203,6 +223,8 @@ case $discovery in
     *) fail "discovery does not name the ng-only server: $discovery" ;;
 esac
 echo "smoke-test: ng-only server healthy, discovery on $ngport"
+! docker exec "$ngonly" hxd-entrypoint account show guest >/dev/null 2>&1 ||
+    fail "HXD_GUEST=off made a guest"
 
 # A fresh volume and no HXD_IDENTITY_HOSTS: it starts, identity off.
 docker run -d --name "$fresh" -p 127.0.0.1::5700 "$image" >/dev/null
@@ -220,8 +242,58 @@ case $discovery in
     *) fail "a fresh volume without HXD_IDENTITY_HOSTS: $discovery" ;;
 esac
 echo "smoke-test: a fresh volume without HXD_IDENTITY_HOSTS starts with identity off"
+docker exec "$fresh" hxd-entrypoint account show guest >/dev/null ||
+    fail "a fresh volume has no guest"
 
-for container in "$fresh" "$ngonly" "$relay" "$name"; do
+# A volume from before the account store: an accounts directory as the
+# image's first start wrote it, which this start imports and sets aside.
+# The admin waits for the start after, the accounts imported by then.
+docker volume create "$old" >/dev/null
+docker run --rm -v "$old":/var/lib/hxd-ng "$image" sh -c \
+    'mkdir -m 700 accounts && printf "name = \"Kim\"\npassword = \"pw\"\n" > accounts/kim.toml' ||
+    fail "could not write a volume from before"
+docker run -d --name "$old" -v "$old":/var/lib/hxd-ng -p 127.0.0.1::5700 \
+    -e HXD_ADMIN_LOGIN=Admin -e HXD_ADMIN_PASSWORD=smoke "$image" >/dev/null
+oldport=$(docker port "$old" 5700/tcp | head -n1)
+for _ in $(seq 60); do
+    [ "$(docker inspect -f '{{.State.Running}}' "$old")" = true ] ||
+        fail "the volume from before exited: $(docker logs "$old" 2>&1)"
+    curl -fsS --max-time 5 -o /dev/null "http://$oldport/.well-known/hotline" 2>/dev/null && break
+    sleep 1
+done
+docker exec "$old" test -d /var/lib/hxd-ng/accounts.imported ||
+    fail "the accounts directory was not set aside: $(docker logs "$old" 2>&1)"
+docker exec "$old" test ! -e /var/lib/hxd-ng/accounts || fail "the accounts directory is still there"
+# hxd itself, not the entry point, which would make the admin.
+show() { docker exec "$old" hxd --config /run/hxd-ng/hxd-ng.toml account show "$1"; }
+show kim >/dev/null || fail "kim was not imported"
+! show admin >/dev/null 2>&1 || fail "the admin was made before the accounts were imported"
+docker logs "$old" 2>&1 | grep -q 'admin is made at the next start' ||
+    fail "the admin was not left for the next start: $(docker logs "$old" 2>&1)"
+docker restart "$old" >/dev/null
+for _ in $(seq 60); do
+    show admin >/dev/null 2>&1 && break
+    sleep 1
+done
+show admin >/dev/null || fail "the admin was not made at the start after the import: $(docker logs "$old" 2>&1)"
+echo "smoke-test: a volume from before imported, its admin made at the next start"
+
+# A command on a volume with no store makes none unless --init asks.
+docker volume create "$init" >/dev/null
+if out=$(docker run --rm -v "$init":/var/lib/hxd-ng "$image" account add kim --no-password 2>&1); then
+    fail "a command on an empty volume made a store: $out"
+fi
+case $out in
+    *"no core file at /var/lib/hxd-ng/hxd-ng.sqlite"*"--init"*) ;;
+    *) fail "a command on an empty volume was refused with: $out" ;;
+esac
+docker run --rm -v "$init":/var/lib/hxd-ng "$image" account add kim --no-password --init >/dev/null ||
+    fail "--init made no store"
+docker run --rm -v "$init":/var/lib/hxd-ng "$image" account show guest >/dev/null ||
+    fail "--init made a store without the guest"
+echo "smoke-test: a command makes a store only with --init"
+
+for container in "$old" "$fresh" "$ngonly" "$relay" "$name"; do
     docker stop "$container" >/dev/null
     status=$(docker inspect -f '{{.State.ExitCode}}' "$container")
     [ "$status" = 0 ] || fail "$container exited $status on SIGTERM"

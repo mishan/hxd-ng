@@ -1,23 +1,23 @@
 //! `hxd account`: the operator's account administration, against the
-//! accounts directory directly, so it works with the server down, or,
-//! once a start has imported them, against the core file (`crate::admin`). A
-//! running server applies an edit to whoever is logged in as the account
-//! on SIGHUP (`Core::reload_accounts`); a new login sees it at once.
-//! Commands that set single keys edit the file's own keys, never what
-//! its roles give it, so a role's grant is not copied into the file.
+//! core file (`crate::admin`): over a running server's admin socket, which
+//! applies an edit to whoever is logged in as the account at once, or
+//! directly with the server down. Until a start has imported an accounts
+//! directory, the writes refuse and the readers read the files.
+//! Commands that set single keys edit the account's own keys, never what
+//! its roles give it, so a role's grant is not copied into the account.
 //!
 //! The operator is above the rule a session is held to: any account may
 //! be given anything.
 
 use std::sync::Arc;
 
-use hxd_auth_file::{edit_listed, FileAuth, EVERYONE};
+use hxd_auth_file::FileAuth;
 use hxd_core::access::{self, AccessBits};
 use hxd_core::account::FIELD_MAX_CHARS;
 use hxd_core::account_store::password::Hasher;
 use hxd_core::account_store::MetaKey;
 use hxd_core::accounts::Accounts;
-use hxd_core::{Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, RoleChange};
+use hxd_core::{Account, AccountDirectory, AdminError};
 use hxd_store_sqlite::SqliteStore;
 
 use crate::admin::Op;
@@ -119,32 +119,6 @@ pub(crate) fn parse_change(change: &str) -> Result<(&str, bool), String> {
             _ => None,
         })
         .ok_or_else(|| format!("{change:?} is not key=on or key=off"))
-}
-
-/// Set `key` in `table`, keeping the comment on a value already there.
-fn set_key(table: &mut dyn toml_edit::TableLike, key: &str, on: bool) {
-    match table.get_mut(key).and_then(|item| item.as_value_mut()) {
-        Some(v) => {
-            let decor = v.decor().clone();
-            *v = on.into();
-            *v.decor_mut() = decor;
-        }
-        None => {
-            table.insert(key, toml_edit::value(on));
-        }
-    }
-}
-
-/// Take bit `b` out of the list of numbers at `key`, and the list with it
-/// once empty.
-fn drop_number(table: &mut dyn toml_edit::TableLike, key: &str, b: u8) {
-    let Some(list) = table.get_mut(key).and_then(|item| item.as_array_mut()) else {
-        return;
-    };
-    list.retain(|v| v.as_integer() != Some(b.into()));
-    if list.is_empty() {
-        table.remove(key);
-    }
 }
 
 pub(crate) fn refused(login: &str, e: AdminError) -> String {
@@ -256,60 +230,15 @@ pub fn add(
     password: &Password,
     bot: bool,
 ) -> Result<String, String> {
-    if in_store(config)? {
-        let op = Op::AccountAdd {
-            login: login.into(),
-            name,
-            like: like.map(Into::into),
-            access: access.map(Into::into),
-            password: password.read()?,
-            bot,
-        };
-        return crate::admin::request(config, op);
-    }
-    let auth = backend(config)?;
-    let template = like
-        .map(|like| auth.document(like).map_err(|e| refused(like, e)))
-        .transpose()?;
-    let roles: Vec<String> = if bot && auth.roles().get(BOTS).is_some() {
-        vec![BOTS.into()]
-    } else {
-        Vec::new()
-    };
-    // With no list, a new account follows its roles rather than
-    // withholding what they grant.
-    let access = access
-        .map(parse_access)
-        .transpose()?
-        .unwrap_or_else(|| auth.roles().granted(&roles));
-    let edit = AccountEdit {
-        login: login.to_owned(),
+    let op = Op::AccountAdd {
+        login: login.into(),
         name,
+        like: like.map(Into::into),
+        access: access.map(Into::into),
         password: password.read()?,
-        access: Some(access),
-        bot: bot.then_some(true),
-        roles: roles.into_iter().map(RoleChange::Add).collect(),
-        ..Default::default()
+        bot,
     };
-    let mut account = auth
-        .write_account(&edit, &|existing, _| match existing {
-            Some(_) => Err(AdminError::Exists),
-            None => Ok(()),
-        })
-        .map_err(|e| refused(login, e))?;
-    if let Some(template) = template {
-        account = auth
-            .edit_account(login, |doc| {
-                for key in ["roles", "access"] {
-                    if let Some(item) = template.get(key) {
-                        doc[key] = item.clone();
-                    }
-                }
-                Ok(())
-            })
-            .map_err(|e| refused(login, e))?;
-    }
-    Ok(describe(&account))
+    crate::admin::request(config, op)
 }
 
 /// The role `hxd account add --bot` gives, if the roles file has it.
@@ -323,36 +252,15 @@ pub fn set_bot(
     on: bool,
     password: &Password,
 ) -> Result<String, String> {
-    if in_store(config)? {
-        let (login, password) = (login.into(), password.read()?);
-        return crate::admin::request(
-            config,
-            Op::AccountBot {
-                login,
-                on,
-                password,
-            },
-        );
-    }
-    let edit = AccountEdit {
-        login: login.to_owned(),
-        bot: Some(on),
-        password: password.read()?,
-        ..Default::default()
-    };
-    backend(config)?
-        .write_account(&edit, &exists)
-        .map_err(|e| refused(login, e))?;
-    Ok(if on {
-        format!("{login} is a bot; a running server ends its sessions when it reloads")
-    } else {
-        format!("{login} is no longer a bot")
-    })
-}
-
-/// What an edit of an account that must already exist checks.
-fn exists(existing: Option<&Account>, _: &Account) -> Result<(), AdminError> {
-    existing.map(|_| ()).ok_or(AdminError::NoSuchAccount)
+    let (login, password) = (login.into(), password.read()?);
+    crate::admin::request(
+        config,
+        Op::AccountBot {
+            login,
+            on,
+            password,
+        },
+    )
 }
 
 /// `hxd account passwd <login>`.
@@ -360,73 +268,21 @@ pub fn passwd(config: &Config, login: &str, password: &Password) -> Result<Strin
     let password = password
         .read()?
         .ok_or("say where the password comes from")?;
-    if in_store(config)? {
-        let login = login.into();
-        return crate::admin::request(config, Op::AccountPasswd { login, password });
-    }
-    let edit = AccountEdit {
-        login: login.to_owned(),
-        password: Some(password),
-        ..Default::default()
-    };
-    backend(config)?
-        .write_account(&edit, &exists)
-        .map_err(|e| refused(login, e))?;
-    Ok(format!(
-        "{login}'s password is changed; sessions already logged in keep going"
-    ))
+    let login = login.into();
+    crate::admin::request(config, Op::AccountPasswd { login, password })
 }
 
-/// `hxd account access <login> key=on|off…`: each key set in the file,
-/// where `off` withholds what a role grants. Turning off a bit nothing
-/// gives the account writes nothing.
+/// `hxd account access <login> key=on|off…`: each key set as the
+/// account's own, where `off` withholds what a role grants.
 pub fn set_access(config: &Config, login: &str, changes: &[String]) -> Result<String, String> {
-    if in_store(config)? {
-        let (login, changes) = (login.into(), changes.to_vec());
-        return crate::admin::request(config, Op::AccountAccess { login, changes });
-    }
-    let auth = backend(config)?;
-    let changes = changes
-        .iter()
-        .map(|c| {
-            let (key, on) = parse_change(c)?;
-            let b = access::named(key).ok_or_else(|| format!("no access key {key:?}"))?;
-            Ok((key, b, on))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let account = auth.read_account(login).map_err(|e| refused(login, e))?;
-    // What derives away, as a bot's messaging does, is still granted.
-    let had = AccessBits::from_raw(account.access.raw() | account.config.access.raw());
-    let account = auth
-        .edit_account(login, |doc| {
-            let table = doc["access"]
-                .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
-                .as_table_like_mut()
-                .ok_or("access is not a table")?;
-            if changes
-                .iter()
-                .any(|(_, b, _)| *b == access::bit::CHAT_HISTORY)
-            {
-                if let Some(old) = table.remove("chat_history") {
-                    if !table.contains_key("read_chat_history") {
-                        table.insert("read_chat_history", old);
-                    }
-                }
-            }
-            for (key, b, on) in &changes {
-                // A number would outvote the name: `raw_bits` is applied
-                // after the named keys, and `raw_deny` after that.
-                for list in ["raw_bits", "raw_deny"] {
-                    drop_number(table, list, *b);
-                }
-                if *on || table.contains_key(key) || had.has(*b) {
-                    set_key(table, key, *on);
-                }
-            }
-            Ok(())
-        })
-        .map_err(|e| refused(login, e))?;
-    Ok(describe(&account))
+    let (login, changes) = (login.into(), changes.to_vec());
+    crate::admin::request(config, Op::AccountAccess { login, changes })
+}
+
+/// `hxd account set <login> KEY=VALUE…`: its name or pronouns.
+pub fn set(config: &Config, login: &str, changes: &[String]) -> Result<String, String> {
+    let (login, changes) = (login.into(), changes.to_vec());
+    crate::admin::request(config, Op::AccountSet { login, changes })
 }
 
 /// `hxd account roles <login> [+role|-role…]`: with no changes, the roles
@@ -437,58 +293,18 @@ pub fn set_roles(config: &Config, login: &str, changes: &[String]) -> Result<Str
         let account = auth.read_account(login).map_err(|e| refused(login, e))?;
         return Ok(describe(&account));
     }
-    if in_store(config)? {
-        let (login, changes) = (login.into(), changes.to_vec());
-        return crate::admin::request(config, Op::AccountRoles { login, changes });
-    }
-    let auth = backend(config)?;
-    let roles = auth.roles();
-    let mut edits = Vec::new();
-    for change in changes {
-        match (change.get(..1), change.get(1..)) {
-            (Some("+"), Some(EVERYONE)) => {
-                return Err(format!("every account holds {EVERYONE} already"))
-            }
-            (Some("+"), Some(name)) if roles.get(name).is_none() => {
-                return Err(format!("there is no role {name:?}"))
-            }
-            (Some(sign @ ("+" | "-")), Some(name)) => edits.push((sign == "+", name)),
-            _ => return Err(format!("{change:?} is not +role or -role")),
-        }
-    }
-    let account = auth
-        .edit_account(login, |doc| {
-            edit_listed(doc, |listed| {
-                for (add, name) in edits {
-                    if !add {
-                        listed.retain(|n| n != name);
-                    } else if !listed.iter().any(|n| n == name) {
-                        listed.push(name.to_owned());
-                    }
-                }
-            });
-            Ok(())
-        })
-        .map_err(|e| refused(login, e))?;
-    Ok(describe(&account))
+    let (login, changes) = (login.into(), changes.to_vec());
+    crate::admin::request(config, Op::AccountRoles { login, changes })
 }
 
-/// `hxd account link <login> <fingerprint>`: on the files an account is
-/// linked by its identity's client, or by `[identity] fingerprint` in its
-/// file.
+/// `hxd account link <login> <fingerprint>`.
 pub fn link(config: &Config, login: &str, fingerprint: &str) -> Result<String, String> {
-    if !in_store(config)? {
-        return Err(FILES_LINK.into());
-    }
     let (login, fingerprint) = (login.into(), fingerprint.into());
     crate::admin::request(config, Op::AccountLink { login, fingerprint })
 }
 
 /// `hxd account unlink <login>`.
 pub fn unlink(config: &Config, login: &str) -> Result<String, String> {
-    if !in_store(config)? {
-        return Err(FILES_LINK.into());
-    }
     crate::admin::request(
         config,
         Op::AccountUnlink {
@@ -496,9 +312,6 @@ pub fn unlink(config: &Config, login: &str) -> Result<String, String> {
         },
     )
 }
-
-const FILES_LINK: &str = "while the accounts are files, an identity is linked by its own \
-    client, or by `[identity] fingerprint` in the account's file";
 
 /// The longest account file `hxd account import` takes, the same over
 /// the admin socket and directly: one at it fits a socket request even
@@ -509,13 +322,6 @@ const _: () = assert!(6 * MAX_IMPORT_FILE + 4096 <= crate::admin::MAX_REQUEST);
 /// `hxd account import <login>.toml [--if-absent]`: one account file of
 /// the old layout, named for its login, made an account of the store.
 pub fn import(config: &Config, path: &std::path::Path, if_absent: bool) -> Result<String, String> {
-    if !in_store(config)? {
-        return Err(
-            "while the accounts are files, an account file is put in the accounts \
-                    directory"
-                .into(),
-        );
-    }
     use std::io::Read;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let login = (path.extension().is_some_and(|e| e == "toml"))
@@ -545,30 +351,10 @@ pub fn import(config: &Config, path: &std::path::Path, if_absent: bool) -> Resul
 
 /// `hxd account rm <login>`.
 pub fn remove(config: &Config, login: &str) -> Result<String, String> {
-    if in_store(config)? {
-        return crate::admin::request(
-            config,
-            Op::AccountRm {
-                login: login.into(),
-            },
-        );
-    }
-    let auth = backend(config)?;
-    // Read first: once the file is gone, nothing says which identity's
-    // mail, subscriptions and devices were the account's.
-    let account = auth.read_account(login).map_err(|e| refused(login, e))?;
-    auth.delete_account(login, &|_| Ok(()))
-        .map_err(|e| refused(login, e))?;
-    let purge = match account.identity.fingerprint {
-        Some(fp) => format!(
-            "hxd inbox purge {} --fingerprint {}",
-            account.login,
-            hl_identity::Fingerprint(fp)
-        ),
-        None => format!("hxd inbox purge {}", account.login),
-    };
-    Ok(format!(
-        "deleted {}; `{purge}` takes its mail and subscriptions too",
-        account.login
-    ))
+    crate::admin::request(
+        config,
+        Op::AccountRm {
+            login: login.into(),
+        },
+    )
 }

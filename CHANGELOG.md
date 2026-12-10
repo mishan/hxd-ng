@@ -9,6 +9,63 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Upgrading
 
+- With the server stopped, back up every store file (the core file
+  `[store] path`, and any separate `[history]`, `[news]`, `[avatars]` or
+  `[push]` db), each with its `-wal`, the accounts directory and the
+  roles file before the first start of this release: it migrates every
+  store file to a schema an older build refuses, so that copy is the
+  only way back.
+
+- The accounts and roles are now kept in the core file, and every
+  server must name it: a config without `[store] path` refuses to start
+  and prints the line to add. The first start imports every account
+  file in `[paths] accounts` and the roles file, each password hashed
+  (Argon2id) and, while HOPE is on with `[server] classic`, sealed under
+  `[hope] secret_key`, then renames the directory `accounts.imported` and the roles file
+  `<file>.imported`; nothing reads them again. An import that cannot
+  finish refuses the start, names the file, and changes nothing. A
+  `guest.toml` that links an identity (`[identity] fingerprint`) blocks
+  the import until that line is removed, since the guest is shared. To
+  roll back: stop the server, delete each store file's current `-wal`
+  and `-shm`, put back the store files from the backup above, move `accounts.imported` back to the accounts directory's name
+  and the roles file's `.imported` back to its own, and start the older
+  build. Everything written since the upgrade is lost: chat, mail,
+  bans, reports and news in the core file as well as every account
+  change.
+
+- SIGHUP no longer reloads accounts or roles, and an account or roles
+  file edited by hand is not read. `hxd account` and `hxd role` write
+  the store, over the running server's admin socket (`[store]
+  admin_socket`, by default `sock` in a directory `<core file>.admin`),
+  which applies an edit to everyone logged in at once, or directly with
+  no server running. Before the first start has imported, they refuse
+  and exit 75: start the server once, then run them again. With no core
+  file at all they refuse and print the path they looked at, unless
+  `--init` asks them to make a new one there. New: `hxd account link
+  <login> <fingerprint>`, `hxd account unlink <login>`, `hxd account
+  import <login>.toml [--if-absent]`, `hxd account set <login>
+  name=...|pronouns=...` and `hxd role set <name> title=... color=...
+  position=...`; `hxd account
+  show` now prints an account's pronouns. Deleting an account takes its
+  mail, news subscriptions, avatar and push devices with it.
+
+- A new install's first start makes the guest account in the core file;
+  `[store] guest = false` leaves it out. A password login now costs an
+  Argon2id verify, a few at once: past them, as past `[server]
+  logins_in_flight`, a login is refused busy on both wires (`rate_limited`
+  with `retry_after` on the ng wire), and a password at `/identity/auth`
+  or `/identity/link` with 429, never as a server error. Expect
+  about 200 password logins a second on a desktop CPU
+  (docs/load-testing.md).
+
+- Docker: the entry point now names the HOPE key's path
+  (`/var/lib/hxd-ng/hope-secret.key`, where it already was), writes
+  `[store] guest = false` for `HXD_GUEST=off`, and makes the
+  `HXD_ADMIN_LOGIN` account with `hxd account import --init` from a file
+  it removes. On a volume from before, the server's first start imports
+  its accounts, and an admin not among them is made at the start after.
+  A mounted config must name `[store] path`.
+
 - Every server now has a core file (`[store] path`): the database that
   holds the bans, the moderation trail and reports, the emoji catalog
   and, with `[inbox]`, the inbox and relationships. Absent, it is
@@ -68,10 +125,10 @@ as AGENTS.md's "Releasing" describes it.
 
 - The main SQLite store migrates from schema 41 to 49 on first start,
   adding an empty `store_meta` table, where the core file records where
-  each store was placed (below), an empty `owed_job` table, which
-  nothing writes yet, empty tables for accounts, roles, HOPE secrets,
-  successor commitments and rotations, which nothing writes yet either
-  (accounts stay in their files), a `run_log` table, where each start logs the run
+  each store was placed (below), an `owed_job` table, where an account's
+  delete keeps what it owes the other stores, tables for accounts, roles
+  and HOPE secrets, which the first start fills (above), empty tables
+  for successor commitments and rotations, a `run_log` table, where each start logs the run
   id it stamps on the separate stores (below), an empty `friend_owed` table, where friendship work a failed
   store call leaves undone is kept across restarts (work whose recording
   fails too is kept in memory until it can be written, and a restart
@@ -463,10 +520,8 @@ as AGENTS.md's "Releasing" describes it.
   from `[inbox] sync` (docs/operating.md).
 
 - `[hope] secret_key` (default `hope-secret.key`), the key the account
-  store will seal each password under for HOPE, and `hxd hope clear`,
+  store seals each password under for HOPE, and `hxd hope clear`,
   which deletes those secrets and replaces the key (docs/operating.md).
-  Neither is used yet: accounts stay in `accounts/` until the store is
-  wired.
 
 - `hxd_lock_wait_seconds` and `hxd_lock_hold_seconds` now report the
   lock friendships, blocks and requests are written under, as

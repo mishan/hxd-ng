@@ -265,7 +265,7 @@ struct Server {
 
 /// A server built the way `hxd` builds one, its accounts from the store.
 async fn serve(config: &hxd::Config) -> Server {
-    let ctx = hxd::build_ctx_on_store(config, None, None, None, None).unwrap();
+    let ctx = hxd::build_ctx(config, None, None, None, None).unwrap();
     let ng_ctx = hxd::build_ng_ctx(config, &ctx, None, None, None)
         .unwrap()
         .unwrap();
@@ -398,7 +398,7 @@ fn a_refused_import_starts_nothing_and_renames_nothing() {
     let config = pinned(dir);
     let refused = hxd::start_accounts(&config, Stop::Never).unwrap_err();
     assert!(refused.contains("erin.toml"), "{refused}");
-    assert!(hxd::build_ctx_on_store(&config, None, None, None, None).is_err());
+    assert!(hxd::build_ctx(&config, None, None, None, None).is_err());
     assert!(dir.join("accounts").join("alice.toml").exists());
     assert!(!dir.join("accounts.imported").exists() && !dir.join("roles.toml.imported").exists());
     std::fs::remove_file(&broken).unwrap();
@@ -544,7 +544,7 @@ async fn a_view_left_behind_its_store_stops_the_server() {
     let dir = tmp.path();
     install(dir);
     let config = pinned(dir);
-    let ctx = hxd::build_ctx_on_store(&config, None, None, None, None).unwrap();
+    let ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
     let alice = || ctx.auth.authenticate("alice", Proof::Plain(b"alice-pw"));
     alice().unwrap();
     let stopping = hxd::view_stale(&ctx.core);
@@ -586,7 +586,7 @@ fn the_owed_tick_applies_a_job_no_install_queued() {
              [news]\ndb = \"{d}/news.db\""
         ),
     );
-    let ctx = hxd::build_ctx_on_store(&config, None, None, None, None).unwrap();
+    let ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
     let news = rusqlite::Connection::open(dir.join("news.db")).unwrap();
     let subs = || -> i64 {
         news.query_row(
@@ -676,7 +676,7 @@ async fn a_delete_on_the_store_ends_its_session_and_purges_its_stores() {
              [news]\ndb = \"{d}/news.db\""
         ),
     );
-    let ctx = hxd::build_ctx_on_store(&config, None, None, None, None).unwrap();
+    let ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
     let core = ctx.core.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -804,9 +804,10 @@ fn core_files(dir: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
 }
 
 /// A command against a core no start has latched never imports (§11.1,
-/// D10): on a new install with nothing to import it makes the core as a
+/// D10): on a new install with nothing to import it is refused, making
+/// nothing, unless `--init` (`admin::init`) first makes the core as a
 /// first start would, with the guest or without it as `[store] guest`
-/// says, then makes its change; with a source to import, or on a core it
+/// says, for it to make its change in; with a source to import, or on a core it
 /// did not make, it answers that the import is due, and where a first
 /// start would be refused it is refused before anything is made, so it
 /// changes nothing and an existing core is never latched as fresh.
@@ -871,6 +872,14 @@ fn a_command_on_an_unlatched_core_makes_a_new_one_or_leaves_the_import_to_a_star
             false => pinned(dir),
         };
         config.store.guest = *guest;
+        let before = all(dir);
+        let refused = hxd::admin::request(&config, add()).unwrap_err();
+        assert!(
+            refused.contains(&format!("no core file at {d}/core.db")) && refused.contains("--init"),
+            "{case}: {refused}"
+        );
+        assert_eq!(all(dir), before, "{case}: made something");
+        hxd::admin::init(&config).unwrap_or_else(|e| panic!("{case}: {e}"));
         hxd::admin::request(&config, add()).unwrap_or_else(|e| panic!("{case}: {e}"));
         let store = hxd::start_accounts(&config, Stop::Never).unwrap();
         let mut listed: Vec<_> = (store.list_accounts().unwrap().into_iter())
@@ -956,7 +965,8 @@ fn a_command_on_an_unlatched_core_makes_a_new_one_or_leaves_the_import_to_a_star
 }
 
 /// A command that finds another making the core, holding its lock,
-/// waits for it as for a server starting, and goes on once it lets go.
+/// waits for it as for a server starting, and goes on once it has made
+/// it and lets go.
 #[test]
 fn a_command_waits_for_a_core_being_made() {
     let tmp = tempfile::tempdir().unwrap();
@@ -977,6 +987,7 @@ fn a_command_waits_for_a_core_being_made() {
         !asking.is_finished(),
         "gave up while the core was being made"
     );
+    drop(hxd::start_accounts(&pinned(dir), Stop::BeforeImport).unwrap());
     drop(making);
     asking.join().unwrap().unwrap();
 }
@@ -1062,7 +1073,7 @@ struct Holding {
 
 async fn hold_and_serve(dir: &Path, config: &hxd::Config) -> Holding {
     let lock = hxd::store::hold(&dir.join("core.db")).unwrap();
-    let ctx = hxd::build_ctx_on_store(config, None, None, None, None).unwrap();
+    let ctx = hxd::build_ctx(config, None, None, None, None).unwrap();
     let ng_ctx = hxd::build_ng_ctx(config, &ctx, None, None, None)
         .unwrap()
         .unwrap();
@@ -1268,7 +1279,100 @@ fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
         (false, import("guest.toml", false)),
         (false, import("kit.toml", false)),
         (false, import("big.toml", false)),
+        (
+            true,
+            Box::new(move |c| a::set(c, "zed", &s(&["name=Zeddy"]))),
+        ),
+        (
+            true,
+            Box::new(move |c| a::set(c, "zed", &s(&["pronouns=xe/xem"]))),
+        ),
+        (false, Box::new(move |c| a::set(c, "zed", &s(&["nick=Z"])))),
+        (
+            false,
+            Box::new(move |c| a::set(c, "zed", &s(&["pronouns=xe  xem"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| a::set(c, "zed", &s(&["name=Z", "pronouns=x"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| a::set(c, "nobody", &s(&["name=N"]))),
+        ),
+        (
+            true,
+            Box::new(move |c| {
+                r::set(
+                    c,
+                    "mods",
+                    &s(&["title=Staff", "color=0x123456", "position=9"]),
+                )
+            }),
+        ),
+        (
+            false,
+            Box::new(move |c| r::set(c, "mods", &s(&["shade=1"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| r::set(c, "mods", &s(&["title=X", "color=blue"]))),
+        ),
+        (
+            false,
+            Box::new(move |c| r::set(c, "ghost", &s(&["title=X"]))),
+        ),
     ]
+}
+
+/// `account set` and `role set` change what they name and nothing else,
+/// and refuse a key they do not know, changing nothing.
+#[test]
+fn the_operators_settings_change_what_they_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = imported(dir, None);
+    let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let shown = hxd::accounts::set(&config, "zed", &s(&["name=Zeddy"])).unwrap_err();
+    assert!(shown.contains("no account"), "{shown}");
+    let alice = |c: &hxd::Config| hxd::accounts::show(c, "alice").unwrap();
+    let was = alice(&config);
+    hxd::accounts::set(&config, "alice", &s(&["name=Al"])).unwrap();
+    hxd::accounts::set(&config, "alice", &s(&["pronouns=she/her"])).unwrap();
+    let now = alice(&config);
+    assert!(
+        now.contains("name: Al\n") && now.contains("pronouns: she/her"),
+        "{now}"
+    );
+    assert_eq!(
+        was.replace("name: alice", "name: Al"),
+        now.replace("  pronouns: she/her\n", "")
+    );
+    hxd::accounts::set(&config, "alice", &s(&["pronouns="])).unwrap();
+    assert!(!alice(&config).contains("pronouns:"));
+
+    let mods = |c: &hxd::Config| hxd::roles::show(c, "mods").unwrap();
+    let was = mods(&config);
+    hxd::roles::set(
+        &config,
+        "mods",
+        &s(&["title=Staff", "color=0x123456", "position=9"]),
+    )
+    .unwrap();
+    let now = mods(&config);
+    let expected = (was.replace("title: Mods", "title: Staff"))
+        .replace("  position: 2", "  color: 0x123456\n  position: 9");
+    assert_eq!(now, expected);
+    hxd::roles::set(&config, "mods", &s(&["color="])).unwrap();
+    assert!(!mods(&config).contains("color:"));
+    for refused in [
+        hxd::roles::set(&config, "mods", &s(&["title=X", "shade=1"])),
+        hxd::accounts::set(&config, "alice", &s(&["name=X", "nick=Y"])),
+    ] {
+        assert!(refused.is_err(), "{refused:?}");
+    }
+    assert!(mods(&config).contains("title: Staff"));
+    assert!(alice(&config).contains("name: Al\n"));
 }
 
 /// What the store says after the writes: every account, every role, and
@@ -1916,27 +2020,41 @@ fn a_key_a_delete_holds_is_not_linked() {
     assert_eq!(rows(dir), before);
 }
 
-/// On the files an operator links no identity: that is the identity's
-/// client's, or the account file's.
+/// Before a start has imported the accounts directory, every write of
+/// the operator's is refused as due, writing neither a core file nor the
+/// files that start is to import.
 #[test]
-fn the_files_link_no_identity_from_the_command() {
+fn a_write_before_the_import_is_refused_as_due_and_writes_no_file() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     install(dir);
     let config = pinned(dir);
-    for refused in [
-        hxd::accounts::link(&config, "frank", &key(7)),
-        hxd::accounts::unlink(&config, "carol"),
-    ] {
-        assert!(refused.is_err_and(|e| e.contains("client")));
+    let files = || {
+        let mut all: Vec<_> = (std::fs::read_dir(dir.join("accounts")).unwrap())
+            .map(|e| e.unwrap().path())
+            .chain([dir.join("roles.toml")])
+            .map(|p| (std::fs::read_to_string(&p).unwrap(), p))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = files();
+    let mut due = 0;
+    for (n, (_, write)) in operator_writes(dir).into_iter().enumerate() {
+        let answer = write(&config);
+        assert!(answer.is_err(), "{n}: {answer:?}");
+        due += answer.is_err_and(|e| e.starts_with(hxd::admin::IMPORT_DUE_TEXT)) as usize;
     }
+    assert!(due > 0);
+    assert_eq!(files(), before);
+    assert!(!dir.join("core.db").exists());
 }
 
 /// The binary on the store answers the operator over its admin socket,
 /// and stopping it on SIGTERM takes the socket's file away and lets the
 /// core file's lock go: a command after finds no server and runs
 /// directly.
-#[cfg(all(feature = "store-accounts", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn the_binary_on_the_store_serves_its_socket_and_lets_go_on_sigterm() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2015,7 +2133,6 @@ fn the_binary_on_the_store_serves_its_socket_and_lets_go_on_sigterm() {
 /// A file put over an account on the store sets what an operator's edit
 /// can, and one setting anything more is refused whole, the account as
 /// it was, never applied in part.
-#[cfg(feature = "store-accounts")]
 #[test]
 fn a_file_put_over_an_account_setting_more_than_an_edit_can_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2047,7 +2164,6 @@ fn a_file_put_over_an_account_setting_more_than_an_edit_can_is_refused() {
 /// A file put over an account on the store reaches the account's
 /// sessions whole: the name it gives, or its login where it names none,
 /// and the pronouns it sets or leaves out.
-#[cfg(feature = "store-accounts")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_put_over_an_account_reaches_its_sessions() {
     let tmp = tempfile::tempdir().unwrap();

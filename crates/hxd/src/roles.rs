@@ -1,56 +1,14 @@
 //! `hxd role`: the operator's roles (`docs/roles.md` §13), against the
-//! roles file directly, so it works with the server down, or, once a
-//! start has imported them, against the core file (`crate::admin`). A running
-//! server reads the file again on SIGHUP, with the accounts, and every
-//! session is told what its account now resolves to.
+//! core file as `hxd account` is (`crate::admin`): a running server tells
+//! every session what its account now resolves to at once.
 
-use hxd_auth_file::roles::{self, role_table, roles_table, valid_name};
-use hxd_auth_file::{edit_listed, named_bit, Roles, EVERYONE};
+use hxd_auth_file::roles::{self, valid_name};
+use hxd_auth_file::{named_bit, EVERYONE};
 use hxd_core::access::{self, AccessBits};
 use hxd_core::AccountAdmin;
 
-use crate::accounts::{backend, parse_change};
 use crate::admin::Op;
 use crate::Config;
-
-fn load(config: &Config) -> Result<Roles, String> {
-    hxd_auth_file::roles::load(&config.roles.file)
-}
-
-/// Turn each `key=on|off` of `changes` in role `name`'s `table` (`access`
-/// or `extra`) on or off. Off removes the key: a role only grants.
-fn set_keys(
-    config: &Config,
-    name: &str,
-    table: &str,
-    changes: &[String],
-    check: impl Fn(&str) -> Result<(), String>,
-) -> Result<String, String> {
-    let changes = changes
-        .iter()
-        .map(|c| parse_change(c).and_then(|(key, on)| check(key).map(|()| (key, on))))
-        .collect::<Result<Vec<_>, String>>()?;
-    roles::edit(&config.roles.file, |doc| {
-        let role = role_table(doc, name)?;
-        let keys = role
-            .entry(table)
-            .or_insert(toml_edit::value(toml_edit::InlineTable::new()))
-            .as_table_like_mut()
-            .ok_or_else(|| format!("{table} is not a table"))?;
-        for (key, on) in &changes {
-            if *on {
-                keys.insert(key, toml_edit::value(true));
-            } else {
-                keys.remove(key);
-            }
-        }
-        if keys.is_empty() {
-            role.remove(table);
-        }
-        Ok(())
-    })?;
-    describe(config, name)
-}
 
 /// Role `name` and who holds it, as [`crate::accounts::readers`] reads
 /// them.
@@ -136,7 +94,7 @@ pub fn show(config: &Config, name: &str) -> Result<String, String> {
 }
 
 /// A color as `0xRRGGBB` or `#RRGGBB`.
-fn parse_color(text: &str) -> Result<u32, String> {
+pub(crate) fn parse_color(text: &str) -> Result<u32, String> {
     let hex = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix('#'))
@@ -186,73 +144,34 @@ pub fn add(
     position: Option<i64>,
     access: Option<&str>,
 ) -> Result<String, String> {
-    if crate::accounts::in_store(config)? {
-        return crate::admin::request(
-            config,
-            Op::RoleAdd {
-                name: name.into(),
-                title: title.map(Into::into),
-                color: color.map(Into::into),
-                position,
-                access: access.map(Into::into),
-            },
-        );
-    }
-    let (color, _) = checked_new(name, color, access)?;
-    let keys: Vec<&str> = (access.unwrap_or("").split(',').map(str::trim))
-        .filter(|k| !k.is_empty())
-        .collect();
-    roles::edit(&config.roles.file, |doc| {
-        let table = roles_table(doc)?;
-        if table.contains_key(name) {
-            return Err(format!("there is a role {name:?} already"));
-        }
-        let mut role = toml_edit::Table::new();
-        if let Some(title) = title {
-            role["title"] = toml_edit::value(title);
-        }
-        if let Some(color) = color {
-            let hex: toml_edit::Value = format!("0x{color:06x}")
-                .parse()
-                .map_err(|e| format!("{e}"))?;
-            role["color"] = toml_edit::value(hex);
-        }
-        if let Some(position) = position {
-            role["position"] = toml_edit::value(position);
-        }
-        if !keys.is_empty() {
-            let mut grants = toml_edit::InlineTable::new();
-            for key in &keys {
-                grants.insert(*key, true.into());
-            }
-            role["access"] = toml_edit::value(grants);
-        }
-        table.insert(name, toml_edit::Item::Table(role));
-        Ok(())
-    })?;
-    describe(config, name)
+    crate::admin::request(
+        config,
+        Op::RoleAdd {
+            name: name.into(),
+            title: title.map(Into::into),
+            color: color.map(Into::into),
+            position,
+            access: access.map(Into::into),
+        },
+    )
 }
 
 /// `hxd role access <name> KEY=on|off…`.
 pub fn set_access(config: &Config, name: &str, changes: &[String]) -> Result<String, String> {
-    if crate::accounts::in_store(config)? {
-        let (name, changes) = (name.into(), changes.to_vec());
-        return crate::admin::request(config, Op::RoleAccess { name, changes });
-    }
-    set_keys(config, name, "access", changes, |key| {
-        named_bit(key)
-            .map(|_| ())
-            .ok_or_else(|| format!("no access key {key:?}"))
-    })
+    let (name, changes) = (name.into(), changes.to_vec());
+    crate::admin::request(config, Op::RoleAccess { name, changes })
+}
+
+/// `hxd role set <name> KEY=VALUE…`: its title, color or position.
+pub fn set(config: &Config, name: &str, changes: &[String]) -> Result<String, String> {
+    let (name, changes) = (name.into(), changes.to_vec());
+    crate::admin::request(config, Op::RoleSet { name, changes })
 }
 
 /// `hxd role extra <name> KEY=on|off…`: only the keys a role may grant.
 pub fn set_extra(config: &Config, name: &str, changes: &[String]) -> Result<String, String> {
-    if crate::accounts::in_store(config)? {
-        let (name, changes) = (name.into(), changes.to_vec());
-        return crate::admin::request(config, Op::RoleExtra { name, changes });
-    }
-    set_keys(config, name, "extra", changes, extra_key)
+    let (name, changes) = (name.into(), changes.to_vec());
+    crate::admin::request(config, Op::RoleExtra { name, changes })
 }
 
 /// Refuse an `[extra]` key no role may grant.
@@ -287,45 +206,9 @@ pub(crate) fn removable(config: &Config, name: &str) -> Result<(), String> {
     }
 }
 
-/// `hxd role rm <name>`: taken out of every account file listing it
-/// first, so that a removal cut short can be run again.
+/// `hxd role rm <name>`: taken out of every account listing it.
 pub fn remove(config: &Config, name: &str) -> Result<String, String> {
-    if crate::accounts::in_store(config)? {
-        return crate::admin::request(config, Op::RoleRm { name: name.into() });
-    }
-    if load(config)?.get(name).is_none() {
-        return Err(format!("there is no role {name:?}"));
-    }
-    removable(config, name)?;
-    let auth = backend(config)?;
-    let mut held = 0;
-    for login in auth.logins() {
-        let account = match auth.read_account(&login) {
-            Ok(account) => account,
-            Err(hxd_core::AdminError::NoSuchAccount) => continue,
-            // Said, so a file that cannot be read is not left holding the
-            // name unnoticed.
-            Err(e) => {
-                tracing::warn!("{login}.toml: {e}; not read, so not checked for {name}");
-                continue;
-            }
-        };
-        if account.roles.iter().any(|n| n == name) {
-            auth.edit_account(&account.login, |doc| {
-                edit_listed(doc, |listed| listed.retain(|n| n != name));
-                Ok(())
-            })
-            .map_err(|e| format!("{}: {e}", account.login))?;
-            held += 1;
-        }
-    }
-    roles::edit(&config.roles.file, |doc| {
-        roles_table(doc)?.remove(name);
-        Ok(())
-    })?;
-    Ok(format!(
-        "deleted role {name}; {held} accounts listed it and no longer do"
-    ))
+    crate::admin::request(config, Op::RoleRm { name: name.into() })
 }
 
 /// A `roles_changed` held back so as not to follow another too closely

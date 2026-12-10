@@ -342,7 +342,7 @@ reports go to `out/`, one JSON and one summary per run.
 
 `baseline/store.sh` runs a login storm to accounts, the same storm with
 a spray of unknown logins, and purges of a mailbox of each size, on a
-build without and a build with `hxd/store-accounts`, back to back and
+build from before the switch to the store and one since, back to back and
 each repeated (`BIN_FILES`, `BIN_STORE`, `REPEAT`, `MAILS`); `run.sh`
 with `STORE=1` writes the accounts, and a guest, before such a server
 starts, for it to import. With `SOURCES`, `store.sh` instead runs a

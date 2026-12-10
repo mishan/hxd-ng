@@ -215,7 +215,7 @@ fn adopted(config: &Config) -> String {
     )
 }
 
-fn named(config: &Config) -> Result<(), String> {
+pub(crate) fn named(config: &Config) -> Result<(), String> {
     match config.store.path {
         Some(_) => Ok(()),
         None => Err(format!(

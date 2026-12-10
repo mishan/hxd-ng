@@ -68,7 +68,7 @@ async fn start_named(
     let config = hxd::Config::load(&config_path).unwrap();
     hxd::check_config(&config).unwrap();
     let ctx = match on_store {
-        true => hxd::build_ctx_on_store(&config, None, None, None, None),
+        true => hxd::build_ctx(&config, None, None, None, None),
         false => hxd::build_ctx(&config, None, None, None, None),
     }
     .unwrap();

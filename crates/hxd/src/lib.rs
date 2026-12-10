@@ -3930,6 +3930,10 @@ fn open_runtime_stores_to(
 ) -> Result<RuntimeStores, String> {
     use hxd_store_sqlite::{SqliteStore, Synchronous};
     use store::Store;
+    // Before any file is made, so a config naming no core file leaves none.
+    if accounts.is_some() {
+        import::named(config)?;
+    }
     let layout = store::Layout::resolve(config)?;
     let placed = |s: Store, on: bool| on.then(|| layout.path(s).map(Path::to_path_buf))?;
     // Every path is resolved before any file is opened: opening creates
@@ -4734,35 +4738,7 @@ pub fn build_ng_ctx(
     }))
 }
 
-/// Assemble the shared server context from a config: bootstrap the accounts
-/// directory, read the agreement file, wire the domain core and backend.
-/// With `store-accounts`, the accounts are [`build_ctx_on_store`]'s.
-pub fn build_ctx(
-    config: &Config,
-    voice: Option<&Voice>,
-    files: Option<&Files>,
-    push: Option<&Push>,
-    banner: Option<Arc<hxd_session::Banner>>,
-) -> Result<ServerCtx, String> {
-    let on_store = cfg!(feature = "store-accounts");
-    build_ctx_with(config, voice, files, push, banner, on_store)
-}
-
-/// [`build_ctx`], the accounts served from the core file and imported
-/// into it at its first start: what the server is built as once the
-/// account writes and the operator's commands are served from it too.
-#[doc(hidden)]
-pub fn build_ctx_on_store(
-    config: &Config,
-    voice: Option<&Voice>,
-    files: Option<&Files>,
-    push: Option<&Push>,
-    banner: Option<Arc<hxd_session::Banner>>,
-) -> Result<ServerCtx, String> {
-    build_ctx_with(config, voice, files, push, banner, true)
-}
-
-/// The accounts [`build_ctx_on_store`] serves, imported from `accounts`
+/// The accounts [`build_ctx`] serves, imported from `accounts`
 /// and `roles` into a core file in `dir` at its first start: for a test
 /// that builds the rest of its server by hand.
 #[doc(hidden)]
@@ -4796,19 +4772,16 @@ where
     (b.clone(), b.clone(), b)
 }
 
-fn build_ctx_with(
+/// Assemble the shared server context from a config: the accounts served
+/// from the core file and imported into it at its first start, the
+/// agreement file read, the domain core wired.
+pub fn build_ctx(
     config: &Config,
     voice: Option<&Voice>,
     files: Option<&Files>,
     push: Option<&Push>,
     banner: Option<Arc<hxd_session::Banner>>,
-    on_store: bool,
 ) -> Result<ServerCtx, String> {
-    if !on_store {
-        FileAuth::bootstrap(&config.paths.accounts)
-            .map_err(|e| format!("{}: {e}", config.paths.accounts.display()))?;
-    }
-
     let agreement = match &config.paths.agreement {
         Some(p) => Some(std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?),
         None => None,
@@ -4872,26 +4845,9 @@ fn build_ctx_with(
         all: config.sealed.held_kb.saturating_mul(1024),
     });
 
-    // The reserved login is refused at the one place every frontend's
-    // login goes through, so none of them can miss it.
-    let files_auth = (!on_store)
-        .then(|| accounts::backend(config).map(Arc::new))
-        .transpose()?;
-    // Say at startup what an operator would otherwise learn from a user:
-    // an account file that does not parse, or one nothing can log in to.
-    if let Some(files_auth) = &files_auth {
-        files_auth.audit();
-    }
-    let stores = open_runtime_stores_to(
-        config,
-        store::Stamp::All,
-        on_store.then_some(import::Stop::Never),
-    )?;
-    let (auth, admin, directory) = match (files_auth, stores.accounts.clone()) {
-        (Some(files_auth), _) => backends(files_auth),
-        (None, Some(accounts)) => backends(accounts),
-        (None, None) => unreachable!("the accounts were asked for"),
-    };
+    let stores = open_runtime_stores_to(config, store::Stamp::All, Some(import::Stop::Never))?;
+    let accounts = (stores.accounts.clone()).expect("the accounts were asked for");
+    let (auth, admin, directory) = backends(accounts);
     let core = core.with_admin(admin);
     let core = match stores.inbox {
         // The same backend answers both "is this person who they say
@@ -4992,24 +4948,19 @@ fn build_ctx_with(
         (_, None) => core,
         (None, Some(_)) => return Err("[push] store was not opened".into()),
     };
-    // Once the account acts write jobs, which on the files they do not.
-    let core = match on_store {
-        true => core.with_job_writers(stores.jobs.0, stores.jobs.1),
-        false => core,
-    };
+    let core = core.with_job_writers(stores.jobs.0, stores.jobs.1);
     if let (Some(accounts), Some(outbox)) = (&stores.accounts, core.job_outbox()) {
         (accounts.install_through(outbox)).map_err(|e| format!("the accounts' commits: {e}"))?;
     }
 
     let emoji = core.emoji_policy().is_some();
     let core = Arc::new(core);
-    if on_store {
-        let reserved = config.system.as_ref().map(|s| s.login.clone());
-        let accounts = std::path::absolute(&config.paths.accounts).map_err(|e| e.to_string())?;
-        let mut served = SERVED.lock().unwrap_or_else(|e| e.into_inner());
-        served.retain(|(_, c, _)| c.strong_count() > 0);
-        served.push((accounts, Arc::downgrade(&core), reserved));
-    }
+    let reserved = config.system.as_ref().map(|s| s.login.clone());
+    let accounts = std::path::absolute(&config.paths.accounts).map_err(|e| e.to_string())?;
+    let mut served = SERVED.lock().unwrap_or_else(|e| e.into_inner());
+    served.retain(|(_, c, _)| c.strong_count() > 0);
+    served.push((accounts, Arc::downgrade(&core), reserved));
+    drop(served);
     Ok(ServerCtx {
         core,
         auth,
