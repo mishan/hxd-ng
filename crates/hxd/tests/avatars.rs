@@ -32,6 +32,26 @@ const ICON_CHANGE: u32 = 0x748;
 struct Server {
     legacy: SocketAddr,
     ng: SocketAddr,
+    core: Arc<Core>,
+    serving: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Server {
+    /// Stop serving and let go of the store, as a process that exits
+    /// would, so a restart is the only server on its file.
+    async fn stop(self) {
+        for task in self.serving {
+            task.abort();
+            assert!(task.await.is_err_and(|e| e.is_cancelled()));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&self.core) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the stopped server's core is let go");
+    }
 }
 
 /// A server on `dir`, with avatars when `avatars` says so. The store is a
@@ -52,7 +72,7 @@ async fn start(dir: &Path, avatars: Option<AvatarPolicy>) -> Server {
             .unwrap();
         }
     }
-    let auth = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let auth = hxd::test_accounts(dir);
     let core = match avatars {
         Some(policy) => Core::new().with_avatars(
             Arc::new(SqliteStore::open(dir.join("avatars.db"), Default::default()).unwrap()),
@@ -61,7 +81,8 @@ async fn start(dir: &Path, avatars: Option<AvatarPolicy>) -> Server {
         ),
         None => Core::new(),
     };
-    let core = Arc::new(core);
+    let core = Arc::new(core.with_admin(auth.clone()));
+    hxd::serve_accounts(&accounts, &core);
     let auth: Arc<dyn hxd_core::AuthBackend> = auth;
     let legacy_ctx = ServerCtx {
         core: core.clone(),
@@ -75,7 +96,7 @@ async fn start(dir: &Path, avatars: Option<AvatarPolicy>) -> Server {
         device_proof: None,
     };
     let ng_ctx = NgCtx {
-        core,
+        core: core.clone(),
         auth,
         cfg: Arc::new(NgConfig {
             server_name: "avatars".into(),
@@ -93,13 +114,17 @@ async fn start(dir: &Path, avatars: Option<AvatarPolicy>) -> Server {
     };
     let legacy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ng = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let server = Server {
-        legacy: legacy.local_addr().unwrap(),
-        ng: ng.local_addr().unwrap(),
-    };
-    tokio::spawn(hxd_session::serve(legacy, legacy_ctx));
-    tokio::spawn(hxd_ng_session::serve(ng, ng_ctx));
-    server
+    let (legacy_addr, ng_addr) = (legacy.local_addr().unwrap(), ng.local_addr().unwrap());
+    let serving = vec![
+        tokio::spawn(hxd_session::serve(legacy, legacy_ctx)),
+        tokio::spawn(hxd_ng_session::serve(ng, ng_ctx)),
+    ];
+    Server {
+        legacy: legacy_addr,
+        ng: ng_addr,
+        core,
+        serving,
+    }
 }
 
 /// Every change allowed at once: a test that sets twice is testing
@@ -628,6 +653,8 @@ async fn an_avatar_belongs_to_the_account_and_outlives_the_server() {
 
     // A new process on the same database still has it, and a fetch by id
     // answers with nobody on the roster wearing it.
+    drop((alice, bob, alice_ng));
+    server.stop().await;
     let restarted = start(dir.path(), Some(unthrottled())).await;
     let (carol, _) = Ng::login(restarted.ng, "carol").await;
     let got = get_avatar(restarted.ng, &carol.bearer, avatar["id"].as_str().unwrap()).await;
@@ -712,12 +739,8 @@ async fn without_avatars_neither_wire_offers_them() {
 /// Let the bootstrap guest set an avatar, as an operator would: the
 /// `[extra]` key, appended to the file first run wrote.
 fn let_guests_set_avatars(dir: &Path) {
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .open(dir.join("accounts/guest.toml"))
-        .unwrap();
-    f.write_all(b"\n[extra]\nset_avatar = true\n").unwrap();
+    let text = format!("{}\n[extra]\nset_avatar = true\n", hxd_auth_file::GUEST);
+    hxd::put_account(dir.join("accounts/guest.toml"), text).unwrap();
 }
 
 fn error_text(frame: &Frame) -> String {

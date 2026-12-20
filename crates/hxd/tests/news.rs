@@ -112,7 +112,7 @@ async fn start_server_limited(
         )
         .unwrap();
     }
-    let files = Arc::new(hxd_auth_file::FileAuth::new(&accounts));
+    let files = hxd::test_accounts(dir);
     let core = match news {
         // The accounts as well, as `hxd` wires them: who a post may
         // notify is a question about accounts nobody is logged into.
@@ -140,7 +140,8 @@ async fn start_server_limited(
         }
         None => Core::new(),
     };
-    let core = Arc::new(core.with_request_limits(limits));
+    let core = Arc::new(core.with_request_limits(limits).with_admin(files.clone()));
+    hxd::serve_accounts(&accounts, &core);
     let auth: Arc<dyn hxd_core::AuthBackend> = files;
     let legacy_ctx = ServerCtx {
         core: core.clone(),
@@ -796,12 +797,12 @@ async fn an_attachment_refusal_says_what_would_fix_it() {
     let accounts = dir.path().join("accounts");
     // Every news bit but send-media; and every bit on a login that no one
     // person is behind.
-    std::fs::write(
+    hxd::put_account(
         accounts.join("carol.toml"),
         account("carol", "read_news = true\npost_news = true\n"),
     )
     .unwrap();
-    std::fs::write(
+    hxd::put_account(
         accounts.join("guest.toml"),
         "name = \"Guest\"\n[access]\nread_news = true\npost_news = true\nsend_media = true\n",
     )
@@ -3860,7 +3861,7 @@ async fn a_full_news_refuses_a_post_on_both_wires() {
         "You have as many articles here as this server allows. Delete one first."
     );
 
-    std::fs::write(
+    hxd::put_account(
         dir.path().join("accounts").join("guest.toml"),
         "name = \"Guest\"\n[access]\nread_news = true\npost_news = true\n",
     )
@@ -3907,7 +3908,7 @@ async fn a_full_news_refuses_a_post_on_both_wires() {
 /// Allow guests to read and post news, in the accounts directory a test
 /// server was started on.
 fn guests_post(dir: &Path) {
-    std::fs::write(
+    hxd::put_account(
         dir.join("accounts").join("guest.toml"),
         "name = \"Guest\"\n[access]\nread_news = true\npost_news = true\n",
     )

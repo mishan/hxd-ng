@@ -96,7 +96,7 @@ async fn start_holding(dir: &Path, coalesce: bool, per_account: usize) -> Server
     account("eve", "");
 
     let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
-    let auth = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let auth = hxd::test_accounts(dir);
     let core = Core::new()
         .with_inbox(
             store.clone(),

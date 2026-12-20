@@ -28,11 +28,9 @@ const HDR_LOGIN: u32 = 0x6b;
 /// A server whose supported capability set is `supported`, plus its ng
 /// twin advertising `ng_caps`.
 async fn start_server(dir: &Path, supported: Caps, ng_caps: &[&str]) -> (SocketAddr, SocketAddr) {
-    let accounts = dir.join("accounts");
-    hxd_auth_file::FileAuth::bootstrap(&accounts).unwrap();
     let ctx = ServerCtx {
         core: Arc::new(Core::new()),
-        auth: Arc::new(hxd_auth_file::FileAuth::new(&accounts)),
+        auth: hxd::test_accounts(dir),
         cfg: Arc::new(ServerConfig {
             name: "test server".into(),
             version: 185,

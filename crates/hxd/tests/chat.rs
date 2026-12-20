@@ -60,7 +60,7 @@ async fn start_server_with(dir: &Path, core: Core) -> (SocketAddr, ServerCtx) {
     .unwrap();
     let ctx = ServerCtx {
         core: Arc::new(core),
-        auth: Arc::new(hxd_auth_file::FileAuth::new(accounts)),
+        auth: hxd::test_accounts(dir),
         cfg: Arc::new(ServerConfig {
             name: "p2".into(),
             version: 185,

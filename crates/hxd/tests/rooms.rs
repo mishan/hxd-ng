@@ -82,11 +82,7 @@ async fn start_with_core(dir: &Path) -> (SocketAddr, Arc<Core>) {
     .unwrap();
 
     let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
-    let auth = Arc::new(
-        hxd_auth_file::FileAuth::new(accounts)
-            .with_roles(roles)
-            .unwrap(),
-    );
+    let auth = hxd::accounts_on_store(dir, &accounts, Some(&roles)).unwrap();
     let core = Core::new()
         .with_admin(auth.clone())
         .with_voice(Arc::new(RecordingMedia::new()), 8)
@@ -109,6 +105,7 @@ async fn start_with_core(dir: &Path) -> (SocketAddr, Arc<Core>) {
         )
         .unwrap();
     let core = Arc::new(core);
+    hxd::serve_accounts(&accounts, &core);
     let ng_ctx = NgCtx {
         core: core.clone(),
         auth,
@@ -737,7 +734,7 @@ async fn an_edit_parting_many_tells_each_of_them_once() {
     let (addr, core) = start_with_core(td.path()).await;
     let accounts = td.path().join("accounts");
     for who in ["alice", "bob", "eve"] {
-        std::fs::write(
+        hxd::put_account(
             accounts.join(format!("{who}.toml")),
             format!(
                 "name = \"{who}\"\npassword = \"pw\"\nroles = [\"readers\"]\n[access]\n\
@@ -791,27 +788,28 @@ async fn an_edit_parting_many_tells_each_of_them_once() {
 
 /// The operator moves room management and moderation: boss stops
 /// managing rooms, carol stops moderating, and dave starts doing both.
-fn reassign(dir: &Path) {
-    let write = |login: &str, access: &str, extra: &str| {
-        std::fs::write(
-            dir.join("accounts").join(format!("{login}.toml")),
-            format!(
-                "name = \"{login}\"\npassword = \"pw\"\n[access]\n{MEMBER}{access}[extra]\n{extra}"
-            ),
-        )
-        .unwrap();
+fn reassign(core: &Core) {
+    let write = |login: &str, roles: Option<Vec<String>>, extra: &[(&str, bool)]| {
+        let edit = hxd_core::AccountEdit {
+            login: login.into(),
+            roles: roles.map(hxd_core::RoleChange::Set).into_iter().collect(),
+            extra: extra.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            ..Default::default()
+        };
+        let modify = hxd_core::admin::WriteMode::Modify;
+        core.operator_account_write(&edit, modify).unwrap();
     };
-    write("boss", "", "set_subject = true\n");
-    write("carol", "disconnect_users = true\n", "moderate = false\n");
-    write("dave", "", "manage_rooms = true\nmoderate = true\n");
+    write("boss", Some(Vec::new()), &[]);
+    write("carol", None, &[("moderate", false)]);
+    write("dave", None, &[("manage_rooms", true), ("moderate", true)]);
 }
 
 /// `manage_rooms` and `moderate` are no access bits, so
 /// `account_changed` says them beside the bits: a session made a manager
-/// or a moderator by a reload is told so, and one that stops being one
-/// is told by their absence.
+/// or a moderator by an operator's edit is told so, and one that stops
+/// being one is told by their absence.
 #[tokio::test]
-async fn a_reload_tells_a_session_it_manages_or_moderates_or_no_longer_does() {
+async fn an_operator_edit_tells_a_session_it_manages_or_moderates_or_no_longer_does() {
     let td = tempfile::tempdir().unwrap();
     let (addr, core) = start_with_core(td.path()).await;
     let (mut boss, hello) = login(addr, "boss").await;
@@ -820,8 +818,7 @@ async fn a_reload_tells_a_session_it_manages_or_moderates_or_no_longer_does() {
     assert_eq!(hello["self"]["moderator"], true);
     let (mut dave, _) = login(addr, "dave").await;
 
-    reassign(td.path());
-    core.reload_accounts();
+    reassign(&core);
     for c in [&mut boss, &mut carol] {
         let told = c.event("account_changed").await.unwrap().data;
         assert!(told.get("manage_rooms").is_none(), "{told}");
@@ -835,7 +832,7 @@ async fn a_reload_tells_a_session_it_manages_or_moderates_or_no_longer_does() {
     }
 }
 
-/// What a reload changed while a session was away, in a gap that
+/// What an operator's edit changed while a session was away, in a gap that
 /// swallowed its `account_changed`, `sync` says again.
 #[tokio::test]
 async fn sync_repeats_management_and_moderation_a_gap_swallowed() {
@@ -853,8 +850,7 @@ async fn sync_repeats_management_and_moderation_a_gap_swallowed() {
     for i in 0..600 {
         bob.chat(&format!("{i}")).await.unwrap();
     }
-    reassign(td.path());
-    core.reload_accounts();
+    reassign(&core);
 
     let mut synced = Vec::new();
     for (session, last_seq) in away {
@@ -947,7 +943,7 @@ async fn a_role_in_a_gate_admits_its_holders_until_they_stop_holding_it() {
     assert_eq!(joined["may_post"], false);
     // A login with no password is shared by whoever knows it, and a role
     // it lists lets none of them in.
-    std::fs::write(
+    hxd::put_account(
         td.path().join("accounts").join("lobby.toml"),
         format!("name = \"lobby\"\nroles = [\"staff\"]\n[access]\n{MEMBER}"),
     )
@@ -960,10 +956,14 @@ async fn a_role_in_a_gate_admits_its_holders_until_they_stop_holding_it() {
     );
     sent(&mut frank).await;
 
-    // The role gone from the roles file by hand, frank's file still
-    // listing it: a name with no role behind it passes no gate.
-    std::fs::write(td.path().join("roles.toml"), "").unwrap();
-    core.reload_accounts();
+    // Frank no longer holds the role, so the gate lets him through no more.
+    let edit = hxd_core::AccountEdit {
+        login: "frank".into(),
+        roles: vec![hxd_core::RoleChange::Set(Vec::new())],
+        ..Default::default()
+    };
+    let modify = hxd_core::admin::WriteMode::Modify;
+    core.operator_account_write(&edit, modify).unwrap();
     let heard: Vec<(String, Value)> = sent(&mut frank)
         .await
         .into_iter()

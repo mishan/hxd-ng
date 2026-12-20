@@ -75,7 +75,7 @@ async fn start(shown: Shown<'_>) -> Running {
     let core = Arc::new(Core::new());
     let ctx = ServerCtx {
         core: core.clone(),
-        auth: Arc::new(hxd_auth_file::FileAuth::new(&accounts)),
+        auth: hxd::test_accounts(temp.path()),
         cfg: Arc::new(ServerConfig {
             name: "banner".into(),
             ..Default::default()

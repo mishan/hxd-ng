@@ -53,66 +53,24 @@ struct Running {
     ng: SocketAddr,
     accounts: tempfile::TempDir,
     core: Arc<Core>,
-    /// The accounts, where they are served from the store, and the roles
-    /// file they were imported with.
-    store: Option<(Arc<hxd_core::accounts::Accounts>, Option<String>)>,
 }
 
 impl Running {
-    fn file(&self, login: &str) -> std::path::PathBuf {
-        self.accounts.path().join(format!("{login}.toml"))
+    /// The directory the accounts were imported from, which
+    /// [`write`] and [`hxd::account_at`] reach the server by.
+    fn dir(&self) -> std::path::PathBuf {
+        self.accounts.path().join("accounts")
     }
 
-    /// `login`'s account file written as an operator writes one before
-    /// the account is used, or, on the store, imported as it would be.
-    fn put(&self, login: &str, text: &str) {
-        use hxd_auth_file::import::{import, Sources};
-        use hxd_core::account_store::{password::Hasher, MemoryDb, TxPart};
-        let Some((store, roles)) = &self.store else {
-            return write(self.accounts.path(), login, text);
-        };
-        let src = tempfile::tempdir().unwrap();
-        let (accounts, roles_file) = (src.path().join("accounts"), src.path().join("roles.toml"));
-        std::fs::create_dir(&accounts).unwrap();
-        write(&accounts, login, text);
-        std::fs::write(&roles_file, roles.as_deref().unwrap_or_default()).unwrap();
-        let src = Sources {
-            accounts: &accounts,
-            roles: Some(&roles_file),
-            successors: None,
-            reserved: None,
-        };
-        let found = import(&src, &*MemoryDb::new().relationships).unwrap();
-        let now = std::time::SystemTime::now();
-        let mut tx = found.tx(now, &Hasher::new().unwrap(), None).unwrap();
-        tx.parts.retain(|p| !matches!(p, TxPart::PutRole(_)));
-        store.commit(&tx).unwrap();
+    /// `login` as the server holds it.
+    fn held(&self, login: &str) -> Result<hxd_core::Account, String> {
+        hxd::account_at(self.dir(), login)
+    }
+
+    fn has(&self, login: &str) -> bool {
+        self.held(login).is_ok()
     }
 }
-
-thread_local! {
-    /// Whether this thread's server serves its accounts from the store.
-    static ON_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The cases named, run again with the accounts served from the store.
-macro_rules! on_store {
-    ($($case:ident),* $(,)?) => {
-        mod on_store {
-            $(#[test]
-            fn $case() {
-                super::ON_STORE.set(true);
-                super::$case()
-            })*
-        }
-    };
-}
-
-on_store!(
-    a_change_reaches_the_account_on_both_wires_at_once,
-    a_masked_session_is_told_without_what_its_mask_denies_through_an_edit,
-    a_role_is_given_only_by_someone_holding_what_it_grants,
-);
 
 async fn start() -> Running {
     start_with(None).await
@@ -137,12 +95,7 @@ async fn start_core(
     with: impl FnOnce(Core, Arc<dyn hxd_core::AccountDirectory>) -> Core,
 ) -> Running {
     let accounts = tempfile::tempdir().unwrap();
-    // On the store, the files are imported from beside its core file.
-    let on_store = ON_STORE.get();
-    let dir = match on_store {
-        true => accounts.path().join("accounts"),
-        false => accounts.path().to_owned(),
-    };
+    let dir = accounts.path().join("accounts");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("guest.toml"),
@@ -156,30 +109,18 @@ async fn start_core(
             &format!("password = \"pw\"\n[access]\n{access}"),
         );
     }
-    let mut files = hxd_auth_file::FileAuth::new(&dir);
     let mut core = Core::new().with_bulk_rows(bulk_rows);
     let path = accounts.path().join("roles.toml");
     if let Some(roles) = roles {
         std::fs::write(&path, roles).unwrap();
-        files = files.with_roles(&path).unwrap();
         core = core.with_system(hxd_core::SystemPolicy::default());
     }
-    let store = on_store.then(|| {
-        let roles = roles.map(|_| path.as_path());
-        hxd::accounts_on_store(accounts.path(), &dir, roles).unwrap()
-    });
-    let (auth, admin, directory): (
-        Arc<dyn hxd_core::AuthBackend>,
-        Arc<dyn hxd_core::AccountAdmin>,
-        Arc<dyn hxd_core::AccountDirectory>,
-    ) = match &store {
-        Some(a) => (a.clone(), a.clone(), a.clone()),
-        None => {
-            let a = Arc::new(files);
-            (a.clone(), a.clone(), a)
-        }
-    };
-    let core = Arc::new(with(core.with_admin(admin), directory));
+    let store =
+        hxd::accounts_on_store(accounts.path(), &dir, roles.map(|_| path.as_path())).unwrap();
+    let auth: Arc<dyn hxd_core::AuthBackend> = store.clone();
+    let directory: Arc<dyn hxd_core::AccountDirectory> = store.clone();
+    let core = Arc::new(with(core.with_admin(store), directory));
+    hxd::serve_accounts(&dir, &core);
     if roles.is_some() {
         core.start_system_session().unwrap();
     }
@@ -227,7 +168,6 @@ async fn start_core(
         ng: ng.local_addr().unwrap(),
         accounts,
         core,
-        store: store.map(|a| (a, roles.map(str::to_owned))),
     };
     tokio::spawn(hxd_session::serve(legacy, legacy_ctx));
     tokio::spawn(hxd_ng_session::serve(ng, ng_ctx));
@@ -340,7 +280,7 @@ async fn an_administrator_makes_reads_edits_and_deletes_an_account() {
         }
     };
     assert!(matches!(closed, Error::Closed), "{closed:?}");
-    assert!(!server.file("bob").exists());
+    assert!(!server.has("bob"));
     assert_eq!(
         refused(
             admin
@@ -355,10 +295,10 @@ async fn an_administrator_makes_reads_edits_and_deletes_an_account() {
 async fn an_edit_keeps_what_the_editor_does_not_show() {
     let server = start().await;
     write(
-        server.accounts.path(),
+        &server.dir(),
         "carol",
-        "# Carol runs the file area.\nname = \"Carol\"\npassword = \"pw\" # rotated in May\n\n\
-         [access]\nread_chat = true\nsend_chat = false # muted\n\n\
+        "name = \"Carol\"\npassword = \"pw\"\n\
+         [access]\nread_chat = true\nsend_chat = false\n\n\
          [extra]\ncan_detach = false\n",
     );
     let mut admin = classic(&server, "admin", "pw").await;
@@ -367,22 +307,18 @@ async fn an_edit_keeps_what_the_editor_does_not_show() {
         .call(ACCOUNT_MODIFY, &user("carol", None, "Carol", edited))
         .await
         .unwrap();
-    let text = std::fs::read_to_string(server.file("carol")).unwrap();
-    for kept in [
-        "# Carol runs the file area.",
-        "password = \"pw\" # rotated in May",
-        "send_chat = true # muted",
-        "[extra]\ncan_detach = false",
-    ] {
-        assert!(text.contains(kept), "{kept:?} lost from:\n{text}");
-    }
+    let carol = server.held("carol").unwrap();
+    assert!(carol.access.has(bit::SEND_CHAT), "the edit's own change");
+    assert!(carol.has_password, "the password the editor never shows");
+    classic(&server, "carol", "pw").await;
+    assert!(!carol.can_detach, "[extra] can_detach");
 }
 
 #[tokio::test]
 async fn each_act_needs_its_bit_and_nobody_grants_what_they_do_not_hold() {
     let server = start().await;
     write(
-        server.accounts.path(),
+        &server.dir(),
         "plain",
         "password = \"pw\"\n[access]\nread_chat = true\n",
     );
@@ -423,7 +359,7 @@ async fn each_act_needs_its_bit_and_nobody_grants_what_they_do_not_hold() {
         )
         .await
         .unwrap();
-    assert!(server.file("new").exists());
+    assert!(server.has("new"));
 
     // The deputy cannot disconnect anyone, so may not make an account
     // that can, nor change or delete one, nor give away a bit it lacks.
@@ -444,14 +380,14 @@ async fn each_act_needs_its_bit_and_nobody_grants_what_they_do_not_hold() {
             "{ty:#x}"
         );
     }
-    assert!(!server.file("kicker").exists());
-    assert!(server.file("admin").exists());
+    assert!(!server.has("kicker"));
+    assert!(server.has("admin"));
 
     // Nor is what an account file grants beside the bitmap given away, or
     // taken over: an account that may kick moderates unless it says not,
     // and `lim`'s says not.
     write(
-        server.accounts.path(),
+        &server.dir(),
         "warden",
         "password = \"pw\"\n[extra]\nmoderate = true\n",
     );
@@ -466,13 +402,13 @@ async fn each_act_needs_its_bit_and_nobody_grants_what_they_do_not_hold() {
     ] {
         assert_eq!(refused(lim.call(ty, &fields).await), outranked, "{ty:#x}");
     }
-    assert!(!server.file("alt").exists());
+    assert!(!server.has("alt"));
     // Managing roles or rooms is such a grant, and no bit gives either:
     // not even `admin` may delete an account that may.
     let mut admin = classic(&server, "admin", "pw").await;
     for (login, key) in [("keeper", "manage_roles"), ("curator", "manage_rooms")] {
         write(
-            server.accounts.path(),
+            &server.dir(),
             login,
             &format!("password = \"pw\"\n[extra]\n{key} = true\n"),
         );
@@ -482,7 +418,7 @@ async fn each_act_needs_its_bit_and_nobody_grants_what_they_do_not_hold() {
             outranked,
             "{key}"
         );
-        assert!(server.file(login).exists(), "{key}");
+        assert!(server.has(login), "{key}");
     }
 
     // An account deleting itself is not disconnected for it, and edits
@@ -504,7 +440,7 @@ async fn each_act_needs_its_bit_and_nobody_grants_what_they_do_not_hold() {
     // Having no password is not a privilege to keep from others: an
     // administrator without one may still give an account one.
     write(
-        server.accounts.path(),
+        &server.dir(),
         "root",
         &format!("[access]\nread_chat = true\n{USERS}"),
     );
@@ -519,12 +455,12 @@ async fn each_act_needs_its_bit_and_nobody_grants_what_they_do_not_hold() {
 async fn the_classic_editor_changes_only_what_it_can_say() {
     let server = start().await;
     write(
-        server.accounts.path(),
+        &server.dir(),
         "dora",
         "password = \"pw\"\n[access]\nread_chat = true\nread_chat_history = false\n",
     );
     write(
-        server.accounts.path(),
+        &server.dir(),
         "erin",
         "password = \"pw\"\n[access]\nread_chat = true\n",
     );
@@ -541,12 +477,15 @@ async fn the_classic_editor_changes_only_what_it_can_say() {
     fields.push((tag::ACCESS, opened.bytes(tag::ACCESS).unwrap()));
     admin.call(ACCOUNT_MODIFY, &fields).await.unwrap();
     classic(&server, "dora", "").await;
-    let text = std::fs::read_to_string(server.file("dora")).unwrap();
-    assert!(text.contains("read_chat_history = false"), "{text}");
+    let dora = server.held("dora").unwrap();
+    assert!(
+        dora.config.deny.has(bit::CHAT_HISTORY),
+        "history still withheld"
+    );
 
     // History granted by number is the file's too.
     write(
-        server.accounts.path(),
+        &server.dir(),
         "fay",
         "password = \"pw\"\n[access]\nraw_bits = [56]\n",
     );
@@ -579,7 +518,8 @@ async fn the_classic_editor_changes_only_what_it_can_say() {
 #[tokio::test]
 async fn a_change_reaches_the_account_on_both_wires_at_once() {
     let server = start().await;
-    server.put(
+    write(
+        &server.dir(),
         "dana",
         "name = \"Dana\"\npassword = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\n\
          get_user_info = true\nread_users = true\n",
@@ -658,7 +598,8 @@ async fn a_change_reaches_the_account_on_both_wires_at_once() {
 #[tokio::test]
 async fn a_masked_session_is_told_without_what_its_mask_denies_through_an_edit() {
     let server = start().await;
-    server.put(
+    write(
+        &server.dir(),
         "dana",
         "password = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\n",
     );
@@ -690,155 +631,6 @@ async fn a_masked_session_is_told_without_what_its_mask_denies_through_an_edit()
         })
         .await;
     assert!(told.is_ok(), "{told:?}");
-}
-
-/// A server keeping relationships in a SQLite file, `inbox.db` in the
-/// directory answered beside it, with `eve` a friend of `editor`.
-async fn befriended() -> (
-    Running,
-    Arc<hxd_store_sqlite::SqliteStore>,
-    tempfile::TempDir,
-) {
-    use hxd_core::inbox::Mailbox;
-    use hxd_core::RelationshipStore;
-    let db = tempfile::tempdir().unwrap();
-    let path = db.path().join("inbox.db");
-    let store = Arc::new(hxd_store_sqlite::SqliteStore::open(&path, Default::default()).unwrap());
-    let messaging = hxd_core::messaging::MessagingPolicy {
-        enabled: true,
-        ..Default::default()
-    };
-    let server = start_core(None, hxd_core::admin::BULK_ROWS, |core, files| {
-        core.with_inbox(store.clone(), files, Default::default())
-            .with_relationships(store.clone())
-            .with_messaging(messaging)
-    })
-    .await;
-    write(server.accounts.path(), "eve", "password = \"pw\"\n");
-    let (eve, editor) = (Mailbox::login("eve"), Mailbox::login("editor"));
-    store
-        .befriend(&eve, &editor, std::time::SystemTime::now())
-        .unwrap();
-    (server, store, db)
-}
-
-fn befriending(store: &hxd_store_sqlite::SqliteStore) -> bool {
-    use hxd_core::inbox::Mailbox;
-    use hxd_core::RelationshipStore;
-    let (eve, editor) = (Mailbox::login("eve"), Mailbox::login("editor"));
-    let now = std::time::SystemTime::now();
-    store.relationship(&editor, &eve, now).unwrap().is_some()
-}
-
-#[tokio::test]
-async fn a_delete_whose_purge_cannot_be_made_is_made_and_finished_by_a_later_tick() {
-    let (server, store, db) = befriended().await;
-    let path = db.path().join("inbox.db");
-    let aside = server.accounts.path().join("eve.toml.deleting");
-    let mut classic_admin = classic(&server, "admin", "pw").await;
-    let (mut ng_admin, _) = ng::Client::account(server.ng, "admin", "pw", "root")
-        .await
-        .unwrap();
-    // Another writer holds the database past the purge's wait, which
-    // the answers wait out.
-    classic_admin.rx.timeout = Duration::from_secs(20);
-    ng_admin.rx.timeout = Duration::from_secs(20);
-    let writer = rusqlite::Connection::open(&path).unwrap();
-    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let delete = [(tag::LOGIN, xor(b"eve"))];
-    classic_admin.call(ACCOUNT_DELETE, &delete).await.unwrap();
-    writer.execute_batch("ROLLBACK").unwrap();
-    assert!(
-        !server.file("eve").exists() && aside.exists(),
-        "made, not finished"
-    );
-    assert!(befriending(&store), "its friendship not yet purged");
-    assert!(
-        legacy::Client::login_at(server.legacy, &Login::account("eve", "eve", "pw"))
-            .await
-            .is_err(),
-        "nobody logs in to it"
-    );
-    let made = ng_admin.request("account_create", json!({ "login": "eve" }));
-    assert_eq!(refused_ng(made.await), "server_error", "its login held");
-
-    let core = server.core.clone();
-    tokio::task::spawn_blocking(move || core.owed_tick())
-        .await
-        .unwrap();
-    assert!(!befriending(&store), "purged by the tick");
-    assert!(!aside.exists(), "finished");
-    ng_admin
-        .request("account_create", json!({ "login": "eve" }))
-        .await
-        .unwrap();
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_delete_whose_file_cannot_be_moved_is_refused_with_everything_kept() {
-    use std::os::unix::fs::PermissionsExt;
-    let (server, store, _db) = befriended().await;
-    let mut admin = classic(&server, "admin", "pw").await;
-    let dir = server.accounts.path();
-    let mode = |m| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
-    // Root writes whatever the mode says: there is nothing to deny it.
-    let uid = std::process::Command::new("id").arg("-u").output().unwrap();
-    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
-        eprintln!("not run as root, whom no permission denies");
-        return;
-    }
-    mode(0o555);
-    let deleted = admin
-        .call(ACCOUNT_DELETE, &[(tag::LOGIN, xor(b"eve"))])
-        .await;
-    mode(0o755);
-    refused(deleted);
-    assert!(server.file("eve").exists(), "the account stays");
-    assert!(befriending(&store), "and its friendship");
-}
-
-#[tokio::test]
-async fn a_delete_a_stop_left_after_the_account_went_is_finished_at_start() {
-    use hxd_core::inbox::{Mailbox, MessageKind, NewMessage};
-    use hxd_core::{AccountAdmin, MessageStore};
-    let (server, store, _db) = befriended().await;
-    let eve = Mailbox::login("eve");
-    let mail = NewMessage {
-        sender_proved: None,
-        recipient: eve.clone(),
-        sender: Some(Mailbox::login("editor")),
-        sender_nick: "editor".into(),
-        body: "waiting".into(),
-        sent_at: std::time::SystemTime::now(),
-        guid: None,
-        kind: MessageKind::Message,
-        media: None,
-        signed: None,
-        friendship: None,
-        sender_address: None,
-        re: None,
-        emoji: None,
-    };
-    store.push(&mail, 10).unwrap();
-    // The backend's step alone, as a stop right after it leaves it.
-    let files = hxd_auth_file::FileAuth::new(server.accounts.path());
-    files.delete_account("eve", &|_| Ok(())).unwrap();
-    let aside = server.accounts.path().join("eve.toml.deleting");
-    assert!(aside.exists(), "held until finished");
-    let mut admin = classic(&server, "admin", "pw").await;
-    let made = user("eve", Some("pw"), "Eve", AccessBits::empty());
-    refused(admin.call(ACCOUNT_CREATE, &made).await);
-
-    // As the binary starts.
-    let core = server.core.clone();
-    tokio::task::spawn_blocking(move || core.finish_deletes())
-        .await
-        .unwrap();
-    assert!(!befriending(&store), "its relationships purged");
-    assert_eq!(store.pending_count(&eve).unwrap(), 0, "its mail gone");
-    assert!(!aside.exists(), "finished");
-    admin.call(ACCOUNT_CREATE, &made).await.unwrap();
 }
 
 fn refused_ng(result: hxd_testclient::Result<serde_json::Value>) -> String {
@@ -991,7 +783,7 @@ async fn an_ng_administrator_keeps_accounts_and_its_target_hears() {
             "{req} {params}"
         );
     }
-    assert!(!server.file("nobody").exists());
+    assert!(!server.has("nobody"));
 
     // A session that may only modify is held to what it holds.
     let (mut editor, _) = ng::Client::account(server.ng, "editor", "pw", "ed")
@@ -1019,7 +811,7 @@ async fn an_ng_administrator_keeps_accounts_and_its_target_hears() {
         .await
         .unwrap();
     assert!(eve.event("kicked").await.is_ok());
-    assert!(!server.file("eve").exists());
+    assert!(!server.has("eve"));
 }
 
 /// Does `f` carry self-info whose access has `b` as `on`?
@@ -1233,7 +1025,7 @@ const ROLES: &str = "[role.staff]\ntitle = \"Staff\"\nposition = 10\n\
 #[tokio::test]
 async fn a_role_is_given_only_by_someone_holding_what_it_grants() {
     let server = start_with(Some(ROLES)).await;
-    server.put("tess", "password = \"pw\"\n");
+    write(&server.dir(), "tess", "password = \"pw\"\n");
     let mut tess = classic(&server, "tess", "pw").await;
     let (mut modern_tess, _) = ng::Client::account(server.ng, "tess", "pw", "tess-ng")
         .await
@@ -1302,7 +1094,7 @@ async fn a_role_is_given_only_by_someone_holding_what_it_grants() {
 async fn a_save_keeps_a_role_changed_while_the_editor_was_open() {
     let server = start_with(Some(ROLES)).await;
     write(
-        server.accounts.path(),
+        &server.dir(),
         "tess",
         "password = \"pw\"\nroles = [\"staff\"]\n[access]\n",
     );
@@ -1316,12 +1108,14 @@ async fn a_save_keeps_a_role_changed_while_the_editor_was_open() {
 
     // Staff stops granting it while the editor is open, and the save
     // changes only send-chat.
-    std::fs::write(
-        server.accounts.path().join("roles.toml"),
-        ROLES.replace("get_user_info", "read_chat"),
-    )
-    .unwrap();
-    server.core.reload_accounts();
+    server
+        .core
+        .operator_role_update("staff", |_| hxd_core::RoleEdit {
+            name: "staff".into(),
+            access: Some(access(&[bit::READ_CHAT])),
+            ..Default::default()
+        })
+        .unwrap();
     admin
         .call(
             ACCOUNT_MODIFY,
@@ -1329,23 +1123,23 @@ async fn a_save_keeps_a_role_changed_while_the_editor_was_open() {
         )
         .await
         .unwrap();
-    let file = std::fs::read_to_string(server.file("tess")).unwrap();
+    let own = server.held("tess").unwrap().config;
     // Neither what the role stopped granting nor what it started to.
-    assert!(!file.contains("get_user_info"), "{file}");
-    assert!(!file.contains("read_chat"), "{file}");
-    assert!(file.contains("send_chat = true"), "{file}");
+    assert!(!own.grant.has(bit::GET_USER_INFO) && !own.deny.has(bit::GET_USER_INFO));
+    assert!(!own.grant.has(bit::READ_CHAT) && !own.deny.has(bit::READ_CHAT));
+    assert!(own.grant.has(bit::SEND_CHAT));
 }
 
 #[tokio::test]
 async fn an_ng_client_reads_the_roles_and_who_holds_them() {
     let server = start_with(Some(ROLES)).await;
     write(
-        server.accounts.path(),
+        &server.dir(),
         "tess",
         "password = \"pw\"\nroles = [\"staff\"]\n[access]\nsend_chat = false\nraw_bits = [41]\n",
     );
     write(
-        server.accounts.path(),
+        &server.dir(),
         "boss",
         "password = \"pw\"\n[access]\nread_users = true\n[extra]\nmanage_roles = true\n",
     );
@@ -1412,17 +1206,17 @@ async fn an_ng_client_reads_the_roles_and_who_holds_them() {
 
 #[tokio::test]
 async fn a_role_is_made_and_changed_only_within_what_its_editor_holds() {
-    let server = start_with(Some(&format!("# kept across a server's edit\n{ROLES}"))).await;
-    let dir = server.accounts.path();
-    write(dir, "tess", "password = \"pw\"\nroles = [\"staff\"]\n");
+    let server = start_with(Some(ROLES)).await;
+    let dir = server.dir();
+    write(&dir, "tess", "password = \"pw\"\nroles = [\"staff\"]\n");
     write(
-        dir,
+        &dir,
         "boss",
         "password = \"pw\"\n[access]\nread_users = true\nget_user_info = true\n\
          [extra]\nmanage_roles = true\n",
     );
     write(
-        dir,
+        &dir,
         "plain",
         "password = \"pw\"\n[access]\nread_users = true\n",
     );
@@ -1439,7 +1233,7 @@ async fn a_role_is_made_and_changed_only_within_what_its_editor_holds() {
     // May kick, but the operator kept the flood exemption from lead,
     // which the kick bit would otherwise bring.
     write(
-        dir,
+        &dir,
         "lead",
         "password = \"pw\"\n[access]\nread_users = true\nget_user_info = true\n\
          disconnect_users = true\n[extra]\nmanage_roles = true\ncan_spam = false\n",
@@ -1573,11 +1367,6 @@ async fn a_role_is_made_and_changed_only_within_what_its_editor_holds() {
         })
         .await;
     assert!(told.is_ok(), "{told:?}");
-    let roles = std::fs::read_to_string(dir.join("roles.toml")).unwrap();
-    assert!(
-        roles.starts_with("# kept across a server's edit\n"),
-        "{roles}"
-    );
 
     // A second change to how roles look so soon after the first waits,
     // and goes once it may.
@@ -1597,17 +1386,6 @@ async fn a_role_is_made_and_changed_only_within_what_its_editor_holds() {
         })
         .await;
     assert!(told.is_ok(), "{told:?}");
-
-    // A role written beside the server is there to the server's next
-    // write, not made over.
-    std::fs::write(dir.join("roles.toml"), format!("{roles}[role.beside]\n")).unwrap();
-    assert_eq!(
-        refused_ng(
-            boss.request("role_create", json!({ "name": "beside" }))
-                .await
-        ),
-        "already_exists"
-    );
 
     // An administrator holds staff now, so boss may not touch it.
     let mut admin = classic(&server, "admin", "pw").await;
@@ -1629,9 +1407,7 @@ async fn a_role_is_made_and_changed_only_within_what_its_editor_holds() {
     boss.request("role_delete", json!({ "name": "staff" }))
         .await
         .unwrap();
-    assert!(!std::fs::read_to_string(server.file("tess"))
-        .unwrap()
-        .contains("staff"));
+    assert!(server.held("tess").unwrap().roles.is_empty());
     let told = tess
         .recv_where(|f| self_access(f, bit::GET_USER_INFO, false))
         .await;
@@ -1661,31 +1437,32 @@ async fn an_ng_editor_gives_roles_and_writes_the_overrides_as_given() {
     assert_eq!(made["account"]["roles"], json!(["staff"]));
     assert_eq!(made["account"]["grant"], json!([]));
     assert_eq!(made["account"]["deny"], json!([]));
-    assert!(!std::fs::read_to_string(server.file("nia"))
-        .unwrap()
-        .contains("get_user_info"));
+    let own = server.held("nia").unwrap().config;
+    assert!(
+        !own.grant.has(bit::GET_USER_INFO) && !own.deny.has(bit::GET_USER_INFO),
+        "the role's grant is neither copied nor denied"
+    );
 
     write(
-        server.accounts.path(),
+        &server.dir(),
         "tess",
-        "password = \"pw\"\nroles = [\"gone\"]\n[access]\nread_chat = true\n\
-         send_chat = true # said by hand\n",
+        "password = \"pw\"\n[access]\nread_chat = true\n\
+         send_chat = true\n",
     );
     let (mut tess, _) = ng::Client::account(server.ng, "tess", "pw", "tess")
         .await
         .unwrap();
-    // The list replaced, a name no role has kept because the file had it,
-    // and the account's own keys exactly as sent.
+    // The list replaced, and the account's own keys exactly as sent.
     let updated = admin
         .request(
             "account_update",
-            json!({ "login": "tess", "roles": ["gone", "staff", "editors"],
+            json!({ "login": "tess", "roles": ["staff", "editors"],
                     "grant": ["send_chat"], "deny": ["get_user_info"] }),
         )
         .await
         .unwrap();
     let a = &updated["account"];
-    assert_eq!(a["roles"], json!(["gone", "staff", "editors"]));
+    assert_eq!(a["roles"], json!(["staff", "editors"]));
     assert_eq!(a["access"], json!(["send_chat", "read_users"]));
     assert_eq!(
         (&a["grant"], &a["deny"], &a["raw_grant"], &a["raw_deny"]),
@@ -1696,10 +1473,10 @@ async fn an_ng_editor_gives_roles_and_writes_the_overrides_as_given() {
             &json!([])
         )
     );
-    let file = std::fs::read_to_string(server.file("tess")).unwrap();
-    assert!(file.contains("send_chat = true # said by hand"), "{file}");
-    assert!(file.contains("get_user_info = false"), "{file}");
-    assert!(!file.contains("read_chat"), "{file}");
+    let own = server.held("tess").unwrap().config;
+    assert!(own.grant.has(bit::SEND_CHAT), "send_chat as sent");
+    assert!(own.deny.has(bit::GET_USER_INFO), "get_user_info withheld");
+    assert!(!own.grant.has(bit::READ_CHAT) && !own.deny.has(bit::READ_CHAT));
     let told = tess
         .event_where("account_changed", |d| {
             d["access"] == json!(["send_chat", "read_users"])
@@ -1715,8 +1492,11 @@ async fn an_ng_editor_gives_roles_and_writes_the_overrides_as_given() {
         )
         .await
         .unwrap();
-    let file = std::fs::read_to_string(server.file("tess")).unwrap();
-    assert!(file.contains("get_user_info = false"), "{file}");
+    let own = server.held("tess").unwrap().config;
+    assert!(
+        own.deny.has(bit::GET_USER_INFO),
+        "kept by a roles-only change"
+    );
 
     for (params, code) in [
         (
@@ -1752,13 +1532,12 @@ async fn an_ng_editor_gives_roles_and_writes_the_overrides_as_given() {
 
 #[tokio::test]
 async fn past_bulk_rows_an_ng_client_syncs_and_a_classic_one_hears_each_row() {
-    let server = start_bulk(None, 1).await;
-    let dir = server.accounts.path();
+    let server = start_bulk(Some(ROLES), 1).await;
     for login in ["ann", "ben"] {
         write(
-            dir,
+            &server.dir(),
             login,
-            "password = \"pw\"\n[access]\nread_chat = true\n",
+            "password = \"pw\"\nroles = [\"staff\"]\n[access]\nread_chat = true\n",
         );
     }
     let mut watcher = classic(&server, "deputy", "pw").await;
@@ -1769,14 +1548,15 @@ async fn past_bulk_rows_an_ng_client_syncs_and_a_classic_one_hears_each_row() {
     let ben = classic(&server, "ben", "pw").await;
     let uids = [ann.uid.unwrap(), ben.uid.unwrap()];
 
-    for login in ["ann", "ben"] {
-        write(
-            dir,
-            login,
-            "password = \"pw\"\n[access]\nread_chat = true\ndisconnect_users = true\n",
-        );
-    }
-    server.core.reload_accounts();
+    // One change to the role alters both holders.
+    server
+        .core
+        .operator_role_update("staff", |role| hxd_core::RoleEdit {
+            name: "staff".into(),
+            access: Some(role.access.with(bit::DISCONNECT_USERS)),
+            ..Default::default()
+        })
+        .unwrap();
     for uid in uids {
         let told = watcher
             .recv_where(|f| f.ty == push::USER_CHANGE && f.uint(tag::UID) == Some(uid.into()))
@@ -1800,7 +1580,7 @@ async fn past_bulk_rows_an_ng_client_syncs_and_a_classic_one_hears_each_row() {
 async fn neither_editor_gives_a_bot_a_password() {
     let server = start().await;
     write(
-        server.accounts.path(),
+        &server.dir(),
         "relay",
         "bot = true\n[access]\nread_chat = true\n",
     );
@@ -1839,9 +1619,6 @@ async fn neither_editor_gives_a_bot_a_password() {
         (&read["account"]["bot"], &read["account"]["password"]),
         (&json!(true), &json!(false))
     );
-    let file = std::fs::read_to_string(server.file("relay")).unwrap();
-    assert!(
-        file.starts_with("bot = true\n") && !file.contains("password"),
-        "{file}"
-    );
+    let relay = server.held("relay").unwrap();
+    assert!(relay.is_bot() && !relay.has_password);
 }

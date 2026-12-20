@@ -40,8 +40,10 @@ async fn start_server(dir: &Path) -> (SocketAddr, SocketAddr, NgCtx) {
          send_msgs = true\nuse_any_name = true\n",
     )
     .unwrap();
-    let core = Arc::new(Core::new());
-    let auth: Arc<dyn hxd_core::AuthBackend> = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let store = hxd::test_accounts(dir);
+    let core = Arc::new(Core::new().with_admin(store.clone()));
+    hxd::serve_accounts(&accounts, &core);
+    let auth: Arc<dyn hxd_core::AuthBackend> = store;
     let legacy_ctx = ServerCtx {
         core: core.clone(),
         auth: auth.clone(),
@@ -568,7 +570,7 @@ async fn requests_whose_params_are_all_optional_may_omit_them() {
 async fn a_nick_without_use_any_name_is_refused() {
     let td = tempfile::tempdir().unwrap();
     let (_legacy_addr, ng_addr, _ctx) = start_server(td.path()).await;
-    std::fs::write(
+    hxd::put_account(
         td.path().join("accounts/carol.toml"),
         "name = \"Carol\"\npassword = \"pw\"\n[access]\nread_chat = true\n",
     )
@@ -587,13 +589,13 @@ async fn a_nick_without_use_any_name_is_refused() {
 async fn room_topic_sets_the_lobby_subject_on_both_wires() {
     let td = tempfile::tempdir().unwrap();
     let (legacy_addr, ng_addr, ctx) = start_server(td.path()).await;
-    std::fs::write(
+    hxd::put_account(
         td.path().join("accounts/dave.toml"),
         "name = \"Dave\"\npassword = \"pw\"\n[access]\nread_chat = true\n\
          [extra]\nset_subject = true\n",
     )
     .unwrap();
-    std::fs::write(
+    hxd::put_account(
         td.path().join("accounts/carol.toml"),
         "name = \"Carol\"\npassword = \"pw\"\n[access]\nread_chat = true\n",
     )

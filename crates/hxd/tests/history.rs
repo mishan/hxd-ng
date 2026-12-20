@@ -67,7 +67,7 @@ async fn start_stoppable(
             replay,
         },
     ));
-    let auth: Arc<dyn hxd_core::AuthBackend> = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let auth: Arc<dyn hxd_core::AuthBackend> = hxd::test_accounts(dir);
     let legacy_ctx = ServerCtx {
         core: core.clone(),
         auth: auth.clone(),

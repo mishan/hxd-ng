@@ -654,7 +654,8 @@ async fn run_service_with(service: Arc<FileService>, access: &str, core: Arc<Cor
         )
         .unwrap();
     }
-    let auth: Arc<dyn hxd_core::AuthBackend> = Arc::new(hxd_auth_file::FileAuth::new(&accounts));
+    let auth: Arc<dyn hxd_core::AuthBackend> =
+        hxd::accounts_on_store(temp.path(), &accounts, None).unwrap();
     let legacy_ctx = ServerCtx {
         core: core.clone(),
         auth: auth.clone(),

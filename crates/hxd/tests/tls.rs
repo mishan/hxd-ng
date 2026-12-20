@@ -86,10 +86,12 @@ async fn start(login_timeout: Duration) -> Running {
         Arc::new(DownloadTokens::new(Duration::from_secs(30), limits)),
         Duration::from_secs(5),
     ));
-    let core = Arc::new(Core::new());
+    let store = hxd::accounts_on_store(temp.path(), &accounts, None).unwrap();
+    let core = Arc::new(Core::new().with_admin(store.clone()));
+    hxd::serve_accounts(&accounts, &core);
     let ctx = ServerCtx {
         core: core.clone(),
-        auth: Arc::new(hxd_auth_file::FileAuth::new(&accounts)),
+        auth: store,
         cfg: Arc::new(ServerConfig {
             name: "tls".into(),
             version: 185,
@@ -517,7 +519,7 @@ async fn no_password_reaches_a_bot_over_tls() {
     let server = start(Duration::from_secs(5)).await;
     for (login, text) in [("open", ""), ("relay", "password = \"pw\"\n")] {
         let path = server._temp.path().join(format!("accounts/{login}.toml"));
-        std::fs::write(path, format!("bot = true\n{text}")).unwrap();
+        hxd::put_account(path, format!("bot = true\n{text}")).unwrap();
     }
     for (account, password) in [("open", ""), ("relay", ""), ("relay", "pw")] {
         let mut c = Client::over(Box::new(tls_stream(&server, server.tls).await))

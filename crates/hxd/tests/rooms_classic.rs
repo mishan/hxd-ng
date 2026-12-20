@@ -86,13 +86,11 @@ async fn start(dir: &Path, system: Option<SystemPolicy>, config: &str) -> Server
     let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
     let roles = dir.join("roles.toml");
     std::fs::write(&roles, "[role.crew]\n").unwrap();
-    let auth: Arc<dyn hxd_core::AuthBackend> = Arc::new(
-        hxd_auth_file::FileAuth::new(accounts)
-            .with_roles(roles)
-            .unwrap()
-            .reserving("server"),
-    );
+    let accounts_store =
+        hxd::accounts_on_store_reserving(dir, &accounts, Some(&roles), Some("server")).unwrap();
+    let auth: Arc<dyn hxd_core::AuthBackend> = accounts_store.clone();
     let core = Core::new()
+        .with_admin(accounts_store)
         .with_voice(Arc::new(RecordingMedia::new()), 8)
         .with_history(
             store,
@@ -109,6 +107,7 @@ async fn start(dir: &Path, system: Option<SystemPolicy>, config: &str) -> Server
         None => core,
     });
     core.start_system_session();
+    hxd::serve_accounts(&accounts, &core);
     let legacy_ctx = ServerCtx {
         core: core.clone(),
         auth: auth.clone(),
@@ -761,7 +760,7 @@ async fn a_client_that_never_joins_hears_nothing_of_rooms() {
 async fn a_role_in_a_gate_admits_a_period_client_holding_it() {
     let td = tempfile::tempdir().unwrap();
     let s = start_default(td.path()).await;
-    std::fs::write(
+    hxd::put_account(
         td.path().join("accounts").join("dave.toml"),
         format!("name = \"dave\"\npassword = \"pw\"\nroles = [\"crew\"]\n[access]\n{MEMBER}"),
     )

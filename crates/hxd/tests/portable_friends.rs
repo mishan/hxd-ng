@@ -72,30 +72,6 @@ fn fp(p: &Person) -> Fingerprint {
     Fingerprint::of(&p.id.public())
 }
 
-thread_local! {
-    /// Whether this thread's server serves its accounts from the store.
-    static ON_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The cases named, run again with the accounts served from the store.
-macro_rules! on_store {
-    ($($case:ident),* $(,)?) => {
-        mod on_store {
-            $(#[test]
-            fn $case() {
-                super::ON_STORE.set(true);
-                super::$case()
-            })*
-        }
-    };
-}
-
-on_store!(
-    an_unlinked_identity_makes_no_more_friendship_acts,
-    an_unlinked_identitys_session_asks_nobody_under_it,
-    a_request_an_unlink_leaves_unanswerable_is_told_gone_to_both_parties,
-);
-
 /// Linked by `carol` on every server.
 fn carol() -> Person {
     person(9)
@@ -131,19 +107,13 @@ fn accounts(dir: &Path, alice: &Person, bob: &Person) -> std::path::PathBuf {
 async fn start(dir: &Path, alice: &Person, bob: &Person, anchors: bool, messaging: bool) -> Server {
     let accounts = accounts(dir, alice, bob);
     let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
-    let (auth, admin, directory): (
-        Arc<dyn hxd_core::AuthBackend>,
-        Arc<dyn hxd_core::AccountAdmin>,
-        Arc<dyn hxd_core::AccountDirectory>,
-    ) = match ON_STORE.get() {
-        true => {
-            let a = hxd::accounts_on_store(dir, &accounts, None).unwrap();
-            (a.clone(), a.clone(), a)
-        }
-        false => {
-            let a = Arc::new(hxd_auth_file::FileAuth::new(accounts));
-            (a.clone(), a.clone(), a)
-        }
+    let (auth, admin, directory) = {
+        let a = hxd::accounts_on_store(dir, &accounts, None).unwrap();
+        (
+            a.clone() as Arc<dyn hxd_core::AuthBackend>,
+            a.clone() as Arc<dyn hxd_core::AccountAdmin>,
+            a as Arc<dyn hxd_core::AccountDirectory>,
+        )
     };
     let core = Arc::new(
         Core::new()
@@ -221,6 +191,13 @@ async fn start(dir: &Path, alice: &Person, bob: &Person, anchors: bool, messagin
 /// `s` stopped and started again on its database.
 async fn restart(s: Server, dir: &Path, alice: &Person, bob: &Person) -> Server {
     s.stop.iter().for_each(tokio::task::AbortHandle::abort);
+    timeout(Duration::from_secs(10), async {
+        while Arc::strong_count(&s.core) > 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the first server's tasks gone");
     drop(s);
     start(dir, alice, bob, false, true).await
 }

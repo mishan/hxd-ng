@@ -66,8 +66,8 @@ async fn start_full(dir: &Path, policy: InboxPolicy, who: &[&str], inbox: bool) 
         .unwrap();
     }
 
-    let auth = Arc::new(hxd_auth_file::FileAuth::new(accounts));
-    let core = Arc::new(if inbox {
+    let auth = hxd::test_accounts(dir);
+    let core = if inbox {
         let store =
             Arc::new(SqliteStore::open(dir.join("messages.db"), Synchronous::Full).unwrap());
         Core::new()
@@ -75,7 +75,9 @@ async fn start_full(dir: &Path, policy: InboxPolicy, who: &[&str], inbox: bool) 
             .with_relationships(store)
     } else {
         Core::new()
-    });
+    };
+    let core = Arc::new(core.with_admin(auth.clone()));
+    hxd::serve_accounts(&accounts, &core);
 
     let legacy_ctx = ServerCtx {
         core: core.clone(),
@@ -928,14 +930,17 @@ async fn a_password_login_claims_the_accounts_mail_too() {
         )
         .await;
 
-    // The link is made somewhere else — another device, or the operator
-    // editing the file, which is what this is.
+    // The link is made somewhere else, another device's, so no session of
+    // this server is told and no mail is claimed until a login does.
     let fingerprint = hl_identity::Fingerprint([7u8; 32]).to_string();
-    let path = dir.path().join("accounts/bob.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(
-        &path,
-        format!("{text}\n[identity]\nfingerprint = \"{fingerprint}\"\n"),
+    hxd::replace_account(
+        dir.path().join("accounts"),
+        "bob",
+        &format!(
+            "password = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\n\
+             send_msgs = true\nuse_any_name = true\n\
+             [identity]\nfingerprint = \"{fingerprint}\"\n"
+        ),
     )
     .unwrap();
 
@@ -1408,7 +1413,7 @@ async fn an_account_with_no_inbox_of_its_own_hears_no_inbox() {
     let dir = tempfile::tempdir().unwrap();
     // `kiosk` has no password, so no inbox — but it can still send.
     let srv = start_with(dir.path(), InboxPolicy::default(), &["bob", "alice"]).await;
-    std::fs::write(
+    hxd::put_account(
         dir.path().join("accounts/kiosk.toml"),
         "[access]\nread_chat = true\nsend_chat = true\nsend_msgs = true\nuse_any_name = true\n",
     )

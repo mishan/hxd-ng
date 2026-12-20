@@ -82,7 +82,7 @@ async fn start(dir: &Path) -> (SocketAddr, SocketAddr) {
 
     let ctx = ServerCtx {
         core: core.clone(),
-        auth: Arc::new(hxd_auth_file::FileAuth::new(accounts)),
+        auth: hxd::test_accounts(dir),
         cfg: Arc::new(ServerConfig {
             name: "media test".into(),
             version: 185,

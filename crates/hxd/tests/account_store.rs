@@ -2158,8 +2158,8 @@ fn the_binary_on_the_store_serves_its_socket_and_lets_go_on_sigterm() {
 }
 
 /// A file put over an account on the store sets what an operator's edit
-/// can, and one setting anything more is refused whole, the account as
-/// it was, never applied in part.
+/// can, `[extra]` included, and one setting anything more is refused
+/// whole, the account as it was, never applied in part.
 #[test]
 fn a_file_put_over_an_account_setting_more_than_an_edit_can_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2169,7 +2169,6 @@ fn a_file_put_over_an_account_setting_more_than_an_edit_can_is_refused() {
     let _ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
     let alice = dir.join("accounts").join("alice.toml");
     for more in [
-        "[extra]\ncan_detach = false\n",
         "[identity]\nlogin = false\n",
         "[identity]\nallow_self_link = false\n",
         "[identity]\nreserve_name = true\n",
@@ -2186,6 +2185,28 @@ fn a_file_put_over_an_account_setting_more_than_an_edit_can_is_refused() {
         hxd::account_at(dir.join("accounts"), "alice").unwrap().name,
         "Al"
     );
+}
+
+/// A file put over an account sets its `[extra]` as the file says: one
+/// that leaves out a key the account has is refused, since an edit would
+/// merge where a file replaces.
+#[test]
+fn a_file_put_over_an_account_leaving_out_an_extra_it_has_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    let config = pinned(dir);
+    let _ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
+    let alice = dir.join("accounts").join("alice.toml");
+    let text = |extra: &str| format!("name = \"Al\"\npassword = \"pw\"\n{extra}");
+    hxd::put_account(&alice, text("[extra]\ncan_detach = false\n")).unwrap();
+    let put = hxd::put_account(&alice, text("[extra]\nset_subject = true\n"));
+    let said = put.unwrap_err().to_string();
+    assert!(said.contains("can_detach"), "{said}");
+    let put = hxd::put_account(&alice, text(""));
+    assert!(put.unwrap_err().to_string().contains("can_detach"));
+    let held = hxd::account_at(dir.join("accounts"), "alice").unwrap();
+    assert!(!held.can_detach, "the account as it was");
 }
 
 /// A file put over an account on the store reaches the account's

@@ -50,20 +50,26 @@ async fn start_core(
     limits: RequestLimits,
     inbox: bool,
 ) -> (SocketAddr, Arc<Core>) {
-    start_server(dir, policy, limits, inbox, true).await
+    let (addr, core, _) = start_server(dir, policy, limits, inbox, true, None).await;
+    (addr, core)
 }
 
 /// [`start_core`], with the database's emoji catalog served or, as
-/// with `[emoji] enabled = false`, none.
+/// with `[emoji] enabled = false`, none. A second server on one
+/// directory is handed the first's accounts, since the core file has one
+/// store open at a time.
 async fn start_server(
     dir: &Path,
     policy: ReactionPolicy,
     limits: RequestLimits,
     inbox: bool,
     emoji: bool,
-) -> (SocketAddr, Arc<Core>) {
+    shared: Option<Arc<hxd_core::accounts::Accounts>>,
+) -> (SocketAddr, Arc<Core>, Arc<hxd_core::accounts::Accounts>) {
     let accounts = dir.join("accounts");
-    hxd_auth_file::FileAuth::bootstrap(&accounts).unwrap();
+    if shared.is_none() {
+        hxd_auth_file::FileAuth::bootstrap(&accounts).unwrap();
+    }
     const CHATTER: &str = "read_chat = true\nsend_chat = true\nread_chat_history = true\n\
                            send_msgs = true\nmessaging = true\nuse_any_name = true\n";
     for (login, password, access) in [
@@ -83,7 +89,10 @@ async fn start_server(
             "read_chat = true\nread_chat_history = true\n".into(),
         ),
         ("guest", false, CHATTER.to_string()),
-    ] {
+    ]
+    .into_iter()
+    .filter(|_| shared.is_none())
+    {
         let password = if password { "password = \"pw\"\n" } else { "" };
         std::fs::write(
             accounts.join(format!("{login}.toml")),
@@ -91,7 +100,7 @@ async fn start_server(
         )
         .unwrap();
     }
-    let auth = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let auth = shared.unwrap_or_else(|| hxd::test_accounts(dir));
     let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
     let core = match inbox {
         true => Core::new().with_inbox(store.clone(), auth.clone(), InboxPolicy::default()),
@@ -131,7 +140,7 @@ async fn start_server(
     tokio::spawn(hxd::reactions_flusher(core.clone()));
     let ng_ctx = NgCtx {
         core: core.clone(),
-        auth,
+        auth: auth.clone(),
         cfg: Arc::new(NgConfig {
             server_name: "reactions".into(),
             login_timeout: Duration::from_secs(5),
@@ -153,7 +162,7 @@ async fn start_server(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(hxd_ng_session::serve(listener, ng_ctx));
-    (addr, core)
+    (addr, core, auth)
 }
 
 /// A client, declaring `reactions` (and `replies`, for `history`'s
@@ -1703,11 +1712,13 @@ async fn a_server_emoji_counts_against_the_caps_as_any_key() {
 #[tokio::test]
 async fn a_server_without_a_catalog_takes_no_server_emoji_and_shows_those_it_kept() {
     let td = tempfile::tempdir().unwrap();
-    let (addr, core) = start_core(
+    let (addr, core, accounts) = start_server(
         td.path(),
         ReactionPolicy::default(),
         RequestLimits::default(),
         true,
+        true,
+        None,
     )
     .await;
     let cat = add_emoji(td.path(), &core, "party_cat");
@@ -1718,12 +1729,13 @@ async fn a_server_without_a_catalog_takes_no_server_emoji_and_shows_those_it_kep
     assert_eq!(ok(&mut alice, "react", on_line).await["count"], 1);
     alice.close().await.unwrap();
 
-    let (addr, _) = start_server(
+    let (addr, _, _) = start_server(
         td.path(),
         ReactionPolicy::default(),
         RequestLimits::default(),
         true,
         false,
+        Some(accounts),
     )
     .await;
     let mut alice = login_emoji(addr, "alice").await;

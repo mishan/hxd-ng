@@ -46,7 +46,7 @@ async fn start_with(dir: &Path, push: bool, policy: hxd_core::push::PushPolicy) 
          send_msgs = true\nuse_any_name = true\n",
     )
     .unwrap();
-    let auth: Arc<hxd_auth_file::FileAuth> = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let auth: Arc<hxd_core::accounts::Accounts> = hxd::test_accounts(dir);
     let devices = Arc::new(MemoryDevices::new());
     let core = Arc::new(
         Core::new()

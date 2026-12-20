@@ -121,7 +121,7 @@ async fn start_held(
     let rooms_file = dir.join("rooms.toml");
     std::fs::write(&rooms_file, "[[room]]\nname = \"lounge\"\n").unwrap();
     let config: hxd::Config = toml::from_str(&format!("[rooms]\nfile = {rooms_file:?}\n")).unwrap();
-    let auth = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let auth = hxd::test_accounts(dir);
     let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
     let mut core = Core::new();
     if system {

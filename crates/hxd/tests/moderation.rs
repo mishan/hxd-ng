@@ -80,7 +80,7 @@ async fn start_full(dir: &Path, policy: ModerationPolicy, handle_ttl: Duration) 
     account("boss", "cant_be_disconnected = true\n");
 
     let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
-    let auth = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let auth = hxd::test_accounts(dir);
     let codec = Arc::new(hxd_media::Codec::new(Default::default()));
     let core = Arc::new(
         Core::new()
