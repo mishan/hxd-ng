@@ -132,7 +132,7 @@ async fn start_both(dir: &Path, video: bool) -> Server {
     };
     let ctx = ServerCtx {
         core: core.clone(),
-        auth: Arc::new(hxd_auth_file::FileAuth::new(accounts)),
+        auth: hxd::test_accounts(dir),
         cfg: Arc::new(ServerConfig {
             name: "video test".into(),
             version: 185,

@@ -39,7 +39,7 @@ async fn start(dir: &Path) -> SocketAddr {
         )
         .unwrap();
     }
-    let auth = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let auth = hxd::test_accounts(dir);
     let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
     let core = Core::new()
         .with_inbox(store.clone(), auth.clone(), InboxPolicy::default())

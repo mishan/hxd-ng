@@ -4747,15 +4747,62 @@ pub fn accounts_on_store(
     accounts: &Path,
     roles: Option<&Path>,
 ) -> Result<Arc<Accounts>, String> {
+    accounts_on_store_reserving(dir, accounts, roles, None)
+}
+
+/// [`accounts_on_store`] with `reserved` as `[system] login`, which the
+/// import skips and no login can authenticate as.
+#[doc(hidden)]
+pub fn accounts_on_store_reserving(
+    dir: &Path,
+    accounts_dir: &Path,
+    roles: Option<&Path>,
+    reserved: Option<&str>,
+) -> Result<Arc<Accounts>, String> {
     let roles = roles.map_or_else(|| dir.join("roles.toml"), Path::to_owned);
-    let text = format!(
-        "[paths]\naccounts = {accounts:?}\n[roles]\nfile = {roles:?}\n\
+    let mut text = format!(
+        "[paths]\naccounts = {accounts_dir:?}\n[roles]\nfile = {roles:?}\n\
          [hope]\nsecret_key = {:?}\n[store]\npath = {:?}\n",
         dir.join("hope.key"),
         dir.join("core.db"),
     );
+    if let Some(login) = reserved {
+        text.push_str(&format!("[system]\nlogin = {login:?}\n"));
+    }
     let config: Config = toml::from_str(&text).map_err(|e| e.to_string())?;
-    start_accounts(&config, import::Stop::Never)
+    let core_db = std::path::absolute(dir.join("core.db")).map_err(|e| e.to_string())?;
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while (ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter())
+        .any(|(db, _, a, _)| *db == core_db && a.strong_count() > 0)
+    {
+        assert!(
+            std::time::Instant::now() < until,
+            "a second account store on {} while the first server still holds it: \
+             stop the first server before starting another on its directory",
+            core_db.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let accounts = start_accounts(&config, import::Stop::Never)?;
+    let dir = std::path::absolute(accounts_dir).map_err(|e| e.to_string())?;
+    let mut held = ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(db, d, _, _)| *db != core_db && *d != dir);
+    held.push((
+        core_db,
+        dir,
+        Arc::downgrade(&accounts),
+        reserved.map(str::to_owned),
+    ));
+    Ok(accounts)
+}
+
+/// The accounts of a test server whose fixture accounts directory is
+/// `dir/accounts`, bootstrapped with the guest if it is not there yet.
+#[doc(hidden)]
+pub fn test_accounts(dir: &Path) -> Arc<Accounts> {
+    let accounts = dir.join("accounts");
+    hxd_auth_file::FileAuth::bootstrap(&accounts).unwrap();
+    accounts_on_store(dir, &accounts, None).unwrap()
 }
 
 /// One backend as the three account traits.
@@ -4958,7 +5005,7 @@ pub fn build_ctx(
     let reserved = config.system.as_ref().map(|s| s.login.clone());
     let accounts = std::path::absolute(&config.paths.accounts).map_err(|e| e.to_string())?;
     let mut served = SERVED.lock().unwrap_or_else(|e| e.into_inner());
-    served.retain(|(_, c, _)| c.strong_count() > 0);
+    served.retain(|(d, _, _)| *d != accounts);
     served.push((accounts, Arc::downgrade(&core), reserved));
     drop(served);
     Ok(ServerCtx {
@@ -5010,6 +5057,11 @@ pub async fn view_stale(core: &Core) {
 /// directory each imported, for [`put_account`].
 type Served = Vec<(PathBuf, std::sync::Weak<Core>, Option<String>)>;
 static SERVED: std::sync::Mutex<Served> = std::sync::Mutex::new(Vec::new());
+/// The accounts [`accounts_on_store`] opened, by the core file and the
+/// directory each imported, and the login reserved there. A dead entry
+/// stays, to say a directory's server has stopped.
+type Opened = Vec<(PathBuf, PathBuf, std::sync::Weak<Accounts>, Option<String>)>;
+static ACCOUNTS: std::sync::Mutex<Opened> = std::sync::Mutex::new(Vec::new());
 
 /// An account file written where a running server takes its accounts
 /// from, as the tests write one into a server they started: on the
@@ -5019,7 +5071,14 @@ static SERVED: std::sync::Mutex<Served> = std::sync::Mutex::new(Vec::new());
 #[doc(hidden)]
 pub fn put_account(path: impl AsRef<Path>, text: impl AsRef<str>) -> std::io::Result<()> {
     let (path, text) = (path.as_ref(), text.as_ref());
-    let Some((core, reserved)) = served(path.parent().unwrap_or(Path::new(""))) else {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let Some((core, reserved)) = served(parent) else {
+        if registered(parent) {
+            return Err(std::io::Error::other(format!(
+                "the server serving {} has stopped; a file written now would never be imported",
+                parent.display()
+            )));
+        }
         return std::fs::write(path, text);
     };
     let login = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -5031,6 +5090,83 @@ pub fn put_account(path: impl AsRef<Path>, text: impl AsRef<str>) -> std::io::Re
         false => admin::import(&core, reserved.as_deref(), &login, text, false).map(drop),
     };
     put.map_err(std::io::Error::other)
+}
+
+/// Make a server built by hand serve [`put_account`], [`account_at`],
+/// [`replace_account`] and [`delete_account_at`] for the accounts
+/// directory its accounts were imported from. Its core needs
+/// `with_admin` over those accounts.
+#[doc(hidden)]
+pub fn serve_accounts(dir: &Path, core: &Arc<Core>) {
+    let dir = std::path::absolute(dir).unwrap();
+    let reserved = (ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter())
+        .find(|(_, d, _, _)| *d == dir)
+        .and_then(|(_, _, _, r)| r.clone());
+    let mut served = SERVED.lock().unwrap_or_else(|e| e.into_inner());
+    served.retain(|(d, _, _)| *d != dir);
+    served.push((dir, Arc::downgrade(core), reserved));
+}
+
+/// The row, password and link of the account `login` of the server
+/// serving `dir` set from `text`, a file's contents, in one commit. That
+/// is more than [`put_account`] changes (`[identity]`'s keys) and less
+/// than an operator's act: no session is told, and no mail is claimed
+/// for a key it links. Its callers need exactly that: changing what an
+/// identity login may do under a session already holding a token, and
+/// linking a key as another device would, so that the login under test
+/// is what claims its mail. Refused where no server serves `dir` or the
+/// accounts it opened are not that server's, for an account that is not
+/// there, and for a change of link or a cleared password, which no
+/// caller makes.
+#[doc(hidden)]
+pub fn replace_account(dir: impl AsRef<Path>, login: &str, text: &str) -> Result<(), String> {
+    use hxd_core::account::resolve::{Role, Roles};
+    use hxd_core::account_store::{link, Expect, StoreTx, TxPart};
+    use hxd_core::AccountAdmin;
+    let dir = std::path::absolute(dir.as_ref()).map_err(|e| e.to_string())?;
+    let (accounts, reserved) = (ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter())
+        .rev()
+        .find(|(_, d, _, _)| *d == dir)
+        .and_then(|(_, _, a, r)| Some((a.upgrade()?, r.clone())))
+        .ok_or("no accounts were opened for that directory")?;
+    let (core, _) = served(&dir).ok_or("no server serves that directory")?;
+    let admin = core.account_admin().map_err(|e| e.to_string())?;
+    if Arc::as_ptr(&accounts).cast::<()>() != std::ptr::from_ref(admin).cast::<()>() {
+        return Err("the accounts opened for that directory are not the serving core's".into());
+    }
+    let current = accounts.read_account(login).map_err(|e| e.to_string())?;
+    let roles: Roles = (accounts.roles().iter())
+        .map(|r| Role::empty(&r.name))
+        .collect();
+    let (found, _) = hxd_auth_file::import::one(login, text, &roles, reserved.as_deref())
+        .map_err(|refused| refused.to_string())?;
+    if current.identity.fingerprint.is_some() && found.fingerprint != current.identity.fingerprint {
+        return Err(format!("{login}: replace_account changes no link it holds"));
+    }
+    if found.password().is_none() && current.has_password {
+        return Err(format!("{login}: replace_account clears no password"));
+    }
+    let prepared = accounts
+        .prepare_import(found.row.clone(), found.password(), found.fingerprint)
+        .map_err(|e| e.to_string())?;
+    let mut expect = Vec::new();
+    let mut parts = vec![TxPart::UpdateAccount(prepared.row)];
+    parts.extend(prepared.password);
+    if let (None, Some(fp)) = (current.identity.fingerprint, found.fingerprint) {
+        expect.push(Expect::Unlinked(fp));
+        parts.push(link::link(login, fp));
+    }
+    (accounts.commit(&StoreTx { expect, parts }))
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+/// The account `login` of the server serving `dir` deleted.
+#[doc(hidden)]
+pub fn delete_account_at(dir: impl AsRef<Path>, login: &str) -> Result<(), String> {
+    let (core, _) = served(dir.as_ref()).ok_or("no server serves that directory")?;
+    core.operator_account_delete(login)
+        .map_err(|e| e.to_string())
 }
 
 /// The account `login` as the server taking its accounts from `dir`
@@ -5047,6 +5183,16 @@ pub fn account_at(dir: impl AsRef<Path>, login: &str) -> Result<hxd_core::Accoun
             hxd_core::AuthBackend::lookup(&FileAuth::new(dir), login).map_err(|e| e.to_string())
         }
     }
+}
+
+/// Whether a server on the store was ever registered for the accounts
+/// directory `dir`.
+fn registered(dir: &Path) -> bool {
+    let Ok(dir) = std::path::absolute(dir) else {
+        return false;
+    };
+    (SERVED.lock().unwrap_or_else(|e| e.into_inner()).iter()).any(|(d, _, _)| *d == dir)
+        || (ACCOUNTS.lock().unwrap_or_else(|e| e.into_inner()).iter()).any(|(_, d, _, _)| *d == dir)
 }
 
 /// The running server on the store that imported the accounts directory
@@ -5075,10 +5221,20 @@ fn replace(core: &Core, reserved: Option<&str>, login: &str, text: &str) -> Resu
     }
     let row = &found.row;
     let unkept = [row.identity_login, row.allow_self_link, row.reserve_name];
-    if !row.extra.is_empty() || unkept.iter().any(Option::is_some) {
+    if unkept.iter().any(Option::is_some) {
         return Err(format!(
             "{login}: a file put over an account sets its name, password, bot flag, roles, \
-             access and pronouns alone, and this one sets more"
+             access, [extra] and pronouns alone, and this one sets more"
+        ));
+    }
+    let held = admin.own_keys(login).map_err(|e| e.to_string())?;
+    let held = held.iter().filter_map(|k| k.strip_prefix("extra."));
+    if let Some(key) = held
+        .filter_map(|k| k.split('=').next())
+        .find(|k| !row.extra.contains_key(*k))
+    {
+        return Err(format!(
+            "{login}: a file put over an account leaves out its [extra] {key}, which an edit would keep"
         ));
     }
     let bits = |want: bool| {
@@ -5096,6 +5252,7 @@ fn replace(core: &Core, reserved: Option<&str>, login: &str, text: &str) -> Resu
         bot: Some(row.bot),
         overrides: Some((bits(true), bits(false))),
         roles: vec![hxd_core::RoleChange::Set(row.roles.clone())],
+        extra: row.extra.iter().map(|(k, v)| (k.clone(), *v)).collect(),
         ..Default::default()
     };
     let mode = hxd_core::admin::WriteMode::Modify;

@@ -33,9 +33,11 @@ struct Running {
 }
 
 async fn start() -> Running {
-    let accounts = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let accounts = store.path().join("accounts");
+    std::fs::create_dir(&accounts).unwrap();
     std::fs::write(
-        accounts.path().join("guest.toml"),
+        accounts.join("guest.toml"),
         "name = \"guest\"\n[access]\nread_chat = true\nsend_chat = true\n\
          download_files = true\nuse_any_name = true\n",
     )
@@ -59,7 +61,7 @@ async fn start() -> Running {
     let core = Arc::new(Core::new());
     let ctx = ServerCtx {
         core: core.clone(),
-        auth: Arc::new(hxd_auth_file::FileAuth::new(accounts.path())),
+        auth: hxd::accounts_on_store(store.path(), &accounts, None).unwrap(),
         cfg: Arc::new(ServerConfig {
             name: "behind a relay".into(),
             version: 185,
@@ -84,7 +86,7 @@ async fn start() -> Running {
         legacy: legacy.local_addr().unwrap(),
         relay: relay.local_addr().unwrap(),
         _files: files,
-        _accounts: accounts,
+        _accounts: store,
     };
     let mut cfg = hlrelay::Config::new(running.legacy.to_string());
     cfg.transfer = Some(transfer.local_addr().unwrap().to_string());

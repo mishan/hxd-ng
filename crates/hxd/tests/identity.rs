@@ -25,31 +25,128 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 thread_local! {
-    /// Whether this thread's server serves its accounts from the store.
-    static ON_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The switch of the next server started on this thread, if it is to
+    /// have a backend that can be made to fail.
+    static BACKEND_DOWN: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// The cases named, run again with the accounts served from the store.
-macro_rules! on_store {
-    ($($case:ident),* $(,)?) => {
-        mod on_store {
-            $(#[test]
-            fn $case() {
-                super::ON_STORE.set(true);
-                super::$case()
-            })*
+/// The store's accounts, their reads failing while `down` is set.
+struct Flaky {
+    inner: Arc<hxd_core::accounts::Accounts>,
+    down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Flaky {
+    fn check(&self) -> Result<(), hxd_core::AuthError> {
+        match self.down.load(std::sync::atomic::Ordering::Relaxed) {
+            true => Err(hxd_core::AuthError::Backend("the backend is down".into())),
+            false => Ok(()),
         }
-    };
+    }
 }
 
-on_store!(
-    deny_is_re_decided_when_a_device_on_file_comes_back,
-    create_does_not_make_link_unreachable,
-    a_management_token_still_opens_a_socket,
-    deny_reaches_the_tunnel_inside_the_token_window,
-    linking_an_identity_takes_the_accounts_mail_with_it,
-    an_unlinked_account_is_never_shown_a_cursor_twice,
-);
+impl hxd_core::AuthBackend for Flaky {
+    fn authenticate(
+        &self,
+        login: &str,
+        proof: hxd_core::Proof<'_>,
+    ) -> Result<hxd_core::Account, hxd_core::AuthError> {
+        self.check()?;
+        self.inner.authenticate(login, proof)
+    }
+    fn logins(&self) -> Result<Vec<String>, hxd_core::AuthError> {
+        self.check()?;
+        self.inner.logins()
+    }
+    fn lookup(&self, login: &str) -> Result<hxd_core::Account, hxd_core::AuthError> {
+        self.check()?;
+        self.inner.lookup(login)
+    }
+    fn find_by_fingerprint(
+        &self,
+        fingerprint: &[u8; 32],
+    ) -> Result<Option<hxd_core::Account>, hxd_core::AuthError> {
+        self.check()?;
+        self.inner.find_by_fingerprint(fingerprint)
+    }
+    fn link_identity(
+        &self,
+        login: &str,
+        fingerprint: &[u8; 32],
+        check: hxd_core::LinkCheck<'_>,
+    ) -> Result<hxd_core::LinkOutcome, hxd_core::AuthError> {
+        self.inner.link_identity(login, fingerprint, check)
+    }
+    fn unlink_identity(
+        &self,
+        fingerprint: &[u8; 32],
+        check: hxd_core::LinkCheck<'_>,
+    ) -> Result<hxd_core::UnlinkOutcome, hxd_core::AuthError> {
+        self.inner.unlink_identity(fingerprint, check)
+    }
+    fn rotate_link(
+        &self,
+        from: &[u8; 32],
+        to: &[u8; 32],
+    ) -> Result<Option<hxd_core::Account>, hxd_core::AuthError> {
+        self.inner.rotate_link(from, to)
+    }
+    fn find_or_create_linked(
+        &self,
+        proposed: &str,
+        name: &str,
+        fingerprint: &[u8; 32],
+        access: hxd_core::AccessBits,
+        check: hxd_core::LinkCheck<'_>,
+    ) -> Result<(hxd_core::Account, bool), hxd_core::AuthError> {
+        self.inner
+            .find_or_create_linked(proposed, name, fingerprint, access, check)
+    }
+    fn reserved_by(&self, name: &str) -> Result<Option<String>, hxd_core::AuthError> {
+        self.check()?;
+        self.inner.reserved_by(name)
+    }
+}
+
+/// `login` as the server started in `dir` holds it.
+fn held(dir: &tempfile::TempDir, login: &str) -> hxd_core::Account {
+    hxd::account_at(dir.path().join("accounts"), login).unwrap()
+}
+
+/// The file `login` would have as the server holds it now: its name,
+/// access bits as they resolve, roles and link, with `password` and
+/// `identity` (the keys of `[identity]` beside the link) as given. What
+/// it leaves out is the account's `[extra]` and its bits' own-or-role
+/// origin, so use it on accounts that have none of either.
+fn refile(dir: &tempfile::TempDir, login: &str, password: Option<&str>, identity: &str) -> String {
+    let a = held(dir, login);
+    let (names, raw) = hxd_core::access::names_of(a.access);
+    let mut text = format!("name = {:?}\n", a.name);
+    if !a.roles.is_empty() {
+        text += &format!("roles = {:?}\n", a.roles);
+    }
+    if let Some(p) = password {
+        text += &format!("password = {p:?}\n");
+    }
+    text += "[access]\n";
+    for n in names {
+        text += &format!("{n} = true\n");
+    }
+    if !raw.is_empty() {
+        text += &format!("raw_bits = {raw:?}\n");
+    }
+    text += "[identity]\n";
+    if let Some(fp) = a.identity.fingerprint {
+        text += &format!("fingerprint = \"{}\"\n", hl_identity::Fingerprint(fp));
+    }
+    text + identity
+}
+
+/// The identity `login` links in the server started in `dir`.
+fn linked_to(dir: &tempfile::TempDir, login: &str) -> Option<[u8; 32]> {
+    held(dir, login).identity.fingerprint
+}
 
 const REQ_LOGIN: u32 = 0x6b;
 const HDR_TASK: u32 = 0x0001_0000;
@@ -237,19 +334,15 @@ async fn start_server_inner(
         "name = \"Alice\"\npassword = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\nsend_msgs = true\nuse_any_name = true\n",
     )
     .unwrap();
-    let (auth, directory): (
-        Arc<dyn hxd_core::AuthBackend>,
-        Arc<dyn hxd_core::AccountDirectory>,
-    ) = match ON_STORE.get() {
-        true => {
-            let a = hxd::accounts_on_store(dir, &accounts, None).unwrap();
-            (a.clone(), a)
-        }
-        false => {
-            let a = Arc::new(hxd_auth_file::FileAuth::new(accounts));
-            (a.clone(), a)
-        }
+    let store = hxd::accounts_on_store(dir, &accounts, None).unwrap();
+    let auth: Arc<dyn hxd_core::AuthBackend> = match BACKEND_DOWN.take() {
+        Some(down) => Arc::new(Flaky {
+            inner: store.clone(),
+            down,
+        }),
+        None => store.clone(),
     };
+    let directory: Arc<dyn hxd_core::AccountDirectory> = store.clone();
     let core = if inbox {
         Core::new().with_inbox(
             Arc::new(hxd_core::MemoryStore::new()),
@@ -284,7 +377,8 @@ async fn start_server_inner(
             .with_login_limits(l),
         None => core,
     };
-    let core = Arc::new(core);
+    let core = Arc::new(core.with_admin(store));
+    hxd::serve_accounts(&accounts, &core);
     let legacy_ctx = ServerCtx {
         core: core.clone(),
         auth: auth.clone(),
@@ -1148,21 +1242,15 @@ async fn linking_at_auth_lands_on_the_account_and_survives_unlink_rules() {
     let r = try_authenticate(ng, &p, json!({ "login": "bob", "password": "wrong" })).await;
     assert_eq!(r.status, 401);
     assert_eq!(r.json()["error"], "login_failed");
-    let file = std::fs::read_to_string(dir.path().join("accounts/bob.toml")).unwrap();
-    assert!(!file.contains("fingerprint"));
+    assert_eq!(linked_to(&dir, "bob"), None);
 
-    // Right password: linked in the same step, comments intact.
+    // Right password: linked in the same step.
     let r = try_authenticate(ng, &p, json!({ "login": "bob", "password": "s3cret" })).await;
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     let auth = r.json();
     assert_eq!(auth["outcome"], "linked");
     assert_eq!(auth["account"], "bob");
-    let file = std::fs::read_to_string(dir.path().join("accounts/bob.toml")).unwrap();
-    assert!(file.starts_with("# hand-maintained\n"), "{file}");
-    assert!(
-        file.contains(&format!("fingerprint = \"{}\"", p.id.fingerprint())),
-        "{file}"
-    );
+    assert_eq!(linked_to(&dir, "bob"), Some(p.id.fingerprint().0));
 
     // The JSON login lands on the account: admin bit, account name.
     let (_c, ok) = ng_login(ng, auth["token"].as_str().unwrap(), "whatever").await;
@@ -1275,7 +1363,7 @@ async fn new_accounts_create_writes_an_account_file() {
     assert_eq!(auth["handle"], "bob@hl.example");
     // `bob` is taken by the fixture, so the handle's local part got a suffix.
     assert_eq!(auth["account"], "bob-2");
-    assert!(dir.path().join("accounts/bob-2.toml").exists());
+    assert!(hxd::account_at(dir.path().join("accounts"), "bob-2").is_ok());
     let (_c, ok) = ng_login(ng, auth["token"].as_str().unwrap(), "x").await;
     assert_eq!(ok["self"]["identity"]["account"], "bob-2");
     assert_eq!(ok["self"]["identity"]["outcome"], "created");
@@ -1332,10 +1420,7 @@ async fn a_banned_person_is_neither_given_an_account_nor_linked() {
             .unwrap()
     };
     let accounts = || {
-        let mut names: Vec<String> = std::fs::read_dir(dir.path().join("accounts"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
+        let mut names = ctx.auth.logins().unwrap();
         names.sort();
         names
     };
@@ -1357,11 +1442,7 @@ async fn a_banned_person_is_neither_given_an_account_nor_linked() {
     // identity no ban names brings to /identity/auth, nor by
     // /identity/link once that identity holds a token.
     ban(hxd_core::ban::BanTarget::login("alice").unwrap());
-    let alice_linked = || {
-        std::fs::read_to_string(dir.path().join("accounts/alice.toml"))
-            .unwrap()
-            .contains("fingerprint")
-    };
+    let alice_linked = || linked_to(&dir, "alice").is_some();
     let frank = person(23, "Frank");
     let r = try_authenticate(ng, &frank, json!({ "login": "alice", "password": "pw" })).await;
     assert_eq!((r.status, &r.json()["error"]), (403, &json!("banned")));
@@ -1393,8 +1474,7 @@ async fn a_banned_person_is_neither_given_an_account_nor_linked() {
             .as_deref(),
         Some("You are banned from this server: flood"),
     );
-    let file = std::fs::read_to_string(dir.path().join("accounts/alice.toml")).unwrap();
-    assert!(!file.contains("fingerprint"), "{file}");
+    assert_eq!(linked_to(&dir, "alice"), None);
     assert!(
         ctx.core
             .person_banned(None, Some(&erin.id.fingerprint().0), None)
@@ -1413,11 +1493,7 @@ async fn tunnelled_classic_login_links_under_verify_and_refuses_strangers() {
     let t = tunnel_login(ng, &p, b"bob", b"s3cret")
         .await
         .expect("login with password");
-    let file = std::fs::read_to_string(dir.path().join("accounts/bob.toml")).unwrap();
-    assert!(
-        file.contains(&format!("fingerprint = \"{}\"", p.id.fingerprint())),
-        "{file}"
-    );
+    assert_eq!(linked_to(&dir, "bob"), Some(p.id.fingerprint().0));
     drop(t);
 
     // A stranger naming the now-linked account, with the right password,
@@ -1448,7 +1524,7 @@ async fn tunnelled_classic_login_links_under_verify_and_refuses_strangers() {
     // used to refuse this login while the JSON wire admitted the same
     // identity on the link alone. Naming no account asks about the
     // identity; the guest account isn't what answers.
-    std::fs::remove_file(dir.path().join("accounts/guest.toml")).unwrap();
+    hxd::delete_account_at(dir.path().join("accounts"), "guest").unwrap();
     let t = tunnel_login(ng, &p, b"", b"")
         .await
         .expect("a linked identity's guest login survives guests being off");
@@ -1471,8 +1547,7 @@ async fn a_tunnelled_login_below_its_identitys_floor_links_nothing() {
         login_over(t, b"bob", b"s3cret").await.err().as_deref(),
         Some("This key is revoked on this server.")
     );
-    let file = std::fs::read_to_string(dir.path().join("accounts/bob.toml")).unwrap();
-    assert!(!file.contains("fingerprint"), "{file}");
+    assert_eq!(linked_to(&dir, "bob"), None);
 }
 
 #[tokio::test]
@@ -1565,7 +1640,7 @@ async fn a_linked_identitys_guest_login_with_a_password_is_not_a_failed_login() 
             .await
             .expect("the owner links the account"),
     );
-    std::fs::remove_file(dir.path().join("accounts/guest.toml")).unwrap();
+    hxd::delete_account_at(dir.path().join("accounts"), "guest").unwrap();
     for _ in 0..3 {
         drop(
             tunnel_login(ng, &owner, b"guest", b"typed anyway")
@@ -2401,8 +2476,7 @@ async fn identity_login_false_denies_and_a_created_account_refuses_the_legacy_po
     assert_eq!(auth["outcome"], "created");
     let login = auth["account"].as_str().unwrap().to_owned();
     let token = auth["token"].as_str().unwrap().to_owned();
-    let file = dir.path().join(format!("accounts/{login}.toml"));
-    assert!(file.exists());
+    assert!(hxd::account_at(dir.path().join("accounts"), &login).is_ok());
 
     // The whole point of §8.3: the account has no password, and an empty
     // one is not a way in. Without this every created account is open to
@@ -2434,26 +2508,16 @@ async fn identity_login_false_denies_and_a_created_account_refuses_the_legacy_po
 
     // `login = false` on an account with no password would leave nobody
     // able to reach it, so it is read as true: the key still works.
-    let text = std::fs::read_to_string(&file).unwrap();
-    std::fs::write(
-        &file,
-        text.replace("[identity]", "[identity]\nlogin = false"),
-    )
-    .unwrap();
+    let text = refile(&dir, &login, None, "login = false\n");
+    hxd::replace_account(dir.path().join("accounts"), &login, &text).unwrap();
     let r = try_authenticate(ng, &p, json!({})).await;
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["outcome"], "linked");
 
     // With a password to fall back on, the flag is the account's own, and
     // it denies the identity path.
-    std::fs::write(
-        &file,
-        format!(
-            "password = \"pw\"\n{}",
-            text.replace("[identity]", "[identity]\nlogin = false")
-        ),
-    )
-    .unwrap();
+    let text = refile(&dir, &login, Some("pw"), "login = false\n");
+    hxd::replace_account(dir.path().join("accounts"), &login, &text).unwrap();
     let r = try_authenticate(ng, &p, json!({})).await;
     assert_eq!(r.status, 403);
     assert_eq!(r.json()["error"], "denied");
@@ -2468,25 +2532,23 @@ async fn identity_login_false_denies_and_a_created_account_refuses_the_legacy_po
     assert_eq!(reply["error"]["code"], "denied", "{reply}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn an_identity_login_reports_an_account_backend_failure_as_server_error() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    BACKEND_DOWN.set(Some(down.clone()));
     let (_legacy, ng, _ctx) = start_server(dir.path()).await;
     let p = person(59, "Backend Error");
     let auth = try_authenticate(ng, &p, json!({ "login": "bob", "password": "s3cret" })).await;
     let token = auth.json()["token"].as_str().unwrap().to_owned();
-    let accounts = dir.path().join("accounts");
-    std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o000)).unwrap();
+    down.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{ng}/ng?token={token}"))
         .await
         .unwrap();
     let mut c = Ng::from_ws(ws).await;
     let reply = c.request("login", json!({})).await;
-    std::fs::set_permissions(&accounts, std::fs::Permissions::from_mode(0o700)).unwrap();
+    down.store(false, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(reply["error"]["code"], "server_error", "{reply}");
 }
 
@@ -2652,9 +2714,8 @@ async fn an_account_with_no_password_cannot_be_unlinked_into_nothing() {
     assert_eq!(r.json()["error"], "would_orphan");
 
     // With a password on the account there is another way in, so it goes.
-    let path = dir.path().join(format!("accounts/{login}.toml"));
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("password = \"pw\"\n{text}")).unwrap();
+    let text = refile(&dir, &login, Some("pw"), "");
+    hxd::put_account(dir.path().join(format!("accounts/{login}.toml")), text).unwrap();
     let r = http(ng, "POST", "/identity/unlink", &hdr, b"").await;
     assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["unlinked"], login);
@@ -2672,8 +2733,9 @@ async fn past_the_creation_ceiling_an_identity_is_a_guest() {
         max_new_accounts_per_hour: Some(1),
         ..Default::default()
     };
-    let (_legacy, ng, _ctx) =
+    let (_legacy, ng, ctx) =
         start_server_with(dir.path(), cfg, hxd_session::TrtpLogin::Verify).await;
+    let before = ctx.auth.logins().unwrap();
     let first = authenticate(ng, &person(41, "First")).await;
     assert_eq!(first["outcome"], "created");
     let second = authenticate(ng, &person(42, "Second")).await;
@@ -2681,14 +2743,10 @@ async fn past_the_creation_ceiling_an_identity_is_a_guest() {
     assert!(second["account"].is_null());
     // The one that was refused a file gets one on a later hour, not a
     // half-written account: nothing was charged for it.
-    let created = std::fs::read_dir(dir.path().join("accounts"))
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains("Created by identity login"))
-        })
+    let created = (ctx.auth.logins().unwrap().iter())
+        .filter(|l| !before.contains(l))
         .count();
-    assert_eq!(created, 1, "the second identity got no file");
+    assert_eq!(created, 1, "the second identity got no account");
 }
 
 #[tokio::test]
@@ -3191,13 +3249,8 @@ async fn identity_login_false_denies_a_tunnelled_guest_rather_than_guesting_it()
     // Link, then the operator turns identity login off for the account.
     let auth = try_authenticate(ng, &p, json!({ "login": "bob", "password": "s3cret" })).await;
     assert_eq!(auth.json()["outcome"], "linked");
-    let path = dir.path().join("accounts/bob.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(
-        &path,
-        text.replace("[identity]", "[identity]\nlogin = false"),
-    )
-    .unwrap();
+    let text = refile(&dir, "bob", Some("s3cret"), "login = false\n");
+    hxd::replace_account(dir.path().join("accounts"), "bob", &text).unwrap();
 
     // ng denies it (`account_for` → Denied → login_failed).
     let auth = try_authenticate(ng, &p, json!({})).await;
@@ -3218,13 +3271,8 @@ async fn identity_login_false_denies_a_tunnelled_guest_rather_than_guesting_it()
     let auth = try_authenticate(ng, &p, json!({ "login": "bob", "password": "s3cret" })).await;
     assert_eq!(auth.json()["outcome"], "linked");
     let token = auth.json()["token"].as_str().unwrap().to_owned();
-    let path = dir.path().join("accounts/bob.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(
-        &path,
-        text.replace("[identity]", "[identity]\nlogin = false"),
-    )
-    .unwrap();
+    let text = refile(&dir, "bob", Some("s3cret"), "login = false\n");
+    hxd::replace_account(dir.path().join("accounts"), "bob", &text).unwrap();
     assert_ne!(
         tunnel_login_flag(ng, &token, "", "").await,
         0,
@@ -3298,10 +3346,8 @@ async fn tunnel_login_flag(ng: SocketAddr, token: &str, login: &str, password: &
 #[tokio::test]
 async fn a_token_offered_to_a_server_without_identity_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let accounts = dir.path().join("accounts");
-    hxd_auth_file::FileAuth::bootstrap(&accounts).unwrap();
     let core = Arc::new(Core::new());
-    let auth: Arc<dyn hxd_core::AuthBackend> = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let auth: Arc<dyn hxd_core::AuthBackend> = hxd::test_accounts(dir.path());
     let ng_ctx = NgCtx {
         core,
         auth,
@@ -6073,21 +6119,24 @@ async fn no_password_or_identity_reaches_a_bot_through_the_tunnel_or_the_identit
     let dir = tempfile::tempdir().unwrap();
     let (_legacy, ng, _ctx) = start_server(dir.path()).await;
     let p = person(31, "Stranger");
-    let q = person(32, "Linked");
     // One with no password, which "" would open but for its being a bot,
-    // one with a password written in by hand, and one linked by hand to
-    // `q`: what no editor would write.
+    // and one written with a password, which the store drops: a bot holds
+    // none, and the one it was written with opens nothing.
     for (login, text) in [
         ("open", String::new()),
         ("relay", "password = \"pw\"\n".into()),
-        (
-            "linked",
-            format!("[identity]\nfingerprint = \"{}\"\n", q.id.fingerprint()),
-        ),
     ] {
-        let path = dir.path().join(format!("accounts/{login}.toml"));
-        std::fs::write(path, format!("bot = true\n{text}")).unwrap();
+        hxd::put_account(
+            dir.path().join(format!("accounts/{login}.toml")),
+            format!("bot = true\n{text}"),
+        )
+        .unwrap();
     }
+    assert!(
+        !hxd::account_at(dir.path().join("accounts"), "relay")
+            .unwrap()
+            .has_password
+    );
     for (login, password) in [("open", ""), ("relay", ""), ("relay", "pw")] {
         let tunnelled = tunnel_login(ng, &p, login.as_bytes(), password.as_bytes()).await;
         assert!(tunnelled.is_err(), "{login} {password:?}");
@@ -6109,10 +6158,7 @@ async fn no_password_or_identity_reaches_a_bot_through_the_tunnel_or_the_identit
         .await;
         assert!(r.status >= 400, "{login} {password:?}: {:?}", r.json());
     }
-    let r = try_authenticate(ng, &q, json!({})).await;
-    assert_eq!(r.status, 403, "{:?}", r.json());
     for login in ["open", "relay"] {
-        let file = std::fs::read_to_string(dir.path().join(format!("accounts/{login}.toml")));
-        assert!(!file.unwrap().contains("fingerprint"), "{login}");
+        assert_eq!(linked_to(&dir, login), None, "{login}");
     }
 }

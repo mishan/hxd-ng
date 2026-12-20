@@ -54,7 +54,7 @@ async fn start_server(dir: &Path, agreement: &str) -> SocketAddr {
     .unwrap();
     let ctx = ServerCtx {
         core: Arc::new(Core::new()),
-        auth: Arc::new(hxd_auth_file::FileAuth::new(accounts)),
+        auth: hxd::test_accounts(dir),
         cfg: Arc::new(ServerConfig {
             name: "Caf\u{e9} \u{2615}".into(),
             version: 185,

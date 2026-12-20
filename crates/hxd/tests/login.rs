@@ -31,7 +31,7 @@ const HDR_PING: u32 = 0x1f4;
 async fn start_server(accounts: &Path, agreement: Option<&str>) -> SocketAddr {
     let ctx = ServerCtx {
         core: Arc::new(Core::new()),
-        auth: Arc::new(hxd_auth_file_backend(accounts)),
+        auth: hxd::test_accounts(accounts),
         cfg: Arc::new(ServerConfig {
             name: "test server".into(),
             version: 185,
@@ -53,14 +53,6 @@ async fn start_server(accounts: &Path, agreement: Option<&str>) -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(hxd_session::serve(listener, ctx));
     addr
-}
-
-fn hxd_auth_file_backend(dir: &Path) -> impl hxd_core::AuthBackend {
-    // Bootstrap only fires on a not-yet-existing directory (it never
-    // overwrites), so give it one below the tempdir.
-    let accounts = dir.join("accounts");
-    hxd_auth_file::FileAuth::bootstrap(&accounts).unwrap();
-    hxd_auth_file::FileAuth::new(accounts)
 }
 
 fn xor(b: &[u8]) -> Vec<u8> {

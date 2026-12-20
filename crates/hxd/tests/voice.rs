@@ -124,7 +124,7 @@ async fn start_with(
     }
     let ctx = ServerCtx {
         core,
-        auth: Arc::new(hxd_auth_file::FileAuth::new(accounts)),
+        auth: hxd::test_accounts(dir),
         cfg: Arc::new(ServerConfig {
             name: "voice test".into(),
             version: 185,

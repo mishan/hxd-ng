@@ -55,7 +55,7 @@ async fn start_server(dir: &Path) -> (SocketAddr, SocketAddr, Arc<Core>) {
     let core = Arc::new(Core::new().with_system(SystemPolicy::default()));
     core.start_system_session().unwrap();
     let auth: Arc<dyn hxd_core::AuthBackend> =
-        Arc::new(hxd_auth_file::FileAuth::new(accounts).reserving("server"));
+        hxd::accounts_on_store_reserving(dir, &accounts, None, Some("server")).unwrap();
     let legacy_ctx = ServerCtx {
         core: core.clone(),
         auth: auth.clone(),

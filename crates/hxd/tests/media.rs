@@ -181,7 +181,7 @@ async fn start_with(dir: &Path, cfg: MediaConfig, inbox: bool, history: bool) ->
     .unwrap();
 
     let codec = Arc::new(hxd_media::Codec::new(cfg.codec));
-    let files = Arc::new(hxd_auth_file::FileAuth::new(accounts));
+    let files = hxd::test_accounts(dir);
     let core = Core::new().with_media(codec, cfg);
     let log = history.then(|| {
         Arc::new(

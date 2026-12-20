@@ -102,22 +102,24 @@ async fn start_with(writable: bool) -> Running {
         Duration::from_secs(5),
     ));
 
-    let accounts = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let accounts = store.path().join("accounts");
+    std::fs::create_dir(&accounts).unwrap();
     std::fs::write(
-        accounts.path().join("guest.toml"),
+        accounts.join("guest.toml"),
         "name = \"guest\"\n[access]\nread_chat = true\n",
     )
     .unwrap();
     for (login, access) in ACCOUNTS {
         std::fs::write(
-            accounts.path().join(format!("{login}.toml")),
+            accounts.join(format!("{login}.toml")),
             format!("password = \"pw\"\n[access]\nread_chat = true\n{access}"),
         )
         .unwrap();
     }
     let core = Arc::new(Core::new());
     let auth: Arc<dyn hxd_core::AuthBackend> =
-        Arc::new(hxd_auth_file::FileAuth::new(accounts.path()));
+        hxd::accounts_on_store(store.path(), &accounts, None).unwrap();
     let legacy_ctx = ServerCtx {
         core: core.clone(),
         auth: auth.clone(),
@@ -163,7 +165,7 @@ async fn start_with(writable: bool) -> Running {
         ng: ng.local_addr().unwrap(),
         root,
         source,
-        _accounts: accounts,
+        _accounts: store,
     };
     tokio::spawn(hxd_session::serve(legacy, legacy_ctx));
     tokio::spawn(hxd_ng_session::serve(ng, ng_ctx));
