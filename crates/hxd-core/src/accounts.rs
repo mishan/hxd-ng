@@ -559,12 +559,14 @@ impl AuthBackend for Accounts {
             return Err(AuthError::Backend(STALE.into()));
         }
         // The login and its account from one view, so a key moved between
-        // the two reads cannot name another's account.
+        // the two reads cannot name another's account. A bot is no key's:
+        // the store refuses it one, and mail routed by key never reaches it.
         let view = self.view();
         let login =
             (view.by_fp.get(fingerprint)).filter(|l| self.reserved.as_deref() != Some(l.as_str()));
         Ok(login
             .and_then(|l| view.accounts.get(l))
+            .filter(|e| !e.stored.row.bot)
             .map(|e| e.account.clone()))
     }
 
