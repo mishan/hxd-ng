@@ -6120,8 +6120,8 @@ async fn no_password_or_identity_reaches_a_bot_through_the_tunnel_or_the_identit
     let (_legacy, ng, _ctx) = start_server(dir.path()).await;
     let p = person(31, "Stranger");
     // One with no password, which "" would open but for its being a bot,
-    // and one with a password written in by hand: what no editor would
-    // write.
+    // and one written with a password, which the store drops: a bot holds
+    // none, and the one it was written with opens nothing.
     for (login, text) in [
         ("open", String::new()),
         ("relay", "password = \"pw\"\n".into()),
@@ -6132,6 +6132,11 @@ async fn no_password_or_identity_reaches_a_bot_through_the_tunnel_or_the_identit
         )
         .unwrap();
     }
+    assert!(
+        !hxd::account_at(dir.path().join("accounts"), "relay")
+            .unwrap()
+            .has_password
+    );
     for (login, password) in [("open", ""), ("relay", ""), ("relay", "pw")] {
         let tunnelled = tunnel_login(ng, &p, login.as_bytes(), password.as_bytes()).await;
         assert!(tunnelled.is_err(), "{login} {password:?}");
