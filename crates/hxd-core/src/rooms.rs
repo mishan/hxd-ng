@@ -370,6 +370,10 @@ pub(crate) struct RoomState {
     /// Who was told at login that rooms exist, and when (§6.5): memory,
     /// because forgetting costs one more notice and nothing else.
     pub(crate) announced: Mutex<HashMap<Announced, Instant>>,
+    /// Told each room id [`Core::room_make_live`] is about to take the
+    /// serial of: for a test that holds the serial to see it asked for.
+    #[cfg(test)]
+    pub(crate) making_live: Mutex<Option<std::sync::mpsc::Sender<u32>>>,
 }
 
 /// Whom the lobby notice was sent: an account, or a guest by its
@@ -1060,6 +1064,8 @@ impl Core {
     fn room_make_live(&self, room: Room) {
         let id = room.id;
         let channel = self.room_channel(id);
+        #[cfg(test)]
+        let _ = (self.room_state.making_live.lock().unwrap().as_ref()).map(|tx| tx.send(id));
         let _serial = channel.serial.lock().unwrap();
         let mut r = self.roster.lock().unwrap();
         let before = r.room_shown(Some(&[id]), None);

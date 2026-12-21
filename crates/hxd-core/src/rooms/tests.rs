@@ -1081,6 +1081,8 @@ fn a_room_made_live_during_its_purge_is_live_only_after_it() {
                 ..hall
             })
             .unwrap();
+        let (asking, asked) = std::sync::mpsc::channel();
+        *core.room_state.making_live.lock().unwrap() = Some(asking);
         let revival = spawned({
             let core = core.clone();
             move || core.reload_rooms().map(drop)
@@ -1091,6 +1093,15 @@ fn a_room_made_live_during_its_purge_is_live_only_after_it() {
             (den, r.rooms.get(&room).is_some_and(|e| !e.room.deleted))
         };
         until("the revival renamed the other room", || state().0);
+        let asked_for = |id| asked.recv_timeout(RACE).ok() == Some(id);
+        assert!(
+            asked_for(room),
+            "the revival never asked for the room's serial"
+        );
+        assert!(core.room_channel(room).serial.is_held());
+        // Long enough for a revival that did not wait on the serial to
+        // have made the room live.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let live_mid_purge = state().1;
         let waited = running(&revival);
         drop(go);
