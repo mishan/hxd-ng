@@ -5226,9 +5226,13 @@ fn a_delete_whose_reactions_cannot_be_forgotten_is_finished_by_a_later_tick() {
     log.fail("forget_reactions", true);
     s.core.account_delete(root, "bob").unwrap();
     assert!(accounts.read_account("bob").is_err(), "gone");
+    // Tried at a tick while its store fails: kept, and left undone.
+    s.core.owed_tick();
     assert_eq!(unfinished(), 1, "unfinished");
     assert_eq!(held(), 1, "its reaction kept");
     log.fail("forget_reactions", false);
+    // Past the writer's wait before it tries a failed job again.
+    s.core.clock.advance(Duration::from_secs(61));
     s.core.owed_tick();
     assert_eq!(unfinished(), 0, "finished by the tick");
     assert_eq!(held(), 0, "with its reaction");

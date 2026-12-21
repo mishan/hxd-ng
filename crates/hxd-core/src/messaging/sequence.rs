@@ -631,6 +631,13 @@ fn now() -> u64 {
         .as_secs()
 }
 
+/// Mail from `from` to an account that never reads it, for a delete of
+/// `from` to purge.
+fn mail_from(inbox: &dyn MessageStore, from: &Mailbox, at: std::time::SystemTime) {
+    let m = crate::inbox::conformance::msg(&Mailbox::login("carol"), from, "hi", at);
+    inbox.push(&m, 8).unwrap();
+}
+
 fn mailbox(login: &str, p: &Person) -> Mailbox {
     Mailbox::identified(login, p.fp())
 }
@@ -700,13 +707,9 @@ impl Run {
         let records = Arc::new(MemoryRecordCache::default());
         let db_fail = Arc::new(AccountsFailing::new(db.clone()));
         let accounts = accounts_on(&db_fail, &people);
-        // Mail from each party to an account that never reads it, for a
-        // delete to purge.
         let at = UNIX_EPOCH + Duration::from_secs(base);
         for (login, who) in LOGINS.iter().zip(&people) {
-            let to = Mailbox::login("carol");
-            let m = crate::inbox::conformance::msg(&to, &mailbox(login, who), "hi", at);
-            inbox.push(&m, 8).unwrap();
+            mail_from(&*inbox, &mailbox(login, who), at);
         }
         let policy = MessagingPolicy {
             enabled: true,
@@ -2144,7 +2147,9 @@ impl Run {
         made.expect("its login given again once its delete is finished");
         self.deleted[p] = false;
         self.recreated[p] = true;
-        self.relink(p, &fp);
+        if self.relink(p, &fp) {
+            mail_from(&*self.inbox, &self.mailbox(p), self.core.clock.wall());
+        }
         self.sign_in(p);
         true
     }
@@ -3926,6 +3931,7 @@ pub fn run_account_acts(new_store: &dyn Fn() -> (Stores, Dump)) {
         ("tick", &[delete, tick]),
         ("restart", &[delete, restart]),
         ("relink once free", &[delete, tick, relink]),
+        ("delete after a recreate", &[delete, tick, relink, delete]),
     ] {
         let checked = run_failing_each_call(new_store, steps);
         assert!(
