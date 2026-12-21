@@ -453,6 +453,14 @@ impl Verifier {
         (self.hasher.check(stored, given)).map_err(|Unreadable| VerifyError::Unreadable)
     }
 
+    /// Every place a verify is admitted to, taken until the answer is
+    /// dropped, so each verify meanwhile is refused busy.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_all(&self) -> tokio::sync::SemaphorePermit<'_> {
+        let all = self.admitted.available_permits() as u32;
+        (self.admitted.try_acquire_many(all)).expect("no verify under way")
+    }
+
     /// [`rehash`] of `from`, which `given` has just verified against,
     /// run in a place among the verifies running, for it costs one.
     /// `None` when none is free at once: a login never waits on its

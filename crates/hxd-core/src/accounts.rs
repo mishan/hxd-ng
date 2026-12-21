@@ -513,6 +513,12 @@ impl Accounts {
         self.commit(&StoreTx { expect, parts }).unwrap();
     }
 
+    /// Every password check refused busy until the answer is dropped,
+    /// as when the verifier's places are all taken.
+    pub fn hold_verifies(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.verifier.hold_all()
+    }
+
     /// How many jobs the store holds undone for the stores `of`.
     pub fn undone_jobs(&self, of: &[StoreName]) -> usize {
         let jobs = of.iter().map(|s| self.store.jobs(*s, 0).unwrap());
