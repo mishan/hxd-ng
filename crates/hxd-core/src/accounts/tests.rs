@@ -249,6 +249,41 @@ fn no_password_or_secret_reaches_a_bot() {
     assert_eq!(answer(&plain), "wrong password");
 }
 
+/// A bot holding a key, as no store writes it (`MemoryDb` refuses the
+/// row at commit), is found by no lookup by that key.
+#[test]
+fn no_lookup_by_key_finds_a_bot() {
+    let mut snap = Snapshot::default();
+    let robot = StoredAccount {
+        row: AccountRow {
+            bot: true,
+            ..row("robot")
+        },
+        password: None,
+        hope: None,
+        fingerprint: Some([9; 32]),
+        generation: 1,
+        cred_gen: 1,
+        created_at: 0,
+    };
+    snap.accounts.insert("robot".into(), robot);
+    let a = Accounts::open(
+        Arc::new(Fixed(snap)),
+        Arc::new(Hasher::cheap()),
+        1,
+        1,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        a.lookup("robot").unwrap().identity.fingerprint,
+        Some([9; 32])
+    );
+    assert_eq!(a.find_by_fingerprint(&[9; 32]).unwrap(), None);
+    assert_eq!(a.account_by_key(&[9; 32]).unwrap(), None);
+}
+
 /// A server on the store: `root` may do anything to accounts and roles,
 /// `alice` holds `mods` and `bob` links key 1, each logged in once, and
 /// the store failing its next commit when told to; its relationships
