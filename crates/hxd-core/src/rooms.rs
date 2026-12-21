@@ -961,8 +961,9 @@ impl Core {
             .collect();
         let before = r.room_shown(Some(&changed), None);
         let mut old = std::mem::take(&mut r.rooms);
-        // Rooms brought back from deleted, kept deleted here and made live
-        // below, each under its serial.
+        // Rooms made live, from deleted or from nothing: kept as they were
+        // here and made live below, each under its serial. A drawn id goes
+        // the same way, though nothing can be purging it.
         let mut revived = Vec::new();
         for room in file.rooms.iter().filter(|r| r.id != 0) {
             let mut room = room.clone();
@@ -975,6 +976,11 @@ impl Core {
                         revived.push(std::mem::replace(&mut room, was.room));
                     }
                     (was.members, was.closed)
+                }
+                // Left off until then, so nothing takes it for closed.
+                None if !room.deleted => {
+                    revived.push(room);
+                    continue;
                 }
                 None => (Vec::new(), false),
             };
@@ -997,12 +1003,14 @@ impl Core {
         self.reactions_closed(closed);
         r.rooms
             .retain(|id, _| file.rooms.iter().any(|room| room.id == *id));
-        // A deleted room takes no more lines, so its count can go.
+        // A deleted room takes no more lines, so its count can go; one
+        // made live below keeps its.
         let gone: Vec<u32> = (r.line_counters.keys().copied())
             .filter(|id| {
                 *id != 0
                     && !r.chats.contains_key(id)
                     && r.rooms.get(id).is_none_or(|e| e.room.deleted)
+                    && !revived.iter().any(|room| room.id == *id)
             })
             .collect();
         for id in gone {
@@ -1010,21 +1018,8 @@ impl Core {
         }
         r.room_announce(before, Some(&changed), None);
         drop(r);
-        // A purge under way holds the room's serial from its look at the
-        // roster through its delete, so a room is never made live between
-        // the two.
         for room in revived {
-            let channel = self.room_channel(room.id);
-            let _serial = channel.serial.lock().unwrap();
-            let mut r = self.roster.lock().unwrap();
-            let before = r.room_shown(Some(&[room.id]), None);
-            let id = room.id;
-            if let Some(entry) = r.rooms.get_mut(&id) {
-                entry.room = room;
-            }
-            let closed = r.room_reconcile();
-            self.reactions_closed(closed);
-            r.room_announce(before, Some(&[id]), None);
+            self.room_make_live(room);
         }
         // The purge waits on the desk, which is never waited on under the
         // room writes: the deleted mark stops a second purge of the room,
@@ -1047,9 +1042,36 @@ impl Core {
                 if let Err(e) = self.delete_channel_lines(id) {
                     warn!("rooms: deleted room {id}'s lines would not go: {e}");
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                assert!(
+                    !(self.roster.lock().unwrap().rooms.get(&id)).is_some_and(|e| !e.room.deleted),
+                    "room {id} was made live while its lines were purged"
+                );
             }
         }
         Ok(file)
+    }
+
+    /// `room`, absent or deleted on the roster, made live there: the one
+    /// way a room id with lines becomes live, and only under its serial,
+    /// which a purge holds from its look at the roster through its
+    /// delete, so a live room's lines are never purged. A room the manage
+    /// path makes draws an id never drawn before, which has no lines.
+    fn room_make_live(&self, room: Room) {
+        let id = room.id;
+        let channel = self.room_channel(id);
+        let _serial = channel.serial.lock().unwrap();
+        let mut r = self.roster.lock().unwrap();
+        let before = r.room_shown(Some(&[id]), None);
+        let entry = r.rooms.entry(id).or_insert_with(|| RoomEntry {
+            room: room.clone(),
+            members: Vec::new(),
+            closed: false,
+        });
+        entry.room = room;
+        let closed = r.room_reconcile();
+        self.reactions_closed(closed);
+        r.room_announce(before, Some(&[id]), None);
     }
 
     /// The file's `signed` marks against what this server carries and

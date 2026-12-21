@@ -954,13 +954,65 @@ fn a_deleted_rooms_lines_go_when_the_server_sees_its_tombstone() {
     assert_eq!(logged(&*log, 0).len(), 1);
 }
 
+const RACE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Spin until `done`, for ten seconds at most, `what` the wait's name.
 fn until(what: &str, done: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + RACE;
     while !done() {
         assert!(std::time::Instant::now() < deadline, "never {what}");
         std::thread::yield_now();
     }
+}
+
+/// `f` on a thread of its own: its answer, or what it panicked with, is
+/// sent on the channel answered.
+fn spawned<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<Result<T, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|e| {
+            (e.downcast_ref::<String>().cloned())
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default()
+        });
+        let _ = tx.send(got);
+    });
+    rx
+}
+
+/// What `rx` answers within ten seconds, `what` its name.
+fn within<T>(what: &str, rx: &std::sync::mpsc::Receiver<Result<T, String>>) -> Result<T, String> {
+    rx.recv_timeout(RACE)
+        .unwrap_or_else(|_| panic!("{what} never finished"))
+}
+
+/// Whether what `rx` answers has not come yet.
+fn running<T>(rx: &std::sync::mpsc::Receiver<T>) -> bool {
+    matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+}
+
+/// A server with a room `alice` said a line in, and the room as filed,
+/// beside a room `hall`, as filed.
+fn a_room_with_a_line(
+    log: Arc<dyn ChatLog>,
+    store: Arc<MemoryRooms>,
+) -> (Arc<Core>, u32, Room, Room) {
+    let core = Arc::new(
+        Core::new()
+            .with_history(log, HistoryPolicy::default())
+            .with_rooms(store.clone(), RoomPolicy::default())
+            .unwrap(),
+    );
+    let (boss, _) = attach(&core, manager("boss"));
+    let room = core.room_create(boss, named("lounge")).unwrap().id;
+    let (alice, _) = attach(&core, member("alice"));
+    core.room_join(alice, room).unwrap();
+    say(&core, alice, room, "going").unwrap();
+    core.room_create(boss, named("hall")).unwrap();
+    let filed = store.load().unwrap().rooms;
+    (core, room, filed[0].clone(), filed[1].clone())
 }
 
 /// A reload that takes a tombstoned room out of the file while another
@@ -970,103 +1022,88 @@ fn until(what: &str, done: impl Fn() -> bool) {
 fn a_purge_raced_by_a_reload_that_takes_the_room_out_still_purges() {
     let log = Arc::new(MemoryLog::default());
     let store = Arc::new(MemoryRooms::default());
-    let core = Arc::new(
-        Core::new()
-            .with_history(log.clone(), HistoryPolicy::default())
-            .with_rooms(store.clone(), RoomPolicy::default())
-            .unwrap(),
-    );
-    let (boss, _) = attach(&core, manager("boss"));
-    let room = core.room_create(boss, named("lounge")).unwrap().id;
-    let (alice, _) = attach(&core, member("alice"));
-    core.room_join(alice, room).unwrap();
-    say(&core, alice, room, "going").unwrap();
+    let (core, room, _, _) = a_room_with_a_line(log.clone(), store.clone());
     store.put(&Room::tombstone(room)).unwrap();
     let channel = core.room_channel(room);
     let serial = channel.serial.lock().unwrap();
-    let first = std::thread::spawn({
+    let first = spawned({
         let core = core.clone();
-        move || core.reload_rooms().unwrap()
+        move || core.reload_rooms().map(drop)
     });
     let marked = || {
         let r = core.roster.lock().unwrap();
         r.rooms.get(&room).is_some_and(|e| e.room.deleted)
     };
     until("the first reload waited on the purge", || {
-        assert!(!first.is_finished(), "the first reload finished early");
+        assert!(running(&first), "the first reload finished early");
         marked() && !core.room_state.writes.is_held()
     });
     store.0.lock().unwrap().rooms.retain(|r| r.id != room);
     // On a thread of its own: this one holds the serial, under which the
     // order refuses the room writes a reload takes.
-    let second = std::thread::spawn({
+    let second = spawned({
         let core = core.clone();
-        move || core.reload_rooms().unwrap()
+        move || core.reload_rooms().map(drop)
     });
-    second.join().unwrap();
+    within("the second reload", &second).unwrap().unwrap();
     drop(serial);
-    first.join().unwrap();
+    within("the first reload", &first).unwrap().unwrap();
     assert!(logged(&*log, room).is_empty());
 }
 
-/// A reload bringing a room back while its purge is under way waits for
-/// the purge: nothing else it changes waits, and the room is not live
-/// until the purge is done.
+/// A reload making a room live while that room's purge is parked in its
+/// delete waits for the purge, whether the room was deleted on the roster
+/// or taken off it by a reload between; nothing else it changes waits.
 #[test]
-fn a_room_brought_back_during_its_purge_is_live_only_after_it() {
-    let log = Arc::new(crate::history::faulty::FaultyLog::default());
-    let store = Arc::new(MemoryRooms::default());
-    let core = Arc::new(
-        Core::new()
-            .with_history(log.clone(), HistoryPolicy::default())
-            .with_rooms(store.clone(), RoomPolicy::default())
-            .unwrap(),
-    );
-    let (boss, _) = attach(&core, manager("boss"));
-    let room = core.room_create(boss, named("lounge")).unwrap().id;
-    let (alice, _) = attach(&core, member("alice"));
-    core.room_join(alice, room).unwrap();
-    say(&core, alice, room, "going").unwrap();
-    let live = store.load().unwrap().rooms[0].clone();
-    store.put(&Room::tombstone(room)).unwrap();
-    let at = Arc::new(std::sync::Barrier::new(2));
-    log.park_after("delete_channel", at.clone());
-    let first = std::thread::spawn({
-        let core = core.clone();
-        move || core.reload_rooms().unwrap()
-    });
-    at.wait();
-    store.put(&live).unwrap();
-    store
-        .put(&Room {
-            id: 0,
-            name: "den".into(),
-            ..live.clone()
-        })
-        .unwrap();
-    let second = std::thread::spawn({
-        let core = core.clone();
-        move || core.reload_rooms().unwrap()
-    });
-    let deleted = || {
-        let r = core.roster.lock().unwrap();
-        let den = r.rooms.values().any(|e| e.room.name == "den");
-        (den, r.rooms.get(&room).is_some_and(|e| e.room.deleted))
-    };
-    until("the second reload made its other room", || deleted().0);
-    assert!(
-        deleted().1,
-        "the room was brought back in the middle of its purge"
-    );
-    assert!(
-        !second.is_finished(),
-        "the revival did not wait on the purge"
-    );
-    at.wait();
-    first.join().unwrap();
-    second.join().unwrap();
-    assert!(!deleted().1);
-    assert!(logged(&*log, room).is_empty());
+fn a_room_made_live_during_its_purge_is_live_only_after_it() {
+    for taken_out in [false, true] {
+        let log = Arc::new(crate::history::faulty::FaultyLog::default());
+        let store = Arc::new(MemoryRooms::default());
+        let (core, room, live, hall) = a_room_with_a_line(log.clone(), store.clone());
+        store.put(&Room::tombstone(room)).unwrap();
+        let (parked, go) = log.hold_after("delete_channel");
+        let purge = spawned({
+            let core = core.clone();
+            move || core.reload_rooms().map(drop)
+        });
+        parked
+            .recv_timeout(RACE)
+            .expect("the purge never reached its delete");
+        if taken_out {
+            store.0.lock().unwrap().rooms.retain(|r| r.id != room);
+            core.reload_rooms().unwrap();
+            assert!(!core.roster.lock().unwrap().rooms.contains_key(&room));
+        }
+        store.put(&live).unwrap();
+        store
+            .put(&Room {
+                name: "den".into(),
+                ..hall
+            })
+            .unwrap();
+        let revival = spawned({
+            let core = core.clone();
+            move || core.reload_rooms().map(drop)
+        });
+        let state = || {
+            let r = core.roster.lock().unwrap();
+            let den = r.rooms.values().any(|e| e.room.name == "den");
+            (den, r.rooms.get(&room).is_some_and(|e| !e.room.deleted))
+        };
+        until("the revival renamed the other room", || state().0);
+        let live_mid_purge = state().1;
+        let waited = running(&revival);
+        drop(go);
+        let purged = within("the purge", &purge);
+        assert!(
+            !live_mid_purge && waited && purged.is_ok(),
+            "taken out {taken_out}: live mid-purge {live_mid_purge}, \
+             revival waited {waited}, the purge's own check {purged:?}"
+        );
+        within("the revival", &revival).unwrap().unwrap();
+        assert!(state().1);
+        assert!(logged(&log.inner, room).is_empty());
+    }
 }
 
 /// A topic the file would not take stays the room's until it does: a
