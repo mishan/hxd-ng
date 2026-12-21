@@ -55,8 +55,8 @@
 //! as a removal of a friend whose withdrawal is refused does.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hl_identity::friendship::Pair;
 use hl_identity::{
@@ -67,9 +67,14 @@ use sha2::{Digest, Sha256};
 
 use super::{Key, Presented, RosterState};
 use crate::access::bit;
+use crate::account::{AccountAdmin, AuthBackend, LinkOutcome, UnlinkOutcome};
+use crate::account_store::failing::Failing as AccountsFailing;
+use crate::account_store::{AccountStore, TxPart};
+use crate::accounts::{account_parts, row_granting, Accounts};
 use crate::identity_records::{KeptEpoch, MemoryRecordCache, RecordCache};
-use crate::inbox::{Mailbox, MemoryStore};
-use crate::relationships::failing::{Failing, Park};
+use crate::inbox::{Mailbox, MessageStore};
+use crate::outbox::StoreName;
+use crate::relationships::failing::Failing;
 use crate::relationships::{
     Cause, Owed, PendingOut, Presentation, RelationId, RelationshipStore, Report, Requester,
     StoredOffer, Work,
@@ -160,105 +165,29 @@ impl Person {
     }
 }
 
-/// The accounts, each linked or not and taking part or not, as a step
-/// left them, `None` once deleted, and the deletes not yet finished: a
-/// lookup by login waits, once it has read, where its park holds it. An
-/// administrator, `root`, deletes them.
-struct Directory(
-    Mutex<Vec<Option<(Mailbox, AccessBits)>>>,
-    Park,
-    Mutex<Vec<crate::Account>>,
-);
-
-impl Directory {
-    fn find(&self, f: impl Fn(&Mailbox) -> bool) -> Option<(Mailbox, AccessBits)> {
-        let accounts = self.0.lock().unwrap();
-        accounts.iter().flatten().find(|(m, _)| f(m)).cloned()
-    }
+/// The stores of a run, one file: its accounts, and the relationships
+/// and the inbox a delete purges and a link claims in its commit.
+pub struct Stores {
+    pub accounts: Arc<dyn AccountStore>,
+    pub relationships: Arc<dyn RelationshipStore>,
+    pub inbox: Arc<dyn MessageStore>,
 }
 
-impl AccountDirectory for Directory {
-    fn inbox_account(&self, login: &str) -> Option<Mailbox> {
-        let found = self.find(|m| m.login == login).map(|(m, _)| m);
-        self.1.at("inbox_account");
-        found
+/// The accounts of a run on `store`: `root`, who deletes them, and each
+/// party, linking its identity and taking part. Each may delete
+/// accounts, its own among them.
+fn accounts_on(store: &Arc<AccountsFailing>, people: &[Person; 2]) -> Arc<Accounts> {
+    let deleter = messaging_bits().with(bit::DELETE_USERS);
+    let mut parts = account_parts("root", deleter, None);
+    for (login, who) in LOGINS.iter().zip(people) {
+        parts.extend(account_parts(login, deleter, Some(who.fp())));
     }
-
-    fn mailbox_access(&self, who: &Mailbox) -> Option<AccessBits> {
-        self.find(|m| who.matches(&m.login, m.fingerprint.as_ref()))
-            .map(|(_, a)| a)
-    }
-
-    fn account_by_key(
-        &self,
-        fp: &[u8; 32],
-    ) -> Result<Option<(Mailbox, AccessBits)>, crate::inbox::StoreError> {
-        Ok(self.find(|m| m.fingerprint == Some(*fp)))
-    }
-}
-
-impl crate::account::AccountAdmin for Directory {
-    fn read_account(&self, login: &str) -> Result<crate::Account, crate::AdminError> {
-        let (m, access) = match login {
-            "root" => (Mailbox::login("root"), messaging_bits()),
-            _ => self
-                .find(|m| m.login == login)
-                .ok_or(crate::AdminError::NoSuchAccount)?,
-        };
-        let link = crate::account::IdentityLink {
-            fingerprint: m.fingerprint,
-            ..Default::default()
-        };
-        let config = crate::account::AccountConfig {
-            access: access.with(bit::DELETE_USERS),
-            ..Default::default()
-        };
-        Ok(crate::Account::new(
-            m.login.clone(),
-            m.login,
-            true,
-            link,
-            config,
-        ))
-    }
-
-    fn list_accounts(&self) -> Result<Vec<crate::Account>, crate::AdminError> {
-        Err(crate::AdminError::Unsupported)
-    }
-
-    fn write_account(
-        &self,
-        _: &crate::AccountEdit,
-        _: crate::account::WriteCheck<'_>,
-    ) -> Result<crate::Account, crate::AdminError> {
-        Err(crate::AdminError::Unsupported)
-    }
-
-    fn delete_account(
-        &self,
-        login: &str,
-        check: &dyn Fn(&crate::Account) -> Result<(), crate::AdminError>,
-    ) -> Result<(), crate::AdminError> {
-        let account = self.read_account(login)?;
-        check(&account)?;
-        let mut accounts = self.0.lock().unwrap();
-        for a in accounts.iter_mut() {
-            if a.as_ref().is_some_and(|(m, _)| m.login == login) {
-                *a = None;
-            }
-        }
-        self.2.lock().unwrap().push(account);
-        Ok(())
-    }
-
-    fn unfinished_deletes(&self) -> Vec<crate::Account> {
-        self.2.lock().unwrap().clone()
-    }
-
-    fn finish_delete(&self, login: &str) -> Result<(), crate::AdminError> {
-        self.2.lock().unwrap().retain(|a| a.login != login);
-        Ok(())
-    }
+    let tx = crate::account_store::StoreTx {
+        expect: Vec::new(),
+        parts,
+    };
+    store.commit(&tx).unwrap();
+    Accounts::for_test(store.clone())
 }
 
 /// The session of `root`, who may delete accounts.
@@ -340,6 +269,10 @@ enum Step {
     /// list read yet; that waits for the next step that publishes one, or
     /// for the end of the run.
     Restart,
+    /// The separate stores' writers record every job undone done, as
+    /// they do for a store a server does not keep: the run keeps none.
+    /// Until then a deleted account's login and key are held.
+    Tick,
     RemoveByKey,
     /// The messaging bit lost, or given back.
     Messaging,
@@ -443,6 +376,8 @@ impl Step {
             },
             10 | 12 => Step::Unblock,
             11 => Step::Revoke,
+            // A field no sequence found before draws.
+            13 if (arg >> 2) & 7 == 2 => Step::Tick,
             13 => Step::RemoveByKey,
             14 => Step::PresentWithdrawal {
                 early: arg & 1 == 1,
@@ -527,9 +462,12 @@ struct Run {
     core: Arc<Core>,
     store: Arc<dyn RelationshipStore>,
     fail: Arc<Failing>,
-    dir: Arc<Directory>,
+    db: Arc<dyn AccountStore>,
+    /// What the accounts commit through, to fail a commit of them.
+    db_fail: Arc<AccountsFailing>,
+    accounts: Arc<Accounts>,
     records: Arc<MemoryRecordCache>,
-    inbox: Arc<MemoryStore>,
+    inbox: Arc<dyn MessageStore>,
     policy: MessagingPolicy,
     /// Where a [`Failure::From`] fails from in each step, until cleared.
     failing_from: Option<usize>,
@@ -605,8 +543,11 @@ struct Run {
     /// again after a delete.
     deleted: [bool; 2],
     recreated: [bool; 2],
-    /// The mailbox of each party whose delete is not yet finished.
+    /// The mailbox of each party whose delete's jobs are not yet done.
     finishing: [Option<Mailbox>; 2],
+    /// Whether the step deleted an account that linked its identity,
+    /// purging the pair's rows in its commit.
+    purged_linked: bool,
     /// Whether rosters hold [`CROWDED`] entries, and how many accounts
     /// [`Step::Crowd`] has named.
     fills: bool,
@@ -721,19 +662,19 @@ fn rekeyed(work: &Work, m: impl Fn(&[u8; 32]) -> [u8; 32]) -> Work {
 /// does from the same time: a lapse at a second's edge lands alike in
 /// both.
 fn core_on(
-    inbox: &Arc<MemoryStore>,
-    dir: &Arc<Directory>,
+    inbox: &Arc<dyn MessageStore>,
+    accounts: &Arc<Accounts>,
     fail: &Arc<Failing>,
     records: &Arc<MemoryRecordCache>,
     policy: MessagingPolicy,
     at: std::time::SystemTime,
 ) -> Core {
     let mut core = Core::new()
-        .with_inbox(inbox.clone(), dir.clone(), InboxPolicy::default())
+        .with_inbox(inbox.clone(), accounts.clone(), InboxPolicy::default())
         .with_relationships(fail.clone())
         .with_messaging(policy)
         .with_record_cache(records.clone())
-        .with_admin(dir.clone());
+        .with_admin(accounts.clone());
     core.clock = crate::clock::Clock::frozen(at);
     core.roster.lock().unwrap().clock = core.clock.clone();
     core
@@ -748,22 +689,25 @@ impl Run {
     /// leaves the roster full. The cap is no lower, since it bounds what a party keeps of the
     /// pair's withdrawals too, and dropping one would lose what the run
     /// holds kept.
-    fn new(store: Arc<dyn RelationshipStore>, start: u32, base: u64, crowd: u32) -> Self {
+    fn new(stores: Stores, start: u32, base: u64, crowd: u32) -> Self {
+        let Stores {
+            accounts: db,
+            relationships: store,
+            inbox,
+        } = stores;
         let fail = Arc::new(Failing::new(store.clone()));
         let people = [Person::new(1, base), Person::new(2, base)];
         let records = Arc::new(MemoryRecordCache::default());
-        let dir = Arc::new(Directory(
-            Mutex::new(
-                LOGINS
-                    .iter()
-                    .zip(&people)
-                    .map(|(l, p)| Some((mailbox(l, p), messaging_bits())))
-                    .collect(),
-            ),
-            Park::default(),
-            Mutex::default(),
-        ));
-        let inbox = Arc::new(MemoryStore::new());
+        let db_fail = Arc::new(AccountsFailing::new(db.clone()));
+        let accounts = accounts_on(&db_fail, &people);
+        // Mail from each party to an account that never reads it, for a
+        // delete to purge.
+        let at = UNIX_EPOCH + Duration::from_secs(base);
+        for (login, who) in LOGINS.iter().zip(&people) {
+            let to = Mailbox::login("carol");
+            let m = crate::inbox::conformance::msg(&to, &mailbox(login, who), "hi", at);
+            inbox.push(&m, 8).unwrap();
+        }
         let policy = MessagingPolicy {
             enabled: true,
             presence_debounce: Duration::ZERO,
@@ -778,8 +722,7 @@ impl Run {
             },
             ..MessagingPolicy::default()
         };
-        let at = UNIX_EPOCH + Duration::from_secs(base);
-        let core = Arc::new(core_on(&inbox, &dir, &fail, &records, policy, at));
+        let core = Arc::new(core_on(&inbox, &accounts, &fail, &records, policy, at));
         let root = root_on(&core);
         let sessions =
             [0, 1].map(|p| [0, 1].map(|d| attach(&core, LOGINS[p], &people[p], d, true)));
@@ -825,7 +768,9 @@ impl Run {
             core,
             store,
             fail,
-            dir,
+            db,
+            db_fail,
+            accounts,
             records,
             inbox,
             policy,
@@ -865,6 +810,7 @@ impl Run {
             deleted: [false; 2],
             recreated: [false; 2],
             finishing: [None, None],
+            purged_linked: false,
             fills: crowd != 0,
             filled_with: CROWDED,
         }
@@ -878,9 +824,88 @@ impl Run {
 
     /// Whether `p`'s account links its identity.
     fn linked(&self, p: usize) -> bool {
-        self.dir.0.lock().unwrap()[p]
-            .as_ref()
-            .is_some_and(|(m, _)| m.fingerprint.is_some())
+        (self.accounts.read_account(LOGINS[p])).is_ok_and(|a| a.identity.fingerprint.is_some())
+    }
+
+    /// `p`'s account's mailbox, while it has one.
+    fn account_mailbox(&self, p: usize) -> Option<Mailbox> {
+        let account = self.accounts.read_account(LOGINS[p]).ok()?;
+        Some(Mailbox {
+            login: account.login,
+            fingerprint: account.identity.fingerprint,
+        })
+    }
+
+    /// What a failed unlink's commit must leave as it was, beside the
+    /// rows it owed and its orphan: the accounts and their jobs, each
+    /// party's mail, the pair's rows and pending state, and the friend
+    /// state the core holds.
+    fn rest(&self) -> String {
+        let jobs = StoreName::ALL.map(|s| self.db.jobs(s, 0).unwrap());
+        let mail: Vec<usize> = (0..2)
+            .map(|q| self.mailbox(q))
+            .chain([Mailbox::login("carol")])
+            .map(|m| self.inbox.purge_count(&m).unwrap())
+            .collect();
+        format!(
+            "{:?}\n{jobs:?}\n{mail:?}\n{:?}\n{:?}\n{}",
+            self.db.load().unwrap(),
+            self.pairing(),
+            self.waiting(),
+            self.core.friend_state()
+        )
+    }
+
+    /// [`Step::Tick`]: whether any job was recorded done.
+    fn settle_jobs(&self) -> bool {
+        let jobs = StoreName::ALL.map(|s| self.db.jobs(s, 0).unwrap());
+        let undone = jobs.iter().flatten().filter(|r| !r.done);
+        let ids: Vec<i64> = undone.map(|r| r.job.id).collect();
+        let tx = crate::account_store::StoreTx {
+            expect: Vec::new(),
+            parts: vec![TxPart::Settle(ids.clone())],
+        };
+        !ids.is_empty() && self.accounts.commit(&tx).is_ok()
+    }
+
+    /// While the delete of the account whose mailbox was `m` has jobs
+    /// undone, its login is refused to a new account and its key to a
+    /// link, a new identity's account and a rotation, each as busy.
+    fn held_from_reuse(&self, m: &Mailbox) {
+        let busy = |what: &str, r: Result<(), String>| {
+            assert!(
+                r.as_ref().is_err_and(|e| e.contains("busy")),
+                "{what} of {m:?} while its delete is unfinished: {r:?}"
+            );
+        };
+        let edit = crate::AccountEdit {
+            login: m.login.clone(),
+            ..crate::AccountEdit::default()
+        };
+        let made = self.accounts.write_account(&edit, &|_, _| Ok(()));
+        busy(
+            "a new account",
+            made.map(drop).map_err(|e| format!("{e:?}")),
+        );
+        let Some(fp) = m.fingerprint else {
+            return;
+        };
+        let linked = self.accounts.link_identity("root", &fp, &|| Ok(()));
+        busy("a link", linked.map(drop).map_err(|e| format!("{e:?}")));
+        let none = AccessBits::empty();
+        let made = (self.accounts).find_or_create_linked("x", "X", &fp, none, &|| Ok(()));
+        busy(
+            "an identity's account",
+            made.map(drop).map_err(|e| format!("{e:?}")),
+        );
+        let mine = self.people.iter().map(|q| q.fp()).find(|k| *k != fp);
+        if let Some(from) = mine {
+            let rotated = self.accounts.rotate_link(&from, &fp);
+            busy(
+                "a rotation",
+                rotated.map(drop).map_err(|e| format!("{e:?}")),
+            );
+        }
     }
 
     /// What the run starts from, as its sessions see it.
@@ -1145,14 +1170,18 @@ impl Run {
     /// Whether `p`'s account takes part now, and so can be told anything.
     fn takes_part(&self, p: usize) -> bool {
         let fp = self.people[p].fp();
-        self.dir
+        self.accounts
             .account_by_key(&fp)
             .unwrap()
             .is_some_and(|(_, access)| access.has(bit::MESSAGING))
     }
 
     fn act(&mut self, step: Step, p: usize, d: usize) -> bool {
-        if self.deleted[p] && !matches!(step, Step::Relink | Step::Clock { .. } | Step::Restart) {
+        let any = matches!(
+            step,
+            Step::Relink | Step::Clock { .. } | Step::Restart | Step::Tick
+        );
+        if self.deleted[p] && !any {
             return false;
         }
         let unlinked = !self.linked(0) || !self.linked(1);
@@ -1164,6 +1193,7 @@ impl Run {
                 step,
                 Step::Relink
                     | Step::Restart
+                    | Step::Tick
                     | Step::Delete { .. }
                     | Step::Rotate { .. }
                     | Step::Clock { .. }
@@ -1287,6 +1317,7 @@ impl Run {
                 if !self.unlink(p, &fp) {
                     return false;
                 }
+                // Unlinked whether or not the link is written again.
                 self.relink(p, &fp);
                 self.sign_in_again(p);
                 true
@@ -1301,11 +1332,11 @@ impl Run {
             }
             // Its login is held until its delete is finished.
             Step::Relink if self.deleted[p] => {
-                if self.finishing[p].is_some() {
+                if let Some(m) = self.finishing[p].clone() {
+                    self.held_from_reuse(&m);
                     return false;
                 }
-                self.recreate(p);
-                true
+                self.recreate(p)
             }
             Step::Delete { own } => {
                 let by = if own { uid } else { self.root };
@@ -1314,10 +1345,9 @@ impl Run {
             Step::RacingDelete { block } => self.racing_delete(p, block),
             Step::Relink => {
                 let fp = me.fp();
-                if self.linked(p) {
+                if self.linked(p) || !self.relink(p, &fp) {
                     return false;
                 }
-                self.relink(p, &fp);
                 self.sign_in_again(p);
                 true
             }
@@ -1325,16 +1355,21 @@ impl Run {
                 self.restart();
                 true
             }
+            Step::Tick => self.settle_jobs(),
             Step::RemoveByKey => core.friend_remove_by_key(uid, &them.fp(), None).is_ok(),
             Step::Messaging => {
-                let mut accounts = self.dir.0.lock().unwrap();
-                let (_, access) = accounts[p].as_mut().expect("an account");
-                *access = if access.has(bit::MESSAGING) {
+                let account = self.accounts.read_account(LOGINS[p]);
+                let access = if account.expect("an account").access.has(bit::MESSAGING) {
                     AccessBits::empty().with(bit::SEND_MSGS)
                 } else {
                     messaging_bits()
                 };
-                true
+                let row = row_granting(LOGINS[p], access.with(bit::DELETE_USERS));
+                let tx = crate::account_store::StoreTx {
+                    expect: Vec::new(),
+                    parts: vec![TxPart::UpdateAccount(row)],
+                };
+                self.accounts.commit(&tx).is_ok()
             }
             // Each revocation lifts when made again.
             Step::Revoke => {
@@ -1477,11 +1512,16 @@ impl Run {
         let before = self.upgrades_of(p, &[from, to]);
         // As the account link moves, where there is one.
         if linked[0] {
-            self.dir.0.lock().unwrap()[p]
-                .as_mut()
-                .expect("an account")
-                .0
-                .fingerprint = Some(to);
+            // One that fails is made again with nothing failing, as the
+            // rotation itself is below.
+            let moved = match self.accounts.rotate_link(&from, &to) {
+                Err(_) => {
+                    self.db_fail.stop();
+                    self.accounts.rotate_link(&from, &to)
+                }
+                moved => moved,
+            };
+            assert!(matches!(moved, Ok(Some(_))), "the link moved: {moved:?}");
         }
         let other = self.people[1 - p].fp();
         for (x, y) in [(to, other), (other, to)] {
@@ -1779,19 +1819,15 @@ impl Run {
     /// unlinks: refused where its drops cannot be owed.
     fn unlink(&mut self, p: usize, fp: &[u8; 32]) -> bool {
         let unlinked = self.core.friendships_unlinking(fp, |owe| {
-            owe()?;
-            self.dir.0.lock().unwrap()[p]
-                .as_mut()
-                .expect("an account")
-                .0
-                .fingerprint = None;
-            Ok::<_, crate::inbox::StoreError>(())
+            let owe = || owe().map_err(|e| crate::AuthError::Backend(e.to_string()));
+            self.accounts.unlink_identity(fp, &owe)
         });
-        if unlinked.is_ok() {
+        let unlinked = matches!(unlinked, Ok(UnlinkOutcome::Unlinked(_)));
+        if unlinked {
             self.unlinking.push(*fp);
             self.acts_no_more(p);
         }
-        unlinked.is_ok()
+        unlinked
     }
 
     /// Every act `p`'s sessions can make, from each still on, refused once
@@ -1880,17 +1916,20 @@ impl Run {
 
     /// `p`'s account links `fp` again, as the identity layer links, and
     /// claims what its login kept.
-    fn relink(&self, p: usize, fp: &[u8; 32]) {
-        let linked = self.core.friendships_linking(fp, || {
-            self.dir.0.lock().unwrap()[p]
-                .as_mut()
-                .expect("an account")
-                .0
-                .fingerprint = Some(*fp);
-            Ok::<_, crate::inbox::StoreError>(())
+    /// Whether it was written: only a failing commit refuses it.
+    fn relink(&self, p: usize, fp: &[u8; 32]) -> bool {
+        let linked = (self.core).friendships_linking(fp, || {
+            self.accounts.link_identity(LOGINS[p], fp, &|| Ok(()))
         });
-        assert!(linked.is_ok(), "the link is written");
+        if linked.is_err() && self.db_fail.failed() {
+            return false;
+        }
+        assert!(
+            matches!(linked, Ok(LinkOutcome::Linked(_))),
+            "the link is written: {linked:?}"
+        );
         self.core.inbox_claim(LOGINS[p], fp);
+        true
     }
 
     /// The server started again on the run's stores, in the binary's
@@ -1902,9 +1941,12 @@ impl Run {
             .core
             .upgrades_off
             .load(std::sync::atomic::Ordering::Relaxed);
+        // A start replays what the writers had not recorded.
+        self.settle_jobs();
+        self.accounts = Accounts::for_test(self.db_fail.clone());
         let core = core_on(
             &self.inbox,
-            &self.dir,
+            &self.accounts,
             &self.fail,
             &self.records,
             self.policy,
@@ -1934,10 +1976,10 @@ impl Run {
     }
 
     /// `p`'s account deleted by the session `by`: done, the account is
-    /// gone, and everything of it in either party's rows once its delete
-    /// is finished, now or by a later tick; refused, it stays.
+    /// gone with everything of it in either party's rows and its mail,
+    /// all in its commit; refused, it stays.
     fn delete(&mut self, p: usize, by: Uid) -> bool {
-        let Some((m, _)) = self.dir.0.lock().unwrap()[p].clone() else {
+        let Some(m) = self.account_mailbox(p) else {
             return false;
         };
         if by != 0 && by != self.root {
@@ -1945,8 +1987,12 @@ impl Run {
             let mut r = self.core.roster.lock().unwrap();
             r.users.get_mut(&by).expect("its session").access = deleter;
         }
+        if m.fingerprint.is_some() {
+            let mail = self.inbox.purge_count(&m).unwrap();
+            assert!(mail > 0, "{} holds its mail before its delete", LOGINS[p]);
+        }
         let deleted = self.core.account_delete(by, LOGINS[p]);
-        let gone = self.dir.0.lock().unwrap()[p].is_none();
+        let gone = self.account_mailbox(p).is_none();
         assert_eq!(deleted.is_ok(), gone, "a delete answered as it went");
         if deleted.is_err() {
             return false;
@@ -1954,6 +2000,13 @@ impl Run {
         self.deleted[p] = true;
         self.recreated[p] = false;
         self.offers[p] = None;
+        // Its rows go in its commit; its login and key are held until its
+        // jobs are done.
+        self.purged(p, &m);
+        if m.fingerprint.is_some() {
+            self.holds = [false; 2];
+            self.purged_linked = true;
+        }
         self.finishing[p] = Some(m);
         self.finished();
         // Its sessions' connections close, the deleter's after its reply.
@@ -1996,6 +2049,7 @@ impl Run {
             }
             let account = self.store.account(m).unwrap();
             assert_eq!(account, Default::default(), "{what}: its record");
+            assert_eq!(self.inbox.purge_count(m).unwrap(), 0, "{what}: its mail");
         }
         if let Some(fp) = m.fingerprint {
             let what = format!("{} deleted", LOGINS[p]);
@@ -2018,32 +2072,33 @@ impl Run {
     /// first, nothing naming the account is left once both are done.
     /// Whether either changed anything.
     fn racing_delete(&mut self, p: usize, block: bool) -> bool {
-        let Some((m, _)) = self.dir.0.lock().unwrap()[p].clone() else {
+        let Some(m) = self.account_mailbox(p) else {
             return false;
         };
         let uid = self.sessions[1 - p][0].0;
         let core = self.core.clone();
-        let parked = self.dir.1.arm("inbox_account");
+        let parked = self.accounts.park.arm("by login");
         std::thread::scope(|t| {
             let acting = t.spawn(|| match block {
                 true => core.inbox_block(uid, LOGINS[p], true).is_ok(),
                 false => core.friend_ask(uid, LOGINS[p], None, None).is_ok(),
             });
             let arrived = parked.arrived_while(|| !acting.is_finished());
-            // One that waits holding what the delete takes goes first.
-            let parked = match arrived && core.friend_writes.is_held() {
-                true => {
+            // One that waits holding what the delete takes goes first; one
+            // that never arrived lets the delete's own lookups through.
+            let parked = match arrived && !core.friend_writes.is_held() {
+                true => Some(parked),
+                false => {
                     parked.release();
                     None
                 }
-                false => Some(parked),
             };
             let deleted = self.delete(p, self.root);
             if let Some(parked) = parked {
                 parked.release();
             }
             let acted = acting.join().expect("the act");
-            if deleted && self.finishing[p].is_none() {
+            if deleted {
                 self.purged(p, &m);
             }
             acted || deleted
@@ -2054,32 +2109,44 @@ impl Run {
     /// its holds gone with it but an unlinked identity's, which are the
     /// identity's.
     fn finished(&mut self) {
-        let unfinished = self.dir.2.lock().unwrap().clone();
         for (q, login) in LOGINS.iter().enumerate() {
             let Some(m) = self.finishing[q].clone() else {
                 continue;
             };
-            if unfinished.iter().any(|a| a.login == *login) {
+            let jobs = StoreName::ALL.map(|s| self.db.jobs(s, 0).unwrap());
+            let undone = jobs.iter().flatten().filter(|r| !r.done);
+            if undone
+                .into_iter()
+                .any(|r| r.job.spec.login() == Some(*login))
+            {
                 continue;
             }
             self.purged(q, &m);
-            if m.fingerprint.is_some() {
-                self.holds = [false; 2];
-            }
             self.finishing[q] = None;
         }
     }
 
     /// `p`'s account made again under its login after a delete, linking
     /// the same identity, as an operator would and its owner then.
-    fn recreate(&mut self, p: usize) {
+    /// Whether it was made.
+    fn recreate(&mut self, p: usize) -> bool {
         let fp = self.people[p].fp();
-        let made = Some((Mailbox::login(LOGINS[p]), messaging_bits()));
-        self.dir.0.lock().unwrap()[p] = made;
+        let edit = crate::AccountEdit {
+            login: LOGINS[p].into(),
+            password: Some("pw".into()),
+            access: Some(messaging_bits().with(bit::DELETE_USERS)),
+            ..crate::AccountEdit::default()
+        };
+        let made = self.accounts.write_account(&edit, &|_, _| Ok(()));
+        if made.is_err() && self.db_fail.failed() {
+            return false;
+        }
+        made.expect("its login given again once its delete is finished");
         self.deleted[p] = false;
         self.recreated[p] = true;
         self.relink(p, &fp);
         self.sign_in(p);
+        true
     }
 
     /// What a party whose account was made again holds that no tick may
@@ -2300,7 +2367,7 @@ impl Run {
         self.at_successor.clear();
         let upgrading = self.upgrading_now();
         let orphaned = self.orphaned();
-        let finishing = self.finishing.clone();
+        self.purged_linked = false;
         let ok = self.act(step, p, d);
         self.calls = self.fail.take_log();
         self.retired(orphaned);
@@ -2309,12 +2376,7 @@ impl Run {
         self.finished();
         // An account that linked nothing leaves the identity's rows, so
         // its purge ends nothing of the pair.
-        let purging = (0..2).any(|q| {
-            let linked = finishing[q]
-                .as_ref()
-                .is_some_and(|m| m.fingerprint.is_some());
-            linked && self.finishing[q].is_none()
-        });
+        let purging = self.purged_linked;
         self.fail.fail_nth(0);
         // Still failing for what the run asks of the core after the act.
         if self.failing_from.is_some() {
@@ -2892,6 +2954,19 @@ impl Run {
             self.publish();
         }
         let listed: Vec<[u8; 32]> = self.floors.keys().copied().collect();
+        self.db_fail.fail_nth(0);
+        // What is undone is only the jobs of the deletes left unfinished.
+        let jobs = StoreName::ALL.map(|s| self.db.jobs(s, 0).unwrap());
+        for r in jobs.iter().flatten().filter(|r| !r.done) {
+            let login = r.job.spec.login();
+            let of = |q: usize| self.finishing[q].as_ref().map(|m| m.login.as_str());
+            assert!(
+                (0..2).any(|q| of(q).is_some() && of(q) == login),
+                "converging with {:?} undone and no delete unfinished",
+                r.job
+            );
+        }
+        self.settle_jobs();
         for _ in 0..8 {
             let reused = self.reused();
             self.core.clock.advance(Duration::from_secs(3700));
@@ -3071,10 +3146,7 @@ impl Run {
     /// Whether an account links a key of `fp`'s chain.
     fn chain_linked(&self, fp: &[u8; 32]) -> bool {
         let chain = self.chain(fp);
-        let dir = self.dir.0.lock().unwrap();
-        dir.iter()
-            .flatten()
-            .any(|(m, _)| m.fingerprint.is_some_and(|k| chain.contains(&k)))
+        (chain.iter()).any(|k| self.accounts.find_by_fingerprint(k).unwrap().is_some())
     }
 
     /// Every rotation made has its record kept, which a friend follows it
@@ -3636,12 +3708,12 @@ pub const FOUND_CROWDED: &[(u32, &[u32])] = &[
 
 /// Run `steps` against a store from `new_store`, each step held to the
 /// invariants above.
-pub fn run(new_store: &dyn Fn() -> Arc<dyn RelationshipStore>, steps: &[u32]) {
+pub fn run(new_store: &dyn Fn() -> Stores, steps: &[u32]) {
     run_crowded(new_store, steps, 0);
 }
 
 /// [`run`] with rosters that `crowd` fills ([`Run::new`]).
-pub fn run_crowded(new_store: &dyn Fn() -> Arc<dyn RelationshipStore>, steps: &[u32], crowd: u32) {
+pub fn run_crowded(new_store: &dyn Fn() -> Stores, steps: &[u32], crowd: u32) {
     let first = steps.first().copied().unwrap_or(0);
     let base = now();
     let (mut run, mut twin) = (
@@ -3692,16 +3764,15 @@ pub fn run_crowded(new_store: &dyn Fn() -> Arc<dyn RelationshipStore>, steps: &[
 /// the steps before it replayed on a fresh store from `new_store`, whose
 /// second half dumps all it holds: a step answered with an error leaves
 /// the store as it was and tells nothing, but for a refusal it answers
-/// over its change.
-pub fn run_failing_each_call(
-    new_store: &dyn Fn() -> (Arc<dyn RelationshipStore>, Dump),
-    steps: &[u32],
-) {
+/// over its change. For each step, how many of its account commits
+/// failed and were checked.
+pub fn run_failing_each_call(new_store: &dyn Fn() -> (Stores, Dump), steps: &[u32]) -> Vec<usize> {
+    let mut checked = vec![0; steps.len()];
     let first = steps.first().copied().unwrap_or(0);
     for (i, &n) in steps.iter().enumerate() {
         // Each call failing in turn, then each `write` failing after each
-        // of its parts.
-        for (inside, from) in [(false, 1), (true, 0)] {
+        // of its parts, then each commit of the accounts.
+        for (how, from) in [(0, 1), (1, 0), (2, 1)] {
             for k in from.. {
                 let (store, dump) = new_store();
                 let mut run = Run::new(store, first, now(), 0);
@@ -3711,7 +3782,7 @@ pub fn run_failing_each_call(
                     run.step(m, p);
                     // As in `run`, nothing after a crowded rotation is judged.
                     if run.crowded {
-                        return;
+                        return checked;
                     }
                 }
                 let p = run.actor(n);
@@ -3721,6 +3792,7 @@ pub fn run_failing_each_call(
                 run.failing_from = None;
                 run.fail.fail_nth(0);
                 run.fail.failed();
+                run.db_fail.fail_nth(0);
                 run.resync(0);
                 run.resync(1);
                 run.told();
@@ -3728,22 +3800,87 @@ pub fn run_failing_each_call(
                 run.upgrading = run.upgrading_now();
                 let held = |run: &Run| format!("{}\n{}", dump(), run.core.friend_state());
                 let before = held(&run);
-                match inside {
-                    false => run.fail.fail_nth(k),
-                    true => run.fail.fail_write_part(k),
+                let wall = run.core.clock.wall() + Duration::from_secs(365 * DAY);
+                let owed_before = run.store.owed().unwrap();
+                let orphans_before = run.store.orphans(wall).unwrap();
+                let rest_before = run.rest();
+                match how {
+                    0 => run.fail.fail_nth(k),
+                    1 => run.fail.fail_write_part(k),
+                    _ => run.db_fail.fail_nth(k as u32),
                 }
                 run.refused_over = false;
                 let ok = run.act(step, p, d);
                 let writes = run.fail.writes();
                 run.fail.fail_nth(0);
-                let Some(failed) = run.fail.failed() else {
+                let failed = match how {
+                    2 => run.db_fail.failed().then_some("commit"),
+                    _ => run.fail.failed(),
+                };
+                run.db_fail.fail_nth(0);
+                let Some(failed) = failed else {
                     break;
                 };
-                let what = match inside {
-                    false => format!("{step:?} by {}, call {k} ({failed}) failing", LOGINS[p]),
-                    true => format!("{step:?} by {}, a write failing after part {k}", LOGINS[p]),
+                let by = LOGINS[p];
+                let what = match how {
+                    0 => format!("{step:?} by {by}, call {k} ({failed}) failing"),
+                    1 => format!("{step:?} by {by}, a write failing after part {k}"),
+                    _ => format!("{step:?} by {by}, accounts commit {k} failing"),
                 };
                 let what = format!("{what} after {writes:?}");
+                if how == 2 {
+                    checked[i] += 1;
+                }
+                // An unlink writes what it owes, and its orphan, before its
+                // account commit: one whose commit fails leaves those alone,
+                // the owed rows drained by the next tick and the orphan
+                // retiring nothing while the link stands.
+                if how == 2 && !ok && matches!(step, Step::Link | Step::Unlink) {
+                    let fp = run.people[p].fp();
+                    let new = |owed: Vec<Owed>| -> Vec<(Work, Cause)> {
+                        (owed.into_iter())
+                            .filter(|o| !owed_before.iter().any(|b| b.id == o.id))
+                            .map(|o| (o.work, o.cause))
+                            .collect()
+                    };
+                    let owes = new(run.store.owed().unwrap());
+                    let want = vec![
+                        (Work::DropOffersNaming(fp), Cause::Unlinked),
+                        (Work::DropPresentationsOf(fp), Cause::Unlinked),
+                    ];
+                    assert_eq!(owes, want, "{what}: owed");
+                    let orphans = run.store.orphans(wall).unwrap();
+                    let orphaned: Vec<[u8; 32]> = (orphans.iter())
+                        .filter(|(k, _)| !orphans_before.iter().any(|(b, _)| b == k))
+                        .map(|(k, _)| *k)
+                        .collect();
+                    let again = orphans_before.iter().any(|(k, _)| *k == fp);
+                    let want: Vec<[u8; 32]> = if again { vec![] } else { vec![fp] };
+                    assert_eq!(orphaned, want, "{what}: orphaned");
+                    assert!(run.linked(p), "{what}: the link stands");
+                    run.core.owed_tick();
+                    assert_eq!(
+                        run.store.owed().unwrap(),
+                        owed_before,
+                        "{what}: after a tick"
+                    );
+                    // The orphan's clock retires nothing while the link
+                    // stands: the tick past its window unorphans it.
+                    assert!(!run.core.retire_owed(&fp, wall).unwrap(), "{what}");
+                    let others = |o: Vec<([u8; 32], SystemTime)>| {
+                        o.into_iter().filter(|(k, _)| *k != fp).collect::<Vec<_>>()
+                    };
+                    let orphans = others(run.store.orphans(wall).unwrap());
+                    assert_eq!(orphans, others(orphans_before.clone()), "{what}");
+                    assert_eq!(run.rest(), rest_before, "{what}: an error left a change");
+                    let told = run.told();
+                    assert!(
+                        told.iter().flatten().all(Vec::is_empty) && run.requested == 0,
+                        "{what}: an error told {told:?}, and {} requests",
+                        run.requested
+                    );
+                    continue;
+                }
                 if !ok && !run.refused_over {
                     assert_eq!(held(&run), before, "{what}: an error left a change");
                     let told = run.told();
@@ -3763,6 +3900,40 @@ pub fn run_failing_each_call(
             }
         }
     }
+    checked
+}
+
+/// Each act that commits to the accounts, by step number with nothing
+/// failing of its own, with every commit of its last step failing in
+/// turn, held to having failed one: a delete, a delete by its own
+/// account, a link, an unlink, a rotation, a tick and a restart after a
+/// delete, and its login given again once free. Its login given again
+/// while held, which commits nothing, is run once whole.
+pub fn run_account_acts(new_store: &dyn Fn() -> (Stores, Dump)) {
+    let quiet = 8 << 27;
+    let delete = quiet | 24 << 7 | 18;
+    let own = quiet | 25 << 7 | 18;
+    let (link, unlink, relink) = (quiet | 18, quiet | 1 << 7 | 18, quiet | 2 << 7 | 18);
+    let restart = quiet | 3 << 7 | 18;
+    let tick = quiet | 8 << 7 | 13;
+    let rotate = quiet | 29;
+    for (name, steps) in [
+        ("delete", &[delete][..]),
+        ("own delete", &[own]),
+        ("link", &[link]),
+        ("unlink", &[unlink]),
+        ("rotate", &[rotate]),
+        ("tick", &[delete, tick]),
+        ("restart", &[delete, restart]),
+        ("relink once free", &[delete, tick, relink]),
+    ] {
+        let checked = run_failing_each_call(new_store, steps);
+        assert!(
+            checked.last().is_some_and(|n| *n > 0),
+            "{name}: no failed account commit was checked ({checked:?})"
+        );
+    }
+    run(&|| new_store().0, &[delete, relink]);
 }
 
 /// Everything a store holds, as text.
@@ -3772,7 +3943,34 @@ pub type Dump = Box<dyn Fn() -> String>;
 mod tests {
     use proptest::prelude::*;
 
-    use crate::relationships::MemoryRelationships;
+    use crate::account_store::MemoryDb;
+
+    fn memory() -> super::Stores {
+        memory_dumped().0
+    }
+
+    /// The accounts and their jobs, the relationships and the inbox.
+    fn memory_dumped() -> (super::Stores, super::Dump) {
+        use crate::account_store::AccountStore;
+        let db = std::sync::Arc::new(MemoryDb::new());
+        let stores = super::Stores {
+            accounts: db.clone(),
+            relationships: db.relationships.clone(),
+            inbox: db.inbox.clone(),
+        };
+        let dump = move || {
+            let jobs = crate::outbox::StoreName::ALL.map(|s| db.jobs(s, 0).unwrap());
+            let accounts = db.load().unwrap();
+            let rows = db.relationships.dump();
+            format!("{rows}\n{accounts:?}\n{jobs:?}\n{:?}", db.inbox.all())
+        };
+        (stores, Box::new(dump))
+    }
+
+    #[test]
+    fn the_memory_store_is_left_as_it_was_by_an_account_act_that_fails() {
+        super::run_account_acts(&memory_dumped);
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(512))]
@@ -3780,7 +3978,7 @@ mod tests {
         fn the_memory_store_keeps_every_step_whole(
             steps in proptest::collection::vec(any::<u32>(), 1..40)
         ) {
-            super::run(&|| std::sync::Arc::new(MemoryRelationships::new()), &steps);
+            super::run(&memory, &steps);
         }
     }
 
@@ -3790,11 +3988,7 @@ mod tests {
         fn the_memory_store_is_left_as_it_was_by_a_step_that_fails(
             steps in proptest::collection::vec(any::<u32>(), 1..7)
         ) {
-            super::run_failing_each_call(&|| {
-                let store = std::sync::Arc::new(MemoryRelationships::new());
-                let dumped = store.clone();
-                (store as _, Box::new(move || dumped.dump()) as super::Dump)
-            }, &steps);
+            super::run_failing_each_call(&memory_dumped, &steps);
         }
     }
 
@@ -3805,18 +3999,14 @@ mod tests {
             steps in proptest::collection::vec(any::<u32>(), 1..40),
             crowd in 1u32..32,
         ) {
-            super::run_crowded(&|| std::sync::Arc::new(MemoryRelationships::new()), &steps, crowd);
+            super::run_crowded(&memory, &steps, crowd);
         }
     }
 
     #[test]
     fn the_memory_store_keeps_the_crowded_sequences_found_before() {
         for (crowd, steps) in super::FOUND_CROWDED {
-            super::run_crowded(
-                &|| std::sync::Arc::new(MemoryRelationships::new()),
-                steps,
-                *crowd,
-            );
+            super::run_crowded(&memory, steps, *crowd);
         }
     }
 
@@ -3831,8 +4021,7 @@ mod tests {
             (super::Step::Restart, 0, 0, super::Failure::Call(1))
         ));
         let stepped = |n: u32| {
-            let store = std::sync::Arc::new(MemoryRelationships::new());
-            let mut run = super::Run::new(store, quiet, super::now(), 0);
+            let mut run = super::Run::new(memory(), quiet, super::now(), 0);
             run.start();
             run.step(n, 0);
             run
@@ -3846,12 +4035,7 @@ mod tests {
 
     #[test]
     fn a_runs_roster_judges_by_the_time_its_core_keeps() {
-        let run = super::Run::new(
-            std::sync::Arc::new(MemoryRelationships::new()),
-            1,
-            super::now(),
-            0,
-        );
+        let run = super::Run::new(memory(), 1, super::now(), 0);
         let (uid, _rx) = super::attach(&run.core, super::LOGINS[0], &run.people[0], 0, true);
         let mut r = run.core.roster.lock().unwrap();
         let sess = r.users.get_mut(&uid).unwrap();
@@ -3877,21 +4061,14 @@ mod tests {
     #[test]
     fn the_memory_store_tells_what_each_act_left_whatever_fails_in_it() {
         for steps in super::FOUND_TELLING {
-            super::run_failing_each_call(
-                &|| {
-                    let store = std::sync::Arc::new(MemoryRelationships::new());
-                    let dumped = store.clone();
-                    (store as _, Box::new(move || dumped.dump()) as super::Dump)
-                },
-                steps,
-            );
+            super::run_failing_each_call(&memory_dumped, steps);
         }
     }
 
     #[test]
     fn the_memory_store_keeps_the_sequences_found_before() {
         for steps in super::FOUND {
-            super::run(&|| std::sync::Arc::new(MemoryRelationships::new()), steps);
+            super::run(&memory, steps);
         }
     }
 }

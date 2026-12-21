@@ -5221,55 +5221,58 @@ mod tests {
         out
     }
 
+    /// One file holding the accounts and the relationships of a run.
+    fn sequence_stores() -> hxd_core::messaging::sequence::Stores {
+        sequence_dumped().0
+    }
+
+    fn sequence_dumped() -> (
+        hxd_core::messaging::sequence::Stores,
+        hxd_core::messaging::sequence::Dump,
+    ) {
+        let store = std::sync::Arc::new(SqliteStore::in_memory().unwrap());
+        let dumped = store.clone();
+        let stores = hxd_core::messaging::sequence::Stores {
+            accounts: store.clone(),
+            relationships: store.clone(),
+            inbox: store,
+        };
+        (stores, Box::new(move || dump(&dumped)))
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20))]
         #[test]
         fn is_left_as_it_was_by_a_friendship_step_that_fails(
             steps in proptest::collection::vec(proptest::prelude::any::<u32>(), 1..9)
         ) {
-            hxd_core::messaging::sequence::run_failing_each_call(&|| {
-                let store = std::sync::Arc::new(SqliteStore::in_memory().unwrap());
-                let dumped = store.clone();
-                (store as _, Box::new(move || dump(&dumped)) as hxd_core::messaging::sequence::Dump)
-            }, &steps);
+            hxd_core::messaging::sequence::run_failing_each_call(&sequence_dumped, &steps);
         }
     }
 
     #[test]
     fn tells_what_each_friendship_act_left_whatever_fails_in_it() {
         for steps in hxd_core::messaging::sequence::FOUND_TELLING {
-            hxd_core::messaging::sequence::run_failing_each_call(
-                &|| {
-                    let store = std::sync::Arc::new(SqliteStore::in_memory().unwrap());
-                    let dumped = store.clone();
-                    (
-                        store as _,
-                        Box::new(move || dump(&dumped)) as hxd_core::messaging::sequence::Dump,
-                    )
-                },
-                steps,
-            );
+            hxd_core::messaging::sequence::run_failing_each_call(&sequence_dumped, steps);
         }
+    }
+
+    #[test]
+    fn is_left_as_it_was_by_an_account_act_that_fails() {
+        hxd_core::messaging::sequence::run_account_acts(&sequence_dumped);
     }
 
     #[test]
     fn keeps_the_friendship_sequences_found_before() {
         for steps in hxd_core::messaging::sequence::FOUND {
-            hxd_core::messaging::sequence::run(
-                &|| std::sync::Arc::new(SqliteStore::in_memory().unwrap()),
-                steps,
-            );
+            hxd_core::messaging::sequence::run(&sequence_stores, steps);
         }
     }
 
     #[test]
     fn keeps_the_crowded_friendship_sequences_found_before() {
         for (crowd, steps) in hxd_core::messaging::sequence::FOUND_CROWDED {
-            hxd_core::messaging::sequence::run_crowded(
-                &|| std::sync::Arc::new(SqliteStore::in_memory().unwrap()),
-                steps,
-                *crowd,
-            );
+            hxd_core::messaging::sequence::run_crowded(&sequence_stores, steps, *crowd);
         }
     }
 
@@ -5281,7 +5284,7 @@ mod tests {
             crowd in 1u32..32,
         ) {
             hxd_core::messaging::sequence::run_crowded(
-                &|| std::sync::Arc::new(SqliteStore::in_memory().unwrap()),
+                &sequence_stores,
                 &steps,
                 crowd,
             );
@@ -5295,7 +5298,7 @@ mod tests {
             steps in proptest::collection::vec(proptest::prelude::any::<u32>(), 1..40)
         ) {
             hxd_core::messaging::sequence::run(
-                &|| std::sync::Arc::new(SqliteStore::in_memory().unwrap()),
+                &sequence_stores,
                 &steps,
             );
         }
