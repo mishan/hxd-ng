@@ -24,8 +24,25 @@ use crate::inbox::StoreError;
 pub type LiveOp<S> = Box<dyn FnOnce(&S) -> Result<(), StoreError> + Send>;
 
 /// A live write's answer, sent once it is applied: an op that panicked
-/// is answered with an error.
-pub type Answer = Receiver<Result<(), StoreError>>;
+/// is answered with an error. Waited on holding nothing ranked.
+pub struct Answer(Receiver<Result<(), StoreError>>);
+
+impl Answer {
+    #[track_caller]
+    pub fn recv(&self) -> Result<Result<(), StoreError>, std::sync::mpsc::RecvError> {
+        crate::instrument::waits("a writer's answer", crate::instrument::WRITER_WAITS);
+        self.0.recv()
+    }
+
+    #[track_caller]
+    pub fn recv_timeout(
+        &self,
+        within: Duration,
+    ) -> Result<Result<(), StoreError>, std::sync::mpsc::RecvTimeoutError> {
+        crate::instrument::waits("a writer's answer", crate::instrument::WRITER_WAITS);
+        self.0.recv_timeout(within)
+    }
+}
 
 /// Why a live write or a read was not taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,7 +222,7 @@ impl<S: ?Sized> Writer<S> {
         st.live += 1;
         let (tx, rx) = channel();
         self.push(&mut st, Work::Live(names, op, tx));
-        Ok(rx)
+        Ok(Answer(rx))
     }
 
     /// A read under `of`'s place behind what is queued now.
@@ -236,7 +253,9 @@ impl<S: ?Sized> Writer<S> {
     }
 
     /// Wait until the read is ready, or answer busy past `within`.
+    #[track_caller]
     pub fn wait_read(&self, t: &ReadTicket, within: Duration) -> Result<(), Refused> {
+        crate::instrument::waits("a read's place", crate::instrument::WRITER_WAITS);
         let deadline = Instant::now() + within;
         let mut st = self.lock();
         while Self::waits(&st, t) {

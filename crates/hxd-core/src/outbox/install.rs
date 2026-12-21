@@ -18,6 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard};
 use super::{Job, JobQueue, Refused, StoreName};
 use crate::account_store::{AccountStore, Committed, StoreTx};
 use crate::inbox::StoreError;
+use crate::instrument::Rank;
 
 /// What a test runs at a seam.
 #[cfg(any(test, feature = "test-support"))]
@@ -63,7 +64,16 @@ struct Turns {
 }
 
 /// The install lock, held shared.
-pub struct Live<'a>(#[allow(dead_code)] RwLockReadGuard<'a, ()>);
+pub struct Live<'a>(
+    #[allow(dead_code)] RwLockReadGuard<'a, ()>,
+    #[allow(dead_code)] Rank,
+);
+
+/// The install lock, held exclusive.
+struct Installing<'a>(
+    #[allow(dead_code)] std::sync::RwLockWriteGuard<'a, ()>,
+    #[allow(dead_code)] Rank,
+);
 
 /// A commit made and not yet installed. Dropped uninstalled, by a caller
 /// that returned early, it marks the outbox stale, since the view is
@@ -134,10 +144,11 @@ impl Outbox {
     /// writer waiting for the lock holds new readers back. An install
     /// dropped by a thread holding one never waits on it.
     pub fn live(&self) -> Result<Live<'_>, Refused> {
+        let rank = Rank::taking("Install");
         let held = self.install.read().unwrap_or_else(|e| e.into_inner());
         match self.is_stale() {
             true => Err(Refused::Busy),
-            false => Ok(Live(held)),
+            false => Ok(Live(held, rank)),
         }
     }
 
@@ -187,7 +198,7 @@ impl Outbox {
         drop(floors);
         let moved = places() != before;
         self.seam("requeue noted");
-        let _held = self.install.write().unwrap_or_else(|e| e.into_inner());
+        let _held = self.installing();
         let moved = moved || self.next.load(Ordering::SeqCst) != before;
         if moved || before != self.turns().last + 1 {
             return Ok(0);
@@ -213,6 +224,15 @@ impl Outbox {
                 f();
             }
         }
+    }
+
+    #[track_caller]
+    fn installing(&self) -> Installing<'_> {
+        let rank = Rank::taking("Install");
+        Installing(
+            self.install.write().unwrap_or_else(|e| e.into_inner()),
+            rank,
+        )
     }
 
     /// Whether an install was abandoned, leaving the view behind.
@@ -293,7 +313,7 @@ impl Outbox {
     }
 
     fn enqueue_locked(&self, jobs: &[Job]) {
-        let _held = self.install.write().unwrap_or_else(|e| e.into_inner());
+        let _held = self.installing();
         self.enqueue(jobs);
     }
 
@@ -361,7 +381,7 @@ impl Pending {
     }
 
     fn locked(&mut self, step: impl FnOnce(&Committed)) {
-        let held = (self.outbox.install.write()).unwrap_or_else(|e| e.into_inner());
+        let held = self.outbox.installing();
         // Marked stale before the lock goes, so no live write resolves
         // against what a panicking step left half made.
         let stepped = catch_unwind(AssertUnwindSafe(|| step(&self.committed)));

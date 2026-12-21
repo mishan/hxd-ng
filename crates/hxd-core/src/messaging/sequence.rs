@@ -3951,32 +3951,33 @@ pub fn run_account_acts(new_store: &dyn Fn() -> (Stores, Dump)) {
 /// Everything a store holds, as text.
 pub type Dump = Box<dyn Fn() -> String>;
 
+/// One memory store: its accounts and their jobs, the relationships and
+/// the inbox.
+pub fn memory_dumped() -> (Stores, Dump) {
+    use crate::account_store::{AccountStore, MemoryDb};
+    let db = Arc::new(MemoryDb::new());
+    let stores = Stores {
+        accounts: db.clone(),
+        relationships: db.relationships.clone(),
+        inbox: db.inbox.clone(),
+    };
+    let dump = move || {
+        let jobs = StoreName::ALL.map(|s| db.jobs(s, 0).unwrap());
+        let accounts = db.load().unwrap();
+        let rows = db.relationships.dump();
+        format!("{rows}\n{accounts:?}\n{jobs:?}\n{:?}", db.inbox.all())
+    };
+    (stores, Box::new(dump))
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
-    use crate::account_store::MemoryDb;
+    use super::memory_dumped;
 
     fn memory() -> super::Stores {
         memory_dumped().0
-    }
-
-    /// The accounts and their jobs, the relationships and the inbox.
-    fn memory_dumped() -> (super::Stores, super::Dump) {
-        use crate::account_store::AccountStore;
-        let db = std::sync::Arc::new(MemoryDb::new());
-        let stores = super::Stores {
-            accounts: db.clone(),
-            relationships: db.relationships.clone(),
-            inbox: db.inbox.clone(),
-        };
-        let dump = move || {
-            let jobs = crate::outbox::StoreName::ALL.map(|s| db.jobs(s, 0).unwrap());
-            let accounts = db.load().unwrap();
-            let rows = db.relationships.dump();
-            format!("{rows}\n{accounts:?}\n{jobs:?}\n{:?}", db.inbox.all())
-        };
-        (stores, Box::new(dump))
     }
 
     #[test]

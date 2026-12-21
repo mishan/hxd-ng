@@ -954,6 +954,59 @@ fn a_deleted_rooms_lines_go_when_the_server_sees_its_tombstone() {
     assert_eq!(logged(&*log, 0).len(), 1);
 }
 
+/// A reload that lands while another waits on a tombstoned room's serial
+/// to purge it: a room brought back keeps its lines, and one taken out of
+/// the file is still purged, since taking it out deletes it too.
+#[test]
+fn a_purge_raced_by_a_reload_spares_a_room_brought_back_alone() {
+    for revived in [true, false] {
+        let log = Arc::new(MemoryLog::default());
+        let store = Arc::new(MemoryRooms::default());
+        let core = Arc::new(
+            Core::new()
+                .with_history(log.clone(), HistoryPolicy::default())
+                .with_rooms(store.clone(), RoomPolicy::default())
+                .unwrap(),
+        );
+        let (boss, _) = attach(&core, manager("boss"));
+        let room = core.room_create(boss, named("lounge")).unwrap().id;
+        let (alice, _) = attach(&core, member("alice"));
+        core.room_join(alice, room).unwrap();
+        say(&core, alice, room, "kept or not").unwrap();
+        let live = store.load().unwrap().rooms[0].clone();
+        store.put(&Room::tombstone(room)).unwrap();
+        let channel = core.room_channel(room);
+        let serial = channel.serial.lock().unwrap();
+        let first = std::thread::spawn({
+            let core = core.clone();
+            move || core.reload_rooms().unwrap()
+        });
+        let marked = || {
+            let r = core.roster.lock().unwrap();
+            r.rooms.get(&room).is_some_and(|e| e.room.deleted)
+        };
+        while !(marked() && !core.room_state.writes.is_held()) {
+            std::thread::yield_now();
+        }
+        match revived {
+            true => store.put(&live).unwrap(),
+            false => store.0.lock().unwrap().rooms.retain(|r| r.id != room),
+        }
+        let second = std::thread::spawn({
+            let core = core.clone();
+            move || core.reload_rooms().unwrap()
+        });
+        second.join().unwrap();
+        drop(serial);
+        first.join().unwrap();
+        assert_eq!(
+            logged(&*log, room).len(),
+            revived as usize,
+            "revived {revived}"
+        );
+    }
+}
+
 /// A topic the file would not take stays the room's until it does: a
 /// reload keeps it rather than the file's, and a reload or the shutdown
 /// flush writes it once the file can be written.

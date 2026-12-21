@@ -150,13 +150,15 @@ of an account's link marks its sessions too. A rotation holds `rotations` from
 start to end, so none of its destination onward lands while it moves
 anything. Locks go `account_writes` (an account write or delete, the
 tick finishing one, an unlink, a link and a rotation from start to end
-hold it), then `rotations`, then `friend_writes`, then the auth
+hold it), then the rooms' writes, then `rotations`, then
+`friend_writes`, then the auth
 backend's link lock (`FileAuth`'s `assoc`: a link or an unlink of an
 identity is written inside `Core::friendships_linking` or
 `friendships_unlinking`, the second owing the unlink's work in the
-backend's own step; on the store, `Accounts`' `writes`, which a delete
-takes under `pm_reacting`, so nothing under it takes either), then
-`flushing`, then `pm_reacting`, then the roster
+backend's own step), then `ban_writes`, then `flushing`, then
+`pm_reacting`, then, on the store, `Accounts`' `writes`, which a delete
+takes under `pm_reacting`, then a room's serial, then the install lock,
+then the roster
 or a store (the publication lock read beneath it); nothing holding one of
 those takes `friend_writes`. A step that must share its caller's hold
 takes the guard (`FriendWrites`). Friendship work a step leaves undone is

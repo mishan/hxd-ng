@@ -81,7 +81,9 @@ one's write, and a claim or rotation from its move through its rekey),
 `FriendWriting` for `friend_writes`, under which every friendship,
 block and request is written and told (and an instant message, its
 receipt or a reaction to it from the relation read through its tell),
-`sqlite`
+`BanWriting` for the bans' writes (a place, a lift or a reread, from
+its store call through its matcher update), `AccountsWrites` for an
+account write, from its read of the view through its install, `sqlite`
 and `sqlite_registrar` for the two databases' connections. `site` is
 the file and line that took it (`hxd-core/src/chat.rs:256`), so the
 worst holder is named without anyone instrumenting it by hand. For the

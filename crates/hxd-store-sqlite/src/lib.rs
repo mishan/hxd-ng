@@ -5263,6 +5263,21 @@ mod tests {
     }
 
     #[test]
+    fn keeps_every_fixed_account_scenario() {
+        hxd_core::accounts::sequence::run_scenarios(&sequence_dumped);
+    }
+
+    /// Each fixed scenario answered and loaded alike on this store and on
+    /// the memory store, step by step.
+    #[test]
+    fn answers_every_fixed_account_scenario_as_the_memory_store_does() {
+        use hxd_core::accounts::sequence::{differential, memory_dumped, SCENARIOS};
+        for (_, steps) in SCENARIOS {
+            differential(&memory_dumped, &sequence_dumped, steps);
+        }
+    }
+
+    #[test]
     fn keeps_the_friendship_sequences_found_before() {
         for steps in hxd_core::messaging::sequence::FOUND {
             hxd_core::messaging::sequence::run(&sequence_stores, steps);

@@ -883,7 +883,7 @@ impl Core {
         let Some(store) = self.room_state.store.as_ref() else {
             return Ok(RoomFile::default());
         };
-        let _writes = self.room_state.writes.lock().unwrap();
+        let writes = self.room_state.writes.lock().unwrap();
         // Topics set since the last write go to the file first, so that
         // what is read back is current.
         self.flush_topics(store.as_ref(), true);
@@ -1004,12 +1004,23 @@ impl Core {
         }
         r.room_announce(before, Some(&changed), None);
         drop(r);
+        // The purge waits on the desk, which is never waited on under the
+        // room writes; the room's serial and the deleted mark the roster
+        // now holds keep it the one purge of the room.
+        drop(writes);
         if self.history.is_some() {
             for id in purge {
                 // Under the room's serial, so no line committed meanwhile
                 // outlives the purge.
                 let channel = self.room_channel(id);
                 let _serial = channel.serial.lock().unwrap();
+                // A reload since the hold was let go may have brought it
+                // back; one that took it out of the file deleted it still.
+                let r = self.roster.lock().unwrap();
+                if r.rooms.get(&id).is_some_and(|e| !e.room.deleted) {
+                    continue;
+                }
+                drop(r);
                 if let Err(e) = self.delete_channel_lines(id) {
                     warn!("rooms: deleted room {id}'s lines would not go: {e}");
                 }

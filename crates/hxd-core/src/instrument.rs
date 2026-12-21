@@ -206,13 +206,84 @@ impl<T> Drop for TimedGuard<'_, T> {
     }
 }
 
+/// A lock that is not a [`TimedMutex`], ranked in the lock order as one
+/// is from its taking until this is dropped: taken just before the lock,
+/// dropped with it.
+pub(crate) struct Rank {
+    #[cfg(any(test, feature = "test-support"))]
+    rank: Option<usize>,
+}
+
+impl Rank {
+    #[track_caller]
+    pub(crate) fn taking(_name: &'static str) -> Rank {
+        Rank {
+            #[cfg(any(test, feature = "test-support"))]
+            rank: order::taking(_name, std::panic::Location::caller()),
+        }
+    }
+}
+
+impl Drop for Rank {
+    fn drop(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        order::released(self.rank);
+    }
+}
+
+/// A thread about to wait on `what`, an answer another thread gives,
+/// holding only locks `allowed` names: a wait under any other is a stall
+/// the order cannot show, since the waiter takes nothing more.
+#[track_caller]
+pub(crate) fn waits(_what: &'static str, _allowed: &[&str]) {
+    #[cfg(any(test, feature = "test-support"))]
+    order::waits(_what, _allowed, std::panic::Location::caller());
+}
+
+/// What the desk may be waited on under: `friend_writes` or a room's
+/// serial and the bans' writes, but never `pm_reacting`, which the desk
+/// never meets, the install lock or the roster.
+pub(crate) const DESK_WAITS: &[&str] = &["FriendWriting", "BanWriting", "LogSerial"];
+
+/// What a writer's answer, or a read's place behind it, may be waited on
+/// under: nothing ranked.
+pub(crate) const WRITER_WAITS: &[&str] = &[];
+
+/// A known violation of the wait order, kept until the part that fixes
+/// it: one wait, under the locks it adds to what that wait allows.
+#[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
+pub(crate) struct Excuse {
+    pub name: &'static str,
+    pub wait: &'static str,
+    pub adds: &'static [&'static str],
+}
+
+/// Today's rotation waits on the desk for its reactions' rekey under
+/// `account_writes` and `rotations`, the one wait the order excuses,
+/// until the rotation's moves become jobs of its commit.
+pub(crate) const ROTATION_REKEY: Excuse = Excuse {
+    name: "a rotation rekeys reactions at the desk under account_writes",
+    wait: "the desk",
+    adds: &["AccountWrites", "Rotating"],
+};
+
+/// `f`, its waits on what `excuse` names let be under the locks it adds,
+/// `excuse` one of [`order::ALLOWED`], so the list says what is left.
+pub(crate) fn excused<R>(_excuse: &'static Excuse, f: impl FnOnce() -> R) -> R {
+    #[cfg(any(test, feature = "test-support"))]
+    let _excused = order::Excused::new(_excuse);
+    f()
+}
+
 /// The lock order of `docs/proposals/account-store.md` §9, asserted at
 /// each acquisition in test builds: a lock taken while one at or after
 /// it is held panics, naming both and where each was taken, so every
 /// suite checks the order without a test that races for the deadlock.
+/// A wait on another thread's answer is held to what it may be reached
+/// under ([`waits`]).
 #[cfg(any(test, feature = "test-support"))]
-mod order {
-    use std::cell::RefCell;
+pub(crate) mod order {
+    use std::cell::{Cell, RefCell};
     use std::panic::Location;
 
     /// By the names the locks report, in the order they are taken.
@@ -221,14 +292,69 @@ mod order {
         "RoomWrites",
         "Rotating",
         "FriendWriting",
+        "BanWriting",
         "InboxFlush",
         "PmReactions",
+        "AccountsWrites",
+        "LogSerial",
+        "Install",
         "RosterInner",
     ];
+
+    /// The waits excused, each until the part it names fixes it.
+    pub(crate) const ALLOWED: &[&super::Excuse] = &[&super::ROTATION_REKEY];
 
     thread_local! {
         static HELD: RefCell<Vec<(usize, &'static Location<'static>)>> =
             const { RefCell::new(Vec::new()) };
+        static EXCUSED: Cell<Option<&'static super::Excuse>> = const { Cell::new(None) };
+        static STRICT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) struct Excused(Option<&'static super::Excuse>);
+
+    impl Excused {
+        pub(super) fn new(excuse: &'static super::Excuse) -> Self {
+            assert!(
+                ALLOWED.iter().any(|a| a.name == excuse.name),
+                "no such allowed wait: {}",
+                excuse.name
+            );
+            Excused(EXCUSED.replace(Some(excuse)))
+        }
+    }
+
+    impl Drop for Excused {
+        fn drop(&mut self) {
+            EXCUSED.set(self.0);
+        }
+    }
+
+    /// No wait excused on this thread until the answer is dropped: for
+    /// the test that shows the checker reports an allowed one.
+    #[cfg(test)]
+    pub(crate) fn strict() -> impl Drop {
+        struct Strict(bool);
+        impl Drop for Strict {
+            fn drop(&mut self) {
+                STRICT.set(self.0);
+            }
+        }
+        Strict(STRICT.replace(true))
+    }
+
+    pub(super) fn waits(what: &str, allowed: &[&str], site: &'static Location<'static>) {
+        let excuse = EXCUSED.get().filter(|e| e.wait == what && !STRICT.get());
+        let adds = excuse.map_or(&[][..], |e| e.adds);
+        HELD.with_borrow(|held| {
+            let refused = |r: &usize| !allowed.contains(&ORDER[*r]) && !adds.contains(&ORDER[*r]);
+            if let Some((r, at)) = held.iter().find(|(r, _)| refused(r)) {
+                panic!(
+                    "wait order: {what} waited on at {site} while {} is held, taken at {at}",
+                    ORDER[*r]
+                );
+            }
+        });
     }
 
     pub(super) fn taking(name: &str, site: &'static Location<'static>) -> Option<usize> {
@@ -875,6 +1001,94 @@ mod tests {
             message.starts_with("lock order: AccountWrites"),
             "{message}"
         );
+    }
+
+    /// Each wait point is held to what it may be reached under: the
+    /// desk under `friend_writes`, the bans' writes or a room's serial,
+    /// never under `account_writes` or the install lock; a writer's
+    /// answer under nothing ranked. Each is let be with nothing held.
+    #[test]
+    fn each_wait_is_refused_under_a_lock_it_may_not_be_reached_under() {
+        let lock = |name| TimedMutex::named(name, ());
+        let (accounts, friends, logs) = (
+            lock("AccountWrites"),
+            lock("FriendWriting"),
+            lock("LogSerial"),
+        );
+        let refused = |f: &dyn Fn()| {
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let got = got.expect_err("the wait refused");
+            got.downcast_ref::<String>().unwrap().clone()
+        };
+        waits("the desk", DESK_WAITS);
+        waits("a writer's answer", WRITER_WAITS);
+        {
+            let _f = friends.lock().unwrap();
+            let _s = logs.lock().unwrap();
+            waits("the desk", DESK_WAITS);
+        }
+        let _s = logs.lock().unwrap();
+        let said = refused(&|| waits("a writer's answer", WRITER_WAITS));
+        assert!(said.starts_with("wait order: a writer's answer"), "{said}");
+        drop(_s);
+        let _a = accounts.lock().unwrap();
+        let said = refused(&|| waits("the desk", DESK_WAITS));
+        assert!(said.contains("while AccountWrites is held"), "{said}");
+        drop(_a);
+        let _install = Rank::taking("Install");
+        let said = refused(&|| waits("the desk", DESK_WAITS));
+        assert!(said.contains("while Install is held"), "{said}");
+    }
+
+    /// The install lock is ranked between the account locks and the
+    /// roster: an account lock taken under it is refused.
+    #[test]
+    #[should_panic(expected = "lock order: AccountWrites taken")]
+    fn an_account_lock_taken_under_the_install_lock_panics() {
+        let _install = Rank::taking("Install");
+        drop(TimedMutex::named("AccountWrites", ()).lock());
+    }
+
+    /// Today's rotation waits on the desk under `account_writes`, the one
+    /// wait excused by name: let be as it stands, and reported once the
+    /// excuse is refused.
+    #[test]
+    fn the_rotations_wait_on_the_desk_is_reported_without_its_excuse() {
+        let core = crate::Core::new();
+        core.rotate_identity(&[1; 32], &[2; 32]).unwrap();
+        let _strict = order::strict();
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(core.rotate_identity(&[3; 32], &[4; 32]));
+        }));
+        let got = got.expect_err("the wait reported");
+        let said = got.downcast_ref::<String>().unwrap();
+        assert!(
+            said.starts_with("wait order: the desk waited on")
+                && said.contains("while AccountWrites is held"),
+            "{said}"
+        );
+    }
+
+    /// An excuse adds its locks to its own wait alone: under it, another
+    /// wait, or its own under a lock it does not add, is still refused.
+    #[test]
+    fn an_excused_wait_is_let_be_under_what_it_adds_alone() {
+        let refused = |f: &dyn Fn()| {
+            let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let got = got.expect_err("the wait refused");
+            got.downcast_ref::<String>().unwrap().clone()
+        };
+        excused(&ROTATION_REKEY, || {
+            let accounts = TimedMutex::named("AccountWrites", ());
+            let _a = accounts.lock().unwrap();
+            waits("the desk", DESK_WAITS);
+            let said = refused(&|| waits("a writer's answer", WRITER_WAITS));
+            assert!(said.contains("while AccountWrites is held"), "{said}");
+            drop(_a);
+            let _install = Rank::taking("Install");
+            let said = refused(&|| waits("the desk", DESK_WAITS));
+            assert!(said.contains("while Install is held"), "{said}");
+        });
     }
 
     #[test]
