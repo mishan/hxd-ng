@@ -143,6 +143,7 @@ impl Outbox {
     /// mailbox (§5.3). A thread holding one never takes a second: a
     /// writer waiting for the lock holds new readers back. An install
     /// dropped by a thread holding one never waits on it.
+    #[track_caller]
     pub fn live(&self) -> Result<Live<'_>, Refused> {
         let rank = Rank::taking("Install");
         let held = self.install.read().unwrap_or_else(|e| e.into_inner());

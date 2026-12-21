@@ -954,57 +954,119 @@ fn a_deleted_rooms_lines_go_when_the_server_sees_its_tombstone() {
     assert_eq!(logged(&*log, 0).len(), 1);
 }
 
-/// A reload that lands while another waits on a tombstoned room's serial
-/// to purge it: a room brought back keeps its lines, and one taken out of
-/// the file is still purged, since taking it out deletes it too.
-#[test]
-fn a_purge_raced_by_a_reload_spares_a_room_brought_back_alone() {
-    for revived in [true, false] {
-        let log = Arc::new(MemoryLog::default());
-        let store = Arc::new(MemoryRooms::default());
-        let core = Arc::new(
-            Core::new()
-                .with_history(log.clone(), HistoryPolicy::default())
-                .with_rooms(store.clone(), RoomPolicy::default())
-                .unwrap(),
-        );
-        let (boss, _) = attach(&core, manager("boss"));
-        let room = core.room_create(boss, named("lounge")).unwrap().id;
-        let (alice, _) = attach(&core, member("alice"));
-        core.room_join(alice, room).unwrap();
-        say(&core, alice, room, "kept or not").unwrap();
-        let live = store.load().unwrap().rooms[0].clone();
-        store.put(&Room::tombstone(room)).unwrap();
-        let channel = core.room_channel(room);
-        let serial = channel.serial.lock().unwrap();
-        let first = std::thread::spawn({
-            let core = core.clone();
-            move || core.reload_rooms().unwrap()
-        });
-        let marked = || {
-            let r = core.roster.lock().unwrap();
-            r.rooms.get(&room).is_some_and(|e| e.room.deleted)
-        };
-        while !(marked() && !core.room_state.writes.is_held()) {
-            std::thread::yield_now();
-        }
-        match revived {
-            true => store.put(&live).unwrap(),
-            false => store.0.lock().unwrap().rooms.retain(|r| r.id != room),
-        }
-        let second = std::thread::spawn({
-            let core = core.clone();
-            move || core.reload_rooms().unwrap()
-        });
-        second.join().unwrap();
-        drop(serial);
-        first.join().unwrap();
-        assert_eq!(
-            logged(&*log, room).len(),
-            revived as usize,
-            "revived {revived}"
-        );
+/// Spin until `done`, for ten seconds at most, `what` the wait's name.
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "never {what}");
+        std::thread::yield_now();
     }
+}
+
+/// A reload that takes a tombstoned room out of the file while another
+/// waits on the room's serial to purge it: the purge still goes ahead,
+/// since taking a room out deletes it too.
+#[test]
+fn a_purge_raced_by_a_reload_that_takes_the_room_out_still_purges() {
+    let log = Arc::new(MemoryLog::default());
+    let store = Arc::new(MemoryRooms::default());
+    let core = Arc::new(
+        Core::new()
+            .with_history(log.clone(), HistoryPolicy::default())
+            .with_rooms(store.clone(), RoomPolicy::default())
+            .unwrap(),
+    );
+    let (boss, _) = attach(&core, manager("boss"));
+    let room = core.room_create(boss, named("lounge")).unwrap().id;
+    let (alice, _) = attach(&core, member("alice"));
+    core.room_join(alice, room).unwrap();
+    say(&core, alice, room, "going").unwrap();
+    store.put(&Room::tombstone(room)).unwrap();
+    let channel = core.room_channel(room);
+    let serial = channel.serial.lock().unwrap();
+    let first = std::thread::spawn({
+        let core = core.clone();
+        move || core.reload_rooms().unwrap()
+    });
+    let marked = || {
+        let r = core.roster.lock().unwrap();
+        r.rooms.get(&room).is_some_and(|e| e.room.deleted)
+    };
+    until("the first reload waited on the purge", || {
+        assert!(!first.is_finished(), "the first reload finished early");
+        marked() && !core.room_state.writes.is_held()
+    });
+    store.0.lock().unwrap().rooms.retain(|r| r.id != room);
+    // On a thread of its own: this one holds the serial, under which the
+    // order refuses the room writes a reload takes.
+    let second = std::thread::spawn({
+        let core = core.clone();
+        move || core.reload_rooms().unwrap()
+    });
+    second.join().unwrap();
+    drop(serial);
+    first.join().unwrap();
+    assert!(logged(&*log, room).is_empty());
+}
+
+/// A reload bringing a room back while its purge is under way waits for
+/// the purge: nothing else it changes waits, and the room is not live
+/// until the purge is done.
+#[test]
+fn a_room_brought_back_during_its_purge_is_live_only_after_it() {
+    let log = Arc::new(crate::history::faulty::FaultyLog::default());
+    let store = Arc::new(MemoryRooms::default());
+    let core = Arc::new(
+        Core::new()
+            .with_history(log.clone(), HistoryPolicy::default())
+            .with_rooms(store.clone(), RoomPolicy::default())
+            .unwrap(),
+    );
+    let (boss, _) = attach(&core, manager("boss"));
+    let room = core.room_create(boss, named("lounge")).unwrap().id;
+    let (alice, _) = attach(&core, member("alice"));
+    core.room_join(alice, room).unwrap();
+    say(&core, alice, room, "going").unwrap();
+    let live = store.load().unwrap().rooms[0].clone();
+    store.put(&Room::tombstone(room)).unwrap();
+    let at = Arc::new(std::sync::Barrier::new(2));
+    log.park_after("delete_channel", at.clone());
+    let first = std::thread::spawn({
+        let core = core.clone();
+        move || core.reload_rooms().unwrap()
+    });
+    at.wait();
+    store.put(&live).unwrap();
+    store
+        .put(&Room {
+            id: 0,
+            name: "den".into(),
+            ..live.clone()
+        })
+        .unwrap();
+    let second = std::thread::spawn({
+        let core = core.clone();
+        move || core.reload_rooms().unwrap()
+    });
+    let deleted = || {
+        let r = core.roster.lock().unwrap();
+        let den = r.rooms.values().any(|e| e.room.name == "den");
+        (den, r.rooms.get(&room).is_some_and(|e| e.room.deleted))
+    };
+    until("the second reload made its other room", || deleted().0);
+    assert!(
+        deleted().1,
+        "the room was brought back in the middle of its purge"
+    );
+    assert!(
+        !second.is_finished(),
+        "the revival did not wait on the purge"
+    );
+    at.wait();
+    first.join().unwrap();
+    second.join().unwrap();
+    assert!(!deleted().1);
+    assert!(logged(&*log, room).is_empty());
 }
 
 /// A topic the file would not take stays the room's until it does: a

@@ -961,12 +961,18 @@ impl Core {
             .collect();
         let before = r.room_shown(Some(&changed), None);
         let mut old = std::mem::take(&mut r.rooms);
+        // Rooms brought back from deleted, kept deleted here and made live
+        // below, each under its serial.
+        let mut revived = Vec::new();
         for room in file.rooms.iter().filter(|r| r.id != 0) {
             let mut room = room.clone();
             let (members, closed) = match old.remove(&room.id) {
                 Some(was) => {
                     if dirty.contains(&room.id) {
-                        room.topic = was.room.topic;
+                        room.topic = was.room.topic.clone();
+                    }
+                    if was.room.deleted && !room.deleted {
+                        revived.push(std::mem::replace(&mut room, was.room));
                     }
                     (was.members, was.closed)
                 }
@@ -1004,9 +1010,25 @@ impl Core {
         }
         r.room_announce(before, Some(&changed), None);
         drop(r);
+        // A purge under way holds the room's serial from its look at the
+        // roster through its delete, so a room is never made live between
+        // the two.
+        for room in revived {
+            let channel = self.room_channel(room.id);
+            let _serial = channel.serial.lock().unwrap();
+            let mut r = self.roster.lock().unwrap();
+            let before = r.room_shown(Some(&[room.id]), None);
+            let id = room.id;
+            if let Some(entry) = r.rooms.get_mut(&id) {
+                entry.room = room;
+            }
+            let closed = r.room_reconcile();
+            self.reactions_closed(closed);
+            r.room_announce(before, Some(&[id]), None);
+        }
         // The purge waits on the desk, which is never waited on under the
-        // room writes; the room's serial and the deleted mark the roster
-        // now holds keep it the one purge of the room.
+        // room writes: the deleted mark stops a second purge of the room,
+        // and its serial a revival in the middle of one.
         drop(writes);
         if self.history.is_some() {
             for id in purge {
@@ -1016,6 +1038,7 @@ impl Core {
                 let _serial = channel.serial.lock().unwrap();
                 // A reload since the hold was let go may have brought it
                 // back; one that took it out of the file deleted it still.
+                // Held to the delete, so none can bring it back meanwhile.
                 let r = self.roster.lock().unwrap();
                 if r.rooms.get(&id).is_some_and(|e| !e.room.deleted) {
                     continue;

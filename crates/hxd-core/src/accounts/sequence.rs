@@ -77,7 +77,11 @@ const SESSIONS: usize = 2;
 /// its variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    Login { right: bool },
+    /// Not `right`: the first password once it has been changed, a
+    /// wrong one before.
+    Login {
+        right: bool,
+    },
     LoginRacing(Act),
     Act(Act),
     RacingDelete,
@@ -439,7 +443,15 @@ impl Run {
             .attach(AttachInfo {
                 account: Some(Box::new(account.clone())),
                 identity: account.identity.fingerprint,
+                admin: account.access.has(bit::DISCONNECT_USERS),
+                can_detach: account.can_detach,
                 has_inbox: account.has_inbox,
+                attach_news: account.attach_news,
+                set_avatar: account.set_avatar,
+                moderate: account.moderate,
+                can_spam: account.can_spam,
+                manage_rooms: account.manage_rooms,
+                set_subject: account.set_subject,
                 is_person: account.is_person(),
                 transport: crate::Transport {
                     roles: true,
@@ -793,8 +805,10 @@ impl Run {
                     self.core.end_session(oldest);
                     self.sessions.retain(|s| s.uid != oldest);
                 }
+                let first = format!("{}-pw", LOGINS[who]);
                 let given = match right {
                     true => self.passwords[who].clone(),
+                    false if self.passwords[who] != first => first,
                     false => "wrong".into(),
                 };
                 self.checked(|run| run.login(who, &given, None))

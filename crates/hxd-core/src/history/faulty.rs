@@ -129,7 +129,9 @@ impl ChatLog for FaultyLog {
     }
 
     fn delete_channel(&self, channel: u32) -> Result<usize, StoreError> {
-        self.inner.delete_channel(channel)
+        let done = self.inner.delete_channel(channel);
+        self.park("delete_channel");
+        done
     }
 
     fn find_guid(
