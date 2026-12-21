@@ -635,7 +635,13 @@ fn now() -> u64 {
 /// `from` to purge.
 fn mail_from(inbox: &dyn MessageStore, from: &Mailbox, at: std::time::SystemTime) {
     let m = crate::inbox::conformance::msg(&Mailbox::login("carol"), from, "hi", at);
-    inbox.push(&m, 8).unwrap();
+    // carol never reads, and an unlinked delete leaves its mail, so the
+    // cap is past anything a run can queue.
+    let pushed = inbox.push(&m, 1 << 20).unwrap();
+    assert!(
+        matches!(pushed, crate::inbox::Pushed::Stored { .. }),
+        "{pushed:?}"
+    );
 }
 
 fn mailbox(login: &str, p: &Person) -> Mailbox {
