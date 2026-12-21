@@ -13,7 +13,7 @@
 //! are held from a new account or link until those jobs are done (§4.4).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
 use crate::access::AccessBits;
@@ -26,6 +26,7 @@ use crate::account_store::{
 };
 use crate::admin::EVERYONE;
 use crate::inbox::{Mailbox, StoreError};
+use crate::instrument::{TimedGuard, TimedMutex};
 use crate::outbox::{owed, Act, Job, JobKind, JobQueue, MailboxKey, Outbox, StoreName};
 use crate::relationships::{Part, Report};
 use crate::{
@@ -34,6 +35,9 @@ use crate::{
     WriteCheck,
 };
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod sequence;
 #[cfg(test)]
 mod tests;
 
@@ -182,7 +186,7 @@ pub struct Accounts {
     reserved: Option<String>,
     /// Held from a write's read of the view through its install, so a
     /// rehash at a login does not move a generation a write decided on.
-    writes: Mutex<()>,
+    writes: TimedMutex<()>,
     /// The logins whose secret did not open, said once a run each.
     unopened: Mutex<HashSet<String>>,
     /// Every login and key a purge job not yet done names, and perhaps
@@ -288,7 +292,7 @@ impl Accounts {
             hasher,
             hope,
             reserved: reserved.map(str::to_ascii_lowercase),
-            writes: Mutex::new(()),
+            writes: TimedMutex::named("AccountsWrites", ()),
             unopened: Mutex::new(HashSet::new()),
             #[cfg(any(test, feature = "test-support"))]
             park: Default::default(),
@@ -336,7 +340,8 @@ impl Accounts {
     /// The hold a write takes, refused while an install left the view
     /// behind the store: a write decided from it could undo what the
     /// store took.
-    fn writing(&self) -> Result<MutexGuard<'_, ()>, StoreError> {
+    #[track_caller]
+    fn writing(&self) -> Result<TimedGuard<'_, ()>, StoreError> {
         let held = self.writes.lock().unwrap_or_else(|e| e.into_inner());
         match self.outbox().is_stale() {
             true => Err(StoreError(STALE.into())),
@@ -403,7 +408,7 @@ impl Accounts {
     /// write decided from the view it read.
     fn write(
         &self,
-        _writing: &MutexGuard<'_, ()>,
+        _writing: &TimedGuard<'_, ()>,
         expect: Vec<Expect>,
         parts: Vec<TxPart>,
     ) -> Result<(), StoreError> {

@@ -2135,7 +2135,7 @@ pub struct Core {
     /// across its store call and its matcher update, so none lands
     /// between another's two halves. Taken before `bans`, never while
     /// the roster lock is held.
-    pub(crate) ban_writes: Mutex<()>,
+    pub(crate) ban_writes: TimedMutex<BanWriting>,
     /// The durable private-message inbox, or `None` — in which case
     /// private messaging behaves exactly as it did before the inbox
     /// existed, which is what a server that configures no database gets.
@@ -2494,6 +2494,10 @@ pub(crate) struct PmReactions;
 /// What `Core::friend_writes` guards: nothing but mutual exclusion.
 #[derive(Default)]
 pub(crate) struct FriendWriting;
+
+/// What `Core::ban_writes` guards: nothing but mutual exclusion.
+#[derive(Default)]
+pub(crate) struct BanWriting;
 
 /// What `Core::account_writes` guards: nothing but mutual exclusion.
 #[derive(Default)]

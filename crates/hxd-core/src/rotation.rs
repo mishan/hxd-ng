@@ -167,7 +167,9 @@ impl Core {
             self.reconcile_predecessor(*from);
         }
         self.news_rotate(from, to)?;
-        self.rekey_all_reactions(&old, &new)?;
+        crate::instrument::excused(&crate::instrument::ROTATION_REKEY, || {
+            self.rekey_all_reactions(&old, &new)
+        })?;
         if let Some(store) = self.devices.as_ref() {
             let taken = store.devices_rotate(from, to)?;
             self.devices_changed(false, &taken);

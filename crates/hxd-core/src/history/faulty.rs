@@ -3,15 +3,19 @@
 //! otherwise: for the paths a store error or a race takes.
 
 use std::collections::HashSet;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Barrier, Mutex};
 
 use super::*;
+
+type Held = (Sender<()>, Receiver<()>);
 
 #[derive(Default)]
 pub(crate) struct FaultyLog {
     pub(crate) inner: MemoryLog,
     failing: Mutex<HashSet<&'static str>>,
     parked: Mutex<Option<(&'static str, Arc<Barrier>)>>,
+    held: Mutex<Option<(&'static str, Held)>>,
     /// How many reactions each `react_all` carried, in order.
     pub(crate) runs: Mutex<Vec<usize>>,
     /// A line any reaction to or tombstone of which panics, alone or in
@@ -35,7 +39,28 @@ impl FaultyLog {
         *self.parked.lock().unwrap() = Some((method, at));
     }
 
+    /// The next call of `method` stops once it is done, says so on the
+    /// first channel answered, and waits until the second sends or is
+    /// dropped: a park a test can wait on with a deadline.
+    pub(crate) fn hold_after(&self, method: &'static str) -> (Receiver<()>, Sender<()>) {
+        let (arrived, at) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        *self.held.lock().unwrap() = Some((method, (arrived, wait)));
+        (at, go)
+    }
+
     fn park(&self, method: &str) {
+        let held = {
+            let mut held = self.held.lock().unwrap();
+            match held.as_ref() {
+                Some((m, _)) if *m == method => held.take().map(|(_, h)| h),
+                _ => None,
+            }
+        };
+        if let Some((arrived, wait)) = held {
+            let _ = arrived.send(());
+            let _ = wait.recv();
+        }
         let at = {
             let mut parked = self.parked.lock().unwrap();
             match parked.as_ref() {
@@ -129,7 +154,9 @@ impl ChatLog for FaultyLog {
     }
 
     fn delete_channel(&self, channel: u32) -> Result<usize, StoreError> {
-        self.inner.delete_channel(channel)
+        let done = self.inner.delete_channel(channel);
+        self.park("delete_channel");
+        done
     }
 
     fn find_guid(

@@ -221,6 +221,7 @@ impl Desk {
 impl Core {
     /// Apply `f` at the desk, in order with every other op, and answer
     /// what it does. Never called holding the roster's lock.
+    #[track_caller]
     pub(crate) fn desk<R: Send + 'static>(
         &self,
         f: impl FnOnce(&Core, &mut Live) -> R + Send + 'static,
@@ -234,6 +235,7 @@ impl Core {
 
     /// [`Core::desk`] for a caller that may hold a room's serial: a panic
     /// in `f` is answered `None` rather than raised.
+    #[track_caller]
     pub(crate) fn desk_caught<R: Send + 'static>(
         &self,
         f: impl FnOnce(&Core, &mut Live) -> R + Send + 'static,
@@ -263,6 +265,7 @@ impl Core {
 
     /// One reaction to the log, in a run's one transaction, and the line
     /// owed a summary where it changed.
+    #[track_caller]
     pub(crate) fn desk_react(&self, act: Act) -> Result<Reacted, StoreError> {
         match self.desk_submit(Op::React(act)).downcast() {
             Ok(r) => *r,
@@ -270,7 +273,9 @@ impl Core {
         }
     }
 
+    #[track_caller]
     fn desk_submit(&self, op: Op) -> Box<dyn Any + Send> {
+        crate::instrument::waits("the desk", crate::instrument::DESK_WAITS);
         let me = Arc::new(Ticket {
             op: Mutex::new(Some(op)),
             waited: true,

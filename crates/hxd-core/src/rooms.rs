@@ -370,6 +370,10 @@ pub(crate) struct RoomState {
     /// Who was told at login that rooms exist, and when (§6.5): memory,
     /// because forgetting costs one more notice and nothing else.
     pub(crate) announced: Mutex<HashMap<Announced, Instant>>,
+    /// Told each room id [`Core::room_make_live`] is about to take the
+    /// serial of: for a test that holds the serial to see it asked for.
+    #[cfg(test)]
+    pub(crate) making_live: Mutex<Option<std::sync::mpsc::Sender<u32>>>,
 }
 
 /// Whom the lobby notice was sent: an account, or a guest by its
@@ -883,7 +887,7 @@ impl Core {
         let Some(store) = self.room_state.store.as_ref() else {
             return Ok(RoomFile::default());
         };
-        let _writes = self.room_state.writes.lock().unwrap();
+        let writes = self.room_state.writes.lock().unwrap();
         // Topics set since the last write go to the file first, so that
         // what is read back is current.
         self.flush_topics(store.as_ref(), true);
@@ -961,14 +965,26 @@ impl Core {
             .collect();
         let before = r.room_shown(Some(&changed), None);
         let mut old = std::mem::take(&mut r.rooms);
+        // Rooms made live, from deleted or from nothing: kept as they were
+        // here and made live below, each under its serial. A drawn id goes
+        // the same way, though nothing can be purging it.
+        let mut revived = Vec::new();
         for room in file.rooms.iter().filter(|r| r.id != 0) {
             let mut room = room.clone();
             let (members, closed) = match old.remove(&room.id) {
                 Some(was) => {
                     if dirty.contains(&room.id) {
-                        room.topic = was.room.topic;
+                        room.topic = was.room.topic.clone();
+                    }
+                    if was.room.deleted && !room.deleted {
+                        revived.push(std::mem::replace(&mut room, was.room));
                     }
                     (was.members, was.closed)
+                }
+                // Left off until then, so nothing takes it for closed.
+                None if !room.deleted => {
+                    revived.push(room);
+                    continue;
                 }
                 None => (Vec::new(), false),
             };
@@ -991,12 +1007,14 @@ impl Core {
         self.reactions_closed(closed);
         r.rooms
             .retain(|id, _| file.rooms.iter().any(|room| room.id == *id));
-        // A deleted room takes no more lines, so its count can go.
+        // A deleted room takes no more lines, so its count can go; one
+        // made live below keeps its.
         let gone: Vec<u32> = (r.line_counters.keys().copied())
             .filter(|id| {
                 *id != 0
                     && !r.chats.contains_key(id)
                     && r.rooms.get(id).is_none_or(|e| e.room.deleted)
+                    && !revived.iter().any(|room| room.id == *id)
             })
             .collect();
         for id in gone {
@@ -1004,18 +1022,62 @@ impl Core {
         }
         r.room_announce(before, Some(&changed), None);
         drop(r);
+        for room in revived {
+            self.room_make_live(room);
+        }
+        // The purge waits on the desk, which is never waited on under the
+        // room writes: the deleted mark stops a second purge of the room,
+        // and its serial a revival in the middle of one.
+        drop(writes);
         if self.history.is_some() {
             for id in purge {
                 // Under the room's serial, so no line committed meanwhile
                 // outlives the purge.
                 let channel = self.room_channel(id);
                 let _serial = channel.serial.lock().unwrap();
+                // A reload since the hold was let go may have brought it
+                // back; one that took it out of the file deleted it still.
+                // Held to the delete, so none can bring it back meanwhile.
+                let r = self.roster.lock().unwrap();
+                if r.rooms.get(&id).is_some_and(|e| !e.room.deleted) {
+                    continue;
+                }
+                drop(r);
                 if let Err(e) = self.delete_channel_lines(id) {
                     warn!("rooms: deleted room {id}'s lines would not go: {e}");
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                assert!(
+                    !(self.roster.lock().unwrap().rooms.get(&id)).is_some_and(|e| !e.room.deleted),
+                    "room {id} was made live while its lines were purged"
+                );
             }
         }
         Ok(file)
+    }
+
+    /// `room`, absent or deleted on the roster, made live there: the one
+    /// way a room id with lines becomes live, and only under its serial,
+    /// which a purge holds from its look at the roster through its
+    /// delete, so a live room's lines are never purged. A room the manage
+    /// path makes draws an id never drawn before, which has no lines.
+    fn room_make_live(&self, room: Room) {
+        let id = room.id;
+        let channel = self.room_channel(id);
+        #[cfg(test)]
+        let _ = (self.room_state.making_live.lock().unwrap().as_ref()).map(|tx| tx.send(id));
+        let _serial = channel.serial.lock().unwrap();
+        let mut r = self.roster.lock().unwrap();
+        let before = r.room_shown(Some(&[id]), None);
+        let entry = r.rooms.entry(id).or_insert_with(|| RoomEntry {
+            room: room.clone(),
+            members: Vec::new(),
+            closed: false,
+        });
+        entry.room = room;
+        let closed = r.room_reconcile();
+        self.reactions_closed(closed);
+        r.room_announce(before, Some(&[id]), None);
     }
 
     /// The file's `signed` marks against what this server carries and
