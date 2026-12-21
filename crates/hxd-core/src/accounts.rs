@@ -189,6 +189,10 @@ pub struct Accounts {
     /// some whose jobs are done since: read again from the store before
     /// one is refused.
     held: Mutex<BTreeSet<MailboxKey>>,
+    /// Where a test holds a delete, a read of an account or the roles, or
+    /// a lookup by login, for what lands beside it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) park: crate::relationships::failing::Park,
 }
 
 /// The logins and keys a deleted account's mailbox is purged under: its
@@ -286,7 +290,14 @@ impl Accounts {
             reserved: reserved.map(str::to_ascii_lowercase),
             writes: Mutex::new(()),
             unopened: Mutex::new(HashSet::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            park: Default::default(),
         })
+    }
+
+    fn at(&self, _point: &'static str) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.park.at(_point);
     }
 
     /// Commit through `outbox`, whose queues are the job writers', from
@@ -483,6 +494,55 @@ impl Accounts {
             },
         };
         ok.then(|| entry.account.clone()).ok_or(AuthError::BadProof)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Accounts {
+    /// The accounts `store` holds, with the least argon2 allows and no
+    /// HOPE.
+    pub fn for_test(store: Arc<dyn AccountStore>) -> Arc<Accounts> {
+        let hasher = Arc::new(Hasher::cheap());
+        Arc::new(Accounts::open(store, hasher, 1, 1, None, None).unwrap())
+    }
+
+    /// `parts` committed and installed, decided on nothing and told to
+    /// nobody: a change no act of the core made.
+    pub fn put(&self, parts: Vec<TxPart>) {
+        let expect = Vec::new();
+        self.commit(&StoreTx { expect, parts }).unwrap();
+    }
+
+    /// How many jobs the store holds undone for the stores `of`.
+    pub fn undone_jobs(&self, of: &[StoreName]) -> usize {
+        let jobs = of.iter().map(|s| self.store.jobs(*s, 0).unwrap());
+        jobs.flatten().filter(|r| !r.done).count()
+    }
+}
+
+/// The parts that make `login`'s account granting `access`, with a
+/// password nothing verifies, linking `fp` where given.
+#[cfg(any(test, feature = "test-support"))]
+pub fn account_parts(login: &str, access: AccessBits, fp: Option<[u8; 32]>) -> Vec<TxPart> {
+    let row = row_granting(login, access);
+    let mut parts = vec![
+        TxPart::CreateAccount(row, SystemTime::UNIX_EPOCH),
+        password::set_for_test(login, "$argon2id$unverified", None),
+    ];
+    parts.extend(fp.map(|fp| link::link(login, fp)));
+    parts
+}
+
+/// A row of `login` granting exactly `access`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn row_granting(login: &str, access: AccessBits) -> AccountRow {
+    AccountRow {
+        login: login.into(),
+        access: (0..64)
+            .filter(|b| access.has(*b))
+            .map(|b| (b, true))
+            .collect(),
+        ..AccountRow::default()
     }
 }
 
@@ -778,6 +838,7 @@ impl AccountAdmin for Accounts {
     }
 
     fn read_account(&self, login: &str) -> Result<Account, AdminError> {
+        self.at("read");
         let login = login.to_ascii_lowercase();
         if !valid_login(&login) {
             return Err(AdminError::InvalidLogin);
@@ -990,6 +1051,7 @@ impl AccountAdmin for Accounts {
         installed: &dyn Fn(&Account),
     ) -> Option<Result<Account, AdminError>> {
         Some((|| {
+            self.at("delete");
             let account = self.read_account(login)?;
             let _writing = self.writing().map_err(admin_failed)?;
             let entry = self
@@ -1037,6 +1099,7 @@ impl AccountAdmin for Accounts {
     }
 
     fn roles(&self) -> Vec<RoleView> {
+        self.at("roles");
         let mut all: Vec<RoleView> = self.view().roles.iter().map(|r| r.view()).collect();
         all.sort_by(|a, b| b.position.cmp(&a.position).then(a.name.cmp(&b.name)));
         all
@@ -1046,8 +1109,10 @@ impl AccountAdmin for Accounts {
 impl AccountDirectory for Accounts {
     fn inbox_account(&self, login: &str) -> Option<Mailbox> {
         // An empty login addresses nobody, never the guest.
-        let entry = self.entry(login).filter(|e| e.account.has_inbox)?;
-        Some(keyed(&entry.account).0)
+        let entry = self.entry(login).filter(|e| e.account.has_inbox);
+        let found = entry.map(|e| keyed(&e.account).0);
+        self.at("by login");
+        found
     }
 
     fn mailbox_access(&self, who: &Mailbox) -> Option<AccessBits> {
@@ -1065,7 +1130,9 @@ impl AccountDirectory for Accounts {
     }
 
     fn account(&self, login: &str) -> Option<(Mailbox, AccessBits)> {
-        self.entry(login).map(|e| keyed(&e.account))
+        let found = self.entry(login).map(|e| keyed(&e.account));
+        self.at("by login");
+        found
     }
 
     fn account_by_login(&self, login: &str) -> Result<Option<(Mailbox, AccessBits)>, StoreError> {

@@ -1129,73 +1129,40 @@ impl Drop for AccountWrite<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use super::*;
-    use crate::account::{AccountConfig, IdentityLink, WriteCheck};
+    use crate::account_store::password;
+    use crate::accounts::Accounts;
     use crate::roster::{test_attach, test_attach_on};
     use crate::AccessBits;
 
-    /// Accounts in a map, for what this module decides apart from files.
-    #[derive(Default)]
-    struct Accounts(Mutex<HashMap<String, Account>>);
-
-    fn account(login: &str, access: AccessBits) -> Account {
-        let config = AccountConfig {
-            access,
-            ..Default::default()
+    /// `login`'s account made, or its row replaced, granting `access`,
+    /// with a password unless it is a bot's: a change to the store no
+    /// act of the core made.
+    fn put(accounts: &Accounts, login: &str, access: AccessBits, bot: bool) {
+        let row = crate::account::resolve::AccountRow {
+            bot,
+            ..crate::accounts::row_granting(login, access)
         };
-        Account::new(
-            login.into(),
-            login.into(),
-            true,
-            IdentityLink::default(),
-            config,
-        )
+        let exists = accounts.read_account(login).is_ok();
+        let mut parts = Vec::new();
+        if bot && exists {
+            parts.push(password::clear(login));
+        }
+        parts.push(match exists {
+            true => TxPart::UpdateAccount(row),
+            false => TxPart::CreateAccount(row, std::time::UNIX_EPOCH),
+        });
+        if !bot {
+            parts.push(password::set_for_test(login, "$argon2id$unverified", None));
+        }
+        accounts.put(parts);
     }
 
-    impl AccountAdmin for Accounts {
-        fn read_account(&self, login: &str) -> Result<Account, AdminError> {
-            self.0
-                .lock()
-                .unwrap()
-                .get(login)
-                .cloned()
-                .ok_or(AdminError::NoSuchAccount)
-        }
-        fn list_accounts(&self) -> Result<Vec<Account>, AdminError> {
-            Ok(self.0.lock().unwrap().values().cloned().collect())
-        }
-        fn write_account(
-            &self,
-            edit: &AccountEdit,
-            check: WriteCheck<'_>,
-        ) -> Result<Account, AdminError> {
-            // Unlocked for the check, which reads accounts too.
-            let existing = self.read_account(&edit.login).ok();
-            let mut after = existing
-                .clone()
-                .unwrap_or_else(|| account(&edit.login, AccessBits::empty()));
-            if let Some(access) = edit.access {
-                after = account(&edit.login, access);
-            }
-            check(existing.as_ref(), &after)?;
-            self.0
-                .lock()
-                .unwrap()
-                .insert(edit.login.clone(), after.clone());
-            Ok(after)
-        }
-        fn delete_account(
-            &self,
-            login: &str,
-            check: &dyn Fn(&Account) -> Result<(), AdminError>,
-        ) -> Result<(), AdminError> {
-            check(&self.read_account(login)?)?;
-            self.0.lock().unwrap().remove(login);
-            Ok(())
-        }
+    /// Accounts on an empty store.
+    fn accounts() -> Arc<Accounts> {
+        Accounts::for_test(Arc::new(crate::account_store::MemoryDb::new()))
     }
 
     const USERS: [u8; 4] = [
@@ -1208,12 +1175,11 @@ mod tests {
     /// A core with `root`, who may do anything to accounts, logged in, and
     /// `bob`, who may chat, not yet.
     fn server() -> (Core, Arc<Accounts>, Uid) {
-        let accounts = Arc::new(Accounts::default());
+        let accounts = accounts();
         let chat = AccessBits::empty().with(bit::SEND_CHAT);
         let root = USERS.iter().fold(chat, |a, b| a.with(*b));
-        for a in [account("root", root), account("bob", chat)] {
-            accounts.0.lock().unwrap().insert(a.login.clone(), a);
-        }
+        put(&accounts, "root", root, false);
+        put(&accounts, "bob", chat, false);
         let core = Core::new().with_admin(accounts.clone());
         let (uid, _) = test_attach(&core, "root", root);
         (core, accounts, uid)
@@ -1222,20 +1188,10 @@ mod tests {
     #[test]
     fn a_bot_shows_on_its_row_from_login_and_through_a_reload() {
         let (core, accounts, _) = server();
-        let watching = account("watcher", AccessBits::empty());
-        accounts
-            .0
-            .lock()
-            .unwrap()
-            .insert("watcher".into(), watching);
+        put(&accounts, "watcher", AccessBits::empty(), false);
         let (_, mut watcher) = test_attach(&core, "watcher", AccessBits::empty());
-        let mut relay = account("relay", AccessBits::empty());
-        relay.config.bot = true;
-        accounts
-            .0
-            .lock()
-            .unwrap()
-            .insert("relay".into(), relay.clone());
+        put(&accounts, "relay", AccessBits::empty(), true);
+        let relay = accounts.read_account("relay").unwrap();
         let (uid, _) = core
             .attach(crate::roster::AttachInfo {
                 account: Some(Box::new(relay)),
@@ -1252,20 +1208,14 @@ mod tests {
             })
         };
         crate::roster::drain(&mut watcher);
-        accounts
-            .0
-            .lock()
-            .unwrap()
-            .insert("relay".into(), account("relay", AccessBits::empty()));
+        put(&accounts, "relay", AccessBits::empty(), false);
         core.reload_accounts();
         assert!(!bot(&core));
         assert_eq!(told(&mut watcher), Some(false));
 
         // A session up before its account became a bot's came in by
         // what no longer reaches it.
-        let mut relay = account("relay", AccessBits::empty());
-        relay.config.bot = true;
-        accounts.0.lock().unwrap().insert("relay".into(), relay);
+        put(&accounts, "relay", AccessBits::empty(), true);
         core.reload_accounts();
         assert!(core.roster.lock().unwrap().users[&uid].kicked);
     }
@@ -1296,43 +1246,10 @@ mod tests {
         assert!(!core.account_settled(bob, epoch));
     }
 
-    /// [`Accounts`], a delete waiting where its park holds it once it
-    /// has begun.
-    struct Parked(Arc<Accounts>, Arc<crate::relationships::failing::Park>);
-
-    impl AccountAdmin for Parked {
-        fn read_account(&self, login: &str) -> Result<Account, AdminError> {
-            self.1.at("read");
-            self.0.read_account(login)
-        }
-        fn list_accounts(&self) -> Result<Vec<Account>, AdminError> {
-            self.0.list_accounts()
-        }
-        fn write_account(
-            &self,
-            edit: &AccountEdit,
-            check: WriteCheck<'_>,
-        ) -> Result<Account, AdminError> {
-            self.0.write_account(edit, check)
-        }
-        fn delete_account(
-            &self,
-            login: &str,
-            check: &dyn Fn(&Account) -> Result<(), AdminError>,
-        ) -> Result<(), AdminError> {
-            self.1.at("delete");
-            self.0.delete_account(login, check)
-        }
-    }
-
     #[test]
     fn a_login_that_read_its_account_while_its_delete_was_under_way_is_refused() {
-        let (_, accounts, _) = server();
-        let park = Arc::new(crate::relationships::failing::Park::default());
-        let core = Core::new().with_admin(Arc::new(Parked(accounts.clone(), park.clone())));
-        let root = accounts.read_account("root").unwrap().access;
-        let (root, _) = test_attach(&core, "root", root);
-        let parked = park.arm("delete");
+        let (core, accounts, root) = server();
+        let parked = accounts.park.arm("delete");
         std::thread::scope(|t| {
             let deleting = t.spawn(|| core.account_delete(root, "bob"));
             parked.arrived();
@@ -1353,10 +1270,8 @@ mod tests {
     /// write: the hold is under way at the read.
     #[test]
     fn an_operator_update_reads_its_account_under_the_hold() {
-        let (_, accounts, _) = server();
-        let park = Arc::new(crate::relationships::failing::Park::default());
-        let core = Core::new().with_admin(Arc::new(Parked(accounts, park.clone())));
-        let parked = park.arm("read");
+        let (core, accounts, _) = server();
+        let parked = accounts.park.arm("read");
         std::thread::scope(|t| {
             let updating = t.spawn(|| {
                 core.operator_account_update("bob", |a| {
@@ -1380,7 +1295,7 @@ mod tests {
         let (bob, _) = test_attach(&core, "bob", AccessBits::empty().with(bit::SEND_CHAT));
         // Gone from the store, unbeknownst to anyone who would bump the
         // epoch: a settled login does not look.
-        accounts.0.lock().unwrap().remove("bob");
+        accounts.put(vec![TxPart::DeleteAccount("bob".into())]);
         assert!(core.account_settled(bob, epoch));
     }
 
@@ -1418,24 +1333,27 @@ mod tests {
             (2, true, (2, 0, 0)),
             (3, true, (0, 1, 0)),
         ] {
-            let accounts = Arc::new(Accounts::default());
+            let accounts = accounts();
+            accounts.put(vec![TxPart::PutRole(crate::account::resolve::Role::empty(
+                "r",
+            ))]);
             let core = Core::new().with_admin(accounts.clone()).with_bulk_rows(2);
             let logins: Vec<String> = (0..n).map(|i| format!("u{i}")).collect();
             for login in logins.iter().map(String::as_str).chain(["ng", "classic"]) {
-                let a = account(login, AccessBits::empty());
-                accounts.0.lock().unwrap().insert(a.login.clone(), a);
+                put(&accounts, login, AccessBits::empty(), false);
             }
             let (_, mut on_ng) = test_attach_on(&core, "ng", AccessBits::empty(), ng.clone());
             let (_, mut on_classic) = test_attach(&core, "classic", AccessBits::empty());
             for login in &logins {
                 test_attach(&core, login, AccessBits::empty());
-                let mut a = account(login, AccessBits::empty());
-                if only_roles {
-                    a.roles = vec!["r".into()];
-                } else {
-                    a = account(login, bits(&[bit::DISCONNECT_USERS]));
-                }
-                accounts.0.lock().unwrap().insert(a.login.clone(), a);
+                let row = match only_roles {
+                    true => crate::account::resolve::AccountRow {
+                        roles: vec!["r".into()],
+                        ..crate::accounts::row_granting(login, AccessBits::empty())
+                    },
+                    false => crate::accounts::row_granting(login, bits(&[bit::DISCONNECT_USERS])),
+                };
+                accounts.put(vec![TxPart::UpdateAccount(row)]);
             }
             crate::roster::drain(&mut on_ng);
             crate::roster::drain(&mut on_classic);
@@ -1469,9 +1387,8 @@ mod tests {
         let root_bits = USERS
             .iter()
             .fold(chat.with(bit::SEND_MSGS), |a, b| a.with(*b));
-        for a in [account("root", root_bits), account("bob", chat)] {
-            accounts.0.lock().unwrap().insert(a.login.clone(), a);
-        }
+        put(&accounts, "root", root_bits, false);
+        put(&accounts, "bob", chat, false);
         let (bob, mut rx) = test_attach(&core, "bob", AccessBits::empty());
         let mask = DenyMask {
             access: bits(&[bit::READ_CHAT, bit::SEND_MEDIA]),
@@ -1504,11 +1421,7 @@ mod tests {
         assert!(!attach_news);
         assert_eq!(told.unwrap().access, access);
 
-        accounts
-            .0
-            .lock()
-            .unwrap()
-            .insert("bob".into(), account("bob", chat.with(bit::VOICE_CHAT)));
+        put(&accounts, "bob", chat.with(bit::VOICE_CHAT), false);
         core.reload_accounts();
         let (access, attach_news, _) = seen(&core, bob, &mut rx);
         assert_eq!(access, bits(&[bit::SEND_CHAT, bit::VOICE_CHAT]));
@@ -1526,11 +1439,7 @@ mod tests {
         let (core, accounts, root) = server();
         let media = bits(&[bit::SEND_CHAT, bit::SEND_MEDIA]);
         let root_bits = USERS.iter().fold(media, |a, b| a.with(*b));
-        accounts
-            .0
-            .lock()
-            .unwrap()
-            .insert("root".into(), account("root", root_bits));
+        put(&accounts, "root", root_bits, false);
         core.reload_accounts();
         let mask = DenyMask {
             access: bits(&[bit::SEND_MEDIA]),
