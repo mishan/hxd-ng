@@ -3257,208 +3257,80 @@ fn classify(e: &hl_identity::Error, card_len: usize) -> AuthRefused {
 mod tests {
     use super::*;
     use hl_identity::{cert, Card, DeviceCert, DeviceKey, IdentityKey, LoginProof};
+    use hxd_core::account::resolve::AccountRow;
+    use hxd_core::account_store::{failing::Failing, link, password, MemoryDb, StoreTx, TxPart};
+    use hxd_core::accounts::{row_granting, Accounts};
+    use hxd_core::AccountAdmin;
 
-    /// An in-memory backend: `guest` (no password) and `alice` (password
-    /// `pw`), plus whatever `create_linked` adds.
-    #[derive(Default)]
-    struct MemAuth {
-        accounts: Mutex<HashMap<String, Account>>,
-        /// Fails each `rotate_link` while set.
-        fail_link: std::sync::atomic::AtomicBool,
-        /// Fails `rotate_link` for the account of this login.
-        fail_link_of: Mutex<Option<String>>,
-        /// The next `rotate_link` says it arrived and waits to be let go.
-        park_link: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Accounts over a store whose commits a test can fail or hold:
+    /// `guest` (no password) and `alice` (password `pw`).
+    fn store_accounts() -> (Arc<Accounts>, Arc<Failing>) {
+        let db = Arc::new(Failing::new(Arc::new(MemoryDb::new())));
+        let accounts = Accounts::for_test(db.clone());
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        let hasher = password::Hasher::cheap();
+        accounts.put(vec![
+            TxPart::CreateAccount(row_granting("guest", AccessBits::empty()), at),
+            TxPart::CreateAccount(row_granting("alice", AccessBits::empty()), at),
+            password::set("alice", "pw", &hasher, None).unwrap(),
+        ]);
+        (accounts, db)
     }
 
-    fn account(login: &str, password: bool) -> Account {
-        Account::new(
-            login.into(),
-            login.into(),
-            password,
-            hxd_core::IdentityLink {
-                identity_login: true,
-                allow_self_link: true,
-                ..Default::default()
-            },
-            Default::default(),
-        )
+    fn accounts() -> Arc<Accounts> {
+        store_accounts().0
     }
 
-    impl MemAuth {
-        fn new() -> Arc<Self> {
-            let m = MemAuth::default();
-            let mut a = m.accounts.lock().unwrap();
-            a.insert("guest".into(), account("guest", false));
-            a.insert("alice".into(), account("alice", true));
-            drop(a);
-            Arc::new(m)
+    /// `row`'s account made, with the password `pw` where `password`.
+    fn add(auth: &Accounts, row: AccountRow, password: bool) {
+        let login = row.login.clone();
+        let mut parts = vec![TxPart::CreateAccount(
+            row,
+            std::time::SystemTime::UNIX_EPOCH,
+        )];
+        if password {
+            let hasher = password::Hasher::cheap();
+            parts.push(password::set(&login, "pw", &hasher, None).unwrap());
         }
+        auth.put(parts);
     }
 
-    impl AuthBackend for MemAuth {
-        fn authenticate(&self, login: &str, proof: Proof<'_>) -> Result<Account, AuthError> {
-            let login = if login.is_empty() { "guest" } else { login };
-            // As a full verifier answers.
-            if login == "busy" {
-                return Err(AuthError::Busy);
-            }
-            let a = self.lookup(login)?;
-            // Same rule the file backend enforces (§8.3): no password
-            // plus a linked identity means the key is the credential.
-            if !a.has_password && a.identity.fingerprint.is_some() {
-                return Err(AuthError::BadProof);
-            }
-            let want = if a.has_password { "pw" } else { "" };
-            let ok = match proof {
-                Proof::Plain(pw) => pw == want.as_bytes(),
-                Proof::Keyed(check) => check(want),
-            };
-            if !ok {
-                return Err(AuthError::BadProof);
-            }
-            Ok(a)
-        }
-        fn logins(&self) -> Result<Vec<String>, AuthError> {
-            Ok(self.accounts.lock().unwrap().keys().cloned().collect())
-        }
-        fn lookup(&self, login: &str) -> Result<Account, AuthError> {
-            let login = if login.is_empty() { "guest" } else { login };
-            self.accounts
-                .lock()
-                .unwrap()
-                .get(login)
-                .cloned()
-                .ok_or(AuthError::NoSuchAccount)
-        }
-        fn find_by_fingerprint(&self, fp: &[u8; 32]) -> Result<Option<Account>, AuthError> {
-            Ok(self
-                .accounts
-                .lock()
-                .unwrap()
-                .values()
-                .find(|a| a.identity.fingerprint == Some(*fp))
-                .cloned())
-        }
-        fn rotate_link(
-            &self,
-            from: &[u8; 32],
-            to: &[u8; 32],
-        ) -> Result<Option<Account>, AuthError> {
-            let parked = self.park_link.lock().unwrap().take();
-            if let Some((arrive, wait)) = parked {
-                let _ = arrive.send(());
-                let _ = wait.recv();
-            }
-            if self.fail_link.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(AuthError::Backend("unwritable".into()));
-            }
-            let mut a = self.accounts.lock().unwrap();
-            let failing = self.fail_link_of.lock().unwrap();
-            if a.values().any(|x| {
-                x.identity.fingerprint == Some(*from) && failing.as_ref() == Some(&x.login)
-            }) {
-                return Err(AuthError::Backend("unwritable".into()));
-            }
-            if a.values().any(|x| x.identity.fingerprint == Some(*to)) {
-                return Ok(None);
-            }
-            let found = a
-                .values_mut()
-                .find(|x| x.identity.fingerprint == Some(*from));
-            Ok(found.map(|x| {
-                x.identity.fingerprint = Some(*to);
-                x.clone()
-            }))
-        }
+    fn link_to(auth: &Accounts, login: &str, fp: [u8; 32]) {
+        auth.put(vec![link::link(login, fp)]);
+    }
 
-        fn link_identity(
-            &self,
-            login: &str,
-            fp: &[u8; 32],
-            check: hxd_core::LinkCheck<'_>,
-        ) -> Result<LinkOutcome, AuthError> {
-            // The whole decision under one lock, as the trait requires.
-            let mut a = self.accounts.lock().unwrap();
-            let account = a.get(login).cloned().ok_or(AuthError::NoSuchAccount)?;
-            if account.identity.fingerprint == Some(*fp) {
-                return Ok(LinkOutcome::Already(account));
+    /// Whether `tx` moves a link and nothing else, of `login`'s account
+    /// where one is given: a rotation's commit, and a link's or an
+    /// unlink's too, so the tests set a hook on it only around rotations.
+    fn moves_link(tx: &StoreTx, login: Option<&str>) -> bool {
+        !tx.parts.is_empty()
+            && tx.parts.iter().all(|p| match p {
+                TxPart::Link(l) => login.is_none_or(|x| l.login() == x),
+                _ => false,
+            })
+    }
+
+    /// Every rotation's commit fails while `on`.
+    fn fail_link(db: &Failing, on: bool) {
+        db.before_commit(move |tx| on && moves_link(tx, None));
+    }
+
+    /// The next rotation's commit says it arrived and waits until the
+    /// answer's sender is sent to or dropped.
+    fn park_link(db: &Failing) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (arrive, arrived) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        let held = Mutex::new(Some((arrive, wait)));
+        db.before_commit(move |tx| {
+            if moves_link(tx, None) {
+                if let Some((arrive, wait)) = held.lock().unwrap().take() {
+                    let _ = arrive.send(());
+                    let _ = wait.recv();
+                }
             }
-            // The file backend refuses a password-less account here, in
-            // the one place all three link paths meet (§8.2): it
-            // verifies for anybody, so self-linking one would hand it to
-            // whoever asked. Mirrored so the unit suite sees the same
-            // shape the server does.
-            if account.identity.fingerprint.is_some()
-                || !account.identity.allow_self_link
-                || !account.has_password
-            {
-                return Ok(LinkOutcome::Refused(account));
-            }
-            if let Some(other) = a.values().find(|x| x.identity.fingerprint == Some(*fp)) {
-                return Ok(LinkOutcome::Taken(other.clone()));
-            }
-            check()?;
-            let entry = a.get_mut(login).expect("read above");
-            entry.identity.fingerprint = Some(*fp);
-            Ok(LinkOutcome::Linked(entry.clone()))
-        }
-        fn unlink_identity(
-            &self,
-            fp: &[u8; 32],
-            check: hxd_core::LinkCheck<'_>,
-        ) -> Result<UnlinkOutcome, AuthError> {
-            let mut a = self.accounts.lock().unwrap();
-            let Some(login) = a
-                .values()
-                .find(|x| x.identity.fingerprint == Some(*fp))
-                .map(|x| x.login.clone())
-            else {
-                return Ok(UnlinkOutcome::NotLinked);
-            };
-            let entry = a.get_mut(&login).expect("found above");
-            if !entry.has_password {
-                return Ok(UnlinkOutcome::WouldOrphan(entry.clone()));
-            }
-            check()?;
-            let before = entry.clone();
-            entry.identity.fingerprint = None;
-            Ok(UnlinkOutcome::Unlinked(before))
-        }
-        fn find_or_create_linked(
-            &self,
-            proposed: &str,
-            name: &str,
-            fp: &[u8; 32],
-            access: AccessBits,
-            check: hxd_core::LinkCheck<'_>,
-        ) -> Result<(Account, bool), AuthError> {
-            let mut a = self.accounts.lock().unwrap();
-            if let Some(existing) = a.values().find(|x| x.identity.fingerprint == Some(*fp)) {
-                return Ok((existing.clone(), false));
-            }
-            check()?;
-            let login = if a.contains_key(proposed) {
-                format!("{proposed}-2")
-            } else {
-                proposed.to_owned()
-            };
-            let mut acct = account(&login, false);
-            acct.name = name.into();
-            acct.access = access;
-            acct.identity.fingerprint = Some(*fp);
-            a.insert(login.clone(), acct.clone());
-            Ok((acct, true))
-        }
-        fn reserved_by(&self, name: &str) -> Result<Option<String>, AuthError> {
-            Ok(self
-                .accounts
-                .lock()
-                .unwrap()
-                .get(&name.to_ascii_lowercase())
-                .filter(|a| a.identity.reserve_name)
-                .map(|a| a.login.clone()))
-        }
+            false
+        });
+        (arrived, go)
     }
 
     /// The name the tests' requests are addressed to.
@@ -3469,12 +3341,12 @@ mod tests {
         IdentityState::new(
             ServerKey::from_seed(&[5u8; 32]),
             cfg,
-            MemAuth::new(),
+            accounts(),
             Arc::new(hxd_core::Core::new()),
         )
     }
 
-    fn state_with(mut cfg: IdentityConfig, auth: Arc<MemAuth>) -> IdentityState {
+    fn state_with(mut cfg: IdentityConfig, auth: Arc<Accounts>) -> IdentityState {
         cfg.hosts.push(TEST_HOST.into());
         IdentityState::new(
             ServerKey::from_seed(&[5u8; 32]),
@@ -3734,8 +3606,7 @@ mod tests {
             let core = Arc::new(hxd_core::Core::new().with_record_cache(cache.clone()));
             let mut cfg = IdentityConfig::default();
             cfg.hosts.push(TEST_HOST.into());
-            let bare =
-                IdentityState::new(ServerKey::from_seed(&[5; 32]), cfg, MemAuth::new(), core);
+            let bare = IdentityState::new(ServerKey::from_seed(&[5; 32]), cfg, accounts(), core);
             let registrars = Registrars::new(
                 RegistrarsConfig {
                     keys: HashMap::new(),
@@ -3754,7 +3625,7 @@ mod tests {
             let trusting = IdentityState::new(
                 ServerKey::from_seed(&[5; 32]),
                 cfg,
-                MemAuth::new(),
+                accounts(),
                 Arc::new(hxd_core::Core::new()),
             )
             .with_registrars(Arc::new(registrars));
@@ -3991,14 +3862,8 @@ mod tests {
         for (case, conflict, held) in cases {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("successors");
-            let auth = MemAuth::new();
-            auth.accounts
-                .lock()
-                .unwrap()
-                .get_mut("alice")
-                .unwrap()
-                .identity
-                .fingerprint = Some(f0.0);
+            let auth = accounts();
+            link_to(&auth, "alice", f0.0);
             let cfg = || IdentityConfig {
                 anchors: Some(path.clone()),
                 unattested: Unattested::Guest,
@@ -4085,15 +3950,14 @@ mod tests {
         stored: bool,
         mut cfg: IdentityConfig,
         path: std::path::PathBuf,
-    ) -> (IdentityState, Arc<MemAuth>, Arc<MemoryRelationships>) {
-        let auth = MemAuth::new();
-        auth.accounts
-            .lock()
-            .unwrap()
-            .get_mut("alice")
-            .unwrap()
-            .identity
-            .fingerprint = Some(keys[0].0);
+    ) -> (
+        IdentityState,
+        Arc<Accounts>,
+        Arc<Failing>,
+        Arc<MemoryRelationships>,
+    ) {
+        let (auth, db) = store_accounts();
+        link_to(&auth, "alice", keys[0].0);
         cfg.anchors = Some(path);
         cfg.hosts.push(TEST_HOST.into());
         let friends = Arc::new(MemoryRelationships::new());
@@ -4114,10 +3978,10 @@ mod tests {
                 .unwrap()
                 .rotate(&pair[0], &pair[1], None, None));
         }
-        (st, auth, friends)
+        (st, auth, db, friends)
     }
 
-    fn linked(auth: &MemAuth) -> Option<[u8; 32]> {
+    fn linked(auth: &Accounts) -> Option<[u8; 32]> {
         auth.lookup("alice").unwrap().identity.fingerprint
     }
 
@@ -4137,16 +4001,14 @@ mod tests {
         }
         .sign(&k0, &k1)
         .unwrap();
-        let (st, auth, friends) = rotating_state(
+        let (st, auth, db, friends) = rotating_state(
             &[f0, f1],
             true,
             IdentityConfig::default(),
             dir.path().join("successors"),
         );
         let anchors = st.anchors.as_ref().unwrap();
-        let (arrive, arrived) = std::sync::mpsc::channel();
-        let (go, wait) = std::sync::mpsc::channel();
-        *auth.park_link.lock().unwrap() = Some((arrive, wait));
+        let (arrived, go) = park_link(&db);
         std::thread::scope(|t| {
             let finishing = t.spawn(|| st.finish_rotation(f0, f1, false));
             arrived.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -4258,10 +4120,8 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("successors");
-        let auth = MemAuth::new();
-        (auth.accounts.lock().unwrap().get_mut("alice").unwrap())
-            .identity
-            .fingerprint = Some(f0.0);
+        let auth = accounts();
+        link_to(&auth, "alice", f0.0);
         let friends = Arc::new(MemoryRelationships::new());
         let failing = Arc::new(hxd_core::relationships::failing::Failing::new(
             friends.clone(),
@@ -4326,10 +4186,8 @@ mod tests {
         {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("successors");
-            let auth = MemAuth::new();
-            (auth.accounts.lock().unwrap().get_mut("alice").unwrap())
-                .identity
-                .fingerprint = Some(f0.0);
+            let auth = accounts();
+            link_to(&auth, "alice", f0.0);
             let friends = Arc::new(MemoryRelationships::new());
             let failing = Arc::new(hxd_core::relationships::failing::Failing::new(
                 friends.clone(),
@@ -4413,10 +4271,8 @@ mod tests {
         let path = dir.path().join("successors");
         // A->B's record line, whose rotation line a cut write never wrote.
         std::fs::write(&path, format!("{fa} => record {fb} {}\n", b64(&to_b))).unwrap();
-        let auth = MemAuth::new();
-        (auth.accounts.lock().unwrap().get_mut("alice").unwrap())
-            .identity
-            .fingerprint = Some(fa.0);
+        let auth = accounts();
+        link_to(&auth, "alice", fa.0);
         let friends = Arc::new(MemoryRelationships::new());
         let failing = Arc::new(hxd_core::relationships::failing::Failing::new(
             friends.clone(),
@@ -4455,15 +4311,13 @@ mod tests {
             Fingerprint([2; 32]),
             Fingerprint([3; 32]),
         );
-        let (st, auth, _) = rotating_state(
+        let (st, auth, db, _) = rotating_state(
             &[a, b],
             true,
             IdentityConfig::default(),
             dir.path().join("successors"),
         );
-        let (arrive, arrived) = std::sync::mpsc::channel();
-        let (go, wait) = std::sync::mpsc::channel();
-        *auth.park_link.lock().unwrap() = Some((arrive, wait));
+        let (arrived, go) = park_link(&db);
         std::thread::scope(|t| {
             let first = t.spawn(|| st.finish_rotation(a, b, false));
             arrived.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -4488,15 +4342,14 @@ mod tests {
     fn a_rotation_recorded_after_a_pass_listed_its_own_holds_it_back() {
         let dir = tempfile::tempdir().unwrap();
         let [a, b, c] = [1u8, 2, 3].map(|s| Fingerprint([s; 32]));
-        let (st, auth, _) = rotating_state(
+        let (st, auth, _, _) = rotating_state(
             &[a, b],
             true,
             IdentityConfig::default(),
             dir.path().join("s"),
         );
-        let mut theirs = account("yan", false);
-        theirs.identity.fingerprint = Some(b.0);
-        auth.accounts.lock().unwrap().insert("yan".into(), theirs);
+        add(&auth, row_granting("yan", AccessBits::empty()), false);
+        link_to(&auth, "yan", b.0);
         let anchors = st.anchors.as_ref().unwrap();
         let listed = anchors.unmoved(None);
         assert_eq!(listed, [(a, b)]);
@@ -4525,21 +4378,19 @@ mod tests {
     fn a_rotation_whose_link_cannot_move_moves_nothing_and_is_finished_later() {
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (Fingerprint([1; 32]), Fingerprint([2; 32]));
-        let (st, auth, friends) = rotating_state(
+        let (st, auth, db, friends) = rotating_state(
             &[a, b],
             true,
             IdentityConfig::default(),
             dir.path().join("successors"),
         );
-        auth.fail_link
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        fail_link(&db, true);
         st.finish_rotation(a, b, false);
         let anchors = st.anchors.as_ref().unwrap();
         assert_eq!(anchors.unmoved(None), [(a, b)], "not done");
         assert_eq!(linked(&auth), Some(a.0), "the link stays");
         assert_eq!(friends.moved(&a.0).unwrap(), a.0, "nothing moved");
-        auth.fail_link
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        fail_link(&db, false);
         st.finish_rotations(None, false);
         assert!(anchors.unmoved(None).is_empty(), "done");
         assert_eq!(linked(&auth), Some(b.0), "the link moved");
@@ -4548,19 +4399,32 @@ mod tests {
 
     #[test]
     fn a_rotation_an_unfinished_delete_held_up_is_finished_by_the_owed_tick() {
-        use hxd_core::AuthBackend;
+        use hxd_core::account_store::AccountStore;
         let dir = tempfile::tempdir().unwrap();
-        let accounts = dir.path().join("accounts");
-        std::fs::create_dir(&accounts).unwrap();
         let (a, b) = (Fingerprint([1; 32]), Fingerprint([2; 32]));
-        let file =
-            |fp: Fingerprint| format!("password = \"pw\"\n[identity]\nfingerprint = \"{fp}\"\n");
-        std::fs::write(accounts.join("alice.toml"), file(a)).unwrap();
-        // Bob's delete, made and not finished, of an account linking the
-        // key alice's rotates to.
-        std::fs::write(accounts.join("bob.toml.deleting"), file(b)).unwrap();
-        let files = Arc::new(hxd_auth_file::FileAuth::new(&accounts));
-        let core = hxd_core::Core::new().with_admin(files.clone());
+        let db = Arc::new(MemoryDb::new());
+        let mut parts = hxd_core::accounts::account_parts("alice", AccessBits::empty(), Some(a.0));
+        parts.extend(hxd_core::accounts::account_parts(
+            "bob",
+            AccessBits::empty(),
+            Some(b.0),
+        ));
+        let expect = Vec::new();
+        db.commit(&StoreTx { expect, parts }).unwrap();
+        // Bob's delete, of an account linking the key alice's rotates
+        // to, made by a server that stopped before any of its jobs ran.
+        let deleting = Accounts::for_test(db.clone());
+        let core = hxd_core::Core::new().with_admin(deleting);
+        core.operator_account_delete("bob").unwrap();
+        drop(core);
+        // The server started again, its writers yet to be ticked.
+        let accounts = Accounts::for_test(db.clone());
+        let core = hxd_core::Core::new()
+            .with_admin(accounts.clone())
+            .with_job_writers(db.clone(), Default::default());
+        accounts
+            .install_through(core.job_outbox().unwrap())
+            .unwrap();
         let cfg = IdentityConfig {
             anchors: Some(dir.path().join("successors")),
             hosts: vec![TEST_HOST.into()],
@@ -4569,36 +4433,40 @@ mod tests {
         let st = IdentityState::new(
             ServerKey::from_seed(&[5u8; 32]),
             cfg,
-            files.clone(),
+            accounts.clone(),
             Arc::new(core),
         );
         assert!(st.anchors.as_ref().unwrap().rotate(&a, &b, None, None));
         st.finish_rotations(None, false);
-        let linking = || files.find_by_fingerprint(&b.0).unwrap().map(|x| x.login);
+        let linking = || accounts.find_by_fingerprint(&b.0).unwrap().map(|x| x.login);
         assert_eq!(linking(), None, "held by the delete");
-        st.owed_tick();
+        let purges = || accounts.undone_jobs(&hxd_core::outbox::StoreName::ALL);
+        assert!(purges() > 0, "its purges owed");
+        // Ticked until it lands: the writers finish the jobs a tick
+        // hands them on threads of their own.
+        let until = Instant::now() + Duration::from_secs(10);
+        while linking().is_none() && Instant::now() < until {
+            st.owed_tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(linking().as_deref(), Some("alice"), "landed by the tick");
+        assert_eq!(purges(), 0, "its purges done");
     }
 
-    /// Z->A and A->B, whose links could not move, pending behind B->C,
-    /// which finished: what both move lands on C, with a relationship
-    /// store to say where B's rows went or without one.
+    /// Z->A and A->B pending behind B->C, which finished, each landing
+    /// through a rotation not yet finished when it was asked: what both
+    /// move lands on C, with a relationship store to say where B's rows
+    /// went or without one.
     fn pending_behind_its_successor(
         stored: bool,
         cfg: IdentityConfig,
         path: std::path::PathBuf,
-    ) -> (IdentityState, Arc<MemAuth>, Fingerprint) {
+    ) -> (IdentityState, Arc<Accounts>, Arc<Failing>, Fingerprint) {
         let keys = [1u8, 2, 3, 4].map(|s| IdentityKey::from_seed(&[s; 32]).fingerprint());
         let [z, a, b, c] = keys;
-        let (st, auth, _) = rotating_state(&keys, stored, cfg, path);
-        let fail = |on| {
-            auth.fail_link
-                .store(on, std::sync::atomic::Ordering::Relaxed)
-        };
-        fail(true);
+        let (st, auth, db, _) = rotating_state(&keys, stored, cfg, path);
         st.finish_rotation(z, a, false);
         st.finish_rotation(a, b, false);
-        fail(false);
         st.finish_rotation(b, c, false);
         let pending: HashSet<_> = st
             .anchors
@@ -4608,7 +4476,7 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!(pending, HashSet::from([(z, a), (a, b)]));
-        (st, auth, c)
+        (st, auth, db, c)
     }
 
     #[test]
@@ -4620,7 +4488,7 @@ mod tests {
                 unattested: Unattested::Allow,
                 ..Default::default()
             };
-            let (st, auth, c) = pending_behind_its_successor(stored, cfg, dir.path().join("s"));
+            let (st, auth, db, c) = pending_behind_its_successor(stored, cfg, dir.path().join("s"));
             let (id, dev) = (
                 IdentityKey::from_seed(&[4; 32]),
                 DeviceKey::from_seed(&[9; 32]),
@@ -4637,18 +4505,16 @@ mod tests {
                 )
                 .map(|(_, ident)| ident.account)
             };
-            let accounts = || auth.accounts.lock().unwrap().len();
+            let accounts = || auth.list_accounts().unwrap().len();
             let before = accounts();
-            auth.fail_link
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            fail_link(&db, true);
             assert_eq!(
                 auth_c(),
                 Err(AuthRefused::Backend),
                 "{stored}: refused while they wait"
             );
             assert_eq!(accounts(), before, "{stored}: no second account");
-            auth.fail_link
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+            fail_link(&db, false);
             assert_eq!(auth_c(), Ok(Some("alice".into())), "{stored}");
             assert_eq!(accounts(), before, "{stored}: no second account");
             assert_eq!(linked(&auth), Some(c.0), "{stored}");
@@ -4659,7 +4525,7 @@ mod tests {
     fn finishing_the_rotations_to_a_key_finishes_those_that_land_on_it() {
         for stored in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            let (st, auth, c) = pending_behind_its_successor(
+            let (st, auth, _, c) = pending_behind_its_successor(
                 stored,
                 IdentityConfig::default(),
                 dir.path().join("s"),
@@ -4676,18 +4542,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let keys = [1u8, 2, 3].map(|s| Fingerprint([s; 32]));
         let [a, b, c] = keys;
-        let (st, auth, _) =
+        let (st, auth, db, _) =
             rotating_state(&keys, true, IdentityConfig::default(), dir.path().join("s"));
-        let mut theirs = account("yan", false);
-        theirs.identity.fingerprint = Some(b.0);
-        auth.accounts.lock().unwrap().insert("yan".into(), theirs);
+        add(&auth, row_granting("yan", AccessBits::empty()), false);
+        link_to(&auth, "yan", b.0);
         let anchors = st.anchors.as_ref().unwrap();
         let of = |login| auth.lookup(login).unwrap().identity.fingerprint;
-        *auth.fail_link_of.lock().unwrap() = Some("yan".into());
+        db.before_commit(|tx| moves_link(tx, Some("yan")));
         st.finish_rotations(None, false);
         assert_eq!(of("alice"), Some(a.0), "alice's waits for yan's");
         assert_eq!(anchors.unmoved(None).len(), 2, "neither done");
-        *auth.fail_link_of.lock().unwrap() = None;
+        db.before_commit(|_| false);
         st.finish_rotations(None, false);
         assert!(anchors.unmoved(None).is_empty(), "both done");
         assert_eq!(of("yan"), Some(c.0));
@@ -5158,7 +5023,7 @@ mod tests {
                     hosts: hosts.clone(),
                     ..Default::default()
                 },
-                MemAuth::new(),
+                accounts(),
                 Arc::new(hxd_core::Core::new()),
             );
             let ch = st.issue_challenge().unwrap();
@@ -5221,14 +5086,12 @@ mod tests {
         // not link it — self-linking off here — used to get a token, and
         // the ng `login` behind it landed as an identity-tagged guest,
         // which is what `deny` exists to refuse.
-        let auth = MemAuth::new();
-        auth.accounts
-            .lock()
-            .unwrap()
-            .get_mut("alice")
-            .unwrap()
-            .identity
-            .allow_self_link = false;
+        let auth = accounts();
+        auth.put(vec![TxPart::UpdateAccount(AccountRow {
+            login: "alice".into(),
+            allow_self_link: Some(false),
+            ..AccountRow::default()
+        })]);
         let st = state_with(
             IdentityConfig {
                 new_accounts: NewAccounts::Deny,
@@ -5301,17 +5164,17 @@ mod tests {
 
     #[test]
     fn credentials_of_an_account_that_refuses_the_link_leave_the_linked_one() {
-        let auth = MemAuth::new();
+        let auth = accounts();
         let id = IdentityKey::from_seed(&[1u8; 32]);
         let dev = DeviceKey::from_seed(&[2u8; 32]);
-        let mut kiosk = account("kiosk", true);
-        kiosk.identity.identity_login = false;
-        kiosk.identity.allow_self_link = false;
-        {
-            let mut a = auth.accounts.lock().unwrap();
-            a.insert("kiosk".into(), kiosk);
-            a.get_mut("alice").unwrap().identity.fingerprint = Some(id.fingerprint().0);
-        }
+        let kiosk = AccountRow {
+            login: "kiosk".into(),
+            identity_login: Some(false),
+            allow_self_link: Some(false),
+            ..AccountRow::default()
+        };
+        add(&auth, kiosk, true);
+        link_to(&auth, "alice", id.fingerprint().0);
         let st = state_with(IdentityConfig::default(), auth.clone());
         let (card, cert) = objects(&id, &dev);
         let proof = proof_for(&st, &dev);
@@ -5332,10 +5195,13 @@ mod tests {
 
     #[test]
     fn a_link_its_account_would_refuse_is_never_written() {
-        let auth = MemAuth::new();
-        let mut kiosk = account("kiosk", true);
-        kiosk.identity.identity_login = false;
-        auth.accounts.lock().unwrap().insert("kiosk".into(), kiosk);
+        let auth = accounts();
+        let kiosk = AccountRow {
+            login: "kiosk".into(),
+            identity_login: Some(false),
+            ..AccountRow::default()
+        };
+        add(&auth, kiosk, true);
         let st = state_with(IdentityConfig::default(), auth.clone());
         let id = IdentityKey::from_seed(&[1u8; 32]);
         let dev = DeviceKey::from_seed(&[2u8; 32]);
@@ -5362,7 +5228,7 @@ mod tests {
 
     #[test]
     fn linking_at_auth_then_linked_outcome_then_unlink() {
-        let auth = MemAuth::new();
+        let auth = accounts();
         let st = state_with(IdentityConfig::default(), auth.clone());
         let id = IdentityKey::from_seed(&[1u8; 32]);
         let dev = DeviceKey::from_seed(&[2u8; 32]);
@@ -5485,7 +5351,8 @@ mod tests {
         assert_eq!(guest.status(), AuthRefused::LoginFailed.status());
         // A password check with no place free is the server's busy
         // answer, at link and at auth alike, never a server error.
-        let busy = st.link(&ident, "busy", b"pw").unwrap_err();
+        let held = auth.hold_verifies();
+        let busy = st.link(&ident, "alice", b"pw").unwrap_err();
         assert_eq!(
             (busy, busy.code(), busy.status()),
             (AuthRefused::Busy, "rate_limited", 429)
@@ -5498,28 +5365,24 @@ mod tests {
             Some(TEST_HOST),
             AuthRequest {
                 classic: Some(ClassicLogin {
-                    login: "busy",
+                    login: "alice",
                     password: b"pw",
                 }),
                 ..Default::default()
             },
         );
         assert_eq!(busy.unwrap_err(), AuthRefused::Busy);
+        drop(held);
 
         // Link after auth, then a password-less account can't be unlinked.
         assert_eq!(st.link(&ident, "alice", b"pw").unwrap().login, "alice");
-        auth.accounts
-            .lock()
-            .unwrap()
-            .get_mut("alice")
-            .unwrap()
-            .has_password = false;
+        auth.put(vec![password::clear("alice")]);
         assert_eq!(st.unlink(&ident).unwrap_err(), AuthRefused::WouldOrphan);
     }
 
     #[test]
     fn new_accounts_create_makes_a_linked_account() {
-        let auth = MemAuth::new();
+        let auth = accounts();
         let reg = ServerKey::from_seed(&[3u8; 32]);
         let mut cfg = IdentityConfig {
             new_accounts: NewAccounts::Create,

@@ -2,7 +2,7 @@
 //! a failed commit leaves.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::{AccountStore, Committed, Snapshot, StoreTx};
 use crate::inbox::StoreError;
@@ -15,7 +15,10 @@ pub struct Failing {
     /// Counting down to the one commit that fails, at 1; 0 for none.
     nth: AtomicU32,
     failed: AtomicBool,
+    before: Mutex<Option<Before>>,
 }
+
+type Before = Arc<dyn Fn(&StoreTx) -> bool + Send + Sync>;
 
 impl Failing {
     pub fn new(inner: Arc<dyn AccountStore>) -> Self {
@@ -24,6 +27,7 @@ impl Failing {
             fail: AtomicU32::new(0),
             nth: AtomicU32::new(0),
             failed: AtomicBool::new(false),
+            before: Mutex::new(None),
         }
     }
 
@@ -38,6 +42,13 @@ impl Failing {
         self.nth.store(0, Ordering::SeqCst);
     }
 
+    /// Each commit from now handed to `f` first, which may hold it, and
+    /// failed where `f` answers true: for a commit picked by what it
+    /// writes.
+    pub fn before_commit(&self, f: impl Fn(&StoreTx) -> bool + Send + Sync + 'static) {
+        *self.before.lock().unwrap() = Some(Arc::new(f));
+    }
+
     /// Whether the commit [`Self::fail_nth`] named has failed.
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::SeqCst)
@@ -50,6 +61,10 @@ impl AccountStore for Failing {
     }
 
     fn commit_then(&self, tx: &StoreTx, then: &mut dyn FnMut()) -> Result<Committed, StoreError> {
+        let before = self.before.lock().unwrap().clone();
+        if before.is_some_and(|f| f(tx)) {
+            return Err(StoreError("injected".into()));
+        }
         let n = self.nth.load(Ordering::SeqCst);
         if n > 0 {
             self.nth.store(n - 1, Ordering::SeqCst);
