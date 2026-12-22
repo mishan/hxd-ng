@@ -107,20 +107,17 @@ fn accounts(dir: &Path, alice: &Person, bob: &Person) -> std::path::PathBuf {
 async fn start(dir: &Path, alice: &Person, bob: &Person, anchors: bool, messaging: bool) -> Server {
     let accounts = accounts(dir, alice, bob);
     let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
-    let (auth, admin, directory) = {
-        let a = hxd::accounts_on_store(dir, &accounts, None).unwrap();
-        (
-            a.clone() as Arc<dyn hxd_core::AuthBackend>,
-            a.clone() as Arc<dyn hxd_core::AccountAdmin>,
-            a as Arc<dyn hxd_core::AccountDirectory>,
-        )
-    };
+    let auth = hxd::accounts_on_store(dir, &accounts, None).unwrap();
     let core = Arc::new(
         Core::new()
-            .with_inbox(store.clone(), directory, hxd_core::InboxPolicy::default())
+            .with_inbox(
+                store.clone(),
+                auth.clone(),
+                hxd_core::InboxPolicy::default(),
+            )
             .with_relationships(store.clone())
             .with_record_cache(store)
-            .with_admin(admin)
+            .with_admin(auth.clone())
             .with_messaging(MessagingPolicy {
                 enabled: messaging,
                 presence_debounce: Duration::from_millis(50),

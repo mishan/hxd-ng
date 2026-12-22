@@ -143,10 +143,8 @@ roster not. An act asks under the hold whether its session is being
 ended (`Core::friend_act`), as a send does under `flushing`, so a
 rotation that ends its sessions under the one and then takes the other
 leaves none of their writes behind; and whether its account still
-links the key it acts under, from a mark on the session that an unlink,
-a link and an account read back set, never from a read of the account,
-once `Core::account_settled` has had a login's last word. A new writer
-of an account's link marks its sessions too. A rotation holds `rotations` from
+links the key it acts under, from the accounts' view, which every change
+of a link swaps under the hold. A rotation holds `rotations` from
 start to end, so none of its destination onward lands while it moves
 anything. Locks go `account_writes` (an account write or delete, the
 tick finishing one, an unlink, a link and a rotation from start to end

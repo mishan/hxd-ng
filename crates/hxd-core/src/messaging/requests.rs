@@ -468,7 +468,9 @@ impl Core {
         // `route` looked is seen here or deletes what this stores, and
         // the bounds are read and the ledger written as one.
         let writing = self.friend_act(uid)?;
-        self.still_account(&writing, them)?;
+        if !self.still_account(&writing, them) {
+            return Err(MessagingError::AccountNotFound);
+        }
         if rel.is_blocked(them, me).map_err(store_failed)? {
             return Err(MessagingError::AccountNotFound);
         }
@@ -619,8 +621,9 @@ impl Core {
         let now = self.clock.wall();
         // Under the lock a block's cleanup takes, as a request is stored.
         let writing = self.friend_act(uid)?;
-        self.still_account(&writing, them)
-            .map_err(|_| MessagingError::NoSuchRequest)?;
+        if !self.still_account(&writing, them) {
+            return Err(MessagingError::NoSuchRequest);
+        }
         if rel.is_blocked(them, me).map_err(store_failed)?
             || rel.is_blocked(me, them).map_err(store_failed)?
         {
@@ -830,8 +833,9 @@ impl Core {
             }
             RequestAction::Delete if waiting => {
                 let writing = self.friend_act(uid)?;
-                self.still_account(&writing, &them)
-                    .map_err(|_| MessagingError::NoSuchRequest)?;
+                if !self.still_account(&writing, &them) {
+                    return Err(MessagingError::NoSuchRequest);
+                }
                 inbox
                     .delete_requests(&me.mailbox, &them)
                     .map_err(store_failed)?;
@@ -840,8 +844,9 @@ impl Core {
             }
             RequestAction::End => {
                 let writing = self.friend_act(uid)?;
-                self.still_account(&writing, &them)
-                    .map_err(|_| MessagingError::NoSuchRequest)?;
+                if !self.still_account(&writing, &them) {
+                    return Err(MessagingError::NoSuchRequest);
+                }
                 rel.end_approval(&me.mailbox, &them)
                     .map_err(store_failed)?
                     .ok_or(MessagingError::NoSuchRequest)?;
@@ -1132,10 +1137,8 @@ impl Core {
                 .map_err(store_failed)?;
             // What a deleted account left waiting goes, and holds nothing
             // a later holder of its login would meet.
-            match self.still_account(&writing, &from) {
-                Ok(()) => self.hold_sender(&me.mailbox, &from)?,
-                Err(MessagingError::AccountNotFound) => {}
-                Err(e) => return Err(e),
+            if self.still_account(&writing, &from) {
+                self.hold_sender(&me.mailbox, &from)?;
             }
             cleared.deleted += 1;
         }

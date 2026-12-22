@@ -1406,7 +1406,7 @@ No login, act or lookup reads the store; each reads the view. That is
 what `AccountDirectory` answers for every private message, news
 notification and moderation check, what `reserved_by` answers for every
 nick, what HOPE's `resolve` walks, and what #511's `holds_its_key` reads
-for a session not yet settled.
+for every friend act.
 
 The view holds every account. A Hotline server's accounts are few, but
 `new_accounts = create` can make many; at a few hundred bytes resolved, a

@@ -3691,10 +3691,10 @@ impl Core {
         writing: &crate::messaging::FriendWrites<'_>,
         other: &Mailbox,
     ) -> Result<(), ChatError> {
-        self.still_account(writing, other).map_err(|e| match e {
-            crate::messaging::MessagingError::AccountNotFound => ChatError::NoSuchUser,
-            _ => ChatError::ServerError,
-        })
+        match self.still_account(writing, other) {
+            true => Ok(()),
+            false => Err(ChatError::NoSuchUser),
+        }
     }
 
     /// Block or unblock whoever holds `uid` on the roster.

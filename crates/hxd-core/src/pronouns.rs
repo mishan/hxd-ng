@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use crate::account::{Account, DenyMask};
+use crate::account::{Account, AccountAdmin, DenyMask};
 use crate::roster::{Core, RosterInner, Uid, UserSession};
 
 /// The longest value, in characters.

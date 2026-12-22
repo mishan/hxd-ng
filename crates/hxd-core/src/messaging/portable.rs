@@ -3954,7 +3954,7 @@ impl Core {
         unlink: impl FnOnce(&dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
     ) -> Result<T, E> {
         // An account write, so a login that read the link before it reads
-        // the account again once it is on the roster, and is marked.
+        // the account again once it is on the roster.
         let _account = self.begin_account_write();
         let writing = self.friend_writes();
         let owed = RefCell::new(None);
@@ -3976,25 +3976,21 @@ impl Core {
             Ok(())
         });
         if let (Ok(_), Some(ids)) = (&out, owed.into_inner()) {
-            self.key_marks(fingerprint, |_| true);
+            self.follow_links();
             self.unlinked_held(&writing, fingerprint, &ids);
         }
         out
     }
 
-    /// Each session of an account acting under `fingerprint` marked as
-    /// having given it up where `given_up` says so of its login, or as
-    /// holding it, its account as read at login following, so an edit
-    /// given from that copy marks it alike; a guest's key is its own.
-    /// Under the hold, as every act reads it.
-    fn key_marks(&self, fingerprint: &[u8; 32], given_up: impl Fn(&str) -> bool) {
+    /// The account each session carries given the key it links now, once
+    /// a link has changed.
+    pub(crate) fn follow_links(&self) {
+        let Some(accounts) = self.admin.as_deref() else {
+            return;
+        };
         for s in self.roster.lock().unwrap().users.values_mut() {
-            if s.identity != Some(*fingerprint) || s.login == "guest" {
-                continue;
-            }
-            s.key_given_up = given_up(&s.login);
-            if let Some(a) = s.account.as_mut() {
-                a.identity.fingerprint = (!s.key_given_up).then_some(*fingerprint);
+            if let (Some(a), Some(key)) = (s.account.as_mut(), accounts.key_of(&s.login)) {
+                a.identity.fingerprint = key;
             }
         }
     }
@@ -4037,21 +4033,8 @@ impl Core {
         let _account = self.begin_account_write();
         let _writing = self.friend_writes();
         let out = link();
-        // The linking account's sessions that gave the key up hold it
-        // again. One the directory cannot name stays marked, and logs in
-        // again to act.
         if out.is_ok() {
-            let linked = (self.directory.as_ref())
-                .and_then(|d| {
-                    (d.account_by_key(fingerprint))
-                        .inspect_err(|e| warn!("relationships: naming a key's new account: {e}"))
-                        .ok()
-                        .flatten()
-                })
-                .map(|(m, _)| m.login);
-            if let Some(login) = linked {
-                self.key_marks(fingerprint, |l| !l.eq_ignore_ascii_case(&login));
-            }
+            self.follow_links();
         }
         logged(
             "settling an unlink's moot drops",

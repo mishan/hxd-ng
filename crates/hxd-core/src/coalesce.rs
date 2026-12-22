@@ -180,20 +180,20 @@ fn rank(status: SessionStatus) -> u8 {
 impl RosterInner {
     /// Whether `sess` shares a row with its account's other sessions: a
     /// person's own account, logged in to as the identity linked to it
-    /// or, where its file says `personal`, with no identity at all, and
-    /// not the system account or a messenger session. Comparing with the
-    /// account's link keeps a session under a key it does not link apart
-    /// (a guest's identity login, or a snapshot taken before a link
-    /// changed). A mask does not set a session apart: it is the person's
+    /// or, where it is `personal`, with no identity at all, whether or
+    /// not it has linked one since, and not the system account or a
+    /// messenger session. Comparing with the account's link keeps a
+    /// session under a key it does not link apart (a guest's identity
+    /// login). A mask does not set a session apart: it is the person's
     /// (`Core::set_session_mask`).
     fn coalesces(&self, sess: &UserSession) -> bool {
         self.persons.on
             && sess.is_person
             && !sess.system
             && !sess.info.transport.messenger_session
-            && sess.account.as_ref().is_some_and(|a| {
-                a.identity.fingerprint == sess.identity
-                    && (a.identity.fingerprint.is_some() || a.config.personal)
+            && sess.account.as_ref().is_some_and(|a| match sess.identity {
+                Some(key) => a.identity.fingerprint == Some(key),
+                None => a.config.personal,
             })
     }
 

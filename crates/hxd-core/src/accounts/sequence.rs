@@ -4,13 +4,16 @@
 //! whatever failed in it:
 //!
 //! 1. an act or a login answered with an error leaves the store, the view
-//!    and every session as they were, and tells nothing; a login racing
+//!    and every session as they were, and tells nothing, but for what an
+//!    unlink owes, written before its account commit and moot should that
+//!    fail; a login racing
 //!    an act has attached by the time it is refused, so it is held to
 //!    this through its racing act alone, and to 2 to 4 as a whole;
 //! 2. the view is what a fresh load of the store builds;
 //! 3. every session on the roster carries its account as the view
 //!    resolves it, no session is left for a login the view lacks, and one
-//!    acting under a key its account no longer links has given it up;
+//!    may act for its account exactly while the account links the key it
+//!    acts under;
 //! 4. every session was last told the account the view holds for it.
 //!
 //! And with nothing failing, ticks until quiet leave no job pending and
@@ -30,13 +33,16 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::access::bit;
 use crate::account::resolve::{AccountRow, Role};
-use crate::account::{Account, AccountEdit, AuthBackend, Proof, RoleEdit};
+use crate::account::{
+    Account, AccountEdit, AuthBackend, AuthError, LinkOutcome, Proof, RoleEdit, UnlinkOutcome,
+};
 use crate::account_store::failing::Failing as AccountsFailing;
 use crate::account_store::{link, password, AccountStore, Committed, Snapshot, StoreTx, TxPart};
 use crate::accounts::Accounts;
 use crate::admin::WriteMode;
 use crate::inbox::Mailbox;
 use crate::inbox::StoreError;
+use crate::messaging::MessagingError;
 use crate::outbox::{conformance, JobRow, JobStore, Outbox, StoreName, Writer};
 use crate::relationships::failing::Failing as RelationshipsFailing;
 use crate::roster::{AttachInfo, Event, Uid};
@@ -67,7 +73,8 @@ impl AccountStore for Counted {
 }
 
 const LOGINS: [&str; 3] = ["root", "alice", "bob"];
-const KEY: [u8; 32] = [1; 32];
+/// The key each of [`LOGINS`] links, when it links one.
+const KEYS: [[u8; 32]; 3] = [[3; 32], [2; 32], [1; 32]];
 /// How many sessions a login keeps at most: more add nothing a check
 /// reads.
 const SESSIONS: usize = 2;
@@ -100,19 +107,23 @@ pub enum Act {
     RoleWrite(u32),
     RoleDelete,
     Delete,
+    Unlink,
+    Link,
 }
 
 impl Step {
     pub fn of(n: u32) -> (Step, usize) {
         let who = 1 + (n & 1) as usize;
         let v = n >> 5;
-        let act = |k: u32| match k % 6 {
+        let act = |k: u32| match k % 8 {
             0 => Act::Edit(v),
             1 => Act::Password(v),
             2 => Act::Pronouns(v),
             3 => Act::RoleWrite(v),
             4 => Act::RoleDelete,
-            _ => Act::Delete,
+            5 => Act::Delete,
+            6 => Act::Unlink,
+            _ => Act::Link,
         };
         let step = match (n >> 1) & 15 {
             0 => Step::Login { right: v % 4 != 3 },
@@ -121,6 +132,7 @@ impl Step {
             8 => Step::RacingDelete,
             9 => Step::Restart,
             10 | 11 => Step::Clock(1 + u64::from(v % 12)),
+            k @ 13..=14 => Step::Act(act(k - 7)),
             _ => Step::Tick,
         };
         (step, who)
@@ -148,9 +160,8 @@ pub struct Ran {
     /// Commits made around the failing store once the run is set up: a
     /// commit there is one no failure can reach.
     pub raw_commits: usize,
-    /// Check 3's key half: a session whose account no longer links the
-    /// key it acts under. No step reaches it until an unlink is one, so
-    /// it is counted and not yet required.
+    /// Check 3's key half: a session refused, its account no longer
+    /// linking the key it acts under.
     pub keys: usize,
     pub told: usize,
     pub quiet: usize,
@@ -212,7 +223,7 @@ impl Ran {
             injected,
             later_commit,
             later_call,
-            keys: _,
+            keys,
             others: _,
             others_due: _,
             raw_commits,
@@ -228,6 +239,7 @@ impl Ran {
                 injected,
                 later_commit,
                 later_call,
+                keys,
             ]
             .iter()
             .all(|n| *n > 0),
@@ -301,9 +313,11 @@ fn granting(v: u32) -> AccessBits {
     bits
 }
 
-/// The account as check 4 compares it: its pronouns as a row shows them.
+/// The account as check 4 compares it: its pronouns as a row shows them,
+/// and no key, a change of which no session is told.
 fn shown(account: &Account) -> Account {
     let mut a = account.clone();
+    a.identity.fingerprint = None;
     a.pronouns = crate::pronouns::shown(account, &Default::default());
     a
 }
@@ -336,7 +350,7 @@ impl Run {
             parts.push(TxPart::CreateAccount(row, UNIX_EPOCH));
             parts.push(password::set(login, pw, &hasher, None).unwrap());
         }
-        parts.push(link::link("bob", KEY));
+        parts.push(link::link("bob", KEYS[2]));
         let tx = StoreTx {
             expect: Vec::new(),
             parts,
@@ -435,7 +449,7 @@ impl Run {
             .authenticate(login, Proof::Plain(given.as_bytes()));
         if let Some(act) = racing {
             // Its own answer is the step's to check, not the login's.
-            let _ = self.checked(|run| run.act(act, who));
+            let _ = self.act_checked(act, who);
         }
         let account = read.map_err(|e| format!("{e:?}"))?;
         let (uid, rx) = self
@@ -548,6 +562,25 @@ impl Run {
             }
             Act::RoleDelete => (self.core.role_delete(root, "mods")).map_err(|x| e(&x)),
             Act::Delete => (self.core.account_delete(root, login)).map_err(|x| e(&x)),
+            Act::Unlink => {
+                let out = self.core.friendships_unlinking(&KEYS[who], |owe| {
+                    let owe = || owe().map_err(|e| AuthError::Backend(e.to_string()));
+                    self.accounts.unlink_identity(&KEYS[who], &owe)
+                });
+                match out {
+                    Ok(UnlinkOutcome::Unlinked(_)) => Ok(()),
+                    other => Err(e(&other.map(|_| "not unlinked"))),
+                }
+            }
+            Act::Link => {
+                let out = (self.core).friendships_linking(&KEYS[who], || {
+                    (self.accounts).link_identity(login, &KEYS[who], &|| Ok(()))
+                });
+                match out {
+                    Ok(LinkOutcome::Linked(_)) => Ok(()),
+                    other => Err(e(&other.map(|_| "not linked"))),
+                }
+            }
         }
     }
 
@@ -591,8 +624,28 @@ impl Run {
         Ok(())
     }
 
-    /// The core's store, the view and every session, as text.
-    fn state(&self) -> String {
+    /// The core's store, the view and every session, as text; of the
+    /// store, where `but_owed`, its accounts, their jobs and every
+    /// account's relationships, and not what is owed them.
+    fn state(&self, but_owed: bool) -> String {
+        let store = match but_owed {
+            true => {
+                let wall = self.core.clock.wall();
+                let of = |m: Mailbox| {
+                    let rel = &self.stores.relationships;
+                    let rows = rel.relationships(&m, wall).unwrap();
+                    (rows, rel.naming(&m, wall).unwrap())
+                };
+                let rows = LOGINS.iter().zip(KEYS).map(|(login, key)| {
+                    let keyed = Mailbox::identified(*login, key);
+                    (of(Mailbox::login(*login)), of(keyed))
+                });
+                let accounts = self.stores.accounts.load().unwrap();
+                let jobs = StoreName::ALL.map(|s| self.stores.accounts.jobs(s, 0).unwrap());
+                format!("{accounts:?} {jobs:?} {:?}", rows.collect::<Vec<_>>())
+            }
+            false => (self.dump)(),
+        };
         let mut sessions: Vec<String> = (self.core.roster.lock().unwrap().users.iter())
             .map(|(uid, s)| format!("{uid} {:?} {:?} {:?}", s.access, s.account, s.info))
             .collect();
@@ -607,10 +660,7 @@ impl Run {
             .map(|(login, at)| (login.clone(), *at))
             .collect();
         let roles_note = *self.core.roles_note.lock().unwrap();
-        format!(
-            "{}\n{accounts:?}\n{sessions:?}\n{turns:?}\n{roles_note:?}",
-            (self.dump)()
-        )
+        format!("{store}\n{accounts:?}\n{sessions:?}\n{turns:?}\n{roles_note:?}")
     }
 
     /// What each session was told since last asked, taken into what it
@@ -671,15 +721,35 @@ impl Run {
     /// `f`, held to check 1 if it answers an error: nothing it could
     /// change changed, and nobody was told anything.
     fn checked(&mut self, f: impl FnOnce(&mut Run) -> Result<(), String>) -> Result<(), String> {
+        self.checked_but(false, f)
+    }
+
+    /// `act`, checked. An unlink writes what it owes before its account
+    /// commit, so one failing there leaves that owed, moot, and a link
+    /// refused settles it: neither is held to the relationships.
+    fn act_checked(&mut self, act: Act, who: usize) -> Result<(), String> {
+        let owes = matches!(act, Act::Unlink | Act::Link);
+        self.checked_but(owes, |run| run.act(act, who))
+    }
+
+    fn checked_but(
+        &mut self,
+        but_owed: bool,
+        f: impl FnOnce(&mut Run) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.drain();
         let was = self.injected();
-        let before = self.state();
+        let before = self.state(but_owed);
         let answer = f(self);
         let fired = !was && self.injected();
         self.fired_in_act |= fired;
         if let Err(why) = &answer {
             let what = format!("an act answered {why}");
-            assert_eq!(self.state(), before, "{what}: an error left a change");
+            assert_eq!(
+                self.state(but_owed),
+                before,
+                "{what}: an error left a change"
+            );
             assert_eq!(self.drain(), 0, "{what}: an error told something");
             self.ran.unchanged += 1;
             if fired {
@@ -700,6 +770,7 @@ impl Run {
         if self.sessions.iter().any(|s| s.login != "root") {
             self.ran.others_due += 1;
         }
+        let mut acting = Vec::new();
         let r = self.core.roster.lock().unwrap();
         for (uid, s) in r.users.iter().filter(|(_, s)| !s.system && !s.kicked) {
             let view = self.accounts.lookup(&s.login);
@@ -711,10 +782,8 @@ impl Run {
                 Some(&view),
                 "{what}: session {uid}'s account is not the view's"
             );
-            if let Some(key) = s.identity.filter(|k| view.identity.fingerprint != Some(*k)) {
-                assert!(s.key_given_up, "{what}: session {uid} acts under {key:?}");
-                self.ran.keys += 1;
-            }
+            let given_up = s.identity.is_some() && view.identity.fingerprint != s.identity;
+            acting.push((*uid, given_up));
             self.ran.sessions += 1;
             self.ran.others += usize::from(s.login != "root");
             let mine = self.sessions.iter().find(|m| m.uid == *uid);
@@ -725,6 +794,16 @@ impl Run {
                 "{what}: session {uid} was told an account that is not the view's"
             );
             self.ran.told += 1;
+        }
+        drop(r);
+        for (uid, given_up) in acting {
+            let want = match given_up {
+                true => Err(MessagingError::NotDeviceProved),
+                false => Ok(()),
+            };
+            let acts = self.core.friend_act(uid).map(drop);
+            assert_eq!(acts, want, "{what}: session {uid} under its key");
+            self.ran.keys += usize::from(given_up);
         }
     }
 
@@ -753,7 +832,10 @@ impl Run {
     fn quiet(&mut self, what: &str) {
         self.db.stop();
         self.fail.fail_nth(0);
-        let later = Instant::now() + Duration::from_secs(3600);
+        // Past the backoff of a job or a drop that failed.
+        let hour = Duration::from_secs(3600);
+        let later = Instant::now() + hour;
+        self.core.clock.advance(hour);
         self.tick(later);
         for s in StoreName::ALL {
             let jobs = self.stores.accounts.jobs(s, 0).unwrap();
@@ -769,10 +851,10 @@ impl Run {
             "{what}: owed work after clean ticks: {owed:?}"
         );
         self.drain();
-        let before = self.state();
+        let before = self.state(false);
         self.tick(later);
         assert_eq!(
-            self.state(),
+            self.state(false),
             before,
             "{what}: a second round of ticks changed it"
         );
@@ -817,7 +899,7 @@ impl Run {
                 let given = self.passwords[who].clone();
                 self.login(who, &given, Some(act))
             }
-            Step::Act(act) => self.checked(|run| run.act(act, who)),
+            Step::Act(act) => self.act_checked(act, who),
             Step::RacingDelete => self.racing_delete(who),
             Step::Restart => {
                 let clock = self.core.clock.clone();
@@ -1033,13 +1115,16 @@ const RACING_DELETE: u32 = 8;
 const RESTART: u32 = 9;
 const CLOCK: u32 = 10;
 const TICK: u32 = 12;
+const UNLINK: u32 = 13;
+const LINK: u32 = 14;
 
 /// The fixed scenarios every store runs, by name: a login racing each
 /// act, for a password account and a linked one; a delete, its login
 /// refused until its purges are done and made again after; a restart
 /// between a delete and its purges; a block racing a delete; a role
 /// written and deleted under its holders; a password changed, the old
-/// one refused; pronouns inside their interval and past it.
+/// one refused; pronouns inside their interval and past it; a key given
+/// up under its sessions and linked again.
 pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
     (
         "a login racing each act",
@@ -1108,6 +1193,19 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
             (step(CLOCK, 1, 11), OK),
             (step(PRONOUNS, 1, 1), OK),
             (step(PRONOUNS, 2, 3), OK),
+        ],
+    ),
+    (
+        "a key given up under its sessions and linked again",
+        &[
+            (step(UNLINK, 1, 0), Err("not unlinked")),
+            (step(UNLINK, 2, 0), OK),
+            (step(LOGIN, 2, 0), OK),
+            (step(LINK, 2, 0), OK),
+            (step(LINK, 2, 0), Err("not linked")),
+            (step(RACING, 2, 6), OK),
+            (step(RACING, 2, 7), OK),
+            (step(TICK, 1, 0), OK),
         ],
     ),
 ];

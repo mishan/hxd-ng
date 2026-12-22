@@ -337,6 +337,12 @@ impl Accounts {
         self.view().accounts.get(&login).cloned()
     }
 
+    /// The key `login`'s account links, if any; `None` where there is no
+    /// such account. From the view, so it never fails.
+    pub(crate) fn key_of(&self, login: &str) -> Option<Option<[u8; 32]>> {
+        self.entry(login).map(|e| e.stored.fingerprint)
+    }
+
     /// The hold a write takes, refused while an install left the view
     /// behind the store: a write decided from it could undo what the
     /// store took.

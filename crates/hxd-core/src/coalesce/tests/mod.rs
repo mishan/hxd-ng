@@ -5,7 +5,7 @@ mod sealing;
 mod voice;
 
 use crate::access::{bit, AccessBits};
-use crate::account::{Account, AccountConfig, IdentityLink};
+use crate::account::{Account, AccountConfig, AuthBackend, IdentityLink};
 use crate::roster::{drain, AttachInfo, Core, Event, Events, SessionStatus, Transport, Uid};
 
 pub(crate) const ALICE: [u8; 32] = [7; 32];
@@ -298,6 +298,42 @@ fn a_personal_account_linked_while_its_row_is_on_keeps_one_row() {
     // Linked meanwhile: its password sessions carry the link (§12 J).
     personal(&core, "carol", Some(true), true, Some(ALICE), Some(ALICE));
     assert_eq!(rows(&core).len(), 1);
+}
+
+#[test]
+fn a_session_joining_after_its_account_is_linked_joins_its_person() {
+    use crate::accounts::{account_parts, Accounts};
+    // One that has no key joins a personal account's row; one that
+    // proves the key it links, as Prove Device does, its identity's.
+    for proves in [false, true] {
+        let store = std::sync::Arc::new(crate::account_store::MemoryDb::new());
+        let accounts = Accounts::for_test(store);
+        accounts.put(account_parts("carol", chatting(), None));
+        let core = Core::new().with_admin(accounts.clone()).with_coalesce(true);
+        let mut info = session("carol", None, None, Transport::default());
+        info.account.as_mut().unwrap().config.personal = !proves;
+        let (pending, _rx) = core.attach(info).unwrap();
+        let linked = core.friendships_linking(&ALICE, || {
+            accounts.link_identity("carol", &ALICE, &|| Ok(()))
+        });
+        assert!(matches!(linked, Ok(crate::LinkOutcome::Linked(_))));
+        if proves {
+            assert!(core.device_proved(
+                pending,
+                devices::proved(Transport::default()).identity.unwrap()
+            ));
+        }
+        personal(
+            &core,
+            "carol",
+            Some(!proves),
+            true,
+            Some(ALICE),
+            Some(ALICE),
+        );
+        core.announce(pending);
+        assert_eq!(rows(&core).len(), 1, "proves {proves}");
+    }
 }
 
 #[test]

@@ -5382,132 +5382,75 @@ fn unlink(s: &Server, accounts: &Accounts, fp: &[u8; 32]) {
     assert!(matches!(unlinked, Ok(crate::UnlinkOutcome::Unlinked(_))));
 }
 
-/// An account backend counting its reads.
-struct Counted(
-    Arc<dyn crate::account::AccountAdmin>,
-    Arc<std::sync::atomic::AtomicUsize>,
-);
-
-impl crate::account::AccountAdmin for Counted {
-    fn read_account(&self, login: &str) -> Result<crate::Account, crate::AdminError> {
-        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.0.read_account(login)
-    }
-    fn list_accounts(&self) -> Result<Vec<crate::Account>, crate::AdminError> {
-        self.0.list_accounts()
-    }
-    fn write_account(
-        &self,
-        edit: &crate::AccountEdit,
-        check: crate::account::WriteCheck<'_>,
-    ) -> Result<crate::Account, crate::AdminError> {
-        self.0.write_account(edit, check)
-    }
-    fn delete_account(
-        &self,
-        login: &str,
-        check: &dyn Fn(&crate::Account) -> Result<(), crate::AdminError>,
-    ) -> Result<(), crate::AdminError> {
-        self.0.delete_account(login, check)
-    }
-    fn delete_committing(
-        &self,
-        login: &str,
-        with: &dyn Fn(&crate::Account) -> Result<Vec<TxPart>, crate::AdminError>,
-        installed: &dyn Fn(&crate::Account),
-    ) -> Option<Result<crate::Account, crate::AdminError>> {
-        self.0.delete_committing(login, with, installed)
-    }
-    fn operator_link(
-        &self,
-        login: &str,
-        fp: &[u8; 32],
-        check: crate::LinkCheck<'_>,
-    ) -> Result<crate::LinkOutcome, crate::AuthError> {
-        self.0.operator_link(login, fp, check)
-    }
-    fn operator_unlink(
-        &self,
-        fp: &[u8; 32],
-        check: crate::LinkCheck<'_>,
-    ) -> Result<crate::UnlinkOutcome, crate::AuthError> {
-        self.0.operator_unlink(fp, check)
-    }
-    fn prepare_import(
-        &self,
-        row: crate::account::resolve::AccountRow,
-        password: Option<&str>,
-        fp: Option<[u8; 32]>,
-    ) -> Result<crate::PreparedImport, crate::AdminError> {
-        self.0.prepare_import(row, password, fp)
-    }
-    fn import_account(
-        &self,
-        prepared: crate::PreparedImport,
-        if_absent: bool,
-    ) -> Result<Option<crate::Account>, crate::AdminError> {
-        self.0.import_account(prepared, if_absent)
-    }
-    fn write_pronouns(
-        &self,
-        login: &str,
-        pronouns: Option<&str>,
-    ) -> Result<crate::Account, crate::AdminError> {
-        self.0.write_pronouns(login, pronouns)
-    }
-    fn write_role(
-        &self,
-        edit: &crate::RoleEdit,
-        create: bool,
-        check: crate::RoleCheck<'_>,
-    ) -> Result<crate::RoleView, crate::AdminError> {
-        self.0.write_role(edit, create, check)
-    }
-    fn delete_role(
-        &self,
-        name: &str,
-        check: crate::RoleCheck<'_>,
-    ) -> Result<(), crate::AdminError> {
-        self.0.delete_role(name, check)
-    }
-    fn own_keys(&self, login: &str) -> Result<Vec<String>, crate::AdminError> {
-        self.0.own_keys(login)
-    }
-    fn roles(&self) -> Vec<crate::RoleView> {
-        self.0.roles()
-    }
+/// The key `fp` linked to `login`, as the identity layer links.
+fn link(s: &Server, accounts: &Accounts, login: &str, fp: &[u8; 32]) {
+    let linked = (s.core).friendships_linking(fp, || accounts.link_identity(login, fp, &|| Ok(())));
+    assert!(matches!(linked, Ok(crate::LinkOutcome::Linked(_))));
 }
 
 #[test]
-fn a_settled_sessions_acts_read_no_account_through_an_unlink_and_a_link() {
-    use std::sync::atomic::Ordering::SeqCst;
-    let bob = Mailbox::identified("bob", [7; 32]);
-    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counting = reads.clone();
-    let (s, accounts, _) = deleting_with(bob.clone(), JobStores::default(), move |core| {
-        let backend = core.admin.clone().expect("an account backend");
-        core.with_admin(Arc::new(Counted(backend, counting)))
-    });
-    let (_a, _ra) = messenger(&s.core, "alice");
-    let (b, _rb) = session_of(&s.core, &bob);
-    assert!(s.core.account_settled(b, s.core.account_epoch()));
-    let act = || {
-        let away = PresenceUpdate {
-            status_text: Some(Some("away".into())),
-            ..PresenceUpdate::default()
+fn a_session_acts_under_its_key_only_while_its_account_links_it() {
+    const KEY: [u8; 32] = [7; 32];
+    for proves in [false, true] {
+        let as_read = match proves {
+            true => Mailbox::login("bob"),
+            false => Mailbox::identified("bob", KEY),
         };
-        s.core.set_presence(b, away)
-    };
-    reads.store(0, SeqCst);
-    assert_eq!(act(), Ok(()), "its own key");
-    unlink(&s, &accounts, &[7; 32]);
-    assert_eq!(act(), Err(MessagingError::NotDeviceProved), "given up");
-    let linked = (s.core).friendships_linking(&[7; 32], || {
-        accounts.link_identity("bob", &[7; 32], &|| Ok(()))
-    });
-    assert!(matches!(linked, Ok(crate::LinkOutcome::Linked(_))));
-    assert_eq!(act(), Ok(()), "linked again");
-    assert_eq!(reads.load(SeqCst), 0, "no account read for an act");
+        let (s, accounts, _) = deleting(as_read.clone());
+        let b = if proves {
+            // A device proved before the session joins gives it a key its
+            // login did not read, linked since.
+            let (b, _rb) = unannounced(
+                &s.core,
+                "bob",
+                messaging_bits(),
+                "10.0.0.2",
+                crate::Transport::default(),
+                false,
+            );
+            let tag = crate::roster::IdentityTag {
+                fingerprint: KEY,
+                device: [9; 32],
+                handle: None,
+                quiet_until: None,
+                signs: false,
+                can_sign: true,
+                device_expires: 0,
+                device_epoch: 0,
+                sealed: None,
+                device_cert: None,
+            };
+            assert!(s.core.device_proved(b, tag));
+            assert_eq!(
+                s.core.friend_act(b).map(drop),
+                Err(MessagingError::NotDeviceProved),
+                "never linked"
+            );
+            link(&s, &accounts, "bob", &KEY);
+            s.core.announce(b);
+            s.core.friends_roster(b).unwrap();
+            b
+        } else {
+            session_of(&s.core, &as_read).0
+        };
+        let act = || {
+            let away = PresenceUpdate {
+                status_text: Some(Some("away".into())),
+                ..PresenceUpdate::default()
+            };
+            s.core.set_presence(b, away)
+        };
+        assert_eq!(act(), Ok(()), "its account's key, proved {proves}");
+        unlink(&s, &accounts, &KEY);
+        assert_eq!(act(), Err(MessagingError::NotDeviceProved), "given up");
+        link(&s, &accounts, "bob", &KEY);
+        assert_eq!(act(), Ok(()), "linked again");
+        // Whoever changed the link, and whether or not they told anyone.
+        accounts.put(vec![crate::account_store::link::unlink("bob")]);
+        assert_eq!(act(), Err(MessagingError::NotDeviceProved), "untold");
+        accounts.put(vec![TxPart::DeleteAccount("bob".into())]);
+        assert_eq!(act(), Err(MessagingError::NotEnabled), "deleted untold");
+    }
 }
 
 #[test]
@@ -5552,6 +5495,19 @@ fn rotate_bob(s: &Server, accounts: &Accounts) {
     (s.core)
         .rotate_identity_linking(&[7; 32], &[8; 32], false, |to| *to, link)
         .unwrap();
+}
+
+#[test]
+fn a_session_under_no_key_carries_the_one_its_account_rotated_to() {
+    let (s, accounts, _) = deleting(Mailbox::identified("bob", [7; 32]));
+    let info = AttachInfo {
+        account: Some(Box::new(accounts.lookup("bob").unwrap())),
+        ..crate::roster::test_attach_info("bob", messaging_bits())
+    };
+    let (b, _rb) = s.core.attach(info).unwrap();
+    rotate_bob(&s, &accounts);
+    let carried = s.core.session_account(b).expect("still on");
+    assert_eq!(carried.identity.fingerprint, Some([8; 32]));
 }
 
 #[test]
