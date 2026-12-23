@@ -832,13 +832,10 @@ impl Core {
     /// where its key is. A session with no key whose account linked one
     /// since writes under its login, which that link's next login claims.
     ///
-    /// A settled session is answered from its marks, which every writer of
-    /// the link sets (`UserSession::key_given_up`), and a deleted
-    /// account's sessions are ended or marked gone ([`Self::staying`]).
-    /// One not settled reads the account: one whose settling read failed,
-    /// or that proved a key its login did not read.
+    /// Read from the accounts as they are served, no store asked: every
+    /// change of a link is installed under the hold `_writing` is.
     fn holds_its_key(&self, _writing: &FriendWrites<'_>, uid: Uid) -> Result<(), MessagingError> {
-        let Some(admin) = self.admin.as_deref() else {
+        let Some(accounts) = self.admin.as_deref() else {
             return Ok(());
         };
         let (login, identity) = {
@@ -847,24 +844,16 @@ impl Core {
                 // A guest's key stands for no account, and the server's
                 // own session is none.
                 Some(s) if s.login == "guest" || s.info.system => return Ok(()),
-                Some(s) if s.settled && s.key_given_up => {
-                    return Err(MessagingError::NotDeviceProved)
-                }
-                Some(s) if s.settled => return Ok(()),
                 Some(s) => (s.login.clone(), s.identity),
                 None => return Ok(()),
             }
         };
-        match admin.read_account(&login) {
-            Err(crate::AdminError::NoSuchAccount) => Err(MessagingError::NotEnabled),
-            Err(e) => {
-                warn!("relationships: reading {login}'s account: {e}");
-                Err(MessagingError::ServerError)
-            }
-            Ok(a) if identity.is_some() && a.identity.fingerprint != identity => {
+        match accounts.key_of(&login) {
+            None => Err(MessagingError::NotEnabled),
+            Some(key) if identity.is_some() && key != identity => {
                 Err(MessagingError::NotDeviceProved)
             }
-            Ok(_) => Ok(()),
+            Some(_) => Ok(()),
         }
     }
 
@@ -2169,26 +2158,20 @@ impl Core {
 
     /// Under the hold, whether `of`, which an act found before it took the
     /// hold, still names that account: by its key where it has one, else
-    /// by its login. A delete holds it from its purge until its file is
-    /// gone, so a write that passes lands before the purge, which takes
+    /// by its login. A delete holds it from its purge until the account
+    /// is gone, so a write that passes lands before the purge, which takes
     /// it, or not at all. A guest names no account. One gone, or now
     /// another's, reads as no account.
-    pub(crate) fn still_account(
-        &self,
-        _writing: &FriendWrites<'_>,
-        of: &Mailbox,
-    ) -> Result<(), MessagingError> {
+    pub(crate) fn still_account(&self, _writing: &FriendWrites<'_>, of: &Mailbox) -> bool {
         let Some(directory) = self.directory.as_ref().filter(|_| of.login != "guest") else {
-            return Ok(());
+            return true;
         };
         let found = match of.fingerprint {
             Some(fp) => directory.account_by_key(&fp),
             None => directory.account_by_login(&of.login),
         };
-        match found.map_err(store_failed)? {
-            Some((m, _)) if Key::of(&m) == Key::of(of) => Ok(()),
-            _ => Err(MessagingError::AccountNotFound),
-        }
+        // A directory that cannot answer vouches for nobody.
+        matches!(found, Ok(Some((m, _))) if Key::of(&m) == Key::of(of))
     }
 
     // --- Discovery -----------------------------------------------------

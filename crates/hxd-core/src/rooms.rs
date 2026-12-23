@@ -1268,7 +1268,7 @@ impl Core {
         if named.is_empty() {
             return Ok(());
         }
-        let roles = self.admin.as_deref().map(|a| a.roles()).unwrap_or_default();
+        let roles = self.roles_shown();
         match named.iter().all(|n| roles.iter().any(|r| r.name == *n)) {
             true => Ok(()),
             false => Err(RoomError::NoSuchRole),

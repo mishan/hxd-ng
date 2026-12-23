@@ -1363,14 +1363,6 @@ pub(crate) struct UserSession {
     /// Its account was deleted under it: it writes no relationship again
     /// ([`Core::staying`]).
     pub(crate) account_gone: bool,
-    /// Its login has had its last word on its account
-    /// ([`Core::account_settled`]): from then on, whatever takes the
-    /// account's key from it marks it, so an act need not read the account.
-    pub(crate) settled: bool,
-    /// Its account links a key other than the one it acts under, or none:
-    /// an unlink or an edit read back marked it, and a link of the key
-    /// again unmarks it.
-    pub(crate) key_given_up: bool,
     /// What a device entry calls it: random, so it says nothing of how
     /// many logins came before it, unique among live sessions, and kept
     /// by a resume or a takeover, which reattach this session.
@@ -2163,7 +2155,7 @@ pub struct Core {
     pub(crate) body_renderer: Option<Arc<dyn crate::news::BodyRenderer>>,
     pub(crate) directory: Option<Arc<dyn crate::account::AccountDirectory>>,
     /// Account administration (`crate::admin`), or `None`, which refuses it.
-    pub(crate) admin: Option<Arc<dyn crate::account::AccountAdmin>>,
+    pub(crate) admin: Option<Arc<crate::accounts::Accounts>>,
     /// Held by an account write, delete or reload from its file I/O
     /// through telling the account's sessions, so no two land out of
     /// order, and by a rotation from start to end. Taken before
@@ -2791,7 +2783,7 @@ impl Core {
 
     /// Let sessions holding the user-editing bits read and change
     /// accounts (`crate::admin`).
-    pub fn with_admin(mut self, admin: Arc<dyn crate::account::AccountAdmin>) -> Self {
+    pub fn with_admin(mut self, admin: Arc<crate::accounts::Accounts>) -> Self {
         self.admin = Some(admin);
         self
     }
@@ -2958,8 +2950,6 @@ impl Core {
                 identity: info.identity,
                 proved_late: false,
                 account_gone: false,
-                settled: false,
-                key_given_up: false,
                 history_refill: Instant::now(),
                 history_tokens: 10.0,
                 search_refill: Instant::now(),
@@ -3149,12 +3139,8 @@ impl Core {
         let fingerprint = tag.fingerprint;
         sess.info.transport.identity = Some(tag);
         if sess.announced == Announced::Pending {
-            // A key its login did not read: until it logs in again, each
-            // act reads whether the account links it, an unlink racing the
-            // proof having found no session under it to mark.
             if sess.identity.is_none() {
                 sess.identity = Some(fingerprint);
-                sess.settled = false;
             }
             return true;
         }

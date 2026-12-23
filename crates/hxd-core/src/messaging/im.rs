@@ -388,7 +388,9 @@ impl Core {
         // hand-over, so what the gate lets through is handed over before
         // a block or an unfriending is told, never after.
         let writing = self.friend_act(uid)?;
-        self.still_account(&writing, them)?;
+        if !self.still_account(&writing, them) {
+            return Err(MessagingError::AccountNotFound);
+        }
         // And whether the relation it was sent on still stands, so no row
         // lands, or is pushed, after a block, an unfriending or an
         // approval's end.
@@ -752,9 +754,8 @@ impl Core {
         // act, and waits for the sender's next roster read.
         if read && !told {
             // Kept only under a key and login the sender still has.
-            match self.still_account(&writing, &sender) {
-                Err(MessagingError::AccountNotFound) => return Ok(()),
-                checked => checked?,
+            if !self.still_account(&writing, &sender) {
+                return Ok(());
             }
             let nick = {
                 let r = self.roster.lock().unwrap();

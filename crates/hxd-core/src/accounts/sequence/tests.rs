@@ -55,11 +55,12 @@ proptest! {
     // Held after every drawn step, with nothing failing:
     // - check 2, the view is what a fresh load builds;
     // - check 3, every session carries the view's account for its login,
-    //   none is left for a login the view lacks, and none acts under a key
-    //   its account no longer links without having given it up;
+    //   none is left for a login the view lacks, and one may act for its
+    //   account exactly while the account links the key it acts under;
     // - check 4, every session was last told the view's account;
     // - check 1 on every step answered with an error (a wrong password, a
-    //   busy login, a refused act): nothing changed, nothing told;
+    //   busy login, a refused act): nothing changed, nothing told, what
+    //   a failed unlink owes aside;
     // - check 17 at every tick and at the end: no job pending, no owed
     //   work, and a second round of ticks changes and tells nothing.
     // Loosened: none.

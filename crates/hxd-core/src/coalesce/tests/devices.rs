@@ -20,7 +20,7 @@ fn ng(persons: bool) -> Transport {
 }
 
 /// `t`, on a device that proved alice's identity.
-fn proved(t: Transport) -> Transport {
+pub(super) fn proved(t: Transport) -> Transport {
     Transport {
         identity: Some(IdentityTag {
             fingerprint: ALICE,

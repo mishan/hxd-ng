@@ -4894,8 +4894,8 @@ pub fn build_ctx(
 
     let stores = open_runtime_stores_to(config, store::Stamp::All, Some(import::Stop::Never))?;
     let accounts = (stores.accounts.clone()).expect("the accounts were asked for");
-    let (auth, admin, directory) = backends(accounts);
-    let core = core.with_admin(admin);
+    let core = core.with_admin(accounts.clone());
+    let (auth, _, directory) = backends(accounts);
     let core = match stores.inbox {
         // The same backend answers both "is this person who they say
         // they are" and "is there someone by that name to leave a message

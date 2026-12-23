@@ -3461,8 +3461,7 @@ fn try_attach(
         identity: linked.then(|| who.fp()),
         system: false,
     })?;
-    // As a login has its last word before it acts, so the run's acts are
-    // judged by the marks the account's writers leave.
+    // As a login has its last word before it acts.
     assert!(core.account_settled(uid, core.account_epoch()), "settled");
     core.announce(uid);
     while rx.try_recv().is_ok() {}
@@ -3668,6 +3667,9 @@ pub const FOUND_TELLING: &[&[u32]] = &[
     &[169852370],
     &[3427213168, 691584338],
     &[904259485],
+    // An unlink failing while a drop an earlier step could not write is
+    // kept in memory.
+    &[1912599456, 1454629146, 1442498770],
 ];
 
 /// Sequences [`run_crowded`] found, each with its `crowd`.
@@ -3804,6 +3806,12 @@ pub fn run_failing_each_call(new_store: &dyn Fn() -> (Stores, Dump), steps: &[u3
                 run.fail.fail_nth(0);
                 run.fail.failed();
                 run.db_fail.fail_nth(0);
+                if how == 2 {
+                    // What the steps before left due, or could only keep in
+                    // memory, done before the tick after a failed commit is
+                    // held to what that commit left.
+                    run.core.owed_tick();
+                }
                 run.resync(0);
                 run.resync(1);
                 run.told();

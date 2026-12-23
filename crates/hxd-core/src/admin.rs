@@ -662,7 +662,10 @@ impl Core {
 
     /// The backend, for the operator's reads.
     pub fn account_admin(&self) -> Result<&dyn AccountAdmin, AdminError> {
-        self.admin.as_deref().ok_or(AdminError::Unsupported)
+        match self.admin.as_deref() {
+            Some(admin) => Ok(admin),
+            None => Err(AdminError::Unsupported),
+        }
     }
 
     /// The backend, for a session holding `need`. A server without one
@@ -703,7 +706,6 @@ impl Core {
             return true;
         };
         if epoch % 2 == 0 && self.account_epoch() == epoch {
-            self.settle(uid);
             return true;
         }
         let Some((login, identity)) =
@@ -729,23 +731,13 @@ impl Core {
             }
             Ok(account) => {
                 self.apply_account(&account);
-                self.settle(uid);
                 true
             }
             Err(AdminError::NoSuchAccount) => false,
-            // Left unsettled, so each act reads the account for itself.
             Err(e) => {
                 tracing::warn!(login, "account recheck skipped: {e}");
                 true
             }
-        }
-    }
-
-    /// `uid`'s login has had its last word: what changes its account from
-    /// now on marks it ([`give_account`], an unlink, a link).
-    fn settle(&self, uid: Uid) {
-        if let Some(s) = self.roster.lock().unwrap().users.get_mut(&uid) {
-            s.settled = true;
         }
     }
 
@@ -1005,10 +997,6 @@ pub(crate) fn give_account(
     let row = r.row_uid(uid);
     let pronouns_off = r.pronouns_off;
     let s = r.users.get_mut(&uid)?;
-    // A guest's key is its own, never its account's.
-    if let Some(key) = s.identity.filter(|_| s.login != "guest") {
-        s.key_given_up = account.identity.fingerprint != Some(key);
-    }
     let effective = account.masked(&s.mask);
     // A change to its pronouns alone is the row's, told as one, and no
     // change to what the session may do.
