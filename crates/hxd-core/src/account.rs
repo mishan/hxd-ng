@@ -436,6 +436,30 @@ impl std::fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
+/// What an account's credential was when a login read it, held against
+/// what it is when the login's session attaches (`Accounts::admits`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountStamp {
+    pub(crate) cred_gen: u64,
+}
+
+/// An account as a login read it, and the stamp read with it: `None` from
+/// a backend that keeps none, which a core serving accounts refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StampedAccount {
+    pub account: Account,
+    pub stamp: Option<AccountStamp>,
+}
+
+impl From<Account> for StampedAccount {
+    fn from(account: Account) -> Self {
+        StampedAccount {
+            account,
+            stamp: None,
+        }
+    }
+}
+
 /// What a backend calls inside a link's step, once the link is decided and
 /// before it is written: its error refuses the link.
 pub type LinkCheck<'a> = &'a dyn Fn() -> Result<(), AuthError>;
@@ -460,6 +484,15 @@ pub trait AuthBackend: Send + Sync + 'static {
     /// [`AuthBackend::lookup`], having proved the key first.
     fn authenticate(&self, login: &str, proof: Proof<'_>) -> Result<Account, AuthError>;
 
+    /// [`Self::authenticate`], for a login that attaches a session.
+    fn authenticate_stamped(
+        &self,
+        login: &str,
+        proof: Proof<'_>,
+    ) -> Result<StampedAccount, AuthError> {
+        self.authenticate(login, proof).map(Into::into)
+    }
+
     /// Every login an account exists for: what HOPE, which names its login
     /// only as a MAC, has to try each of.
     fn logins(&self) -> Result<Vec<String>, AuthError>;
@@ -471,6 +504,15 @@ pub trait AuthBackend: Send + Sync + 'static {
 
     /// The account linked to an identity, if any.
     fn find_by_fingerprint(&self, fingerprint: &[u8; 32]) -> Result<Option<Account>, AuthError>;
+
+    /// [`Self::find_by_fingerprint`], for a login that attaches a session.
+    fn find_by_fingerprint_stamped(
+        &self,
+        fingerprint: &[u8; 32],
+    ) -> Result<Option<StampedAccount>, AuthError> {
+        let found = self.find_by_fingerprint(fingerprint)?;
+        Ok(found.map(Into::into))
+    }
 
     /// Link `fingerprint` to `login`, enforcing the one-to-one rule.
     ///

@@ -3953,8 +3953,7 @@ impl Core {
         fingerprint: &[u8; 32],
         unlink: impl FnOnce(&dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
     ) -> Result<T, E> {
-        // An account write, so a login that read the link before it reads
-        // the account again once it is on the roster.
+        // An account write, as a link is.
         let _account = self.begin_account_write();
         let writing = self.friend_writes();
         let owed = RefCell::new(None);
@@ -4028,8 +4027,8 @@ impl Core {
         fingerprint: &[u8; 32],
         link: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
-        // An account write, as an unlink is, so no account read before it
-        // is given to its sessions after.
+        // An account write, so no account read before it is given to its
+        // sessions after.
         let _account = self.begin_account_write();
         let _writing = self.friend_writes();
         let out = link();

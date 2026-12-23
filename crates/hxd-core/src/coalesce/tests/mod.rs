@@ -79,7 +79,7 @@ pub(crate) fn session(
         },
     );
     AttachInfo {
-        account: Some(Box::new(account)),
+        account: Some(Box::new(account.into())),
         nick: login.to_string(),
         icon: 1,
         admin: false,
@@ -101,6 +101,17 @@ pub(crate) fn session(
         reads_on_delivery: false,
         identity,
         system: false,
+    }
+}
+
+/// A login of `login` as `accounts` has it now, under the key it links.
+fn login_of(accounts: &crate::accounts::Accounts, login: &str) -> AttachInfo {
+    let read = accounts.stamped(login);
+    let fp = read.account.identity.fingerprint;
+    AttachInfo {
+        is_person: read.account.is_person(),
+        account: Some(Box::new(read)),
+        ..session(login, fp, fp, Transport::default())
     }
 }
 
@@ -217,7 +228,7 @@ fn personal(
     linked: Option<[u8; 32]>,
 ) -> Uid {
     let mut info = session(login, identity, linked, Transport::default());
-    let account = info.account.as_mut().unwrap();
+    let account = &mut info.account.as_mut().unwrap().account;
     account.config.personal = personal == Some(true);
     account.has_password = password;
     info.is_person = account.is_person();
@@ -309,10 +320,11 @@ fn a_session_joining_after_its_account_is_linked_joins_its_person() {
         let store = std::sync::Arc::new(crate::account_store::MemoryDb::new());
         let accounts = Accounts::for_test(store);
         accounts.put(account_parts("carol", chatting(), None));
+        let mut row = crate::accounts::row_granting("carol", chatting());
+        row.extra.insert("personal".into(), !proves);
+        accounts.put(vec![crate::account_store::TxPart::UpdateAccount(row)]);
         let core = Core::new().with_admin(accounts.clone()).with_coalesce(true);
-        let mut info = session("carol", None, None, Transport::default());
-        info.account.as_mut().unwrap().config.personal = !proves;
-        let (pending, _rx) = core.attach(info).unwrap();
+        let (pending, _rx) = core.attach(login_of(&accounts, "carol")).unwrap();
         let linked = core.friendships_linking(&ALICE, || {
             accounts.link_identity("carol", &ALICE, &|| Ok(()))
         });
@@ -323,14 +335,8 @@ fn a_session_joining_after_its_account_is_linked_joins_its_person() {
                 devices::proved(Transport::default()).identity.unwrap()
             ));
         }
-        personal(
-            &core,
-            "carol",
-            Some(!proves),
-            true,
-            Some(ALICE),
-            Some(ALICE),
-        );
+        let (linked, _rx) = core.attach(login_of(&accounts, "carol")).unwrap();
+        core.announce(linked);
         core.announce(pending);
         assert_eq!(rows(&core).len(), 1, "proves {proves}");
     }
@@ -602,7 +608,7 @@ fn admin(i: &mut AttachInfo) {
         ..AccountConfig::default()
     };
     let account = Account::new("alice".into(), "alice".into(), true, link, config);
-    i.account = Some(Box::new(account));
+    i.account = Some(Box::new(account.into()));
     i.access = access;
     i.admin = true;
 }
@@ -659,8 +665,14 @@ fn a_device_joining_a_masked_person_is_told_its_row_as_masked() {
 fn a_device_joining_while_its_person_is_masked_is_masked() {
     let store = std::sync::Arc::new(crate::account_store::MemoryDb::new());
     let admin = crate::accounts::Accounts::for_test(store);
+    admin.put(crate::accounts::account_parts(
+        "alice",
+        chatting(),
+        Some(ALICE),
+    ));
     let core = std::sync::Arc::new(Core::new().with_admin(admin.clone()).with_coalesce(true));
-    let (a1, _rx1) = alice(&core, true, |_| {});
+    let (a1, _rx1) = core.attach(login_of(&admin, "alice")).unwrap();
+    core.announce(a1);
     let parked = admin.park.arm("roles");
     let masking = {
         let core = core.clone();
@@ -668,7 +680,8 @@ fn a_device_joining_while_its_person_is_masked_is_masked() {
     };
     parked.arrived();
     // Joins while the mask is being set.
-    let (a2, _rx2) = alice(&core, true, |_| {});
+    let (a2, _rx2) = core.attach(login_of(&admin, "alice")).unwrap();
+    core.announce(a2);
     parked.release();
     assert!(masking.join().unwrap());
     assert_eq!(core.mask_of(a2), muted());

@@ -85,7 +85,7 @@ fn other_device(core: &Core, auth: &dyn AuthBackend) -> hxd_core::Events {
             reads_on_delivery: false,
             identity: account.identity.fingerprint,
             system: false,
-            account: Some(Box::new(account)),
+            account: Some(Box::new(account.into())),
         })
         .unwrap();
     core.announce(uid);

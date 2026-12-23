@@ -3423,7 +3423,7 @@ fn try_attach(
         .and_then(|dir| dir.account_by_key(&who.fp()).unwrap())
         .is_some();
     let cert = &who.devices[d].1;
-    let (uid, mut rx) = core.attach(AttachInfo {
+    let attached = core.attach(AttachInfo {
         account: None,
         nick: login.into(),
         icon: 1,
@@ -3460,9 +3460,8 @@ fn try_attach(
         reads_on_delivery: false,
         identity: linked.then(|| who.fp()),
         system: false,
-    })?;
-    // As a login has its last word before it acts.
-    assert!(core.account_settled(uid, core.account_epoch()), "settled");
+    });
+    let (uid, mut rx) = attached.ok()?;
     core.announce(uid);
     while rx.try_recv().is_ok() {}
     Some((uid, rx))

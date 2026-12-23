@@ -27,9 +27,10 @@ use hxd_core::instrument::{self, Dir, Kind};
 use hxd_core::video::VideoKind;
 use hxd_core::voice::VoiceError;
 use hxd_core::{
-    Account, AccountRefused, AttachInfo, AuthBackend, AuthError, ChatError, ConnPermit, Core,
-    Event, Events, FileEntry, FileKind, FilePrincipal, LinkAuthority, LinkOutcome, MsgOutcome,
-    Proof, ReactError, SessionStatus, Share, Transport, Uid, UserInfo,
+    Account, AccountRefused, AttachInfo, AttachRefused, AuthBackend, AuthError, ChatError,
+    ConnPermit, Core, Event, Events, FileEntry, FileKind, FilePrincipal, LinkAuthority,
+    LinkOutcome, MsgOutcome, Proof, ReactError, SessionStatus, Share, StampedAccount, Transport,
+    Uid, UserInfo,
 };
 use hxproto::messages::{tag, ClientHdr, ServerHdr, NICK_COLOR_NONE};
 use hxproto::text;
@@ -2001,7 +2002,7 @@ fn reconcile_login(
     identity_fp: Option<[u8; 32]>,
     policy: TrtpLogin,
     link: LinkAuthority,
-) -> Result<Account, LoginRefused> {
+) -> Result<StampedAccount, LoginRefused> {
     // Whatever this login resolves to, an account that links an identity
     // has its mail claimed onto the fingerprint before it is handed a
     // session. `claim` is idempotent and does nothing on a mailbox that
@@ -2010,7 +2011,7 @@ fn reconcile_login(
     // directory before the link was written, and an account linked from
     // another device while a session of it was already up, both of which
     // leave rows on the bare login that nobody would look at again.
-    let claim = |a: &Account| {
+    let claim = |StampedAccount { account: a, .. }: &StampedAccount| {
         if let Some(f) = a.identity.fingerprint {
             let moved = core.inbox_claim(&a.login, &f);
             if moved > 0 {
@@ -2030,7 +2031,7 @@ fn reconcile_login(
     let authenticate = |login: &str,
                         held: Option<hxd_core::LoginAttempt>,
                         no_account_admits: bool|
-     -> Result<Account, LoginRefused> {
+     -> Result<StampedAccount, LoginRefused> {
         let attempt = match held {
             Some(attempt) => attempt,
             None => core
@@ -2041,7 +2042,7 @@ fn reconcile_login(
             Some(check) => Proof::Keyed(check),
             None => Proof::Plain(password),
         };
-        let verdict = auth.authenticate(login, proof);
+        let verdict = auth.authenticate_stamped(login, proof);
         match &verdict {
             // The login goes on to succeed on the identity alone: a
             // login that succeeds is not a failure.
@@ -2082,7 +2083,7 @@ fn reconcile_login(
     // operator turned identity login off" are different answers, and
     // §8.1 gives them different outcomes. Collapsing them here turned the
     // second into a silent guest session, where the ng path denies it.
-    let linked = match auth.find_by_fingerprint(&fp) {
+    let linked = match auth.find_by_fingerprint_stamped(&fp) {
         Ok(linked) => linked,
         Err(e) => {
             // No password was checked.
@@ -2092,10 +2093,10 @@ fn reconcile_login(
             return Err(e.into());
         }
     };
-    let identity_admits = linked.as_ref().is_some_and(|a| a.identity.identity_login);
+    let identity_admits = (linked.as_ref()).is_some_and(|a| a.account.identity.identity_login);
     if policy == TrtpLogin::Trust && identity_admits {
         let a = linked.expect("identity_admits implies a linked account");
-        debug!(login = %a.login, "trtp_login = trust: using the linked account");
+        debug!(login = %a.account.login, "trtp_login = trust: using the linked account");
         claim(&a);
         return Ok(a);
     }
@@ -2113,7 +2114,7 @@ fn reconcile_login(
         }
         Err(e) => return Err(e),
     };
-    if account.as_ref().is_none_or(|a| a.login == "guest") {
+    if (account.as_ref()).is_none_or(|a| a.account.login == "guest") {
         // §8.1: naming no account on an identity socket associates by
         // identity. A link the operator has disabled is a refusal, not a
         // fallback to guest — the account said no, and handing out a
@@ -2124,7 +2125,7 @@ fn reconcile_login(
                 Ok(a)
             }
             Some(a) => {
-                info!(login = %a.login, "identity_login is off for the linked account");
+                info!(login = %a.account.login, "identity_login is off for the linked account");
                 Err(LoginRefused::Policy)
             }
             // §8.1 `deny`, decided on this wire as it is on the JSON one:
@@ -2140,7 +2141,8 @@ fn reconcile_login(
             None => account.ok_or(LoginRefused::Auth(AuthError::NoSuchAccount)),
         };
     }
-    let account = account.expect("a named account was authenticated");
+    let read = account.expect("a named account was authenticated");
+    let account = &read.account;
     // A banned account gains no identity: the link would outlive the ban
     // as a second way in. Refused here, with the ban's reason, and never
     // handed back unlinked for the caller's ban check: a ban lifted or
@@ -2153,8 +2155,8 @@ fn reconcile_login(
     }
     match account.identity.fingerprint {
         Some(f) if f == fp => {
-            claim(&account);
-            Ok(account)
+            claim(&read);
+            Ok(read)
         }
         Some(_) => {
             info!(login = %account.login, "tunnelled login names an account linked to another identity");
@@ -2177,9 +2179,9 @@ fn reconcile_login(
                     if moved > 0 {
                         info!(login = %a.login, moved, "inbox claimed by the new identity link");
                     }
-                    Ok(a)
+                    Ok(StampedAccount { account: a, ..read })
                 }
-                LinkOutcome::Already(a) => Ok(a),
+                LinkOutcome::Already(a) => Ok(StampedAccount { account: a, ..read }),
                 // The identity already links someone else's account, or
                 // this one refused. §8.3 `verify` allows exactly two
                 // shapes — the account linked to this identity, or an
@@ -2381,7 +2383,6 @@ async fn login_phase(
             return None;
         }
     }
-    let epoch = ctx.core.account_epoch();
     let auth = ctx.auth.clone();
     let core = ctx.core.clone();
     let login_str = enc.decode_chars(&req.login, 31);
@@ -2456,8 +2457,8 @@ async fn login_phase(
         _ => transport,
     };
 
-    let account = match verdict {
-        Ok(a) => a,
+    let read = match verdict {
+        Ok(read) => read,
         Err(LoginRefused::Auth(e @ (AuthError::NoSuchAccount | AuthError::BadProof))) => {
             info!(login = %String::from_utf8_lossy(&req.login), "login refused: {e}");
             // The reference server closes with an empty error reply; give
@@ -2504,6 +2505,7 @@ async fn login_phase(
             return None;
         }
     };
+    let account = read.account.clone();
     // A ban on the person (`docs/moderation.md` §3.5): the reference
     // server's refusal, with the ban's reason.
     let fp = account
@@ -2645,7 +2647,7 @@ async fn login_phase(
     };
 
     let attach = AttachInfo {
-        account: Some(Box::new(account.clone())),
+        account: Some(Box::new(read)),
         nick,
         icon: req.icon,
         admin: account.access.has(bit::DISCONNECT_USERS),
@@ -2676,25 +2678,24 @@ async fn login_phase(
         system: false,
         transport,
     };
-    // A key refused after the tunnel authenticated: `attach` refuses it,
-    // and asking first only buys the right words.
-    let cert = attach.transport.identity.as_ref().map(|t| t.cert());
-    let refused = cert.and_then(|c| ctx.core.key_refusal(&c));
-    let attached = if refused.is_some() {
-        None
-    } else {
-        ctx.core.attach(attach)
-    };
-    let Some((uid, events)) = attached else {
-        // Asked again: a list installed since the first asking refuses
-        // the attach too.
-        let refused = refused.or_else(|| cert.and_then(|c| ctx.core.key_refusal(&c)));
-        reply_error(
-            tx,
-            f.trans,
-            refused.map_or("Server full.", key_refusal_text),
-        );
-        return None;
+    let (uid, events) = match ctx.core.attach(attach) {
+        Ok(attached) => attached,
+        Err(refused) => {
+            let text = match refused {
+                AttachRefused::Full => "Server full.",
+                AttachRefused::Key(why) => key_refusal_text(why),
+                AttachRefused::Account(why) => {
+                    info!(login = %account.login, "login refused while attaching: {why}");
+                    "Login failed."
+                }
+                AttachRefused::Server(why) => {
+                    warn!(login = %account.login, "login refused while attaching: {why}");
+                    "Server error."
+                }
+            };
+            reply_error(tx, f.trans, text);
+            return None;
+        }
     };
     let held = ctx.core.hold(uid, &events, None);
     let serial = events.serial();
@@ -2704,13 +2705,6 @@ async fn login_phase(
     if let Some(hit) = ctx.core.end_if_banned(uid) {
         info!(login = %account.login, ban = hit.id, "login refused: banned while attaching");
         reply_error(tx, f.trans, &banned_text(&hit.reason));
-        return None;
-    }
-    // Likewise an account edited or deleted since it was read.
-    if off_reactor(&ctx.core, move |c| c.account_settled(uid, epoch)).await == Some(false) {
-        info!(login = %account.login, "login refused: account deleted, or its key rotated away, while attaching");
-        ctx.core.end_session(uid);
-        reply_error(tx, f.trans, "Login failed.");
         return None;
     }
 

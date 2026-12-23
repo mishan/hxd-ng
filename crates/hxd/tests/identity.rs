@@ -25,23 +25,45 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 
 thread_local! {
-    /// The switch of the next server started on this thread, if it is to
-    /// have a backend that can be made to fail.
-    static BACKEND_DOWN: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicBool>>> =
+    /// The switches of the next server started on this thread, if it is
+    /// to have a backend a test steers.
+    static BACKEND: std::cell::RefCell<Option<Arc<Switches>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// The store's accounts, their reads failing while `down` is set.
+type Change = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct Switches {
+    /// Whether every read fails.
+    down: std::sync::atomic::AtomicBool,
+    /// Run once a login has next read its account by its password, or by
+    /// its key where the first says so.
+    after_read: std::sync::Mutex<Option<(bool, Change)>>,
+}
+
+/// The store's accounts, steered by `switches`.
 struct Flaky {
     inner: Arc<hxd_core::accounts::Accounts>,
-    down: Arc<std::sync::atomic::AtomicBool>,
+    switches: Arc<Switches>,
 }
 
 impl Flaky {
     fn check(&self) -> Result<(), hxd_core::AuthError> {
-        match self.down.load(std::sync::atomic::Ordering::Relaxed) {
+        match self
+            .switches
+            .down
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             true => Err(hxd_core::AuthError::Backend("the backend is down".into())),
             false => Ok(()),
+        }
+    }
+
+    fn after_read(&self, by_key: bool) {
+        let mut armed = self.switches.after_read.lock().unwrap();
+        if let Some((_, then)) = armed.take_if(|(key, _)| *key == by_key) {
+            then();
         }
     }
 }
@@ -54,6 +76,16 @@ impl hxd_core::AuthBackend for Flaky {
     ) -> Result<hxd_core::Account, hxd_core::AuthError> {
         self.check()?;
         self.inner.authenticate(login, proof)
+    }
+    fn authenticate_stamped(
+        &self,
+        login: &str,
+        proof: hxd_core::Proof<'_>,
+    ) -> Result<hxd_core::StampedAccount, hxd_core::AuthError> {
+        self.check()?;
+        let read = self.inner.authenticate_stamped(login, proof);
+        self.after_read(false);
+        read
     }
     fn logins(&self) -> Result<Vec<String>, hxd_core::AuthError> {
         self.check()?;
@@ -69,6 +101,15 @@ impl hxd_core::AuthBackend for Flaky {
     ) -> Result<Option<hxd_core::Account>, hxd_core::AuthError> {
         self.check()?;
         self.inner.find_by_fingerprint(fingerprint)
+    }
+    fn find_by_fingerprint_stamped(
+        &self,
+        fingerprint: &[u8; 32],
+    ) -> Result<Option<hxd_core::StampedAccount>, hxd_core::AuthError> {
+        self.check()?;
+        let read = self.inner.find_by_fingerprint_stamped(fingerprint);
+        self.after_read(true);
+        read
     }
     fn link_identity(
         &self,
@@ -335,10 +376,10 @@ async fn start_server_inner(
     )
     .unwrap();
     let store = hxd::accounts_on_store(dir, &accounts, None).unwrap();
-    let auth: Arc<dyn hxd_core::AuthBackend> = match BACKEND_DOWN.take() {
-        Some(down) => Arc::new(Flaky {
+    let auth: Arc<dyn hxd_core::AuthBackend> = match BACKEND.take() {
+        Some(switches) => Arc::new(Flaky {
             inner: store.clone(),
-            down,
+            switches,
         }),
         None => store.clone(),
     };
@@ -2535,8 +2576,9 @@ async fn identity_login_false_denies_and_a_created_account_refuses_the_legacy_po
 #[tokio::test]
 async fn an_identity_login_reports_an_account_backend_failure_as_server_error() {
     let dir = tempfile::tempdir().unwrap();
-    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    BACKEND_DOWN.set(Some(down.clone()));
+    let switches = Arc::new(Switches::default());
+    BACKEND.set(Some(switches.clone()));
+    let down = &switches.down;
     let (_legacy, ng, _ctx) = start_server(dir.path()).await;
     let p = person(59, "Backend Error");
     let auth = try_authenticate(ng, &p, json!({ "login": "bob", "password": "s3cret" })).await;
@@ -2550,6 +2592,91 @@ async fn an_identity_login_reports_an_account_backend_failure_as_server_error() 
     let reply = c.request("login", json!({})).await;
     down.store(false, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(reply["error"]["code"], "server_error", "{reply}");
+}
+
+/// A password changed between a login's read of its account and its attach
+/// refuses it, by password or by key and on either wire, with nobody on
+/// the roster; the same login after it is admitted.
+#[tokio::test]
+async fn a_login_whose_accounts_password_changes_as_it_attaches_is_refused() {
+    for policy in [
+        hxd_session::TrtpLogin::Verify,
+        hxd_session::TrtpLogin::Trust,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let switches = Arc::new(Switches::default());
+        BACKEND.set(Some(switches.clone()));
+        let (_legacy, ng, ctx) =
+            start_server_with(dir.path(), IdentityConfig::default(), policy).await;
+        let p = person(61, "Racer");
+        let link = json!({ "login": "bob", "password": "s3cret" });
+        assert_eq!(try_authenticate(ng, &p, link).await.status, 200);
+        let mut password = "s3cret".to_owned();
+        for how in ["ng password", "ng key", "tunnel"] {
+            for races in [true, false] {
+                let what = format!("{policy:?}, {how}, races {races}");
+                let next = format!("{password}+");
+                let by_key =
+                    how == "ng key" || (how == "tunnel" && policy == hxd_session::TrtpLogin::Trust);
+                let arm = || {
+                    if !races {
+                        return;
+                    }
+                    let (core, next) = (ctx.core.clone(), next.clone());
+                    let change = move || {
+                        core.operator_account_update("bob", |a| {
+                            Ok(hxd_core::AccountEdit {
+                                login: a.login.clone(),
+                                password: Some(next),
+                                ..Default::default()
+                            })
+                        })
+                        .unwrap();
+                    };
+                    *switches.after_read.lock().unwrap() = Some((by_key, Box::new(change)));
+                };
+                let refused = match how {
+                    "tunnel" => {
+                        let tunnel = tunnel_open(ng, &p).await;
+                        arm();
+                        let login = login_over(tunnel, b"bob", password.as_bytes()).await;
+                        login
+                            .err()
+                            .inspect(|e| assert_eq!(e, "Login failed.", "{what}"))
+                    }
+                    _ => {
+                        let (query, params) = match how {
+                            "ng key" => {
+                                let auth = authenticate(ng, &p).await;
+                                let token = auth["token"].as_str().unwrap();
+                                (format!("?token={token}"), json!({}))
+                            }
+                            _ => (
+                                String::new(),
+                                json!({ "login": "bob", "password": password }),
+                            ),
+                        };
+                        let url = format!("ws://{ng}/ng{query}");
+                        let (ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+                        let mut c = Ng::from_ws(ws).await;
+                        arm();
+                        let reply = c.request("login", params).await;
+                        let code = reply["error"]["code"].as_str().map(str::to_owned);
+                        code.inspect(|e| assert_eq!(e, "login_failed", "{what}"))
+                    }
+                };
+                assert_eq!(refused.is_some(), races, "{what}");
+                assert!(switches.after_read.lock().unwrap().is_none(), "{what}");
+                if races {
+                    assert!(ctx.core.snapshot().is_empty(), "{what}");
+                    password = next;
+                }
+                for user in ctx.core.snapshot() {
+                    ctx.core.end_session(user.uid);
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]

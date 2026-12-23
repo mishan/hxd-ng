@@ -2944,7 +2944,7 @@ fn a_session_of_the_old_key_admitted_during_a_rotation_is_ended_too() {
     let (old, new) = ([4u8; 32], [5u8; 32]);
     let park = Arc::new(Park::default());
     let (s, _b, _rb) = rotating(old, new, &park);
-    // A login that read the account before its link moved.
+    // Attached while the rotation is under way.
     let parked = park.arm("account_by_key");
     let late = std::thread::scope(|t| {
         let rotation = t.spawn(|| s.core.rotate_identity(&old, &new).unwrap());
@@ -5187,8 +5187,8 @@ fn session_of(core: &Core, m: &Mailbox) -> (Uid, Events) {
     (uid, rx)
 }
 
-/// A session of `m`'s account by a login that read it before it changed:
-/// keyed by `m` whatever the account is now.
+/// A session keyed by `m` whatever its account is now, given no account
+/// for its attach to check: what an act must refuse even so.
 fn attach_stale(core: &Core, m: &Mailbox) -> (Uid, Events) {
     match m.fingerprint {
         Some(fp) => attach_identified(core, &m.login, fp),
@@ -5305,8 +5305,6 @@ fn a_session_on_the_roster_after_its_accounts_delete_writes_nothing_under_it() {
         let (s, _, root) = deleting(bob.clone());
         let (_a, _ra) = messenger(&s.core, "alice");
         s.core.account_delete(root, "bob").unwrap();
-        // A login that read the account before the delete, on the roster
-        // after it.
         let (b, _rb) = attach_stale(&s.core, &bob);
         let before = stored_under(&s, &bob);
         assert_eq!(stale_acts(&s, b), [""; 0], "{bob:?}: every act refused");
@@ -5501,7 +5499,7 @@ fn rotate_bob(s: &Server, accounts: &Accounts) {
 fn a_session_under_no_key_carries_the_one_its_account_rotated_to() {
     let (s, accounts, _) = deleting(Mailbox::identified("bob", [7; 32]));
     let info = AttachInfo {
-        account: Some(Box::new(accounts.lookup("bob").unwrap())),
+        account: Some(Box::new(accounts.stamped("bob"))),
         ..crate::roster::test_attach_info("bob", messaging_bits())
     };
     let (b, _rb) = s.core.attach(info).unwrap();
@@ -5519,8 +5517,7 @@ fn a_session_admitted_under_a_key_being_rotated_away_writes_nothing_under_it() {
     std::thread::scope(|t| {
         let rotating = t.spawn(|| rotate_bob(&s, &accounts));
         parked.arrived();
-        // A login that read the account before its link moved, on the
-        // roster once everything else has.
+        // On the roster once everything has moved.
         let (b, _rb) = attach_stale(&s.core, &old);
         let before = stored_under(&s, &old);
         let done = stale_acts(&s, b);
@@ -5535,12 +5532,21 @@ fn a_session_admitted_under_a_key_being_rotated_away_writes_nothing_under_it() {
 #[test]
 fn a_login_that_read_its_account_before_its_key_rotated_away_is_refused() {
     let (s, accounts, _) = deleting(Mailbox::identified("bob", [7; 32]));
-    let epoch = s.core.account_epoch();
+    let read = accounts.stamped("bob");
     rotate_bob(&s, &accounts);
-    let (b, _rb) = attach_identified(&s.core, "bob", [7; 32]);
-    assert!(!s.core.account_settled(b, epoch), "under the old key");
-    let (b, _rb) = attach_identified(&s.core, "bob", [8; 32]);
-    assert!(s.core.account_settled(b, epoch), "under the new");
+    let attach = |key| {
+        s.core.attach(AttachInfo {
+            account: Some(Box::new(read.clone())),
+            identity: Some(key),
+            ..crate::roster::test_attach_info("bob", messaging_bits())
+        })
+    };
+    let refused = attach([7; 32]).map(|(uid, _)| uid);
+    assert!(
+        matches!(refused, Err(crate::AttachRefused::Account(_))),
+        "under the old key: {refused:?}"
+    );
+    assert!(attach([8; 32]).is_ok(), "under the new");
 }
 
 #[test]

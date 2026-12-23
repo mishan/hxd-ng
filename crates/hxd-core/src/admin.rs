@@ -20,6 +20,7 @@ use crate::account::{
     Account, AccountAdmin, AccountEdit, AdminError, DenyMask, RoleEdit, RoleView, FIELD_MAX_CHARS,
 };
 use crate::account_store::TxPart;
+use crate::instrument::TimedGuard;
 use crate::roster::{Core, Event, RosterInner, Uid};
 
 /// The role every account holds (`docs/roles.md` §2.2).
@@ -597,13 +598,8 @@ impl Core {
         };
         // Listed under the hold a delete takes, so one under way is
         // finished by the delete itself.
-        let held = self
-            .account_writes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let unfinished = admin.unfinished_deletes();
-        let _writing = (!unfinished.is_empty()).then(|| AccountWrite::begun(self, held));
-        for account in unfinished {
+        let _writing = self.begin_account_write();
+        for account in admin.unfinished_deletes() {
             let mailbox = crate::inbox::Mailbox {
                 login: account.login.clone(),
                 fingerprint: account.identity.fingerprint,
@@ -678,67 +674,11 @@ impl Core {
         Ok(admin)
     }
 
-    /// Hold account writes, and say one has begun.
-    pub(crate) fn begin_account_write(&self) -> AccountWrite<'_> {
-        let held = self
-            .account_writes
+    /// The hold an account write takes, from its start to its end.
+    pub(crate) fn begin_account_write(&self) -> TimedGuard<'_, crate::roster::AccountWrites> {
+        self.account_writes
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        AccountWrite::begun(self, held)
-    }
-
-    /// Bumped as each account write begins and again as it ends, so odd
-    /// while one is under way: read by a login before it authenticates,
-    /// for [`Core::account_settled`].
-    pub fn account_epoch(&self) -> u64 {
-        self.account_epoch.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// A login's last word on its account, once its session `uid` is on
-    /// the roster: an account write that began since `epoch`, or was under
-    /// way then, may have told the account's sessions before this one was
-    /// among them, so the account is read again and applied. `false` when
-    /// it is gone, or links a key other than the one the session's login
-    /// read, and the caller ends the session. Store I/O, so off the
-    /// reactor.
-    pub fn account_settled(&self, uid: Uid, epoch: u64) -> bool {
-        let Some(admin) = self.admin.as_deref() else {
-            return true;
-        };
-        if epoch % 2 == 0 && self.account_epoch() == epoch {
-            return true;
-        }
-        let Some((login, identity)) =
-            (self.roster.lock().unwrap().users.get(&uid)).map(|s| (s.login.clone(), s.identity))
-        else {
-            return true;
-        };
-        let _writing = self
-            .account_writes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match admin.read_account(&login) {
-            // Rotated away since: what it wrote under the old key would be
-            // stranded there.
-            Ok(account)
-                if identity.is_some()
-                    && account
-                        .identity
-                        .fingerprint
-                        .is_some_and(|fp| Some(fp) != identity) =>
-            {
-                false
-            }
-            Ok(account) => {
-                self.apply_account(&account);
-                true
-            }
-            Err(AdminError::NoSuchAccount) => false,
-            Err(e) => {
-                tracing::warn!(login, "account recheck skipped: {e}");
-                true
-            }
-        }
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn login_of(&self, uid: Uid) -> Result<String, AdminError> {
@@ -1089,32 +1029,6 @@ pub(crate) fn give_account(
     shown.map(|info| (info, only_roles))
 }
 
-/// An account write under way, from [`Core::begin_account_write`]:
-/// `account_writes` held, and the epoch odd from its start until it ends,
-/// so a login that read the epoch meanwhile reads its account again.
-pub(crate) struct AccountWrite<'a> {
-    epoch: &'a std::sync::atomic::AtomicU64,
-    _held: crate::instrument::TimedGuard<'a, crate::roster::AccountWrites>,
-}
-
-impl<'a> AccountWrite<'a> {
-    fn begun(
-        core: &'a Core,
-        held: crate::instrument::TimedGuard<'a, crate::roster::AccountWrites>,
-    ) -> Self {
-        let epoch = &core.account_epoch;
-        epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        AccountWrite { epoch, _held: held }
-    }
-}
-
-impl Drop for AccountWrite<'_> {
-    // Before the hold goes, so the next write's start is never seen first.
-    fn drop(&mut self) {
-        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1179,7 +1093,7 @@ mod tests {
         put(&accounts, "watcher", AccessBits::empty(), false);
         let (_, mut watcher) = test_attach(&core, "watcher", AccessBits::empty());
         put(&accounts, "relay", AccessBits::empty(), true);
-        let relay = accounts.read_account("relay").unwrap();
+        let relay = accounts.stamped("relay");
         let (uid, _) = core
             .attach(crate::roster::AttachInfo {
                 account: Some(Box::new(relay)),
@@ -1208,48 +1122,24 @@ mod tests {
         assert!(core.roster.lock().unwrap().users[&uid].kicked);
     }
 
+    /// A login that attaches before its account's delete commits is on the
+    /// roster for the delete to end.
     #[test]
-    fn a_login_attached_after_its_account_changed_is_brought_up_to_date() {
-        let (core, _, root) = server();
-        // Bob's login reads the account, then root curbs it before bob's
-        // session is on the roster to be told.
-        let epoch = core.account_epoch();
-        let edit = AccountEdit {
-            login: "bob".into(),
-            access: Some(AccessBits::empty()),
-            ..Default::default()
-        };
-        core.account_write(root, &edit, WriteMode::Modify).unwrap();
-        let (bob, _) = test_attach(&core, "bob", AccessBits::empty().with(bit::SEND_CHAT));
-        assert!(core.account_settled(bob, epoch));
-        assert_eq!(core.access_of(bob), Some(AccessBits::empty()));
-    }
-
-    #[test]
-    fn a_login_attached_after_its_account_was_deleted_is_refused() {
-        let (core, _, root) = server();
-        let epoch = core.account_epoch();
-        core.account_delete(root, "bob").unwrap();
-        let (bob, _) = test_attach(&core, "bob", AccessBits::empty().with(bit::SEND_CHAT));
-        assert!(!core.account_settled(bob, epoch));
-    }
-
-    #[test]
-    fn a_login_that_read_its_account_while_its_delete_was_under_way_is_refused() {
+    fn a_session_attached_while_its_accounts_delete_is_under_way_is_ended() {
         let (core, accounts, root) = server();
         let parked = accounts.park.arm("delete");
         std::thread::scope(|t| {
             let deleting = t.spawn(|| core.account_delete(root, "bob"));
             parked.arrived();
-            // Bob's login reads the epoch and his account while the delete
-            // is under way, and is on the roster only once it has ended
-            // every session of his it found.
-            let epoch = core.account_epoch();
-            assert!(accounts.read_account("bob").is_ok());
+            let (bob, _rx) = core
+                .attach(crate::roster::AttachInfo {
+                    account: Some(Box::new(accounts.stamped("bob"))),
+                    ..crate::roster::test_attach_info("bob", AccessBits::empty())
+                })
+                .unwrap();
             parked.release();
             deleting.join().unwrap().unwrap();
-            let (bob, _) = test_attach(&core, "bob", AccessBits::empty().with(bit::SEND_CHAT));
-            assert!(!core.account_settled(bob, epoch));
+            assert!(core.roster.lock().unwrap().users[&bob].kicked);
         });
     }
 
@@ -1270,21 +1160,10 @@ mod tests {
                 })
             });
             parked.arrived();
-            assert_eq!(core.account_epoch() % 2, 1, "read before the hold");
+            assert!(core.account_writes.is_held(), "read before the hold");
             parked.release();
             updating.join().unwrap().unwrap();
         });
-    }
-
-    #[test]
-    fn a_login_nothing_changed_under_is_not_read_again() {
-        let (core, accounts, _) = server();
-        let epoch = core.account_epoch();
-        let (bob, _) = test_attach(&core, "bob", AccessBits::empty().with(bit::SEND_CHAT));
-        // Gone from the store, unbeknownst to anyone who would bump the
-        // epoch: a settled login does not look.
-        accounts.put(vec![TxPart::DeleteAccount("bob".into())]);
-        assert!(core.account_settled(bob, epoch));
     }
 
     fn bits(bits: &[u8]) -> AccessBits {

@@ -16,7 +16,8 @@ use hxd_core::instrument::{self, Dir, Kind};
 use hxd_core::video::VideoKind;
 use hxd_core::voice::IceCandidate;
 use hxd_core::{
-    AccessBits, AttachInfo, AuthError, ChatError, Events, MsgOutcome, Proof, Resume, Uid,
+    AccessBits, AttachInfo, AttachRefused, AuthError, ChatError, Events, MsgOutcome, Proof, Resume,
+    StampedAccount, Uid,
 };
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
@@ -650,7 +651,6 @@ async fn handle_login(
             }
         },
     };
-    let epoch = ctx.core.account_epoch();
     let auth = ctx.auth.clone();
     let identity_state = ctx.identity.clone();
     let (login, password) = match identity {
@@ -664,7 +664,7 @@ async fn handle_login(
             match st.account_for(i) {
                 Ok(Some(account)) => Ok(account),
                 Ok(None) => auth
-                    .authenticate(&login, Proof::Plain(password.as_bytes()))
+                    .authenticate_stamped(&login, Proof::Plain(password.as_bytes()))
                     .map_err(Refused::Auth),
                 // §8.1's own word for this outcome, rather than "login
                 // failed": nothing about a login failed — this socket
@@ -675,7 +675,7 @@ async fn handle_login(
                 Err(_) => Err(Refused::Denied),
             }
         } else {
-            auth.authenticate(&login, Proof::Plain(password.as_bytes()))
+            auth.authenticate_stamped(&login, Proof::Plain(password.as_bytes()))
                 .map_err(Refused::Auth)
         };
         // A linked account's mail is claimed onto the fingerprint before
@@ -684,7 +684,7 @@ async fn handle_login(
         // the directory before the link was written, and an account
         // linked from another device while a session of it was up. Rows
         // left on the bare login are invisible after the next login.
-        if let Ok(a) = &account {
+        if let Ok(StampedAccount { account: a, .. }) = &account {
             if let Some(fp) = a.identity.fingerprint {
                 let moved = core.inbox_claim(&a.login, &fp);
                 if moved > 0 {
@@ -718,8 +718,8 @@ async fn handle_login(
         return None;
     };
 
-    let account = match verdict {
-        Ok(a) => a,
+    let read = match verdict {
+        Ok(read) => read,
         Err(Refused::Denied) => {
             info!("ng login denied by policy");
             let _ = send_frame(
@@ -770,6 +770,7 @@ async fn handle_login(
             return None;
         }
     };
+    let account = read.account.clone();
     // A ban on the person: the account's login, the identity it links or
     // this socket proved, or the registrar that issued its handle
     // (`docs/moderation.md` §3.5). Told the reason, and until when.
@@ -818,7 +819,7 @@ async fn handle_login(
     let device = identity.map(crate::push::DeviceOnSocket::of);
     let sealed = crate::sealed::device(device.as_ref(), p.sealed, ctx.core.clock().unix());
     let attach = AttachInfo {
-        account: Some(Box::new(account.clone())),
+        account: Some(Box::new(read)),
         nick,
         icon: p.icon.unwrap_or(128),
         admin: account.access.has(bit::DISCONNECT_USERS),
@@ -904,11 +905,6 @@ async fn handle_login(
         // cannot ask to be the server.
         system: false,
     };
-    // A key refused after this socket authenticated (`crate::identity`
-    // refuses it at auth; this is the socket that got in first). `attach`
-    // refuses it too, so asking here only buys the right error.
-    let cert = attach.transport.identity.as_ref().map(|t| t.cert());
-    let refused = cert.and_then(|c| ctx.core.key_refusal(&c));
     let attach_friendships = attach.transport.friendships;
     let attach_guest_identities = attach.transport.guest_identities;
     let replies = attach.transport.replies;
@@ -920,25 +916,32 @@ async fn handle_login(
         .as_ref()
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let attached = if refused.is_some() {
-        None
-    } else {
-        ctx.core.attach(attach)
-    };
-    let Some((uid, events)) = attached else {
-        // Asked again: a list installed since the first asking refuses
-        // the attach too.
-        let refused = refused.or_else(|| cert.and_then(|c| ctx.core.key_refusal(&c)));
-        let reply = match refused {
-            Some(hxd_core::KeyRefusal::Revoked) => reply_err_revoked(req.id, None),
-            Some(hxd_core::KeyRefusal::BelowFloor(floor)) => reply_err_revoked(req.id, Some(floor)),
-            Some(hxd_core::KeyRefusal::Unrevoked) => {
-                reply_err(req.id, "denied", "This key is not admitted here.")
-            }
-            None => reply_err(req.id, "server_full", "Server full."),
-        };
-        let _ = send_frame(ws_tx, Message::Text(reply)).await;
-        return None;
+    let (uid, events) = match ctx.core.attach(attach) {
+        Ok(attached) => attached,
+        Err(refused) => {
+            let reply = match refused {
+                AttachRefused::Full => reply_err(req.id, "server_full", "Server full."),
+                AttachRefused::Key(hxd_core::KeyRefusal::Revoked) => {
+                    reply_err_revoked(req.id, None)
+                }
+                AttachRefused::Key(hxd_core::KeyRefusal::BelowFloor(floor)) => {
+                    reply_err_revoked(req.id, Some(floor))
+                }
+                AttachRefused::Key(hxd_core::KeyRefusal::Unrevoked) => {
+                    reply_err(req.id, "denied", "This key is not admitted here.")
+                }
+                AttachRefused::Account(why) => {
+                    info!(login = %account.login, "ng login refused while attaching: {why}");
+                    reply_err(req.id, "login_failed", "Login failed.")
+                }
+                AttachRefused::Server(why) => {
+                    warn!(login = %account.login, "ng login refused while attaching: {why}");
+                    reply_err(req.id, "server_error", "Server error.")
+                }
+            };
+            let _ = send_frame(ws_tx, Message::Text(reply)).await;
+            return None;
+        }
     };
     // Ended, not detached, until the client has its token: a session
     // nobody can resume would only hold a detached place.
@@ -949,17 +952,6 @@ async fn handle_login(
     if let Some(hit) = ctx.core.end_if_banned(uid) {
         info!(login = %account.login, ban = hit.id, "ng login refused: banned while attaching");
         let _ = send_frame(ws_tx, Message::Text(reply_err_banned(req.id, &hit))).await;
-        return None;
-    }
-    // Likewise an account edited or deleted since it was read.
-    if off_reactor(&ctx.core, move |c| c.account_settled(uid, epoch)).await == Some(false) {
-        info!(login = %account.login, "ng login refused: account deleted, or its key rotated away, while attaching");
-        ctx.core.end_session(uid);
-        let _ = send_frame(
-            ws_tx,
-            Message::Text(reply_err(req.id, "login_failed", "Login failed.")),
-        )
-        .await;
         return None;
     }
     // Before it is announced, so its first device entry carries it.
