@@ -142,6 +142,10 @@ fn part_in(
                 restamped,
             })
         }
+        TxPart::InboxUnlinked { login, fp } => {
+            crate::unlinked_in(tx, login, fp)?;
+            Answer::Nothing
+        }
         TxPart::Relationships(parts, report) => {
             let (did, left) = relationships::write_in(tx, parts, report)?;
             Answer::Wrote(did, left)

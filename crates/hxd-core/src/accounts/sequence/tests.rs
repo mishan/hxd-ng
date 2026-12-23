@@ -1,7 +1,8 @@
 use proptest::prelude::*;
 
 use super::{
-    memory_dumped, run, run_ablated, run_failing_each_call, run_scenarios, Ablated, ABLATIONS,
+    memory_dumped, run, run_ablated, run_failing_each_call, run_scenarios, step, Ablated,
+    ABLATIONS, CLAIM_RACING, LINK, SEND, UNLINK,
 };
 
 #[test]
@@ -51,6 +52,39 @@ fn check_17_catches_a_writer_that_never_runs() {
     ablated(Ablated::WriterStopped);
 }
 
+#[test]
+#[should_panic(expected = "a job its commit does not fit")]
+fn check_13_catches_a_delete_planned_before_a_link() {
+    ablated(Ablated::UncheckedPlan);
+}
+
+#[test]
+#[should_panic(expected = "moved onto a key alice had stopped linking")]
+fn check_14_catches_a_claim_committed_outside_its_hold() {
+    ablated(Ablated::ClaimOutsideHold);
+}
+
+/// A message a session under no key sent while its account linked one, left
+/// under the bare login by an unlink, is no more the key's than one sent
+/// after it.
+#[test]
+#[should_panic(expected = "moved onto a key alice had stopped linking")]
+fn check_14_catches_a_claim_of_what_an_unlink_left() {
+    let steps = [
+        step(LINK, 1, 0),
+        step(SEND, 1, 1),
+        step(UNLINK, 1, 0),
+        step(CLAIM_RACING, 1, 0),
+    ];
+    run_ablated(&memory_dumped, &steps, Ablated::ClaimOutsideHold);
+}
+
+#[test]
+#[should_panic(expected = "moved onto a key alice had stopped linking")]
+fn check_14_catches_a_links_claim_made_after_its_commit() {
+    ablated(Ablated::LinkClaimsAfter);
+}
+
 proptest! {
     // Held after every drawn step, with nothing failing:
     // - check 2, the view is what a fresh load builds;
@@ -59,8 +93,10 @@ proptest! {
     //   account exactly while the account links the key it acts under;
     // - check 4, every session was last told the view's account;
     // - check 1 on every step answered with an error (a wrong password, a
-    //   busy login, a refused act): nothing changed, nothing told, what
-    //   a failed unlink owes aside;
+    //   busy login, a refused act): nothing changed, nothing told;
+    // - check 13, every purge names the account its commit found;
+    // - check 14, stored mail is a key's only if its account linked the key
+    //   since it was sent or last seen under the bare login, and never left behind by one that links it;
     // - check 17 at every tick and at the end: no job pending, no owed
     //   work, and a second round of ticks changes and tells nothing.
     // Loosened: none.

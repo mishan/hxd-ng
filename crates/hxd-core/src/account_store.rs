@@ -94,6 +94,11 @@ pub enum TxPart {
         login: String,
         fp: [u8; 32],
     },
+    /// [`crate::inbox::MessageStore::unlinked`].
+    InboxUnlinked {
+        login: String,
+        fp: [u8; 32],
+    },
     /// [`relationships::RelationshipStore::write`].
     Relationships(Vec<relationships::Part>, Report),
     /// A rotation's move of the core's rows from `from` to `to`, `to`
@@ -152,7 +157,7 @@ impl TxPart {
             TxPart::Link(_) | TxPart::Password(_) | TxPart::Rehash(_) => 6,
             TxPart::Anchor { .. } | TxPart::Rotation(_) => 7,
             TxPart::Purge(_) => 8,
-            TxPart::Claim { .. } => 9,
+            TxPart::Claim { .. } | TxPart::InboxUnlinked { .. } => 9,
             TxPart::RotateRows { .. } => 10,
             TxPart::Relationships(..) => 11,
             TxPart::Meta(..) => 12,

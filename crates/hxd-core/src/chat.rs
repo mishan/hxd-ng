@@ -8346,6 +8346,9 @@ pub(crate) mod inbox_tests {
         ) -> Result<Option<crate::inbox::Found>, StoreError> {
             self.inner.find_guid(to, from, guid)
         }
+        fn claimable(&self, login: &str) -> Result<bool, StoreError> {
+            self.inner.claimable(login)
+        }
         fn claim(&self, login: &str, fingerprint: &[u8; 32]) -> Result<usize, StoreError> {
             self.inner.claim(login, fingerprint)
         }

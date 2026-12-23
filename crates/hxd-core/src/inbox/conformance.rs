@@ -54,6 +54,7 @@ pub fn run(new_store: &dyn Fn() -> Gated) {
     an_unlinked_login_counts_on_past_its_identity(&*new_store().inbox);
     a_merge_into_a_fresh_mailbox_keeps_its_cursors(&*new_store().inbox);
     a_claim_that_moves_nothing_keeps_the_logins_count(&*new_store().inbox);
+    claimable_finds_whatever_a_claim_moves(&*new_store().inbox);
     counts_of_a_mailbox_with_no_mail_are_zero(&*new_store().inbox);
     prune_ages_unread_from_sent_and_read_from_read(&*new_store().inbox);
     a_retention_window_older_than_the_clock_prunes_nothing(&*new_store().inbox);
@@ -438,6 +439,59 @@ fn a_claim_that_moves_nothing_keeps_the_logins_count(s: &dyn MessageStore) {
         5,
         "{case}: and past the identity's after an unlink"
     );
+}
+
+fn claimable_finds_whatever_a_claim_moves(s: &dyn MessageStore) {
+    let case = "claimable_finds_whatever_a_claim_moves";
+    let (them, day) = (Mailbox::login("them"), Duration::from_secs(86_400));
+    // Read and pruned, its guid kept for a retry.
+    let stub = |to: &Mailbox, from: &Mailbox| {
+        let m = NewMessage {
+            guid: Some(guid(7)),
+            ..msg(to, from, "stub", at(0))
+        };
+        let cursor = place(s, &m);
+        s.mark_read(to, cursor, at(1)).unwrap();
+        s.prune(at(2) + day, day * 9, day).unwrap();
+        let left = s.list(to, None, 100).unwrap();
+        assert!(left.iter().all(|m| m.body != "stub"), "{case}: pruned");
+    };
+    type Keep<'a> = &'a dyn Fn(&Mailbox);
+    let kinds: [(&str, Keep); 6] = [
+        ("mail to it", &|m| {
+            place(s, &msg(m, &them, "to", at(day.as_secs() * 9)));
+        }),
+        ("mail from it", &|m| {
+            place(s, &msg(&them, m, "from", at(day.as_secs() * 9)));
+        }),
+        ("a stub to it", &|m| stub(m, &them)),
+        ("a stub from it", &|m| stub(&them, m)),
+        ("a reaction", &|m| {
+            let late = at(day.as_secs() * 9);
+            let r = put(s, &msg(&them, m, "hi", late), false, &[(m, "\u{1F44D}")]);
+            s.claim(&m.login, &fp(50)).unwrap();
+            assert!(!s
+                .message_reactions(&[r], &them, at(0), None)
+                .unwrap()
+                .is_empty());
+        }),
+        ("a count past mail since pruned", &|m| {
+            place(s, &msg(m, &them, "gone", at(0)));
+            assert_eq!(s.prune(at(2) + day, day, day).unwrap(), 1, "{case}");
+        }),
+    ];
+    for (n, (kind, keep)) in kinds.iter().enumerate() {
+        let bare = Mailbox::login(format!("c{n}"));
+        let claimable = || s.claimable(&bare.login).unwrap();
+        assert!(!claimable(), "{case}: {kind}, before");
+        keep(&bare);
+        assert!(claimable(), "{case}: {kind}");
+        let key = fp(60 + n as u8);
+        s.claim(&bare.login, &key).unwrap();
+        let linked = Mailbox::identified(bare.login.clone(), key);
+        s.rekey_message_reactions(&bare, &linked).unwrap();
+        assert!(!claimable(), "{case}: {kind}, claimed");
+    }
 }
 
 /// A claim or a rotation makes two mailboxes one: what it moves is

@@ -132,6 +132,8 @@ pub enum Expect {
     Absent(String),
     /// No account links this key.
     Unlinked([u8; 32]),
+    /// The account links this key.
+    Links(String, [u8; 32]),
     RoleIs(String, Option<Role>),
     NoRotationFrom([u8; 32]),
     AnchorIs([u8; 32], Option<[u8; 32]>),
@@ -153,6 +155,9 @@ impl Expect {
             Expect::Generation(login, g) => rows.account(login)?.map(|a| a.generation) == Some(*g),
             Expect::Absent(login) => rows.account(login)?.is_none(),
             Expect::Unlinked(fp) => rows.linking(fp)?.is_none(),
+            Expect::Links(login, fp) => {
+                rows.account(login)?.and_then(|a| a.fingerprint) == Some(*fp)
+            }
             Expect::RoleIs(name, role) => rows.role(name)? == *role,
             Expect::NoRotationFrom(fp) => rows.rotation(fp)?.is_none(),
             Expect::AnchorIs(id, s) => rows.anchor(id)?.map(|a| a.successor) == *s,

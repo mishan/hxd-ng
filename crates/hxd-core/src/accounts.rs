@@ -184,6 +184,14 @@ impl JobQueue for NoJobs {
     }
 }
 
+/// The parts that go with a change of `login`'s link in its commit, asked
+/// for once the change is decided: an error refuses it.
+pub(crate) type With<'a> = &'a dyn Fn(&str) -> Result<Vec<TxPart>, AuthError>;
+
+/// Run in a commit's install, once the view is swapped and before its jobs
+/// are queued.
+pub(crate) type Installed<'a> = &'a dyn Fn(&Committed);
+
 /// The accounts service: the three account traits, answered from the
 /// view.
 pub struct Accounts {
@@ -232,13 +240,15 @@ fn purges_owed(store: &dyn AccountStore) -> Result<BTreeSet<MailboxKey>, StoreEr
 
 impl Accounts {
     /// A link of `login` to `fingerprint`, a client's held to whether the
-    /// account allows linking itself, the operator's not.
-    fn link_by(
+    /// account allows linking itself, the operator's not, in one commit
+    /// with what `with` answers.
+    pub(crate) fn link_with(
         &self,
         login: &str,
         fingerprint: &[u8; 32],
-        check: LinkCheck<'_>,
         operator: bool,
+        with: With<'_>,
+        installed: Installed<'_>,
     ) -> Result<LinkOutcome, AuthError> {
         let writing = self.writing().map_err(auth_failed)?;
         let entry = self.entry(if login.is_empty() { "guest" } else { login });
@@ -259,16 +269,159 @@ impl Accounts {
             return Ok(LinkOutcome::Taken(other));
         }
         (self.not_held(MailboxKey::Key(*fingerprint))).map_err(auth_failed)?;
-        check()?;
         let login = &entry.stored.row.login;
+        let mut parts = with(login)?;
+        parts.push(link::link(login, *fingerprint));
         let expect = vec![
             Expect::Generation(login.clone(), entry.stored.generation),
             Expect::Unlinked(*fingerprint),
         ];
-        (self.write(&writing, expect, vec![link::link(login, *fingerprint)]))
+        (self.write_then(&writing, expect, parts, installed))
             .and_then(|()| self.resolved(login))
             .map(LinkOutcome::Linked)
             .map_err(auth_failed)
+    }
+
+    /// The link to `fingerprint` cleared, from the account `only_if` names
+    /// alone where it names one, in one commit with what `with` answers.
+    pub(crate) fn unlink_with(
+        &self,
+        fingerprint: &[u8; 32],
+        only_if: Option<&str>,
+        with: With<'_>,
+        installed: Installed<'_>,
+    ) -> Result<UnlinkOutcome, AuthError> {
+        let writing = self.writing().map_err(auth_failed)?;
+        let view = self.view();
+        let named = |l: &&String| only_if.is_none_or(|only| only.eq_ignore_ascii_case(l));
+        let login = view.by_fp.get(fingerprint).filter(named);
+        let Some(entry) = login.and_then(|l| self.entry(l)) else {
+            return Ok(UnlinkOutcome::NotLinked);
+        };
+        if !entry.account.has_password {
+            return Ok(UnlinkOutcome::WouldOrphan(entry.account.clone()));
+        }
+        let login = &entry.stored.row.login;
+        let mut parts = with(login)?;
+        parts.push(link::unlink(login));
+        let expect = vec![Expect::Generation(login.clone(), entry.stored.generation)];
+        (self.write_then(&writing, expect, parts, installed)).map_err(auth_failed)?;
+        Ok(UnlinkOutcome::Unlinked(entry.account.clone()))
+    }
+
+    /// [`AuthBackend::find_or_create_linked`], a create in one commit with
+    /// what `with` answers.
+    pub(crate) fn create_linked_with(
+        &self,
+        proposed: &str,
+        name: &str,
+        fingerprint: &[u8; 32],
+        access: AccessBits,
+        with: With<'_>,
+        installed: Installed<'_>,
+    ) -> Result<(Account, bool), AuthError> {
+        let writing = self.writing().map_err(auth_failed)?;
+        if let Some(existing) = self.find_by_fingerprint(fingerprint)? {
+            return Ok((existing, false));
+        }
+        (self.not_held(MailboxKey::Key(*fingerprint))).map_err(auth_failed)?;
+        let base: String = (proposed.to_ascii_lowercase().chars())
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .take(24)
+            .collect();
+        let base = match base.trim_start_matches(['.', '-']) {
+            "" => format!("id-{}", hl_identity::Fingerprint(*fingerprint).short()),
+            base => base.to_owned(),
+        };
+        // `guest` is the login an empty one resolves to, and the server's
+        // own is never logged in to: an identity given either would hold
+        // a login that refuses it.
+        let view = self.view();
+        let mut free = None;
+        for l in std::iter::once(base.clone()).chain((2..=1000).map(|n| format!("{base}-{n}"))) {
+            if valid_login(&l)
+                && !resolve::is_reserved_login(&l)
+                && self.reserved.as_ref() != Some(&l)
+                && !view.accounts.contains_key(&l)
+                && !(self.holds(MailboxKey::Login(l.clone()))).map_err(auth_failed)?
+            {
+                free = Some(l);
+                break;
+            }
+        }
+        let login = free.ok_or_else(|| AuthError::Backend(format!("no free login for {base}")))?;
+        let row = AccountRow {
+            login: login.clone(),
+            name: Some(name.to_owned()),
+            access: resolve::own_access(&BTreeMap::new(), access, view.roles.granted(&[]), None),
+            ..AccountRow::default()
+        };
+        let expect = vec![
+            Expect::Absent(login.clone()),
+            Expect::Unlinked(*fingerprint),
+        ];
+        let mut parts = with(&login)?;
+        parts.push(TxPart::CreateAccount(row, SystemTime::now()));
+        parts.push(link::link(&login, *fingerprint));
+        (self.write_then(&writing, expect, parts, installed))
+            .and_then(|()| self.resolved(&login))
+            .map(|a| (a, true))
+            .map_err(auth_failed)
+    }
+
+    /// [`AccountAdmin::import_account`], one that links a key in one commit
+    /// with what `with` answers.
+    pub(crate) fn import_with(
+        &self,
+        prepared: PreparedImport,
+        if_absent: bool,
+        with: With<'_>,
+        installed: Installed<'_>,
+    ) -> Result<Option<Account>, AdminError> {
+        let PreparedImport {
+            mut row,
+            password,
+            fingerprint,
+        } = prepared;
+        let login = row.login.clone();
+        if !valid_login(&login) || self.reserved.as_ref() == Some(&login) {
+            return Err(AdminError::InvalidLogin);
+        }
+        if let Some(why) = resolve::bot_refusal(&row, password.is_some(), fingerprint.is_some()) {
+            return Err(AdminError::BadBot(why));
+        }
+        let writing = self.writing().map_err(admin_failed)?;
+        let view = self.view();
+        if view.accounts.contains_key(&login) {
+            return match if_absent {
+                true => Ok(None),
+                false => Err(AdminError::Exists),
+            };
+        }
+        // A role deleted while the password hashed is dropped, as one
+        // missing when the file was read is; the caller reports either.
+        row.roles.retain(|r| view.stored_roles.contains_key(r));
+        let keys = fingerprint.map(MailboxKey::Key);
+        for name in std::iter::once(MailboxKey::Login(login.clone())).chain(keys) {
+            self.not_held(name).map_err(admin_failed)?;
+        }
+        let mut expect = vec![Expect::Absent(login.clone())];
+        let mut parts = vec![TxPart::CreateAccount(row, SystemTime::now())];
+        parts.extend(password);
+        if let Some(fp) = fingerprint {
+            if let Some(other) = view.by_fp.get(&fp) {
+                return Err(AdminError::Backend(format!(
+                    "the identity is linked to {other} already"
+                )));
+            }
+            expect.push(Expect::Unlinked(fp));
+            parts.push(link::link(&login, fp));
+            parts.extend(with(&login).map_err(|e| AdminError::Backend(e.to_string()))?);
+        }
+        (self.write_then(&writing, expect, parts, installed))
+            .and_then(|()| self.resolved(&login))
+            .map(Some)
+            .map_err(admin_failed)
     }
 
     /// The accounts `store` holds. At most `running` verifies run at once
@@ -311,7 +464,7 @@ impl Accounts {
         })
     }
 
-    fn at(&self, _point: &'static str) {
+    pub(crate) fn at(&self, _point: &'static str) {
         #[cfg(any(test, feature = "test-support"))]
         self.park.at(_point);
     }
@@ -407,12 +560,16 @@ impl Accounts {
     /// read back. The caller holds the locks §9 gives its act, and tells
     /// the sessions. A failed commit changes nothing.
     pub fn commit(&self, tx: &StoreTx) -> Result<Committed, StoreError> {
-        self.commit_then(tx, || {})
+        self.commit_then(tx, |_| {})
     }
 
     /// [`Self::commit`], `then` run in the install once the view is
     /// swapped, before the commit's jobs are queued.
-    fn commit_then(&self, tx: &StoreTx, then: impl FnOnce()) -> Result<Committed, StoreError> {
+    fn commit_then(
+        &self,
+        tx: &StoreTx,
+        then: impl FnOnce(&Committed),
+    ) -> Result<Committed, StoreError> {
         if self.outbox().is_stale() {
             return Err(StoreError(STALE.into()));
         }
@@ -421,7 +578,7 @@ impl Accounts {
         pending.install(|c| {
             let next = Arc::new(self.view().with(&c.rows));
             *self.view.write().unwrap_or_else(|e| e.into_inner()) = next;
-            then();
+            then(c);
         });
         Ok(committed)
     }
@@ -461,11 +618,22 @@ impl Accounts {
     /// write decided from the view it read.
     fn write(
         &self,
-        _writing: &TimedGuard<'_, ()>,
+        writing: &TimedGuard<'_, ()>,
         expect: Vec<Expect>,
         parts: Vec<TxPart>,
     ) -> Result<(), StoreError> {
-        self.commit(&StoreTx { expect, parts }).map(drop)
+        self.write_then(writing, expect, parts, &|_| {})
+    }
+
+    /// [`Self::write`], `installed` run in its install.
+    fn write_then(
+        &self,
+        _writing: &TimedGuard<'_, ()>,
+        expect: Vec<Expect>,
+        parts: Vec<TxPart>,
+        installed: Installed<'_>,
+    ) -> Result<(), StoreError> {
+        (self.commit_then(&StoreTx { expect, parts }, installed)).map(drop)
     }
 
     /// The account `login` resolves to in the view.
@@ -634,7 +802,12 @@ fn valid_login(login: &str) -> bool {
         && !login.starts_with('.')
 }
 
-fn auth_failed(e: StoreError) -> AuthError {
+/// `check` as what goes with a link: a refusal, or nothing.
+fn alone(check: LinkCheck<'_>) -> impl Fn(&str) -> Result<Vec<TxPart>, AuthError> + '_ {
+    move |_| check().map(|()| Vec::new())
+}
+
+pub(crate) fn auth_failed(e: StoreError) -> AuthError {
     AuthError::Backend(e.to_string())
 }
 
@@ -722,7 +895,7 @@ impl AuthBackend for Accounts {
         fingerprint: &[u8; 32],
         check: LinkCheck<'_>,
     ) -> Result<LinkOutcome, AuthError> {
-        self.link_by(login, fingerprint, check, false)
+        self.link_with(login, fingerprint, false, &alone(check), &|_| {})
     }
 
     fn unlink_identity(
@@ -730,19 +903,7 @@ impl AuthBackend for Accounts {
         fingerprint: &[u8; 32],
         check: LinkCheck<'_>,
     ) -> Result<UnlinkOutcome, AuthError> {
-        let writing = self.writing().map_err(auth_failed)?;
-        let view = self.view();
-        let Some(entry) = view.by_fp.get(fingerprint).and_then(|l| self.entry(l)) else {
-            return Ok(UnlinkOutcome::NotLinked);
-        };
-        if !entry.account.has_password {
-            return Ok(UnlinkOutcome::WouldOrphan(entry.account.clone()));
-        }
-        check()?;
-        let login = &entry.stored.row.login;
-        let expect = vec![Expect::Generation(login.clone(), entry.stored.generation)];
-        (self.write(&writing, expect, vec![link::unlink(login)])).map_err(auth_failed)?;
-        Ok(UnlinkOutcome::Unlinked(entry.account.clone()))
+        self.unlink_with(fingerprint, None, &alone(check), &|_| {})
     }
 
     fn rotate_link(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Option<Account>, AuthError> {
@@ -781,55 +942,7 @@ impl AuthBackend for Accounts {
         access: AccessBits,
         check: LinkCheck<'_>,
     ) -> Result<(Account, bool), AuthError> {
-        let writing = self.writing().map_err(auth_failed)?;
-        if let Some(existing) = self.find_by_fingerprint(fingerprint)? {
-            return Ok((existing, false));
-        }
-        (self.not_held(MailboxKey::Key(*fingerprint))).map_err(auth_failed)?;
-        check()?;
-        let base: String = (proposed.to_ascii_lowercase().chars())
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            .take(24)
-            .collect();
-        let base = match base.trim_start_matches(['.', '-']) {
-            "" => format!("id-{}", hl_identity::Fingerprint(*fingerprint).short()),
-            base => base.to_owned(),
-        };
-        // `guest` is the login an empty one resolves to, and the server's
-        // own is never logged in to: an identity given either would hold
-        // a login that refuses it.
-        let view = self.view();
-        let mut free = None;
-        for l in std::iter::once(base.clone()).chain((2..=1000).map(|n| format!("{base}-{n}"))) {
-            if valid_login(&l)
-                && !resolve::is_reserved_login(&l)
-                && self.reserved.as_ref() != Some(&l)
-                && !view.accounts.contains_key(&l)
-                && !(self.holds(MailboxKey::Login(l.clone()))).map_err(auth_failed)?
-            {
-                free = Some(l);
-                break;
-            }
-        }
-        let login = free.ok_or_else(|| AuthError::Backend(format!("no free login for {base}")))?;
-        let row = AccountRow {
-            login: login.clone(),
-            name: Some(name.to_owned()),
-            access: resolve::own_access(&BTreeMap::new(), access, view.roles.granted(&[]), None),
-            ..AccountRow::default()
-        };
-        let expect = vec![
-            Expect::Absent(login.clone()),
-            Expect::Unlinked(*fingerprint),
-        ];
-        let parts = vec![
-            TxPart::CreateAccount(row, SystemTime::now()),
-            link::link(&login, *fingerprint),
-        ];
-        (self.write(&writing, expect, parts))
-            .and_then(|()| self.resolved(&login))
-            .map(|a| (a, true))
-            .map_err(auth_failed)
+        self.create_linked_with(proposed, name, fingerprint, access, &alone(check), &|_| {})
     }
 
     fn reserved_by(&self, name: &str) -> Result<Option<String>, AuthError> {
@@ -845,7 +958,7 @@ impl AccountAdmin for Accounts {
         fingerprint: &[u8; 32],
         check: LinkCheck<'_>,
     ) -> Result<LinkOutcome, AuthError> {
-        self.link_by(login, fingerprint, check, true)
+        self.link_with(login, fingerprint, true, &alone(check), &|_| {})
     }
 
     fn prepare_import(
@@ -870,49 +983,7 @@ impl AccountAdmin for Accounts {
         prepared: PreparedImport,
         if_absent: bool,
     ) -> Result<Option<Account>, AdminError> {
-        let PreparedImport {
-            mut row,
-            password,
-            fingerprint,
-        } = prepared;
-        let login = row.login.clone();
-        if !valid_login(&login) || self.reserved.as_ref() == Some(&login) {
-            return Err(AdminError::InvalidLogin);
-        }
-        if let Some(why) = resolve::bot_refusal(&row, password.is_some(), fingerprint.is_some()) {
-            return Err(AdminError::BadBot(why));
-        }
-        let writing = self.writing().map_err(admin_failed)?;
-        let view = self.view();
-        if view.accounts.contains_key(&login) {
-            return match if_absent {
-                true => Ok(None),
-                false => Err(AdminError::Exists),
-            };
-        }
-        // A role deleted while the password hashed is dropped, as one
-        // missing when the file was read is; the caller reports either.
-        row.roles.retain(|r| view.stored_roles.contains_key(r));
-        let keys = fingerprint.map(MailboxKey::Key);
-        for name in std::iter::once(MailboxKey::Login(login.clone())).chain(keys) {
-            self.not_held(name).map_err(admin_failed)?;
-        }
-        let mut expect = vec![Expect::Absent(login.clone())];
-        let mut parts = vec![TxPart::CreateAccount(row, SystemTime::now())];
-        parts.extend(password);
-        if let Some(fp) = fingerprint {
-            if let Some(other) = view.by_fp.get(&fp) {
-                return Err(AdminError::Backend(format!(
-                    "the identity is linked to {other} already"
-                )));
-            }
-            expect.push(Expect::Unlinked(fp));
-            parts.push(link::link(&login, fp));
-        }
-        (self.write(&writing, expect, parts))
-            .and_then(|()| self.resolved(&login))
-            .map(Some)
-            .map_err(admin_failed)
+        self.import_with(prepared, if_absent, &|_| Ok(Vec::new()), &|_| {})
     }
 
     fn operator_unlink(
@@ -1157,7 +1228,7 @@ impl AccountAdmin for Accounts {
             parts.extend(jobs.into_iter().map(TxPart::Job));
             let expect = vec![Expect::Generation(login.clone(), entry.stored.generation)];
             let tx = StoreTx { expect, parts };
-            (self.commit_then(&tx, || installed(account))).map_err(admin_failed)?;
+            (self.commit_then(&tx, |_| installed(account))).map_err(admin_failed)?;
             Ok(account.clone())
         })())
     }

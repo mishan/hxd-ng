@@ -155,7 +155,8 @@ identity is written inside `Core::friendships_linking` or
 `friendships_unlinking`, the second owing the unlink's work in the
 backend's own step), then `ban_writes`, then `flushing`, then
 `pm_reacting`, then, on the store, `Accounts`' `writes`, which a delete
-takes under `pm_reacting`, then a room's serial, then the install lock,
+and a change of a link take under `pm_reacting`, then a room's serial,
+then the install lock,
 then the roster
 or a store (the publication lock read beneath it); nothing holding one of
 those takes `friend_writes`. A step that must share its caller's hold

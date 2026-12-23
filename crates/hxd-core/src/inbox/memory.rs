@@ -745,13 +745,19 @@ impl MessageStore for MemoryStore {
     }
 
     fn unlinked(&self, login: &str, fingerprint: &[u8; 32]) -> Result<(), StoreError> {
-        let mut inner = self.lock();
-        let identity = index_key(&Mailbox::identified(login, *fingerprint));
-        if let Some(&past) = inner.cursors.get(&identity) {
-            let bare = inner.cursors.entry(login.to_string()).or_default();
-            *bare = (*bare).max(past);
-        }
+        self.lock().unlinked(login, fingerprint);
         Ok(())
+    }
+
+    fn claimable(&self, login: &str) -> Result<bool, StoreError> {
+        let inner = self.lock();
+        let bare = |m: &Mailbox| m.fingerprint.is_none() && m.login == login;
+        let named = |to: &Mailbox, from: Option<&Mailbox>| bare(to) || from.is_some_and(bare);
+        let reactor = reactor_key(&Mailbox::login(login));
+        Ok(inner.cursors.contains_key(login)
+            || (inner.msgs.iter()).any(|m| named(&m.recipient, m.sender.as_ref()))
+            || (inner.stubs.values()).any(|s| named(&s.recipient, s.sender.as_ref()))
+            || inner.reactions.iter().any(|r| r.reactor == reactor))
     }
 
     fn claim(&self, login: &str, fingerprint: &[u8; 32]) -> Result<usize, StoreError> {
@@ -1046,6 +1052,14 @@ impl MessageStore for MemoryStore {
 }
 
 impl Inner {
+    pub(crate) fn unlinked(&mut self, login: &str, fingerprint: &[u8; 32]) {
+        let identity = index_key(&Mailbox::identified(login, *fingerprint));
+        if let Some(&past) = self.cursors.get(&identity) {
+            let bare = self.cursors.entry(login.to_string()).or_default();
+            *bare = (*bare).max(past);
+        }
+    }
+
     pub(crate) fn claim(&mut self, login: &str, fingerprint: &[u8; 32]) -> usize {
         let inner = self;
         let hex: String = fingerprint.iter().map(|b| format!("{b:02x}")).collect();

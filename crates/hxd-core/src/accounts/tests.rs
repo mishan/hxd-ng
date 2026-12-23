@@ -1041,3 +1041,113 @@ fn an_attach_that_cannot_be_judged_is_refused() {
     let behind = crate::AttachRefused::Server("the accounts are behind their store");
     assert_eq!(attach(read), Err(behind));
 }
+
+/// An unlink's commit owes what only a linked key keeps, orphans the key and
+/// counts the bare login's mail on past the key's, its sessions that proved
+/// the key making no more friendship acts; the commit of a link, or of an
+/// account made with the key, settles what that owed.
+#[test]
+fn a_links_commit_settles_what_the_unlinks_owed() {
+    use crate::inbox::MessageStore;
+    use crate::relationships::RelationshipStore;
+    const K: [u8; 32] = [1; 32];
+    type Link = fn(&Served) -> bool;
+    let links: [(&str, Link); 3] = [
+        ("a link", |s| s.core.account_link("bob", &K, false).is_ok()),
+        ("an account made", |s| {
+            let none = AccessBits::empty();
+            s.core.account_create_linked("new", "New", &K, none).is_ok()
+        }),
+        ("an import", |s| {
+            let prepared = s
+                .accounts
+                .prepare_import(row("new"), None, Some(K))
+                .unwrap();
+            s.core.account_import_linked(prepared, false).is_ok()
+        }),
+    ];
+    for (how, link) in links {
+        let s = served();
+        let (root, bob) = (s.sessions[0].0, s.sessions[2].0);
+        s.core
+            .msg_login(root, "bob", "hi".into(), None, None)
+            .unwrap();
+        let transport = |f: &dyn Fn(&mut crate::Transport)| {
+            let mut r = s.core.roster.lock().unwrap();
+            let t = &mut r.users.get_mut(&bob).unwrap().info.transport;
+            f(t);
+            t.friendships
+        };
+        transport(&|t| {
+            t.friendships = true;
+            t.identity = Some(crate::IdentityTag {
+                fingerprint: K,
+                device: [9; 32],
+                handle: None,
+                quiet_until: None,
+                signs: false,
+                can_sign: false,
+                device_expires: u64::MAX,
+                device_epoch: 0,
+                sealed: None,
+                device_cert: None,
+            });
+        });
+        let related = &s.store.relationships;
+        let owes = || {
+            let owed = related.owed().unwrap().len();
+            (owed, related.orphaned(&K).unwrap().is_some())
+        };
+        // The drops' first try fails, so what the commit owes is seen.
+        s.relationships.fail_from(1);
+        let other = s.core.account_unlink(&K, Some("alice")).unwrap();
+        assert_eq!(other, UnlinkOutcome::NotLinked);
+        let unlinked = s.core.account_unlink(&K, Some("bob")).unwrap();
+        assert!(matches!(unlinked, UnlinkOutcome::Unlinked(_)));
+        s.relationships.fail_nth(0);
+        assert_eq!(owes(), (2, true));
+        assert!(!transport(&|_| {}));
+        let last = |m: &Mailbox| s.store.inbox.last_cursor(m).unwrap();
+        assert_eq!(last(&Mailbox::login("bob")), 1);
+
+        s.failing.fail.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(!link(&s), "{how}");
+        assert_eq!(owes(), (2, true), "{how} that fails settles nothing");
+        assert!(link(&s), "{how}");
+        assert_eq!(owes(), (0, false), "{how}");
+    }
+}
+
+/// A key rotated while no account linked it, linked again: what its unlink
+/// left to its successor stays owed there.
+#[test]
+fn a_link_of_a_key_rotated_away_settles_nothing_of_its_successors() {
+    use crate::relationships::RelationshipStore;
+    const K: [u8; 32] = [1; 32];
+    const TO: [u8; 32] = [4; 32];
+    let s = served();
+    s.core.account_unlink(&K, None).unwrap();
+    s.core.rotate_identity(&K, &TO).unwrap();
+    let left = || {
+        let related = &s.store.relationships;
+        (related.owed().unwrap(), related.orphaned(&TO).unwrap())
+    };
+    let before = left();
+    assert!(before.1.is_some());
+    let linked = s.core.account_link("bob", &K, true).unwrap();
+    assert!(matches!(linked, LinkOutcome::Linked(_)));
+    assert_eq!(left(), before);
+}
+
+/// An account that may not link itself is linked by the operator alone.
+#[test]
+fn the_operator_links_an_account_that_may_not_link_itself() {
+    let s = served();
+    s.accounts.put(vec![TxPart::UpdateAccount(AccountRow {
+        allow_self_link: Some(false),
+        ..row("alice")
+    })]);
+    let link = |operator| s.core.account_link("alice", &[2; 32], operator).unwrap();
+    assert!(matches!(link(false), LinkOutcome::Refused(_)));
+    assert!(matches!(link(true), LinkOutcome::Linked(_)));
+}

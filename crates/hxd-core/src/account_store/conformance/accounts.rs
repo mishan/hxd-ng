@@ -466,6 +466,10 @@ fn every_expectation_is_checked_and_one_unmet_changes_nothing(new: &dyn Fn() -> 
         ),
         ("unlinked", |_| Expect::Unlinked(L), true),
         ("unlinked, but linked", |_| Expect::Unlinked(K), false),
+        ("the link", |_| Expect::Links("bob".into(), K), true),
+        ("another link", |_| Expect::Links("bob".into(), L), false),
+        ("no link", |_| Expect::Links("alice".into(), K), false),
+        ("nobody's link", |_| Expect::Links("zed".into(), K), false),
         (
             "the role",
             |_| Expect::RoleIs("mods".into(), Some(role("mods"))),
