@@ -29,10 +29,11 @@ use crate::inbox::{Mailbox, StoreError};
 use crate::instrument::{TimedGuard, TimedMutex};
 use crate::outbox::{owed, Act, Job, JobKind, JobQueue, MailboxKey, Outbox, StoreName};
 use crate::relationships::{Part, Report};
+use crate::roster::AttachRefused;
 use crate::{
-    Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, AuthBackend, AuthError,
-    LinkCheck, LinkOutcome, PreparedImport, Proof, RoleCheck, RoleEdit, RoleView, UnlinkOutcome,
-    WriteCheck,
+    Account, AccountAdmin, AccountDirectory, AccountEdit, AccountStamp, AdminError, AuthBackend,
+    AuthError, LinkCheck, LinkOutcome, PreparedImport, Proof, RoleCheck, RoleEdit, RoleView,
+    StampedAccount, UnlinkOutcome, WriteCheck,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -58,6 +59,17 @@ pub fn verify_running() -> usize {
 struct Entry {
     stored: StoredAccount,
     account: Account,
+}
+
+impl Entry {
+    fn stamped(&self) -> StampedAccount {
+        StampedAccount {
+            account: self.account.clone(),
+            stamp: Some(AccountStamp {
+                cred_gen: self.stored.cred_gen,
+            }),
+        }
+    }
 }
 
 #[derive(Default, PartialEq)]
@@ -343,6 +355,41 @@ impl Accounts {
         self.entry(login).map(|e| e.stored.fingerprint)
     }
 
+    /// Whether a login that read `read` may attach a session acting under
+    /// `key`: `Ok` with the account as it reads now where that has changed,
+    /// or why not. A link is judged by the session's key alone: a session
+    /// under none stands whatever its account links since, and one whose
+    /// account unlinked its key stands and makes no friend act.
+    ///
+    /// Asked under the roster lock, so it reads memory alone and takes no
+    /// lock another is taken under: a write swaps the view before it tells
+    /// the roster, so a session attached before the swap is told, and one
+    /// attached after is judged by what the write left.
+    pub(crate) fn admits(
+        &self,
+        read: &StampedAccount,
+        key: Option<[u8; 32]>,
+    ) -> Result<Option<Account>, AttachRefused> {
+        let login = &read.account.login;
+        let Some(stamp) = read.stamp else {
+            tracing::error!(login, "a login attached with no stamp of its account");
+            return Err(AttachRefused::Server("no stamp"));
+        };
+        if self.outbox().is_stale() {
+            return Err(AttachRefused::Server("the accounts are behind their store"));
+        }
+        let entry = self
+            .entry(login)
+            .ok_or(AttachRefused::Account("the account is gone"))?;
+        if entry.stored.cred_gen != stamp.cred_gen {
+            return Err(AttachRefused::Account("its credentials changed"));
+        }
+        if key.is_some() && entry.stored.fingerprint.is_some_and(|fp| Some(fp) != key) {
+            return Err(AttachRefused::Account("it links another key"));
+        }
+        Ok((entry.account != read.account).then(|| entry.account.clone()))
+    }
+
     /// The hold a write takes, refused while an install left the view
     /// behind the store: a write decided from it could undo what the
     /// store took.
@@ -444,7 +491,7 @@ impl Accounts {
         }
     }
 
-    fn plain(&self, login: &str, given: &[u8]) -> Result<Account, AuthError> {
+    fn plain(&self, login: &str, given: &[u8]) -> Result<Arc<Entry>, AuthError> {
         let entry = self.entry(login);
         let hash = entry.as_ref().and_then(|e| e.stored.password.clone());
         let verified = match self.verifier.verify_blocking(hash.as_ref(), given) {
@@ -471,10 +518,10 @@ impl Accounts {
         if let Some(h) = hash.filter(|h| !self.hasher.is_current(h)) {
             self.rehash(&entry.account.login, given, &h);
         }
-        Ok(entry.account.clone())
+        Ok(entry)
     }
 
-    fn keyed(&self, login: &str, check: &dyn Fn(&str) -> bool) -> Result<Account, AuthError> {
+    fn keyed(&self, login: &str, check: &dyn Fn(&str) -> bool) -> Result<Arc<Entry>, AuthError> {
         let entry = self.entry(login);
         let Some(entry) = entry else {
             if let Some(h) = &self.hope {
@@ -504,7 +551,7 @@ impl Accounts {
                 }
             },
         };
-        ok.then(|| entry.account.clone()).ok_or(AuthError::BadProof)
+        ok.then_some(entry).ok_or(AuthError::BadProof)
     }
 }
 
@@ -522,6 +569,11 @@ impl Accounts {
     pub fn put(&self, parts: Vec<TxPart>) {
         let expect = Vec::new();
         self.commit(&StoreTx { expect, parts }).unwrap();
+    }
+
+    /// `login`'s account as a login reads it, whatever its credential.
+    pub fn stamped(&self, login: &str) -> StampedAccount {
+        self.entry(login).expect("an account").stamped()
     }
 
     /// Every password check refused busy until the answer is dropped,
@@ -601,15 +653,24 @@ fn keyed(account: &Account) -> (Mailbox, AccessBits) {
 
 impl AuthBackend for Accounts {
     fn authenticate(&self, login: &str, proof: Proof<'_>) -> Result<Account, AuthError> {
+        Ok(self.authenticate_stamped(login, proof)?.account)
+    }
+
+    fn authenticate_stamped(
+        &self,
+        login: &str,
+        proof: Proof<'_>,
+    ) -> Result<StampedAccount, AuthError> {
         // A view behind its store may hold a password changed since.
         if self.outbox().is_stale() {
             return Err(AuthError::Backend(STALE.into()));
         }
         let login = if login.is_empty() { "guest" } else { login };
-        match proof {
+        let entry = match proof {
             Proof::Plain(given) => self.plain(login, given),
             Proof::Keyed(check) => self.keyed(login, check),
-        }
+        };
+        Ok(entry?.stamped())
     }
 
     /// The logins a HOPE proof can be for: those with a secret, and those
@@ -632,6 +693,14 @@ impl AuthBackend for Accounts {
     }
 
     fn find_by_fingerprint(&self, fingerprint: &[u8; 32]) -> Result<Option<Account>, AuthError> {
+        let found = self.find_by_fingerprint_stamped(fingerprint)?;
+        Ok(found.map(|read| read.account))
+    }
+
+    fn find_by_fingerprint_stamped(
+        &self,
+        fingerprint: &[u8; 32],
+    ) -> Result<Option<StampedAccount>, AuthError> {
         if self.outbox().is_stale() {
             return Err(AuthError::Backend(STALE.into()));
         }
@@ -644,7 +713,7 @@ impl AuthBackend for Accounts {
         Ok(login
             .and_then(|l| view.accounts.get(l))
             .filter(|e| !e.stored.row.bot)
-            .map(|e| e.account.clone()))
+            .map(|e| e.stamped()))
     }
 
     fn link_identity(

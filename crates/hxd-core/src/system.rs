@@ -158,7 +158,8 @@ impl Core {
                 reads_on_delivery: false,
                 identity: None,
                 system: true,
-            })?
+            })
+            .ok()?
             .0;
         self.announce(uid);
         *system.uid.lock().unwrap() = Some(uid);

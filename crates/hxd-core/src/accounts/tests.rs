@@ -350,11 +350,12 @@ fn served() -> Served {
         .install_through(core.job_outbox().unwrap())
         .unwrap();
     let sessions = ["root", "alice", "bob"].map(|login| {
-        let account = accounts.lookup(login).unwrap();
+        let read = accounts.stamped(login);
+        let account = read.account.clone();
         let (uid, rx) = core
             .attach(crate::roster::AttachInfo {
                 identity: account.identity.fingerprint,
-                account: Some(Box::new(account.clone())),
+                account: Some(Box::new(read)),
                 ..crate::roster::test_attach_info(login, account.access)
             })
             .unwrap();
@@ -873,4 +874,170 @@ fn a_deletes_purges_converge_under_clean_ticks() {
     let mode = crate::admin::WriteMode::Create;
     s.core.account_write(root, &edit, mode).unwrap();
     assert_eq!(s.stores.avatars.1.load(&owner).unwrap(), None);
+}
+
+/// Alice's login under the key `key`, what is committed between its read
+/// and its attach, and the attach: refused, saying why, with the roster as
+/// it was, or on it with the account and the role color the view has by
+/// then, told of the account only where it changed.
+#[test]
+fn an_attach_is_judged_by_what_its_account_is_by_then() {
+    /// What it is, the login's key, what lands between, and whether the
+    /// session is told or why it is refused.
+    type Case = (
+        &'static str,
+        Option<[u8; 32]>,
+        fn(&Accounts) -> Vec<TxPart>,
+        Result<bool, &'static str>,
+    );
+    const K: [u8; 32] = [2; 32];
+    fn mods(color: u32) -> TxPart {
+        TxPart::PutRole(Role {
+            color: Some(color),
+            ..Role::empty("mods")
+        })
+    }
+    let cases: &[Case] = &[
+        ("nothing", None, |_| vec![], Ok(false)),
+        (
+            "an edit",
+            None,
+            |_| {
+                vec![TxPart::UpdateAccount(AccountRow {
+                    name: Some("Al".into()),
+                    roles: vec!["mods".into()],
+                    ..row("alice")
+                })]
+            },
+            Ok(true),
+        ),
+        (
+            "a rehash",
+            None,
+            |a| {
+                let from = a.entry("alice").unwrap().stored.password.clone().unwrap();
+                vec![password::rehash("alice", PW.as_bytes(), &from, &Hasher::cheap()).unwrap()]
+            },
+            Ok(false),
+        ),
+        ("a recolor", None, |_| vec![mods(9)], Ok(false)),
+        (
+            "a password",
+            None,
+            |_| vec![password::set("alice", PW, &Hasher::cheap(), None).unwrap()],
+            Err("its credentials changed"),
+        ),
+        (
+            "identity logins off",
+            Some(K),
+            |_| {
+                vec![TxPart::UpdateAccount(AccountRow {
+                    identity_login: Some(false),
+                    roles: vec!["mods".into()],
+                    ..row("alice")
+                })]
+            },
+            Err("its credentials changed"),
+        ),
+        (
+            "a delete",
+            None,
+            |_| vec![TxPart::DeleteAccount("alice".into())],
+            Err("the account is gone"),
+        ),
+        (
+            "a delete, and the login made again",
+            None,
+            |a| {
+                a.put(vec![TxPart::DeleteAccount("alice".into())]);
+                vec![
+                    TxPart::CreateAccount(row("alice"), UNIX_EPOCH),
+                    password::set("alice", PW, &Hasher::cheap(), None).unwrap(),
+                ]
+            },
+            Err("its credentials changed"),
+        ),
+        (
+            "a link, the login under no key",
+            None,
+            |_| vec![link::link("alice", K)],
+            Ok(true),
+        ),
+        (
+            "a link of another key",
+            Some(K),
+            |_| vec![link::link("alice", [3; 32])],
+            Err("it links another key"),
+        ),
+        (
+            "an unlink",
+            Some(K),
+            |_| vec![link::unlink("alice")],
+            Ok(true),
+        ),
+    ];
+    for (what, key, between, want) in cases {
+        let (_, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+        let a = Arc::new(a);
+        a.put(vec![
+            mods(1),
+            TxPart::UpdateAccount(AccountRow {
+                roles: vec!["mods".into()],
+                ..row("alice")
+            }),
+        ]);
+        a.put(key.iter().map(|k| link::link("alice", *k)).collect());
+        let core = crate::Core::new().with_admin(a.clone());
+        let read = a.stamped("alice");
+        a.put(between(&a));
+        let attached = core.attach(crate::roster::AttachInfo {
+            identity: *key,
+            account: Some(Box::new(read)),
+            ..crate::roster::test_attach_info("alice", AccessBits::empty())
+        });
+        let r = core.roster.lock().unwrap();
+        match (attached, want) {
+            (Ok((uid, mut rx)), Ok(told)) => {
+                let (s, now) = (&r.users[&uid], a.stamped("alice").account);
+                let color = crate::admin::role_color(&a.roles(), &now.roles);
+                assert!(color.is_some(), "{what}");
+                assert_eq!(s.info.role_color, color, "{what}");
+                assert_eq!(s.account.as_deref(), Some(&now), "{what}");
+                let heard = crate::roster::drain(&mut rx);
+                assert_eq!(!heard.is_empty(), *told, "{what}: {heard:?}");
+            }
+            (Err(refused), Err(why)) => {
+                assert_eq!(refused, crate::AttachRefused::Account(why), "{what}");
+                assert!(r.users.is_empty(), "{what}");
+            }
+            (got, _) => panic!("{what}: {:?}", got.map(|(uid, _)| uid)),
+        }
+    }
+}
+
+/// A login is refused where the account it read vouches for nothing: one
+/// read with no stamp, and any while the view is behind the store.
+#[test]
+fn an_attach_that_cannot_be_judged_is_refused() {
+    let (store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+    let a = Arc::new(a);
+    let core = crate::Core::new().with_admin(a.clone());
+    let read = a.stamped("alice");
+    let attach = |read: StampedAccount| {
+        let attached = core.attach(crate::roster::AttachInfo {
+            account: Some(Box::new(read)),
+            ..crate::roster::test_attach_info("alice", AccessBits::empty())
+        });
+        attached.map(|_| ())
+    };
+    assert_eq!(attach(read.clone()), Ok(()));
+    let unstamped = attach(read.account.clone().into());
+    assert_eq!(unstamped, Err(crate::AttachRefused::Server("no stamp")));
+    let tx = StoreTx {
+        expect: Vec::new(),
+        parts: vec![password::set("alice", "new", &Hasher::cheap(), None).unwrap()],
+    };
+    drop(a.outbox().commit(&*store, &tx).unwrap());
+    let behind = crate::AttachRefused::Server("the accounts are behind their store");
+    assert_eq!(attach(read), Err(behind));
 }

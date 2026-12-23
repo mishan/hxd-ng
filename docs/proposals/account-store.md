@@ -86,7 +86,7 @@ is open to change at the gate.
 | M9 | Minor release with an Upgrading note | A config key, a schema migration and a data move |
 | M10 | Delete the workarounds that existed only because accounts and relationships were separate stores | §10 |
 | D1 | The core decides from the in-memory view and commits a list of parts with expectations; the store checks the expectations and runs the parts in one transaction, and answers the rows as they now read. Account parts are plain row writes; the foreign parts (purge, claim, rotate) are the stores' existing composite operations, run inside the transaction with whatever reads they make there | The rules about accounts stay in one place (hxd-core), the cross-domain operations keep their one implementation, and the view is installed from what the database holds, not from what the core meant (§5) |
-| D2 | The view holds every account, resolved, with its row generation and its credential generation (`cred_gen`), both from the never-reused counter; attach compares them under the roster lock | Replaces `account_settled`'s re-read and the odd/even epoch with a check that needs no I/O and cannot miss a write (§8) |
+| D2 | The view holds every account, resolved, with its row generation and its credential generation (`cred_gen`), both from the never-reused counter; attach compares the account and `cred_gen` under the roster lock | Replaces `account_settled`'s re-read and the odd/even epoch with a check that needs no I/O and cannot miss a write (§8) |
 | D3 | Chat-line reactions are reached like every separate store, by an owed job, which the reaction desk runs as one of its ops | They live with the chat log and change in the desk's order; a job that is a desk op keeps that order (§4.4) |
 | D4 | The rotation keeps two durable steps, accepted then moved, each one transaction | Refusing the predecessor must not wait on the moves, which can fail (§7.2) |
 | D5 | A server-wide advisory lock on a lock file beside the database, held by the server for its life and by a direct-mode CLI for its command | Makes "is a server running" a fact rather than a guess from a socket or a status file (§12) |
@@ -951,9 +951,8 @@ itself and calls `Accounts::commit`, which commits and installs.
    take the install lock exclusive (§4.4), then the roster lock;
 3. swap in the next view, built after step 2's wait from the view then
    current and step 1's answer, before the roster lock was taken, so
-   building it never runs under the roster; a role's commit takes a new roles generation, which
-   the view keeps beside the accounts', rather than rewriting every
-   holder's row;
+   building it never runs under the roster; a role's commit resolves
+   every account again, their rows and generations left as they are;
 4. apply each changed account to its sessions (the existing
    `apply_accounts` code); end the sessions of a deleted login and of a
    key rotated away; for an unlink, set the session flags
@@ -974,8 +973,8 @@ itself and calls `Accounts::commit`, which commits and installs.
    (`live.forget`, `live.rekey`, `forget_waiting_reactions`, C3),
    `roles_changed`.
 
-Steps 3 and 4 under one roster hold are what make the attach check of §8
-sufficient, and under the install lock what make a live write either
+Step 3 before step 4 is what makes the attach check of §8 sufficient,
+and both under the install lock what make a live write either
 precede the commit's jobs in their queue or see the new view. The caller holds `account_writes` throughout, and
 `friend_writes` where the act takes it, so an act that reads the view
 under `friend_writes` sees either the old link and the old rows or both
@@ -1415,18 +1414,19 @@ view can keep resolved accounts for the logged-in and recently looked-up
 and keep only the indexes for the rest, behind the same API (open
 question 6).
 
-**Attach.** A login reads its entry's `generation` and `cred_gen` with
-the account it authenticated. Its attach, under the roster lock, compares
-them with the view's current entry for the login (the view read as a
-leaf under the roster lock):
+**Attach.** A login reads its entry's `cred_gen` with the account it
+authenticated (`StampedAccount`). Its attach, under the roster lock,
+compares both with the view's current entry for the login (the view read
+as a leaf under the roster lock, `Accounts::admits`):
 
-- `generation` and the roles generation the same: attach;
-- either moved, `cred_gen` the same: take the account from the view and
-  apply it before attaching;
+- `cred_gen` and the resolved account the same: attach;
+- the account changed, `cred_gen` the same: attach, and give the session
+  the account from the view before the lock is let go. The accounts are
+  compared as resolved, not by generation, so a role's change is seen
+  with no generation of its own and a rehash changes nothing;
 - gone, `cred_gen` moved, or linking a key other than the one a session
   that acts under a key acts under (#511's rule: a password session of an
-  account linked since is admitted): refuse the attach, as
-  `account_settled` answers false today for the first and last cases.
+  account linked since is admitted): refuse the attach.
 
 `cred_gen` takes a new counter value at create and at every change to how
 the account authenticates by a secret: its password, `identity_login`,
@@ -1440,14 +1440,13 @@ false` set because a key leaked each refuse a login that proved the old
 credential a moment before; a rehash
 (question 2) is not such a change and does not move it. The counter is
 never reused, so no re-created account can read as the one a login saw.
-A login's own writes before it attaches (a self-link, a create-linked, a
-rehash) answer the generations they leave, which the attach then
-compares.
+None of a login's own writes before it attaches (a self-link, a rehash)
+moves it, so the stamp read with the credential stands through them.
 
-Because a commit's install replaces the view and applies to sessions in
-one roster hold (§5.3), a login either attaches before the install, and
-is on the roster for it to apply to, or after, and sees the new version.
-This replaces `account_epoch`, `AccountWrite`'s odd/even bump and
+Because a write swaps the view before it tells the sessions, a login
+either attaches before the swap, and is on the roster to be told, or
+after, and is judged by the new version.
+This replaced `account_epoch`, `AccountWrite`'s odd/even bump and
 `account_settled` (#511), with no I/O and no window.
 
 `holds_its_key` (#511) keeps its rule. On #511 a settled session is
@@ -2081,7 +2080,7 @@ test.
 | `write_role`, `delete_role` | ng role family, CLI role | S (RoleWrite, RoleDelete), C (cascade), E `accounts.rs` |
 | `inbox_account`, `mailbox_access`, `account`, `account_by_login`, `account_by_key` | inbox, news notifications, moderation, messaging | U (view); S (each act reads them) |
 | `holds_its_key`, `still_account` | friend acts | S |
-| Attach check (`generation`, `cred_gen`) | both frontends' login | S (login racing each write, a password change, `identity_login` off, a delete and re-create; C2), E `accounts.rs` |
+| Attach check (the account, `cred_gen`) | both frontends' login | S (a login by password and by key racing each write, a password change, a delete and re-create; C2), U (`identity_login` off), E `identity.rs` |
 | Bootstrap | first start | E (fresh), N `config.test.mjs` |
 | Import at start | server, direct CLI | E (each §11.2 row), fuzz (§16), the differential check |
 | Restored-file warning, rename completion | start | E |

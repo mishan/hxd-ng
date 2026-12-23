@@ -243,6 +243,16 @@ is the bug class to fear here. And a connection's task holds
 panic that unwinds past those calls still lets the session go; a new
 frontend holds one too.
 
+**A login attaches only as its account stands then.** The account a login
+read goes to `Core::attach` with its stamp (`StampedAccount`, from
+`authenticate_stamped` or `find_by_fingerprint_stamped`), and is held
+under the roster lock against the accounts' view (`Accounts::admits`):
+one gone, with a credential changed or linking another key is refused,
+and any other change is given to the session there. An account write
+swaps the view before it tells the roster, so no session misses it. A
+new login path passes the account and the stamp it read: an account with
+no stamp is refused, and only the system's own session has no account.
+
 **A client that will not drain is disconnected, not buffered for.**
 Everything held for a connection is bounded: an attached session's
 channel (`LIVE_QUEUE_CAP` events or `LIVE_QUEUE_BYTES`, whichever comes

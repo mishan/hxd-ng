@@ -31,7 +31,8 @@ use std::time::{Duration, Instant};
 use hl_identity::{caps, Attestation, Fingerprint, LoginContext, PublicKey, Record, ServerKey};
 use hxd_auth_file::successors::{self, Moves};
 use hxd_core::{
-    AccessBits, Account, AuthBackend, AuthError, IdentityTag, LinkOutcome, Proof, UnlinkOutcome,
+    AccessBits, Account, AuthBackend, AuthError, IdentityTag, LinkOutcome, Proof, StampedAccount,
+    UnlinkOutcome,
 };
 use sha2::{Digest, Sha256};
 use tracing::{debug, info};
@@ -1703,7 +1704,11 @@ impl IdentityState {
     }
 
     fn find_linked(&self, fp: &Fingerprint) -> Result<Option<Account>, AuthRefused> {
-        self.auth.find_by_fingerprint(&fp.0).map_err(|e| {
+        Ok(self.find_linked_stamped(fp)?.map(|read| read.account))
+    }
+
+    fn find_linked_stamped(&self, fp: &Fingerprint) -> Result<Option<StampedAccount>, AuthRefused> {
+        self.auth.find_by_fingerprint_stamped(&fp.0).map_err(|e| {
             tracing::warn!("fingerprint lookup failed: {e}");
             AuthRefused::Backend
         })
@@ -1885,9 +1890,12 @@ impl IdentityState {
     /// link removed under `new_accounts = deny`, has to bite here too,
     /// or a token minted while the account existed carries a guest
     /// session past the refusal for the rest of its life.
-    pub fn account_for(&self, ident: &TransportIdentity) -> Result<Option<Account>, AuthRefused> {
-        match self.find_linked(&ident.fingerprint)? {
-            Some(a) if a.identity.identity_login => Ok(Some(a)),
+    pub fn account_for(
+        &self,
+        ident: &TransportIdentity,
+    ) -> Result<Option<StampedAccount>, AuthRefused> {
+        match self.find_linked_stamped(&ident.fingerprint)? {
+            Some(a) if a.account.identity.identity_login => Ok(Some(a)),
             Some(_) => Err(AuthRefused::Denied),
             None if self.cfg.new_accounts == NewAccounts::Deny => Err(AuthRefused::Denied),
             None => Ok(None),
@@ -5299,7 +5307,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ident.outcome, Outcome::Linked);
-        assert_eq!(st.account_for(&ident).unwrap().unwrap().login, "alice");
+        let found = st.account_for(&ident).unwrap().unwrap();
+        assert_eq!(found.account.login, "alice");
 
         // A second identity can't take the same account.
         let id2 = IdentityKey::from_seed(&[11u8; 32]);

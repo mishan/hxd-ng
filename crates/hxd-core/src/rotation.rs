@@ -49,9 +49,7 @@ impl Core {
         if from == to {
             return Ok(());
         }
-        // An account write from start to end, as the link it moves is: a
-        // login that read the account before the link moved reads it again
-        // once it is on the roster, and is refused there.
+        // An account write from start to end, as the link it moves is.
         let _account = self.begin_account_write();
         let _rotating = self.rotations.lock().unwrap_or_else(|e| e.into_inner());
         // One hold from the link's move to the roster's following the
@@ -208,8 +206,8 @@ impl Core {
         }
         #[cfg(test)]
         self.rotated.at("moved");
-        // Again, for a login that read the account before its link moved
-        // and was admitted since.
+        // Again, for a session attached since under `from`, which an
+        // attach admits where the account had unlinked it.
         for (uid, nick) in self.end_identity(*from) {
             tracing::info!(uid, nick = %nick, "session ended: its key rotated away");
         }

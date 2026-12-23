@@ -706,7 +706,7 @@ mod tests {
     }
 
     fn attach(core: &Core, nick: &str, identity: Option<IdentityTag>) -> Option<(Uid, Events)> {
-        let (uid, rx) = core.attach(AttachInfo {
+        let attached = core.attach(AttachInfo {
             account: None,
             nick: nick.into(),
             icon: 0,
@@ -730,7 +730,8 @@ mod tests {
             reads_on_delivery: false,
             identity: None,
             system: false,
-        })?;
+        });
+        let (uid, rx) = attached.ok()?;
         core.announce(uid);
         Some((uid, rx))
     }

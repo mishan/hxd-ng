@@ -540,6 +540,9 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Fixed
 
+- A password changed, or an account's identity logins turned on or off,
+  while a login with the old credential was still under way let that
+  login in. It is now refused.
 - A session that had proved an identity, or had logged into the
   account linking it, went on making friend requests, removals, blocks,
   aliases and status changes, and sending messages, under that identity

@@ -6,12 +6,11 @@
 //! 1. an act or a login answered with an error leaves the store, the view
 //!    and every session as they were, and tells nothing, but for what an
 //!    unlink owes, written before its account commit and moot should that
-//!    fail; a login racing
-//!    an act has attached by the time it is refused, so it is held to
-//!    this through its racing act alone, and to 2 to 4 as a whole;
+//!    fail; a login racing an act is held to this from its attach, its
+//!    racing act apart;
 //! 2. the view is what a fresh load of the store builds;
 //! 3. every session on the roster carries its account as the view
-//!    resolves it, no session is left for a login the view lacks, and one
+//!    resolves it and the color its roles give, no session is left for a login the view lacks, and one
 //!    may act for its account exactly while the account links the key it
 //!    acts under;
 //! 4. every session was last told the account the view holds for it.
@@ -34,7 +33,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use crate::access::bit;
 use crate::account::resolve::{AccountRow, Role};
 use crate::account::{
-    Account, AccountEdit, AuthBackend, AuthError, LinkOutcome, Proof, RoleEdit, UnlinkOutcome,
+    Account, AccountEdit, AuthBackend, AuthError, LinkOutcome, Proof, RoleEdit, StampedAccount,
+    UnlinkOutcome,
 };
 use crate::account_store::failing::Failing as AccountsFailing;
 use crate::account_store::{link, password, AccountStore, Committed, Snapshot, StoreTx, TxPart};
@@ -89,7 +89,11 @@ pub enum Step {
     Login {
         right: bool,
     },
-    LoginRacing(Act),
+    /// By password, or by the key the account links.
+    LoginRacing {
+        by_key: bool,
+        racing: Racing,
+    },
     Act(Act),
     RacingDelete,
     Restart,
@@ -97,8 +101,15 @@ pub enum Step {
     Clock(u64),
 }
 
-/// An act that commits to the accounts, by itself or landing between a
-/// login's read of its account and its attach.
+/// What lands between a login's read of its account and its attach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Racing {
+    Act(Act),
+    /// A delete, its purges, and the login made again.
+    Recreated,
+}
+
+/// An act that commits to the accounts, by itself or racing a login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
     Edit(u32),
@@ -109,13 +120,15 @@ pub enum Act {
     Delete,
     Unlink,
     Link,
+    /// The account made a bot, or a bot an account with a password.
+    Bot(u32),
 }
 
 impl Step {
     pub fn of(n: u32) -> (Step, usize) {
         let who = 1 + (n & 1) as usize;
         let v = n >> 5;
-        let act = |k: u32| match k % 8 {
+        let act = |k: u32| match k {
             0 => Act::Edit(v),
             1 => Act::Password(v),
             2 => Act::Pronouns(v),
@@ -123,16 +136,23 @@ impl Step {
             4 => Act::RoleDelete,
             5 => Act::Delete,
             6 => Act::Unlink,
-            _ => Act::Link,
+            7 => Act::Link,
+            _ => Act::Bot(v),
         };
         let step = match (n >> 1) & 15 {
             0 => Step::Login { right: v % 4 != 3 },
-            1 => Step::LoginRacing(act(v)),
+            1 => Step::LoginRacing {
+                by_key: v / 10 % 2 == 1,
+                racing: match v % 10 {
+                    9 => Racing::Recreated,
+                    k => Racing::Act(act(k)),
+                },
+            },
             k @ 2..=7 => Step::Act(act(k - 2)),
             8 => Step::RacingDelete,
             9 => Step::Restart,
             10 | 11 => Step::Clock(1 + u64::from(v % 12)),
-            k @ 13..=14 => Step::Act(act(k - 7)),
+            k @ 13..=15 => Step::Act(act(k - 7)),
             _ => Step::Tick,
         };
         (step, who)
@@ -163,6 +183,9 @@ pub struct Ran {
     /// Check 3's key half: a session refused, its account no longer
     /// linking the key it acts under.
     pub keys: usize,
+    /// Logins refused as they attached, and racing ones admitted.
+    pub refused: usize,
+    pub admitted: usize,
     pub told: usize,
     pub quiet: usize,
     pub injected: usize,
@@ -183,6 +206,8 @@ impl Ran {
         self.others_due += o.others_due;
         self.raw_commits += o.raw_commits;
         self.keys += o.keys;
+        self.refused += o.refused;
+        self.admitted += o.admitted;
         self.told += o.told;
         self.quiet += o.quiet;
         self.injected += o.injected;
@@ -224,6 +249,8 @@ impl Ran {
             later_commit,
             later_call,
             keys,
+            refused,
+            admitted,
             others: _,
             others_due: _,
             raw_commits,
@@ -240,6 +267,8 @@ impl Ran {
                 later_commit,
                 later_call,
                 keys,
+                refused,
+                admitted,
             ]
             .iter()
             .all(|n| *n > 0),
@@ -425,7 +454,7 @@ impl Run {
         self.sessions.clear();
         for who in 0..3 {
             let pw = self.passwords[who].clone();
-            if let Err(e) = self.login(who, &pw, None) {
+            if let Err(e) = self.login(who, Some(&pw), None) {
                 assert_ne!(who, 0, "root logs in: {e}");
             }
         }
@@ -438,49 +467,94 @@ impl Run {
         Ok(())
     }
 
-    /// A login as a frontend makes one: the epoch, the account read, the
-    /// session attached and its account settled, then announced; `racing`
-    /// landing between the read and the attach.
-    fn login(&mut self, who: usize, given: &str, racing: Option<Act>) -> Result<(), String> {
-        let login = LOGINS[who];
-        let epoch = self.core.account_epoch();
-        let read = self
-            .accounts
-            .authenticate(login, Proof::Plain(given.as_bytes()));
-        if let Some(act) = racing {
-            // Its own answer is the step's to check, not the login's.
-            let _ = self.act_checked(act, who);
+    /// The account a login by the password `given`, or by `who`'s key,
+    /// reads.
+    fn read(&self, who: usize, given: Option<&str>) -> Result<StampedAccount, String> {
+        let read = match given {
+            Some(given) => {
+                (self.accounts).authenticate_stamped(LOGINS[who], Proof::Plain(given.as_bytes()))
+            }
+            None => (self.accounts.find_by_fingerprint_stamped(&KEYS[who]))
+                .and_then(|found| found.ok_or(AuthError::NoSuchAccount)),
+        };
+        read.map_err(|e| format!("{e:?}"))
+    }
+
+    /// What races a login, made: whether it changed the account. Its own
+    /// answers are held to check 1, and are not the login's.
+    fn race(&mut self, racing: Racing, who: usize) -> bool {
+        match racing {
+            Racing::Act(act) => self.act_checked(act, who).is_ok(),
+            Racing::Recreated => {
+                let deleted = self.act_checked(Act::Delete, who).is_ok();
+                self.tick(Instant::now());
+                let _ = self.act_checked(Act::Edit(1), who);
+                deleted
+            }
         }
-        let account = read.map_err(|e| format!("{e:?}"))?;
-        let (uid, rx) = self
-            .core
-            .attach(AttachInfo {
-                account: Some(Box::new(account.clone())),
-                identity: account.identity.fingerprint,
-                admin: account.access.has(bit::DISCONNECT_USERS),
-                can_detach: account.can_detach,
-                has_inbox: account.has_inbox,
-                attach_news: account.attach_news,
-                set_avatar: account.set_avatar,
-                moderate: account.moderate,
-                can_spam: account.can_spam,
-                manage_rooms: account.manage_rooms,
-                set_subject: account.set_subject,
-                is_person: account.is_person(),
-                transport: crate::Transport {
-                    roles: true,
-                    ..Default::default()
-                },
-                ..crate::roster::test_attach_info(login, account.access)
-            })
-            .ok_or("full")?;
-        if !self.core.account_settled(uid, epoch) {
-            self.core.end_session(uid);
-            return Err("refused as it attached".into());
+    }
+
+    /// A login as a frontend makes one: the account read, the session
+    /// attached, then announced; `racing` landing between the read and
+    /// the attach. One refused as it attaches leaves everything as it
+    /// was; one is refused where what it proved opens the account no
+    /// more, an unlinked key aside, and never where nothing changed.
+    fn login(
+        &mut self,
+        who: usize,
+        given: Option<&str>,
+        racing: Option<Racing>,
+    ) -> Result<(), String> {
+        let login = LOGINS[who];
+        let read = self.read(who, given);
+        let changed = racing.is_some_and(|racing| self.race(racing, who));
+        self.drain();
+        let before = self.state(false);
+        let read = read?;
+        let account = read.account.clone();
+        let attached = self.core.attach(AttachInfo {
+            account: Some(Box::new(read)),
+            identity: account.identity.fingerprint,
+            admin: account.access.has(bit::DISCONNECT_USERS),
+            can_detach: account.can_detach,
+            has_inbox: account.has_inbox,
+            attach_news: account.attach_news,
+            set_avatar: account.set_avatar,
+            moderate: account.moderate,
+            can_spam: account.can_spam,
+            manage_rooms: account.manage_rooms,
+            set_subject: account.set_subject,
+            is_person: account.is_person(),
+            transport: crate::Transport {
+                roles: true,
+                ..Default::default()
+            },
+            ..crate::roster::test_attach_info(login, account.access)
+        });
+        let (uid, rx) = match attached {
+            Ok(attached) => attached,
+            Err(refused) => {
+                assert!(changed, "{login}: {refused:?}, and nothing had changed");
+                assert_eq!(self.state(false), before, "a refused attach left a change");
+                assert_eq!(self.drain(), 0, "a refused attach told something");
+                self.ran.refused += 1;
+                return Err(format!("{refused:?}"));
+            }
+        };
+        if racing.is_some() {
+            let link = self.accounts.key_of(login);
+            let opens = match given {
+                Some(_) => self.read(who, given).is_ok(),
+                None => link == Some(None) || link == Some(Some(KEYS[who])),
+            };
+            assert!(opens, "{login}: admitted by what no longer opens it");
+            let another = changed && racing == Some(Racing::Recreated);
+            assert!(!another, "{login}: admitted to another account of its name");
+            self.ran.admitted += 1;
         }
         self.core.announce(uid);
-        // What its login reply carries, read once its account settled: a
-        // change of pronouns alone reaches it there, not as an event.
+        // What its login reply carries: a change of pronouns alone reaches
+        // it there, not as an event.
         let told = shown(&self.core.session_account(uid).expect("on the roster"));
         self.sessions.push(Session {
             uid,
@@ -554,6 +628,7 @@ impl Run {
                 let edit = RoleEdit {
                     name: "mods".into(),
                     access: Some(granting(v)),
+                    color: Some((v & 4 == 4).then_some(v)),
                     ..RoleEdit::default()
                 };
                 (self.core.role_write(root, &edit, create))
@@ -562,6 +637,23 @@ impl Run {
             }
             Act::RoleDelete => (self.core.role_delete(root, "mods")).map_err(|x| e(&x)),
             Act::Delete => (self.core.account_delete(root, login)).map_err(|x| e(&x)),
+            Act::Bot(v) => {
+                let account = (self.accounts.lookup(login)).map_err(|x| e(&x))?;
+                let bot = !account.is_bot();
+                let pw = match bot {
+                    true => String::new(),
+                    false => format!("{login}-{v}"),
+                };
+                let edit = AccountEdit {
+                    login: login.into(),
+                    password: Some(pw.clone()),
+                    bot: Some(bot),
+                    ..AccountEdit::default()
+                };
+                (self.core.account_write(root, &edit, WriteMode::Modify)).map_err(|x| e(&x))?;
+                self.passwords[who] = pw;
+                Ok(())
+            }
             Act::Unlink => {
                 let out = self.core.friendships_unlinking(&KEYS[who], |owe| {
                     let owe = || owe().map_err(|e| AuthError::Backend(e.to_string()));
@@ -696,7 +788,11 @@ impl Run {
             self.core.end_session(*uid);
         }
         self.sessions.retain(|s| !kicked.contains(&s.uid));
-        n
+        // Their parting is told too.
+        match kicked.is_empty() {
+            true => n,
+            false => n + self.drain(),
+        }
     }
 
     /// The `k`-th account commit from now fails, or the `k`-th
@@ -771,6 +867,7 @@ impl Run {
             self.ran.others_due += 1;
         }
         let mut acting = Vec::new();
+        let roles = self.core.roles_shown();
         let r = self.core.roster.lock().unwrap();
         for (uid, s) in r.users.iter().filter(|(_, s)| !s.system && !s.kicked) {
             let view = self.accounts.lookup(&s.login);
@@ -781,6 +878,11 @@ impl Run {
                 s.account.as_deref(),
                 Some(&view),
                 "{what}: session {uid}'s account is not the view's"
+            );
+            assert_eq!(
+                s.info.role_color,
+                crate::admin::role_color(&roles, &view.roles),
+                "{what}: session {uid}'s color is not its roles'"
             );
             let given_up = s.identity.is_some() && view.identity.fingerprint != s.identity;
             acting.push((*uid, given_up));
@@ -893,11 +995,11 @@ impl Run {
                     false if self.passwords[who] != first => first,
                     false => "wrong".into(),
                 };
-                self.checked(|run| run.login(who, &given, None))
+                self.checked(|run| run.login(who, Some(&given), None))
             }
-            Step::LoginRacing(act) => {
-                let given = self.passwords[who].clone();
-                self.login(who, &given, Some(act))
+            Step::LoginRacing { by_key, racing } => {
+                let given = (!by_key).then(|| self.passwords[who].clone());
+                self.login(who, given.as_deref(), Some(racing))
             }
             Step::Act(act) => self.act_checked(act, who),
             Step::RacingDelete => self.racing_delete(who),
@@ -1117,9 +1219,10 @@ const CLOCK: u32 = 10;
 const TICK: u32 = 12;
 const UNLINK: u32 = 13;
 const LINK: u32 = 14;
+const BOT: u32 = 15;
 
 /// The fixed scenarios every store runs, by name: a login racing each
-/// act, for a password account and a linked one; a delete, its login
+/// act, by password and by key; a delete, its login
 /// refused until its purges are done and made again after; a restart
 /// between a delete and its purges; a block racing a delete; a role
 /// written and deleted under its holders; a password changed, the old
@@ -1130,11 +1233,33 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
         "a login racing each act",
         &[
             (step(RACING, 1, 0), OK),
-            (step(RACING, 1, 1), OK),
+            (step(RACING, 1, 1), Err("credentials changed")),
             (step(RACING, 2, 2), OK),
             (step(RACING, 1, 3), OK),
             (step(RACING, 2, 4), OK),
-            (step(RACING, 2, 5), Err("refused as it attached")),
+            (step(RACING, 1, 23), OK),
+            (step(RACING, 1, 8), Err("credentials changed")),
+            (step(LOGIN, 1, 0), Err("BadProof")),
+            (step(BOT, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(RACING, 1, 9), Err("credentials changed")),
+            (step(RACING, 2, 5), Err("account is gone")),
+            (step(TICK, 1, 0), OK),
+        ],
+    ),
+    (
+        "a key's login racing each act",
+        &[
+            (step(RACING, 2, 10), OK),
+            (step(RACING, 2, 11), Err("credentials changed")),
+            (step(RACING, 2, 12), OK),
+            (step(RACING, 2, 13), OK),
+            (step(RACING, 2, 14), OK),
+            (step(RACING, 2, 16), OK),
+            (step(RACING, 2, 17), Err("NoSuchAccount")),
+            (step(RACING, 2, 17), OK),
+            (step(RACING, 2, 19), Err("credentials changed")),
+            (step(LINK, 2, 0), Err("not linked")),
             (step(TICK, 1, 0), OK),
         ],
     ),

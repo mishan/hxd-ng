@@ -1459,8 +1459,23 @@ pub struct AttachInfo {
     /// The account as it read at login, unmasked: what the fields above
     /// are derived again from when the session's mask changes. `None`
     /// for a session with no account file behind it, which can be given
-    /// no mask.
-    pub account: Option<Box<crate::Account>>,
+    /// no mask. On a server serving accounts, checked against what it is
+    /// now (`Accounts::admits`); a session with none, which there is the
+    /// system's alone, is not checked.
+    pub account: Option<Box<crate::StampedAccount>>,
+}
+
+/// Why [`Core::attach`] refused a login its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachRefused {
+    /// All 65535 uids are in use.
+    Full,
+    /// The key it proved is refused here.
+    Key(crate::KeyRefusal),
+    /// Its account is gone or no longer what it proved, said for the log.
+    Account(&'static str),
+    /// Its account cannot be judged, the server's fault, said for the log.
+    Server(&'static str),
 }
 
 /// The outcome of a [`Core::resume`].
@@ -2162,11 +2177,6 @@ pub struct Core {
     /// `rotations` and `friend_writes`, and never with the roster lock
     /// held.
     pub(crate) account_writes: TimedMutex<AccountWrites>,
-    /// Bumped by each of those as it begins and as it ends, so a login
-    /// that read it before authenticating can tell an edit landed, or was
-    /// under way, before its session was on the roster to be told
-    /// (`Core::account_settled`).
-    pub(crate) account_epoch: std::sync::atomic::AtomicU64,
     /// When `roles_changed` was last sent, and whether one waits to be.
     pub(crate) roles_note: Mutex<(Option<Instant>, bool)>,
     /// How many roster rows one change sends a `user_changed` for before
@@ -2858,39 +2868,35 @@ impl Core {
     /// fine — a client merges user-change events it receives before its
     /// user-list fetch.
     ///
-    /// Returns `None` when all 65535 uids are in use, or when the transport identity is
-    /// one the operator has revoked. The frontends check revocation
-    /// before they get here and say so; this is the backstop for a socket
-    /// that authenticated before a revocation arrived, and it is asked
-    /// under the roster lock so a revocation's sweep cannot miss a
-    /// session that attaches while it runs.
-    pub fn attach(&self, info: AttachInfo) -> Option<(Uid, Events)> {
+    /// The transport identity, the account and its role color are read
+    /// under the roster lock, so a revocation's sweep, or an account write telling
+    /// the account's sessions, cannot miss a session that attaches while
+    /// it runs. A refused attach leaves nothing behind.
+    pub fn attach(&self, info: AttachInfo) -> Result<(Uid, Events), AttachRefused> {
         let (sent_nick, sent_icon) = (info.nick.clone(), info.icon);
-        let role_color = info
-            .account
-            .as_ref()
-            .and_then(|a| crate::admin::role_color(&self.roles_shown(), &a.roles));
         let mut r = self.roster.lock().unwrap();
-        if info
-            .transport
-            .identity
-            .as_ref()
-            .is_some_and(|tag| self.revoked.read().unwrap().refuses(tag))
-        {
-            return None;
+        if let Some(tag) = &info.transport.identity {
+            if let Some(why) = self.key_refusal(&tag.cert()) {
+                return Err(AttachRefused::Key(why));
+            }
         }
-        let uid = r.next_uid()?;
+        let changed = match (&self.admin, &info.account) {
+            (Some(accounts), Some(read)) => accounts.admits(read, info.identity)?,
+            _ => None,
+        };
+        let account = info.account.map(|read| Box::new(read.account));
+        let roles_shown = self.roles_shown();
+        let role_color = account
+            .as_ref()
+            .and_then(|a| crate::admin::role_color(&roles_shown, &a.roles));
+        let uid = r.next_uid().ok_or(AttachRefused::Full)?;
         r.last_serial += 1;
         let serial = r.last_serial;
         let device = r.new_device();
         let (tx, conn, rx) = Events::channel(&self.queue_budget, serial);
-        let roles = info
-            .account
-            .as_ref()
-            .map_or_else(Vec::new, |a| a.roles.clone());
+        let roles = account.as_ref().map_or_else(Vec::new, |a| a.roles.clone());
         let lobby_heard_from = r.last_ids.get(&0).copied().unwrap_or(0);
-        let pronouns = info
-            .account
+        let pronouns = account
             .as_deref()
             .filter(|_| !r.pronouns_off)
             .and_then(|a| crate::pronouns::shown(a, &Default::default()));
@@ -2912,7 +2918,7 @@ impl Core {
                     roles,
                     role_color,
                     pronouns,
-                    bot: info.account.as_deref().is_some_and(crate::Account::is_bot),
+                    bot: account.as_deref().is_some_and(crate::Account::is_bot),
                 },
                 access: info.access,
                 login: info.login,
@@ -2964,7 +2970,7 @@ impl Core {
                 },
                 avatar: None,
                 outbox: Outbox::live(tx, conn),
-                account: info.account,
+                account,
                 mask: Default::default(),
                 recolored: false,
                 messaging: None,
@@ -2974,7 +2980,10 @@ impl Core {
                 label: None,
             },
         );
-        Some((uid, rx))
+        if let Some(account) = changed {
+            crate::admin::give_account(&mut r, uid, &account, Some(&roles_shown));
+        }
+        Ok((uid, rx))
     }
 
     /// Make an attached session visible and broadcast its join to everyone

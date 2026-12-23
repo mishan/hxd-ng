@@ -8,6 +8,7 @@ use crate::coalesce::{device_label, Device, LABEL_MAX_CHARS};
 use crate::roster::{
     drain, AttachInfo, Core, Event, Events, IdentityTag, SessionStatus, Transport, Uid,
 };
+use crate::StampedAccount;
 
 /// The ng wire, `persons` declared or not.
 fn ng(persons: bool) -> Transport {
@@ -57,7 +58,7 @@ fn other(core: &Core, login: &str, t: Transport, kicks: bool) -> (Uid, Events) {
     let mut info = session(login, None, None, t);
     if kicks {
         info.access = info.access.with(bit::DISCONNECT_USERS);
-        if let Some(account) = info.account.as_mut() {
+        if let Some(StampedAccount { account, .. }) = info.account.as_deref_mut() {
             account.access = account.access.with(bit::DISCONNECT_USERS);
             account.config.access = account.config.access.with(bit::DISCONNECT_USERS);
         }
@@ -289,12 +290,12 @@ fn a_password_device_sees_only_the_password_devices_of_its_person() {
 /// mod's account with the kick bit or without it, as an edit makes it.
 fn mod_account(kicks: bool) -> crate::Account {
     let mut info = session("mod", None, None, ng(true));
-    let account = info.account.as_mut().unwrap();
+    let account = &mut info.account.as_mut().unwrap().account;
     if kicks {
         account.access = account.access.with(bit::DISCONNECT_USERS);
         account.config.access = account.config.access.with(bit::DISCONNECT_USERS);
     }
-    *info.account.unwrap()
+    info.account.unwrap().account
 }
 
 #[test]
@@ -371,7 +372,7 @@ fn an_edit_of_the_kick_bit_before_a_session_is_announced_sends_it_no_stale_list(
     let core = Core::new().with_coalesce(true);
     let mut info = session("mod", None, None, ng(true));
     info.access = info.access.with(bit::DISCONNECT_USERS);
-    info.account = Some(Box::new(mod_account(true)));
+    info.account = Some(Box::new(mod_account(true).into()));
     let (m, mut rm) = core.attach(info).unwrap();
     assert_eq!(core.apply_account(&mod_account(false)), 1);
     let told = drain(&mut rm);
@@ -431,7 +432,7 @@ fn a_device_joining_a_masked_person_is_sent_no_stale_list_before_it_has_one() {
     let core = Core::new().with_coalesce(true);
     let mut info = session("alice", Some(ALICE), Some(ALICE), proved(ng(true)));
     info.access = info.access.with(bit::DISCONNECT_USERS);
-    let account = info.account.as_mut().unwrap();
+    let account = &mut info.account.as_mut().unwrap().account;
     account.access = account.access.with(bit::DISCONNECT_USERS);
     account.config.access = account.config.access.with(bit::DISCONNECT_USERS);
     let mut second = info.clone();

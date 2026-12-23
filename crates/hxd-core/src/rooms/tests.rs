@@ -67,7 +67,7 @@ fn attach(core: &Core, who: Who) -> (Uid, Events) {
 }
 
 fn attach_from(core: &Core, who: Who, addr: Option<std::net::IpAddr>) -> (Uid, Events) {
-    let account = Box::new(account(&who));
+    let account = Box::new(account(&who).into());
     let (uid, rx) = core
         .attach(AttachInfo {
             nick: who.login.clone(),

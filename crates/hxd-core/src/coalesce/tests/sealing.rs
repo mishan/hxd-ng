@@ -550,7 +550,7 @@ fn carol(core: &Core, linked: bool) -> (Uid, Events) {
         },
     };
     let mut info = session("carol", fingerprint, fingerprint, t);
-    let account = info.account.as_mut().unwrap();
+    let account = &mut info.account.as_mut().unwrap().account;
     account.config.personal = true;
     account.has_password = true;
     info.is_person = account.is_person();

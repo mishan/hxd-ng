@@ -49,9 +49,10 @@ pub mod voice;
 
 pub use access::AccessBits;
 pub use account::{
-    nameless, Account, AccountAdmin, AccountConfig, AccountDirectory, AccountEdit, AdminError,
-    AuthBackend, AuthError, DenyMask, Extras, IdentityLink, LinkAuthority, LinkCheck, LinkOutcome,
-    PreparedImport, Proof, RoleChange, RoleCheck, RoleEdit, RoleView, UnlinkOutcome, WriteCheck,
+    nameless, Account, AccountAdmin, AccountConfig, AccountDirectory, AccountEdit, AccountStamp,
+    AdminError, AuthBackend, AuthError, DenyMask, Extras, IdentityLink, LinkAuthority, LinkCheck,
+    LinkOutcome, PreparedImport, Proof, RoleChange, RoleCheck, RoleEdit, RoleView, StampedAccount,
+    UnlinkOutcome, WriteCheck,
 };
 pub use avatar::{
     Avatar, AvatarId, AvatarImages, AvatarLimits, AvatarOwner, AvatarPolicy, AvatarRef,
@@ -108,8 +109,8 @@ pub use rooms::{
     Topic,
 };
 pub use roster::{
-    AttachInfo, Census, Core, Event, Events, HeldSession, IdentityTag, InboxPolicy, Lag,
-    LoginPermit, Resume, SeqEvent, SessionStatus, Transport, Uid, UserDetails, UserInfo,
+    AttachInfo, AttachRefused, Census, Core, Event, Events, HeldSession, IdentityTag, InboxPolicy,
+    Lag, LoginPermit, Resume, SeqEvent, SessionStatus, Transport, Uid, UserDetails, UserInfo,
     DETACHED_PER_LOGIN, LIVE_QUEUE_BYTES, LIVE_QUEUE_CAP, LOGINS_IN_FLIGHT, OUTBOX_BUFFER_CAP,
 };
 pub use sealed::{
