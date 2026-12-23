@@ -328,14 +328,13 @@ impl Core {
             .map_err(|e| store_failed(e.into()))
     }
 
-    /// The news half of `inbox_claim`: subscriptions are keyed the way a
+    /// The news half of a link's claim: subscriptions are keyed the way a
     /// mailbox is, so linking an identity owes them the same stamp.
     ///
     /// The push budget kept under the old key goes too. The new key starts
     /// with a full hour's worth, which is at most one hour's extra pushes;
     /// the other way round, a later holder of a freed login would start
-    /// out with the previous holder's spent budget. Every link site is in
-    /// the running server, so this one always reaches the budgets.
+    /// out with the previous holder's spent budget.
     pub(crate) fn news_subs_claim(&self, login: &str, fingerprint: &[u8; 32]) {
         self.forget_news_budget(&Mailbox::login(login));
         if let Some(store) = self.news.as_ref() {

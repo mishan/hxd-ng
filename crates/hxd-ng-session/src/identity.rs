@@ -1362,15 +1362,7 @@ impl IdentityState {
                         let fp = &fingerprint.0;
                         let (created, is_new) = self
                             .core
-                            .friendships_linking(fp, || {
-                                (self.auth).find_or_create_linked(
-                                    &proposed,
-                                    &card.name,
-                                    fp,
-                                    access,
-                                    &|| Ok(()),
-                                )
-                            })
+                            .account_create_linked(&proposed, &card.name, fp, access)
                             .map_err(|e| {
                                 tracing::warn!("account creation failed: {e}");
                                 AuthRefused::Backend
@@ -1382,10 +1374,6 @@ impl IdentityState {
                             // shouldn't cost the next caller its slot.
                             self.charge_creation();
                             info!(login = %created.login, fingerprint = %fingerprint.short(), "account created for identity");
-                            // Nothing to claim — the account is new — but
-                            // called anyway so "linking claims" has no
-                            // exception anyone has to remember (§4).
-                            self.core.inbox_claim(&created.login, &fingerprint.0);
                         }
                         (
                             if is_new {
@@ -1714,15 +1702,7 @@ impl IdentityState {
         })
     }
 
-    /// One backend call that reads, decides and writes a link — and the
-    /// obligation that comes with writing one.
-    ///
-    /// §4 of `docs/private-messages.md`: an account's existing mail is
-    /// keyed by its bare login, and the mailbox rule is strict, so
-    /// without `claim` the mail is stranded the instant the account
-    /// gains a fingerprint. Called here rather than at each of the three
-    /// link sites, so there is one place to forget it and it isn't
-    /// forgotten.
+    /// `login` linked to `fp`, its mail claimed with it.
     ///
     /// The key is asked again first, as close to the write as there is: a
     /// revocation or a floor installed since it was admitted links nothing.
@@ -1740,20 +1720,10 @@ impl IdentityState {
             Some(hxd_core::KeyRefusal::Unrevoked) => return Err(AuthRefused::Denied),
             None => {}
         }
-        let outcome = self
-            .core
-            .friendships_linking(&fp.0, || self.auth.link_identity(login, &fp.0, &|| Ok(())))
-            .map_err(|e| {
-                tracing::warn!("link write failed: {e}");
-                AuthRefused::Backend
-            })?;
-        if let LinkOutcome::Linked(a) = &outcome {
-            let moved = self.core.inbox_claim(&a.login, &fp.0);
-            if moved > 0 {
-                info!(login = %a.login, moved, "inbox claimed by the new identity link");
-            }
-        }
-        Ok(outcome)
+        self.core.account_link(login, &fp.0, false).map_err(|e| {
+            tracing::warn!("link write failed: {e}");
+            AuthRefused::Backend
+        })
     }
 
     /// §12 `max_new_accounts_per_hour`: `new_accounts = create` writes an
@@ -1853,19 +1823,12 @@ impl IdentityState {
             return Err(AuthRefused::NoManage);
         }
         let fp = &ident.fingerprint.0;
-        let outcome = self
-            .core
-            .friendships_unlinking(fp, |owe| {
-                let owe = || owe().map_err(backend);
-                self.auth.unlink_identity(fp, &owe)
-            })
-            .map_err(|e| {
-                tracing::warn!("unlink write failed: {e}");
-                AuthRefused::Backend
-            })?;
+        let outcome = self.core.account_unlink(fp, None).map_err(|e| {
+            tracing::warn!("unlink write failed: {e}");
+            AuthRefused::Backend
+        })?;
         match outcome {
             UnlinkOutcome::Unlinked(a) => {
-                self.core.inbox_unlinked(&a.login, &ident.fingerprint.0);
                 let stays = self
                     .core
                     .inbox_counts_of(&hxd_core::inbox::Mailbox::identified(
@@ -2688,11 +2651,6 @@ fn walk(
     keys
 }
 
-/// A store error a link's check met, as the backend's refusal.
-fn backend(e: hxd_core::inbox::StoreError) -> AuthError {
-    AuthError::Backend(e.to_string())
-}
-
 /// Insert a device record, evicting expired entries and then the
 /// least-recently-seen if the table is at its ceiling.
 /// Insert a transport token, dropping expired ones and then, if the
@@ -3344,14 +3302,8 @@ mod tests {
     /// The name the tests' requests are addressed to.
     const TEST_HOST: &str = "hl.example";
 
-    fn state(mut cfg: IdentityConfig) -> IdentityState {
-        cfg.hosts.push(TEST_HOST.into());
-        IdentityState::new(
-            ServerKey::from_seed(&[5u8; 32]),
-            cfg,
-            accounts(),
-            Arc::new(hxd_core::Core::new()),
-        )
+    fn state(cfg: IdentityConfig) -> IdentityState {
+        state_with(cfg, accounts())
     }
 
     fn state_with(mut cfg: IdentityConfig, auth: Arc<Accounts>) -> IdentityState {
@@ -3359,8 +3311,8 @@ mod tests {
         IdentityState::new(
             ServerKey::from_seed(&[5u8; 32]),
             cfg,
-            auth,
-            Arc::new(hxd_core::Core::new()),
+            auth.clone(),
+            Arc::new(hxd_core::Core::new().with_admin(auth)),
         )
     }
 

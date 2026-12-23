@@ -5,7 +5,7 @@ mod sealing;
 mod voice;
 
 use crate::access::{bit, AccessBits};
-use crate::account::{Account, AccountConfig, AuthBackend, IdentityLink};
+use crate::account::{Account, AccountConfig, IdentityLink};
 use crate::roster::{drain, AttachInfo, Core, Event, Events, SessionStatus, Transport, Uid};
 
 pub(crate) const ALICE: [u8; 32] = [7; 32];
@@ -325,9 +325,7 @@ fn a_session_joining_after_its_account_is_linked_joins_its_person() {
         accounts.put(vec![crate::account_store::TxPart::UpdateAccount(row)]);
         let core = Core::new().with_admin(accounts.clone()).with_coalesce(true);
         let (pending, _rx) = core.attach(login_of(&accounts, "carol")).unwrap();
-        let linked = core.friendships_linking(&ALICE, || {
-            accounts.link_identity("carol", &ALICE, &|| Ok(()))
-        });
+        let linked = core.account_link("carol", &ALICE, true);
         assert!(matches!(linked, Ok(crate::LinkOutcome::Linked(_))));
         if proves {
             assert!(core.device_proved(

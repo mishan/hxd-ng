@@ -586,9 +586,9 @@ pub trait MessageStore: Send + Sync + 'static {
     /// mail it moves numbered after both mailboxes' cursors so that none
     /// is one its owner has seen before. Returns how many rows moved.
     ///
-    /// **The account-linking path must call this**, or an account's
-    /// existing mail is stranded the moment it gains an identity ([`Mailbox`]
-    /// explains why the alternative is worse). It is idempotent: a second
+    /// What a link's commit does as [`crate::account_store::TxPart::Claim`],
+    /// or an account's existing mail would be stranded the moment it gains
+    /// an identity ([`Mailbox`] explains why the alternative is worse). It is idempotent: a second
     /// call finds nothing left to stamp.
     fn claim(&self, login: &str, fingerprint: &[u8; 32]) -> Result<usize, StoreError>;
 

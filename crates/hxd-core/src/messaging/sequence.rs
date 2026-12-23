@@ -56,7 +56,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use hl_identity::friendship::Pair;
 use hl_identity::{
@@ -843,26 +843,6 @@ impl Run {
             login: account.login,
             fingerprint: account.identity.fingerprint,
         })
-    }
-
-    /// What a failed unlink's commit must leave as it was, beside the
-    /// rows it owed and its orphan: the accounts and their jobs, each
-    /// party's mail, the pair's rows and pending state, and the friend
-    /// state the core holds.
-    fn rest(&self) -> String {
-        let jobs = StoreName::ALL.map(|s| self.db.jobs(s, 0).unwrap());
-        let mail: Vec<usize> = (0..2)
-            .map(|q| self.mailbox(q))
-            .chain([Mailbox::login("carol")])
-            .map(|m| self.inbox.purge_count(&m).unwrap())
-            .collect();
-        format!(
-            "{:?}\n{jobs:?}\n{mail:?}\n{:?}\n{:?}\n{}",
-            self.db.load().unwrap(),
-            self.pairing(),
-            self.waiting(),
-            self.core.friend_state()
-        )
     }
 
     /// [`Step::Tick`]: whether any job was recorded done.
@@ -1798,10 +1778,9 @@ impl Run {
         // A device still refused stays signed out, its slot holding uid 0,
         // which no core hands out, so it reads as ended whatever core runs.
         let who = &self.people[p];
-        // Each frontend claims a linked account's rows at every login, so
-        // a claim a link left unfinished is finished there.
+        // As each frontend claims a linked account's rows at every login.
         if self.linked(p) {
-            self.core.inbox_claim(LOGINS[p], &who.fp());
+            (self.core.claim_at_login(LOGINS[p], &who.fp())).expect("a claim");
         }
         self.ended.insert(0);
         for d in 0..2 {
@@ -1824,13 +1803,10 @@ impl Run {
         self.resync(p);
     }
 
-    /// `p`'s account gives up its link to `fp`, as the identity layer
-    /// unlinks: refused where its drops cannot be owed.
+    /// `p`'s account gives up its link to `fp`: refused where the commit
+    /// fails.
     fn unlink(&mut self, p: usize, fp: &[u8; 32]) -> bool {
-        let unlinked = self.core.friendships_unlinking(fp, |owe| {
-            let owe = || owe().map_err(|e| crate::AuthError::Backend(e.to_string()));
-            self.accounts.unlink_identity(fp, &owe)
-        });
+        let unlinked = self.core.account_unlink(fp, None);
         let unlinked = matches!(unlinked, Ok(UnlinkOutcome::Unlinked(_)));
         if unlinked {
             self.unlinking.push(*fp);
@@ -1923,21 +1899,18 @@ impl Run {
         );
     }
 
-    /// `p`'s account links `fp` again, as the identity layer links, and
-    /// claims what its login kept.
-    /// Whether it was written: only a failing commit refuses it.
+    /// `p`'s account links `fp` again, claiming what its login kept.
+    /// Whether it was written: only a failing commit, or a failing read of
+    /// what it settles, refuses it.
     fn relink(&self, p: usize, fp: &[u8; 32]) -> bool {
-        let linked = (self.core).friendships_linking(fp, || {
-            self.accounts.link_identity(LOGINS[p], fp, &|| Ok(()))
-        });
-        if linked.is_err() && self.db_fail.failed() {
+        let linked = self.core.account_link(LOGINS[p], fp, true);
+        if linked.is_err() && (self.db_fail.failed() || self.fail.has_failed()) {
             return false;
         }
         assert!(
             matches!(linked, Ok(LinkOutcome::Linked(_))),
             "the link is written: {linked:?}"
         );
-        self.core.inbox_claim(LOGINS[p], fp);
         true
     }
 
@@ -3805,12 +3778,6 @@ pub fn run_failing_each_call(new_store: &dyn Fn() -> (Stores, Dump), steps: &[u3
                 run.fail.fail_nth(0);
                 run.fail.failed();
                 run.db_fail.fail_nth(0);
-                if how == 2 {
-                    // What the steps before left due, or could only keep in
-                    // memory, done before the tick after a failed commit is
-                    // held to what that commit left.
-                    run.core.owed_tick();
-                }
                 run.resync(0);
                 run.resync(1);
                 run.told();
@@ -3818,10 +3785,6 @@ pub fn run_failing_each_call(new_store: &dyn Fn() -> (Stores, Dump), steps: &[u3
                 run.upgrading = run.upgrading_now();
                 let held = |run: &Run| format!("{}\n{}", dump(), run.core.friend_state());
                 let before = held(&run);
-                let wall = run.core.clock.wall() + Duration::from_secs(365 * DAY);
-                let owed_before = run.store.owed().unwrap();
-                let orphans_before = run.store.orphans(wall).unwrap();
-                let rest_before = run.rest();
                 match how {
                     0 => run.fail.fail_nth(k),
                     1 => run.fail.fail_write_part(k),
@@ -3848,56 +3811,6 @@ pub fn run_failing_each_call(new_store: &dyn Fn() -> (Stores, Dump), steps: &[u3
                 let what = format!("{what} after {writes:?}");
                 if how == 2 {
                     checked[i] += 1;
-                }
-                // An unlink writes what it owes, and its orphan, before its
-                // account commit: one whose commit fails leaves those alone,
-                // the owed rows drained by the next tick and the orphan
-                // retiring nothing while the link stands.
-                if how == 2 && !ok && matches!(step, Step::Link | Step::Unlink) {
-                    let fp = run.people[p].fp();
-                    let new = |owed: Vec<Owed>| -> Vec<(Work, Cause)> {
-                        (owed.into_iter())
-                            .filter(|o| !owed_before.iter().any(|b| b.id == o.id))
-                            .map(|o| (o.work, o.cause))
-                            .collect()
-                    };
-                    let owes = new(run.store.owed().unwrap());
-                    let want = vec![
-                        (Work::DropOffersNaming(fp), Cause::Unlinked),
-                        (Work::DropPresentationsOf(fp), Cause::Unlinked),
-                    ];
-                    assert_eq!(owes, want, "{what}: owed");
-                    let orphans = run.store.orphans(wall).unwrap();
-                    let orphaned: Vec<[u8; 32]> = (orphans.iter())
-                        .filter(|(k, _)| !orphans_before.iter().any(|(b, _)| b == k))
-                        .map(|(k, _)| *k)
-                        .collect();
-                    let again = orphans_before.iter().any(|(k, _)| *k == fp);
-                    let want: Vec<[u8; 32]> = if again { vec![] } else { vec![fp] };
-                    assert_eq!(orphaned, want, "{what}: orphaned");
-                    assert!(run.linked(p), "{what}: the link stands");
-                    run.core.owed_tick();
-                    assert_eq!(
-                        run.store.owed().unwrap(),
-                        owed_before,
-                        "{what}: after a tick"
-                    );
-                    // The orphan's clock retires nothing while the link
-                    // stands: the tick past its window unorphans it.
-                    assert!(!run.core.retire_owed(&fp, wall).unwrap(), "{what}");
-                    let others = |o: Vec<([u8; 32], SystemTime)>| {
-                        o.into_iter().filter(|(k, _)| *k != fp).collect::<Vec<_>>()
-                    };
-                    let orphans = others(run.store.orphans(wall).unwrap());
-                    assert_eq!(orphans, others(orphans_before.clone()), "{what}");
-                    assert_eq!(run.rest(), rest_before, "{what}: an error left a change");
-                    let told = run.told();
-                    assert!(
-                        told.iter().flatten().all(Vec::is_empty) && run.requested == 0,
-                        "{what}: an error told {told:?}, and {} requests",
-                        run.requested
-                    );
-                    continue;
                 }
                 if !ok && !run.refused_over {
                     assert_eq!(held(&run), before, "{what}: an error left a change");

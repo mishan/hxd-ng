@@ -369,8 +369,9 @@ impl Accounts {
             .map_err(auth_failed)
     }
 
-    /// [`AccountAdmin::import_account`], one that links a key in one commit
-    /// with what `with` answers.
+    /// A prepared account made, its password and its link in one commit with
+    /// what `with` answers; `None` where the login has an account already
+    /// and `if_absent` leaves it as it is.
     pub(crate) fn import_with(
         &self,
         prepared: PreparedImport,
@@ -952,15 +953,6 @@ impl AuthBackend for Accounts {
 }
 
 impl AccountAdmin for Accounts {
-    fn operator_link(
-        &self,
-        login: &str,
-        fingerprint: &[u8; 32],
-        check: LinkCheck<'_>,
-    ) -> Result<LinkOutcome, AuthError> {
-        self.link_with(login, fingerprint, true, &alone(check), &|_| {})
-    }
-
     fn prepare_import(
         &self,
         row: AccountRow,
@@ -976,22 +968,6 @@ impl AccountAdmin for Accounts {
             password,
             fingerprint,
         })
-    }
-
-    fn import_account(
-        &self,
-        prepared: PreparedImport,
-        if_absent: bool,
-    ) -> Result<Option<Account>, AdminError> {
-        self.import_with(prepared, if_absent, &|_| Ok(Vec::new()), &|_| {})
-    }
-
-    fn operator_unlink(
-        &self,
-        fingerprint: &[u8; 32],
-        check: LinkCheck<'_>,
-    ) -> Result<UnlinkOutcome, AuthError> {
-        self.unlink_identity(fingerprint, check)
     }
 
     fn read_account(&self, login: &str) -> Result<Account, AdminError> {

@@ -167,20 +167,33 @@ fn switched(policy: MessagingPolicy, accounts: &[(&str, &[u8; 32])]) -> (Server,
     (s, dir)
 }
 
-/// The account linking `fingerprint` gives the link up, as the identity
-/// layer unlinks: written to the directory, then the unlink's work owed.
+/// The account linking `fingerprint` gives the link up: what a commit of
+/// it owes written, and the directory with it, then the drops tried.
 fn unlinked(s: &Server, dir: &Switch, fingerprint: &[u8; 32]) {
-    s.core
-        .friendships_unlinking(fingerprint, |owe| {
-            owe()?;
-            for (m, _) in dir.0.lock().unwrap().iter_mut() {
-                if m.fingerprint == Some(*fingerprint) {
-                    *m = Mailbox::login(&m.login);
-                }
-            }
-            Ok::<_, StoreError>(())
+    let writing = s.core.friend_writes();
+    let parts = s.core.unlinking_parts(fingerprint);
+    let (did, _) = s.fail.write(&parts, &Report::none()).unwrap();
+    for (m, _) in dir.0.lock().unwrap().iter_mut() {
+        if m.fingerprint == Some(*fingerprint) {
+            *m = Mailbox::login(&m.login);
+        }
+    }
+    s.core.unproved(fingerprint);
+    let owed: Vec<_> = (did.into_iter())
+        .filter_map(|d| match d {
+            Did::Owed(id) => Some(id),
+            _ => None,
         })
-        .unwrap();
+        .collect();
+    s.core.sweep_held(&writing, Vec::new(), &owed);
+}
+
+/// Alice's account, the first of `dir`, links `fingerprint` again, what
+/// that makes moot settled with it.
+fn relinked(s: &Server, dir: &Switch, fingerprint: &[u8; 32]) {
+    let parts = s.core.linking_parts(fingerprint).unwrap();
+    s.rel.write(&parts, &Report::none()).unwrap();
+    dir.0.lock().unwrap()[0].0 = Mailbox::identified("alice", *fingerprint);
 }
 
 /// A server whose accounts link these identities.
@@ -6064,7 +6077,7 @@ fn a_claims_settling_that_cannot_be_written_is_owed_until_it_is() {
         row.pending_out.is_some()
     };
     s.fail.fail_next("write");
-    s.core.inbox_claim("alice", &fp(&alice));
+    s.core.claim_on(&s.db, "alice", &fp(&alice));
     assert_eq!(s.fail.failed(), Some("write"));
     assert!(
         asking(),
@@ -6163,48 +6176,10 @@ fn a_rotation_waits_for_work_that_could_not_be_owed() {
     assert!(!offering(&s, &successor, &bob), "dropped where it went");
 }
 
-/// The server dies inside `link`, before `friendships_linking` returns:
-/// the core started again on its stores, its next tick run.
-fn linking_cut_short(s: &Server, accounts: &Switch, fp: &[u8; 32], link: impl FnOnce()) {
-    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        s.core
-            .friendships_linking(fp, || -> Result<(), StoreError> {
-                link();
-                panic!("the server dies");
-            })
-    }));
-    assert!(crashed.is_err());
-    started_again(s, accounts).owed_tick();
-}
-
 #[test]
-fn an_unlinks_drops_outlive_a_link_cut_short_before_its_write() {
+fn an_unlinks_drops_are_moot_once_its_key_is_linked_whatever_settles_them() {
     let (alice, bob, s, accounts) = unlinked_owing();
-    linking_cut_short(&s, &accounts, &fp(&alice), || {});
-    assert!(
-        (s.rel.presentation(&fp(&alice), &fp(&bob)).unwrap()).is_none(),
-        "dropped for the identity no account links"
-    );
-}
-
-#[test]
-fn an_unlinks_drops_are_moot_once_a_link_is_written_however_its_call_ends() {
-    let (alice, bob, s, accounts) = unlinked_owing();
-    let relink = || accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
-    linking_cut_short(&s, &accounts, &fp(&alice), relink);
-    let kept = || (s.rel.presentation(&fp(&alice), &fp(&bob)).unwrap()).is_some();
-    assert!(kept(), "the linked identity's presentation");
-    assert_eq!(s.rel.owed().unwrap(), [], "settled unrun");
-
-    // And where settling them fails, a tick finds them moot.
-    let (alice, bob, s, accounts) = unlinked_owing();
-    s.fail.fail_next("owed");
-    let linked = s.core.friendships_linking(&fp(&alice), || {
-        accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
-        Ok::<_, StoreError>(())
-    });
-    assert!(linked.is_ok());
-    assert_eq!(s.fail.failed(), Some("owed"));
+    accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
     assert_ne!(s.rel.owed().unwrap(), [], "left owed");
     s.core.clock().advance(std::time::Duration::from_secs(61));
     s.core.owed_tick();
@@ -6253,18 +6228,13 @@ fn an_unlinks_drop_is_left_owed_while_the_link_cannot_be_read() {
     s.core
         .friend_ask(a, "bob", None, Some(offer(&alice, 0, &bob, now())))
         .unwrap();
-    // Unlinked with its drops failing, linked again with the settling
-    // after the link failing: owed, and moot. The unlink's own write is
-    // the first.
+    // Unlinked with its drops failing, linked again with none settled:
+    // owed, and moot. The unlink's own write is the first.
     s.fail.fail_all_after("write");
     unlinked(&s, &accounts, &fp(&alice));
     assert!(s.fail.failed().is_some());
-    s.fail.fail_next("owed");
-    let relinked = s.core.friendships_linking(&fp(&alice), || {
-        accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
-        Ok::<_, StoreError>(())
-    });
-    assert!(relinked.is_ok());
+    s.fail.fail_nth(0);
+    accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
     let owed = || s.rel.owed().unwrap().len();
     assert_ne!(owed(), 0);
 
@@ -6297,12 +6267,8 @@ fn a_rotation_moves_no_link_while_an_unlinks_drop_cannot_be_judged() {
     // An unlink's drops owed, and moot once she links again.
     s.fail.fail_all_after("write");
     unlinked(&s, &accounts, &fp(&alice));
-    s.fail.fail_next("owed");
-    let relinked = s.core.friendships_linking(&fp(&alice), || {
-        accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
-        Ok::<_, StoreError>(())
-    });
-    assert!(relinked.is_ok());
+    s.fail.fail_nth(0);
+    accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
     s.core
         .keep_rotation_record(&rotation(&alice, &successor))
         .unwrap();
@@ -6363,7 +6329,7 @@ fn a_settling_the_directory_cannot_answer_for_is_tried_again() {
             .count()
     };
     s.fail.fail_next("write");
-    s.core.inbox_claim("alice", &fp(&alice));
+    s.core.claim_on(&s.db, "alice", &fp(&alice));
     assert!(asking() && settles() == 1, "owed");
 
     dir.1.store(true, Ordering::SeqCst);
@@ -6458,11 +6424,7 @@ fn a_request_answered_by_a_key_the_directory_cannot_read_is_the_servers_failure(
 fn a_link_made_again_keeps_its_presentations_while_a_rotation_moves_its_link() {
     let (alice, bob, s, accounts) = unlinked_owing();
     let successor = person(4);
-    let linked = s.core.friendships_linking(&fp(&alice), || {
-        accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
-        Ok::<_, StoreError>(())
-    });
-    assert!(linked.is_ok());
+    relinked(&s, &accounts, &fp(&alice));
     // The link moves to the successor before the rows do, as a rotation's
     // `rotate_link` does ahead of `rotate_identity`; a tick between.
     accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
@@ -6620,11 +6582,7 @@ fn an_orphan_relinked_one_never_unlinked_or_a_server_keeping_them_is_never_retir
     // Linked again inside its window.
     let ([alice, bob, _], s, accounts, _, _) = befriended(true);
     unlinked(&s, &accounts, &fp(&alice));
-    let relinked = s.core.friendships_linking(&fp(&alice), || {
-        accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
-        Ok::<_, StoreError>(())
-    });
-    assert!(relinked.is_ok());
+    relinked(&s, &accounts, &fp(&alice));
     assert_eq!(
         s.rel.orphaned(&fp(&alice)).unwrap(),
         None,
@@ -6789,12 +6747,7 @@ fn a_retire_owed_before_a_rotation_is_done_where_its_rows_went() {
 fn an_unlink_after_a_relink_that_kept_the_clock_counts_its_window_from_itself() {
     let ([alice, bob, _], s, accounts, _, _) = befriended(true);
     unlinked(&s, &accounts, &fp(&alice));
-    s.fail.fail_next("owed");
-    let relinked = s.core.friendships_linking(&fp(&alice), || {
-        accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
-        Ok::<_, StoreError>(())
-    });
-    assert!(relinked.is_ok());
+    accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&alice));
     assert!(s.rel.orphaned(&fp(&alice)).unwrap().is_some(), "kept");
     s.core.clock().advance(WINDOW);
     unlinked(&s, &accounts, &fp(&alice));

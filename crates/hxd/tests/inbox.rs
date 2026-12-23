@@ -68,8 +68,7 @@ async fn start_full(dir: &Path, policy: InboxPolicy, who: &[&str], inbox: bool) 
 
     let auth = hxd::test_accounts(dir);
     let core = if inbox {
-        let store =
-            Arc::new(SqliteStore::open(dir.join("messages.db"), Synchronous::Full).unwrap());
+        let store = Arc::new(SqliteStore::open(dir.join("core.db"), Synchronous::Full).unwrap());
         Core::new()
             .with_inbox(store.clone(), auth.clone(), policy)
             .with_relationships(store)
@@ -850,7 +849,7 @@ async fn queued_mail_is_on_disk_before_the_sender_is_acked() {
 
     // A second handle on the same file, as a restarted server would open
     // it: the ack the client already has is backed by a committed row.
-    let reopened = SqliteStore::open(dir.path().join("messages.db"), Synchronous::Normal).unwrap();
+    let reopened = SqliteStore::open(dir.path().join("core.db"), Synchronous::Normal).unwrap();
     use hxd_core::MessageStore;
     let pending = reopened
         .pending(&hxd_core::inbox::Mailbox::login("bob"), 10)
@@ -915,55 +914,63 @@ async fn a_guest_cannot_fill_a_mailbox_and_cannot_be_blocked() {
 /// identity. Someone who linked once through ng and thereafter uses
 /// GtkHx has a fingerprint-keyed mailbox; the rows the two claim windows
 /// leave on the bare login would otherwise sit there unread forever,
-/// because nothing on the plain port ever looks at that mailbox again.
+/// because nothing on the plain port ever looks at that mailbox again;
+/// and so would they from a password login on the ng port.
 #[tokio::test]
 async fn a_password_login_claims_the_accounts_mail_too() {
-    let dir = tempfile::tempdir().unwrap();
-    let srv = start(dir.path(), InboxPolicy::default()).await;
+    for ng in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = start(dir.path(), InboxPolicy::default()).await;
 
-    // Mail arrives while the account is keyed by its bare login.
-    let (mut alice, _) = Ng::login(srv.ng, "alice").await;
-    alice
-        .request_ok(
-            "msg",
-            json!({ "to_login": "bob", "text": "before the link" }),
+        // Mail arrives while the account is keyed by its bare login.
+        let (mut alice, _) = Ng::login(srv.ng, "alice").await;
+        alice
+            .request_ok(
+                "msg",
+                json!({ "to_login": "bob", "text": "before the link" }),
+            )
+            .await;
+
+        // The link is made somewhere else, another device's, so no session of
+        // this server is told and no mail is claimed until a login does.
+        let fingerprint = hl_identity::Fingerprint([7u8; 32]).to_string();
+        hxd::replace_account(
+            dir.path().join("accounts"),
+            "bob",
+            &format!(
+                "password = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\n\
+                 send_msgs = true\nuse_any_name = true\n\
+                 [identity]\nfingerprint = \"{fingerprint}\"\n"
+            ),
+        )
+        .unwrap();
+
+        // A plain password login: no transport identity anywhere in it, and the mail still arrives. The mailbox is checked
+        // first, so a login that does not claim fails here rather than in the
+        // receive helper's timeout for a frame that is never coming.
+        let mut on = match ng {
+            true => Err(Ng::login(srv.ng, "bob").await.0),
+            false => Ok(Legacy::login(srv.legacy, "bob").await),
+        };
+        let identified = hxd_core::inbox::Mailbox::identified("bob".to_string(), [7u8; 32]);
+        until(
+            || srv.core.inbox_counts_of(&identified).total == 1,
+            "the login to claim the account's mail onto its fingerprint",
         )
         .await;
-
-    // The link is made somewhere else, another device's, so no session of
-    // this server is told and no mail is claimed until a login does.
-    let fingerprint = hl_identity::Fingerprint([7u8; 32]).to_string();
-    hxd::replace_account(
-        dir.path().join("accounts"),
-        "bob",
-        &format!(
-            "password = \"pw\"\n[access]\nread_chat = true\nsend_chat = true\n\
-             send_msgs = true\nuse_any_name = true\n\
-             [identity]\nfingerprint = \"{fingerprint}\"\n"
-        ),
-    )
-    .unwrap();
-
-    // A plain password login on the legacy port: no transport identity
-    // anywhere in it, and the mail still arrives. The mailbox is checked
-    // first, so a login that does not claim fails here rather than in the
-    // receive helper's timeout for a frame that is never coming.
-    let mut legacy = Legacy::login(srv.legacy, "bob").await;
-    let identified = hxd_core::inbox::Mailbox::identified("bob".to_string(), [7u8; 32]);
-    until(
-        || srv.core.inbox_counts_of(&identified).total == 1,
-        "the login to claim the account's mail onto its fingerprint",
-    )
-    .await;
-    assert_eq!(
-        srv.core
-            .inbox_counts_of(&hxd_core::inbox::Mailbox::login("bob"))
-            .total,
-        0,
-        "nothing is left on the bare login"
-    );
-    let body = legacy.body().await;
-    assert!(body.ends_with("before the link"), "{body}");
+        assert_eq!(
+            srv.core
+                .inbox_counts_of(&hxd_core::inbox::Mailbox::login("bob"))
+                .total,
+            0,
+            "nothing is left on the bare login"
+        );
+        let body = match &mut on {
+            Ok(legacy) => legacy.body().await,
+            Err(ng) => ng.msg_event().await["text"].to_string(),
+        };
+        assert!(body.contains("before the link"), "ng {ng}: {body}");
+    }
 }
 
 /// The legacy wire has no `msg_read`; its flush is the read. Without

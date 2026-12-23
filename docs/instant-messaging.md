@@ -583,7 +583,7 @@ hear of one looks.
 The inbox's obligations (`private-messages.md` §4) extend to the
 relationship store, through the same calls:
 
-- **Linking** (`Core::inbox_claim`) stamps the account's relationships
+- **Linking** (`Core::account_link`) stamps the account's relationships
   with its new fingerprint, as it stamps its mail: its rows and the
   rows naming it, friendships, approvals, holds, pending requests and
   the ledger (§4.4) alike, so that a held sender who links an identity

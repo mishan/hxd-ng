@@ -106,8 +106,8 @@ fn accounts(dir: &Path, alice: &Person, bob: &Person) -> std::path::PathBuf {
 /// `messaging` is `[messaging] enabled`.
 async fn start(dir: &Path, alice: &Person, bob: &Person, anchors: bool, messaging: bool) -> Server {
     let accounts = accounts(dir, alice, bob);
-    let store = Arc::new(SqliteStore::open(dir.join("hx.db"), Synchronous::Normal).unwrap());
     let auth = hxd::accounts_on_store(dir, &accounts, None).unwrap();
+    let store = Arc::new(SqliteStore::open(dir.join("core.db"), Synchronous::Normal).unwrap());
     let core = Arc::new(
         Core::new()
             .with_inbox(
@@ -217,8 +217,8 @@ async fn configured_again(dir: &Path, every: Duration) -> Server {
     std::fs::write(
         &path,
         format!(
-            "[store]\npath = \"{d}/hx.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"{ng}\"\n\
-             [inbox]\ndb = \"{d}/hx.db\"\n[messaging]\nenabled = true\n\
+            "[store]\npath = \"{d}/core.db\"\n[hope]\nsecret_key = \"{d}/hope.key\"\n[paths]\naccounts = \"{d}/accounts\"\n[ng]\nbind = \"{ng}\"\n\
+             [inbox]\ndb = \"{d}/core.db\"\n[messaging]\nenabled = true\n\
              [identity]\nkey = \"{d}/identity.key\"\nnext_key = \"{d}/identity.next\"\n\
              handovers = \"{d}/identity.handovers\"\nhosts = [\"{ng}\"]\n"
         ),
@@ -1054,7 +1054,7 @@ async fn an_offer_an_unlink_could_not_drop_is_dropped_once_its_backoff_is_over()
     )
     .await;
     assert_eq!(asked["state"], "pending_out");
-    let db = rusqlite::Connection::open(d.path().join("hx.db")).unwrap();
+    let db = rusqlite::Connection::open(d.path().join("core.db")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
     let offers = || {
         let q = "SELECT count(*) FROM relationship WHERE pending_offer IS NOT NULL";
@@ -1099,7 +1099,7 @@ async fn an_offer_an_unlink_could_not_drop_is_dropped_by_the_server_started_afte
         json!({ "login": "bob", "offer": b64(&o) }),
     )
     .await;
-    let db = rusqlite::Connection::open(d.path().join("hx.db")).unwrap();
+    let db = rusqlite::Connection::open(d.path().join("core.db")).unwrap();
     db.busy_timeout(Duration::from_secs(5)).unwrap();
     let offers = || {
         let q = "SELECT count(*) FROM relationship WHERE pending_offer IS NOT NULL";

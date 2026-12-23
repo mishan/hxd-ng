@@ -3938,45 +3938,6 @@ impl Core {
         Ok(out)
     }
 
-    /// An account gives up its link to `fingerprint` through `unlink`,
-    /// which calls the owe it is handed once its refusals are past and
-    /// before it writes, and refuses the unlink should that fail: the
-    /// drops the unlink leaves, of the offers naming the identity and of
-    /// what it presented, with each edge that was its evidence (§4.3,
-    /// §4.4), are recorded by it, under the hold, so a crash after the
-    /// unlink owes them still, and are tried once `unlink` answers, and
-    /// when the identity was orphaned, which its retention counts from,
-    /// is recorded with them. A link made again starts from the
-    /// presentations its clients make then.
-    pub fn friendships_unlinking<T, E>(
-        &self,
-        fingerprint: &[u8; 32],
-        unlink: impl FnOnce(&dyn Fn() -> Result<(), StoreError>) -> Result<T, E>,
-    ) -> Result<T, E> {
-        // An account write, as a link is.
-        let _account = self.begin_account_write();
-        let writing = self.friend_writes();
-        let owed = RefCell::new(None);
-        let out = unlink(&|| {
-            let parts = self.unlinking_parts(fingerprint);
-            let did = match self.relationships.as_ref() {
-                Some(store) => store.write(&parts, &Report::none())?.0,
-                None => Vec::new(),
-            };
-            let ids = did.into_iter().filter_map(|d| match d {
-                Did::Owed(id) => Some(id),
-                _ => None,
-            });
-            *owed.borrow_mut() = Some(ids.collect::<Vec<_>>());
-            Ok(())
-        });
-        if let (Ok(_), Some(ids)) = (&out, owed.into_inner()) {
-            self.follow_links();
-            self.unlinked_held(&writing, fingerprint, &ids);
-        }
-        out
-    }
-
     /// The account each session carries given the key it links now, once
     /// a link has changed.
     pub(crate) fn follow_links(&self) {
@@ -3988,15 +3949,6 @@ impl Core {
                 a.identity.fingerprint = key;
             }
         }
-    }
-
-    /// What `fingerprint`'s unlink owes, first tried: `first`.
-    fn unlinked_held(&self, writing: &FriendWrites<'_>, fingerprint: &[u8; 32], first: &[OwedId]) {
-        if self.relationships.is_none() {
-            return;
-        }
-        self.unproved(fingerprint);
-        self.sweep_held(writing, Vec::new(), first);
     }
 
     /// The sessions that proved `fingerprint` make friendship acts no more,
@@ -4044,34 +3996,6 @@ impl Core {
             Part::Owe(Work::DropPresentationsOf(*fingerprint), Cause::Unlinked),
             Part::Orphan(*fingerprint, self.clock.wall()),
         ]
-    }
-
-    /// An account links `fingerprint` through `link`, under the hold every
-    /// drop is dispatched under, so none falls between its write and the
-    /// key's first read as linked. What an unlink of the key still owes is
-    /// left owed: each drop reads the link again before it runs, so a link
-    /// written makes them moot whatever becomes of this call, and they are
-    /// settled here only to save a tick the work; so is its orphaned clock
-    /// forgotten, which a retire reads beside the link and an unlink
-    /// replaces.
-    pub fn friendships_linking<T, E>(
-        &self,
-        fingerprint: &[u8; 32],
-        link: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
-        // An account write, so no account read before it is given to its
-        // sessions after.
-        let _account = self.begin_account_write();
-        let _writing = self.friend_writes();
-        let out = link();
-        if out.is_ok() {
-            self.follow_links();
-        }
-        logged(
-            "settling an unlink's moot drops",
-            self.settle_relinked(fingerprint),
-        );
-        out
     }
 
     /// The drops and the retire an unlink of `fingerprint` owes, where its

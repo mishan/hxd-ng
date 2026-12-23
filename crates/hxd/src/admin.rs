@@ -278,15 +278,8 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
             }
             let fp = crate::parse_fingerprint(fingerprint)?;
             let shown = hl_identity::Fingerprint(fp);
-            let link = || admin.operator_link(login, &fp, &|| Ok(()));
-            match core
-                .friendships_linking(&fp, link)
-                .map_err(|e| linking(login, e))?
-            {
-                LinkOutcome::Linked(a) => {
-                    core.inbox_claim(&a.login, &fp);
-                    Ok(format!("{} is linked to {shown}", a.login))
-                }
+            match (core.account_link(login, &fp, true)).map_err(|e| linking(login, e))? {
+                LinkOutcome::Linked(a) => Ok(format!("{} is linked to {shown}", a.login)),
                 LinkOutcome::Already(a) => Ok(format!("{} was linked to {shown} already", a.login)),
                 LinkOutcome::Taken(other) => {
                     Err(format!("{shown} is linked to {} already", other.login))
@@ -308,31 +301,14 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
         Op::AccountUnlink { login } => {
             let linked = admin.read_account(login).map_err(|e| refused(login, e))?;
             let fp = (linked.identity.fingerprint).ok_or(format!("{login} links no identity"))?;
-            let unlink = |owe: &dyn Fn() -> Result<(), hxd_core::inbox::StoreError>| {
-                // Under the hold: unlinked only while the key is still its.
-                match admin.read_account(login).map_err(|e| e.to_string()) {
-                    Ok(a) if a.identity.fingerprint == Some(fp) => {}
-                    Ok(_) => {
-                        let moved = "its link changed meanwhile, so nothing was unlinked";
-                        return Err(hxd_core::AuthError::Backend(moved.into()));
-                    }
-                    Err(e) => return Err(hxd_core::AuthError::Backend(e)),
-                }
-                let owe = || owe().map_err(|e| hxd_core::AuthError::Backend(e.to_string()));
-                admin.operator_unlink(&fp, &owe)
-            };
-            match core
-                .friendships_unlinking(&fp, unlink)
-                .map_err(|e| linking(login, e))?
-            {
-                UnlinkOutcome::Unlinked(a) => {
-                    core.inbox_unlinked(&a.login, &fp);
-                    Ok(format!(
-                        "{} no longer links {}",
-                        a.login,
-                        hl_identity::Fingerprint(fp)
-                    ))
-                }
+            #[cfg(test)]
+            tests::before_the_write();
+            match (core.account_unlink(&fp, Some(login))).map_err(|e| linking(login, e))? {
+                UnlinkOutcome::Unlinked(a) => Ok(format!(
+                    "{} no longer links {}",
+                    a.login,
+                    hl_identity::Fingerprint(fp)
+                )),
                 UnlinkOutcome::NotLinked => Err(format!("{login} links no identity")),
                 UnlinkOutcome::WouldOrphan(_) => Err(format!(
                     "{login} has no password, so nothing would log in to it unlinked: set one \
@@ -1099,11 +1075,6 @@ pub(crate) fn import(
     let report = (report.iter().map(|f| format!("\n  {f}")))
         .chain(gone.map(|r| format!("\n  {login}.toml: no role {r:?} dropped")))
         .collect::<String>();
-    // As every link claims what waited for its key, a new
-    // account's too.
-    if let (Some(a), Some(fp)) = (&made, found.fingerprint) {
-        core.inbox_claim(&a.login, &fp);
-    }
     Ok(match made {
         Some(a) => format!("imported {}{report}", describe(&a)),
         None => left(),
@@ -1293,6 +1264,38 @@ mod tests {
         );
         let ivy = core.account_admin().unwrap().read_account("ivy").unwrap();
         assert_eq!(ivy.roles, ["crew"]);
+    }
+
+    /// An unlink clears the link of the account it names alone: a key
+    /// another account has linked meanwhile stays that one's.
+    #[test]
+    fn an_unlink_leaves_a_key_moved_meanwhile_to_another_account() {
+        const K: [u8; 32] = [7; 32];
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = dir.path().join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        for login in ["alice", "bob"] {
+            std::fs::write(
+                accounts.join(format!("{login}.toml")),
+                "password = \"pw\"\n",
+            )
+            .unwrap();
+        }
+        let store = crate::accounts_on_store(dir.path(), &accounts, None).unwrap();
+        let core = Arc::new(Core::new().with_admin(store));
+        core.account_link("alice", &K, true).unwrap();
+        let other = core.clone();
+        meanwhile(move || {
+            other.account_unlink(&K, None).unwrap();
+            other.account_link("bob", &K, true).unwrap();
+        });
+        let op = Op::AccountUnlink {
+            login: "alice".into(),
+        };
+        let said = run(&core, &crate::Config::default(), &op);
+        assert_eq!(said, Err("alice links no identity".into()));
+        let bob = core.account_admin().unwrap().read_account("bob").unwrap();
+        assert_eq!(bob.identity.fingerprint, Some(K));
     }
 
     /// An access change to an account or a role is made to it as it

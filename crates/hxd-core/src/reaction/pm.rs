@@ -249,6 +249,7 @@ mod tests {
     use super::super::tests::{bits, said, thumbs};
     use super::super::{Asked, ReactionPolicy};
     use super::*;
+    use crate::account_store::{AccountStore, MemoryDb, StoreTx};
     use crate::chat::inbox_tests::RacyStore;
     use crate::history::{HistoryPolicy, MemoryLog};
     use crate::inbox::{
@@ -280,6 +281,8 @@ mod tests {
         core: Arc<Core>,
         inbox: Arc<dyn MessageStore>,
         rel: Arc<MemoryRelationships>,
+        /// What the two are of, but for a test's own inbox.
+        db: Arc<MemoryDb>,
         alice: Uid,
         dave: Uid,
         carol: Uid,
@@ -291,20 +294,21 @@ mod tests {
     type Told = Vec<(MessageRef, Vec<(ReactionKey, u32)>, Vec<u8>)>;
 
     fn server(policy: ReactionPolicy) -> Pm {
-        server_on(Arc::new(MemoryStore::new()), policy)
+        let db = Arc::new(MemoryDb::new());
+        server_with(db.inbox.clone(), db, policy, |core| core)
     }
 
     fn server_on(inbox: Arc<dyn MessageStore>, policy: ReactionPolicy) -> Pm {
-        let rel = Arc::new(MemoryRelationships::new());
-        server_with(inbox, rel, policy, |core| core)
+        server_with(inbox, Arc::new(MemoryDb::new()), policy, |core| core)
     }
 
     fn server_with(
         inbox: Arc<dyn MessageStore>,
-        rel: Arc<MemoryRelationships>,
+        db: Arc<MemoryDb>,
         policy: ReactionPolicy,
         with: impl FnOnce(Core) -> Core,
     ) -> Pm {
+        let rel = db.relationships.clone();
         let core = Core::new()
             .with_history(Arc::new(MemoryLog::default()), HistoryPolicy::default())
             .with_reactions(policy)
@@ -322,6 +326,7 @@ mod tests {
             core,
             inbox,
             rel,
+            db,
             alice,
             dave,
             carol,
@@ -872,13 +877,16 @@ mod tests {
     }
 
     /// A claim or a rotation moves the reactions with the mail, and a
-    /// reaction made once the mail has moved and before its reactions
-    /// have waits for both, landing under the key they moved to.
+    /// reaction made while they move waits, landing under the key they
+    /// moved to.
     #[test]
     fn a_pm_reaction_waits_for_a_claim_or_a_rotation_and_its_rekey() {
         for rotating in [false, true] {
             let racy = Arc::new(RacyStore::over(MemoryStore::new()));
-            let s = server_on(racy.clone(), ReactionPolicy::default());
+            let s = match rotating {
+                true => server_on(racy.clone(), ReactionPolicy::default()),
+                false => server(ReactionPolicy::default()),
+            };
             let to = match rotating {
                 true => Mailbox::identified("alice", [4; 32]),
                 false => Mailbox::login("alice"),
@@ -890,7 +898,7 @@ mod tests {
             let parked: Arc<Mutex<Option<bool>>> = Arc::default();
             let reacting = Arc::new(Mutex::new(None));
             let (core, slot, thread) = (s.core.clone(), parked.clone(), reacting.clone());
-            *racy.during_move.lock().unwrap() = Some(Box::new(move || {
+            let moving = move || {
                 let (done, finished) = mpsc::channel();
                 *thread.lock().unwrap() = Some(std::thread::spawn(move || {
                     let out = core.react_pm(linked, r, &thumbs(), true);
@@ -899,10 +907,19 @@ mod tests {
                 }));
                 let early = finished.recv_timeout(Duration::from_millis(200)).is_ok();
                 *slot.lock().unwrap() = Some(early);
-            }));
-            match rotating {
-                true => s.core.rotate_identity(&[4; 32], &[5; 32]).unwrap(),
-                false => assert_eq!(s.core.inbox_claim("alice", &[5; 32]), 1),
+            };
+            if rotating {
+                *racy.during_move.lock().unwrap() = Some(Box::new(moving));
+                s.core.rotate_identity(&[4; 32], &[5; 32]).unwrap();
+            } else {
+                let writing = s.core.friend_writes();
+                let moved = s.core.claim_by(&writing, "alice", &[5; 32], |parts| {
+                    let expect = Vec::new();
+                    let committed = s.db.commit(&StoreTx { expect, parts });
+                    moving();
+                    committed
+                });
+                assert_eq!(moved.unwrap(), 1);
             }
             let thread = reacting.lock().unwrap().take().expect("moved");
             assert_eq!(thread.join().unwrap(), Ok(()), "rotating: {rotating}");
@@ -1085,7 +1102,7 @@ mod tests {
                     s.hold(r, &Mailbox::identified("dave", [5; 32]), "👍");
                 }),
                 Box::new(|s, _| {
-                    s.core.inbox_claim("dave", &[5; 32]);
+                    s.core.claim_on(&s.db, "dave", &[5; 32]);
                 }),
             ),
             (
@@ -1098,7 +1115,7 @@ mod tests {
                     s.hold(r, &Mailbox::identified("alice", [5; 32]), "👍");
                 }),
                 Box::new(|s, _| {
-                    s.core.inbox_claim("alice", &[5; 32]);
+                    s.core.claim_on(&s.db, "alice", &[5; 32]);
                 }),
             ),
             (
@@ -1248,7 +1265,7 @@ mod tests {
             s.hold(*r, &linked, "👍");
         }
         s.told();
-        s.core.inbox_claim("alice", &[5; 32]);
+        s.core.claim_on(&s.db, "alice", &[5; 32]);
         sent.reverse();
         let told = |refs: &[MessageRef]| -> Told {
             (refs.iter())
@@ -1263,16 +1280,16 @@ mod tests {
     /// already is told to the message's other party.
     #[test]
     fn a_claim_that_loses_a_reaction_tells_it() {
-        use crate::account_store::{link, MemoryDb};
+        use crate::account_store::link;
         use crate::accounts::{account_parts, Accounts};
         const K: [u8; 32] = [5; 32];
         for links in [true, false] {
             let db = Arc::new(MemoryDb::new());
             let accounts = Accounts::for_test(db.clone());
             accounts.put(account_parts("alice", bits(&[]), None));
-            let (inbox, rel) = (db.inbox.clone(), db.relationships.clone());
+            let inbox = db.inbox.clone();
             let served = accounts.clone();
-            let mut s = server_with(inbox, rel, ReactionPolicy::default(), |core| {
+            let mut s = server_with(inbox, db, ReactionPolicy::default(), |core| {
                 core.with_admin(served)
             });
             let (alice, linked) = (Mailbox::login("alice"), Mailbox::identified("alice", K));

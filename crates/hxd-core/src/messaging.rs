@@ -37,8 +37,8 @@ use tracing::warn;
 use crate::access::bit;
 use crate::inbox::{Mailbox, StoreError};
 use crate::relationships::{
-    AccountUpdate, Cause, Charge, Did, Ending, LedgerEntry, Left, Part, PendingOut, Profile,
-    RelationId, Relationship, RelationshipStore, Report, RequestKind, Requester, Work,
+    AccountUpdate, Charge, Did, Ending, LedgerEntry, Left, Part, PendingOut, Profile, RelationId,
+    Relationship, RelationshipStore, Report, RequestKind, Requester,
 };
 use crate::roster::{Announced, Event, RosterInner, SessionStatus, Uid, UserSession};
 use crate::Core;
@@ -855,37 +855,6 @@ impl Core {
             }
             Some(_) => Ok(()),
         }
-    }
-
-    /// Claim what `claimed`'s login keeps alone for its fingerprint, and
-    /// settle the fold, under one hold. A login with nothing so keyed
-    /// takes none: a row written after the read is claimed at its next
-    /// login.
-    pub(crate) fn claim_relationships(&self, claimed: &Mailbox) {
-        let (Some(store), Some(fp)) = (self.relationships.as_ref(), claimed.fingerprint) else {
-            return;
-        };
-        let login = claimed.login.as_str();
-        match store.claimable(login) {
-            Ok(false) => return,
-            Ok(true) => {}
-            Err(e) => warn!("relationships: reading what {login} keeps alone: {e}"),
-        }
-        let writing = self.friend_writes();
-        // What the fold leaves to settle is owed in its step, and settled
-        // once it is.
-        let settling = [(Work::Settle(fp), Cause::Always)];
-        let rekeyed = match store.claim(login, &fp, &settling) {
-            Ok(rekeyed) => rekeyed,
-            Err(e) => {
-                warn!("relationships: claiming {login}'s: {e}");
-                return;
-            }
-        };
-        if let Err(e) = self.restamp(&rekeyed.merged) {
-            warn!("inbox: re-stamping {login}'s merged friendships: {e}");
-        }
-        self.claimed(&writing, claimed, &rekeyed.owed);
     }
 
     /// What follows a claim of `claimed`'s login for its fingerprint, under

@@ -385,8 +385,9 @@ async fn start_server_inner(
     };
     let directory: Arc<dyn hxd_core::AccountDirectory> = store.clone();
     let core = if inbox {
+        let mail = hxd_store_sqlite::SqliteStore::open(dir.join("core.db"), Default::default());
         Core::new().with_inbox(
-            Arc::new(hxd_core::MemoryStore::new()),
+            Arc::new(mail.unwrap()),
             directory,
             hxd_core::InboxPolicy::default(),
         )

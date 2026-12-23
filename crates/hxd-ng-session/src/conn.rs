@@ -679,16 +679,15 @@ async fn handle_login(
                 .map_err(Refused::Auth)
         };
         // A linked account's mail is claimed onto the fingerprint before
-        // the session starts. `claim` is idempotent, and doing it only
-        // at link time left two windows open: a `msg_login` that read
-        // the directory before the link was written, and an account
-        // linked from another device while a session of it was up. Rows
-        // left on the bare login are invisible after the next login.
+        // the session starts: the link claimed what there was, and a
+        // session of the account up since, under no key, writes under the
+        // bare login still, where nothing would look again.
         if let Ok(StampedAccount { account: a, .. }) = &account {
             if let Some(fp) = a.identity.fingerprint {
-                let moved = core.inbox_claim(&a.login, &fp);
-                if moved > 0 {
-                    info!(login = %a.login, moved, "inbox claimed at login");
+                match core.claim_at_login(&a.login, &fp) {
+                    Ok(0) => {}
+                    Ok(moved) => info!(login = %a.login, moved, "inbox claimed at login"),
+                    Err(e) => warn!(login = %a.login, "claiming at login: {e}"),
                 }
             }
         }

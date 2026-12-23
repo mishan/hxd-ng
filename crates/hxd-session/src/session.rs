@@ -2005,17 +2005,15 @@ fn reconcile_login(
 ) -> Result<StampedAccount, LoginRefused> {
     // Whatever this login resolves to, an account that links an identity
     // has its mail claimed onto the fingerprint before it is handed a
-    // session. `claim` is idempotent and does nothing on a mailbox that
-    // has already moved; running it here closes the two windows a
-    // link-time-only claim leaves — a `msg_login` that read the
-    // directory before the link was written, and an account linked from
-    // another device while a session of it was already up, both of which
-    // leave rows on the bare login that nobody would look at again.
+    // session: the link claimed what there was, and a session of the
+    // account up since, under no key, writes under the bare login still,
+    // where nothing would look again.
     let claim = |StampedAccount { account: a, .. }: &StampedAccount| {
         if let Some(f) = a.identity.fingerprint {
-            let moved = core.inbox_claim(&a.login, &f);
-            if moved > 0 {
-                info!(login = %a.login, moved, "inbox claimed at login");
+            match core.claim_at_login(&a.login, &f) {
+                Ok(0) => {}
+                Ok(moved) => info!(login = %a.login, moved, "inbox claimed at login"),
+                Err(e) => warn!(login = %a.login, "claiming at login: {e}"),
             }
         }
     };
@@ -2164,21 +2162,13 @@ fn reconcile_login(
         }
         // Self-linking here writes an association exactly as
         // `/identity/link` does, so it needs the same `manage`
-        // capability (identity spec §8.2) — and it goes through the
-        // backend's exclusive op, so two tunnelled logins by one
+        // capability (identity spec §8.2), and it is decided and
+        // committed under one hold, so two tunnelled logins by one
         // identity can't both decide the identity is free.
         None if account.identity.allow_self_link && link.may_link => {
-            let linked = core
-                .friendships_linking(&fp, || auth.link_identity(&account.login, &fp, &|| Ok(())));
-            match linked? {
+            match core.account_link(&account.login, &fp, false)? {
                 LinkOutcome::Linked(a) => {
                     info!(login = %a.login, "identity linked by tunnelled login");
-                    // §4 of docs/private-messages.md: a link that doesn't
-                    // claim strands the account's existing mail.
-                    let moved = core.inbox_claim(&a.login, &fp);
-                    if moved > 0 {
-                        info!(login = %a.login, moved, "inbox claimed by the new identity link");
-                    }
                     Ok(StampedAccount { account: a, ..read })
                 }
                 LinkOutcome::Already(a) => Ok(StampedAccount { account: a, ..read }),

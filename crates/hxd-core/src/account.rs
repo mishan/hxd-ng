@@ -827,21 +827,6 @@ pub trait AccountAdmin: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// The operator's link of `login` to `fingerprint`, as
-    /// [`AuthBackend::link_identity`] makes a client's; a backend the
-    /// operator does not link through says so.
-    fn operator_link(
-        &self,
-        login: &str,
-        fingerprint: &[u8; 32],
-        check: LinkCheck<'_>,
-    ) -> Result<LinkOutcome, AuthError> {
-        let _ = (login, fingerprint, check);
-        Err(AuthError::Backend(
-            "the operator links no identity here".into(),
-        ))
-    }
-
     /// An imported account made ready to commit: its password hashed,
     /// which is the slow part, before any lock is taken.
     fn prepare_import(
@@ -852,31 +837,6 @@ pub trait AccountAdmin: Send + Sync + 'static {
     ) -> Result<PreparedImport, AdminError> {
         let _ = (row, password, fingerprint);
         Err(AdminError::Unsupported)
-    }
-
-    /// Make a prepared account, its password and its link in one commit:
-    /// `None` where the login has an account already and `if_absent`
-    /// leaves it as it is.
-    fn import_account(
-        &self,
-        prepared: PreparedImport,
-        if_absent: bool,
-    ) -> Result<Option<Account>, AdminError> {
-        let _ = (prepared, if_absent);
-        Err(AdminError::Unsupported)
-    }
-
-    /// The operator's unlink of `fingerprint`, as
-    /// [`AuthBackend::unlink_identity`] makes a client's.
-    fn operator_unlink(
-        &self,
-        fingerprint: &[u8; 32],
-        check: LinkCheck<'_>,
-    ) -> Result<UnlinkOutcome, AuthError> {
-        let _ = (fingerprint, check);
-        Err(AuthError::Backend(
-            "the operator unlinks no identity here".into(),
-        ))
     }
 
     /// The keys `login`'s own record sets over its roles, as `key=value`

@@ -149,18 +149,18 @@ start to end, so none of its destination onward lands while it moves
 anything. Locks go `account_writes` (an account write or delete, the
 tick finishing one, an unlink, a link and a rotation from start to end
 hold it), then the rooms' writes, then `rotations`, then
-`friend_writes`, then the auth
-backend's link lock (`FileAuth`'s `assoc`: a link or an unlink of an
-identity is written inside `Core::friendships_linking` or
-`friendships_unlinking`, the second owing the unlink's work in the
-backend's own step), then `ban_writes`, then `flushing`, then
+`friend_writes`, then `ban_writes`, then `flushing`, then
 `pm_reacting`, then, on the store, `Accounts`' `writes`, which a delete
 and a change of a link take under `pm_reacting`, then a room's serial,
 then the install lock,
 then the roster
 or a store (the publication lock read beneath it); nothing holding one of
 those takes `friend_writes`. A step that must share its caller's hold
-takes the guard (`FriendWrites`). Friendship work a step leaves undone is
+takes the guard (`FriendWrites`). But for a rotation's, a link changes
+only through
+`Core::account_link`, `account_unlink`, `account_create_linked` or
+`operator_account_import` (`linking.rs`), one commit with what the core
+keeps under the login or the key. Friendship work a step leaves undone is
 a row of the store (`RelationshipStore::owe`), moved by a rotation with
 the rows it names, and ends only when a sweep or the step that does it
 finds it done, or what owed it lifted; the core keeps only when each is
