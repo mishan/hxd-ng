@@ -347,6 +347,36 @@ fn a_session_joins_the_person_of_the_key_its_account_links_as_it_joins() {
     assert!(core.roster.lock().unwrap().person_members(third).is_some());
 }
 
+/// A login that reads the new link, and joins its personal account's row
+/// before the link has ended the sessions in it, goes on in that row.
+#[test]
+fn a_login_joining_a_row_whose_old_sessions_a_link_ends_goes_on() {
+    use crate::accounts::{account_parts, Accounts};
+    let store = std::sync::Arc::new(crate::account_store::MemoryDb::new());
+    let accounts = Accounts::for_test(store);
+    accounts.put(account_parts("carol", chatting(), None));
+    let mut row = crate::accounts::row_granting("carol", chatting());
+    row.extra.insert("personal".into(), true);
+    accounts.put(vec![crate::account_store::TxPart::UpdateAccount(row)]);
+    let core = Core::new().with_admin(accounts.clone()).with_coalesce(true);
+    let join = || {
+        let (uid, rx) = core.attach(login_of(&accounts, "carol")).unwrap();
+        core.announce(uid);
+        (uid, rx)
+    };
+    let (old, _r1) = join();
+    // The link's view is in place, its sessions not yet ended.
+    accounts.put(vec![crate::account_store::link::link("carol", ALICE)]);
+    let (new, _r2) = join();
+    assert_eq!(rows(&core).len(), 1);
+    core.end_relinked(&["carol"], None);
+    let leaving = |uid| core.roster.lock().unwrap().leaving(uid);
+    assert!(leaving(old) && !leaving(new));
+    core.end_session(old);
+    let (_next, _r3) = join();
+    assert_eq!(rows(&core).len(), 1, "and the next joins it");
+}
+
 #[test]
 fn a_personal_row_holds_one_identity_whichever_device_carries_it() {
     let core = Core::new().with_coalesce(true);

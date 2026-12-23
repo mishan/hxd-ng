@@ -628,8 +628,14 @@ impl Core {
             .filter(|s| Some(s.info.uid) != spared || s.announced != Announced::Pending)
             .map(|s| s.info.uid)
             .collect();
+        // A person ends whole, but where a login under the new link has
+        // joined it already: that one keeps the row.
         for uid in &ending {
-            r.person_ending(*uid);
+            let row = r.row_uid(*uid);
+            let mut members = r.person_members(row).into_iter().flatten();
+            if members.all(|m| ending.contains(m) || r.leaving(*m)) {
+                r.person_ending(*uid);
+            }
         }
         for uid in ending {
             info!(uid, "ending a session: its account's link changed");

@@ -1158,7 +1158,7 @@ impl Run {
             );
             assert_eq!(
                 s.identity, view.identity.fingerprint,
-                "{what}: session {uid}'s key is not its account's"
+                "{what}: a session's key is not its account's"
             );
             self.ran.keys += usize::from(s.identity.is_some());
             acting.push(*uid);
@@ -1176,7 +1176,7 @@ impl Run {
         drop(r);
         for uid in acting {
             let acts = self.core.friend_act(uid).map(drop);
-            assert_eq!(acts, Ok(()), "{what}: session {uid} under its key");
+            assert_eq!(acts, Ok(()), "{what}: a session under its key");
         }
     }
 
