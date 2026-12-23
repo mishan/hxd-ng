@@ -1207,7 +1207,7 @@ itself, as it set it:
 ```jsonc
 "messaging": {
   "takes_part": true,         // false: every request below is access_denied
-  "max_roster": 500,          // MaxRosterSize: friends, blocks, approvals and requests sent
+  "max_roster": 500,          // MaxRosterSize: friends, approvals, ignores and requests sent
   "max_message_bytes": 4096,  // an instant message's text, in UTF-8 bytes
   "request_messages": 5,      // message requests one sender may send one recipient
   // The rest only where takes_part is true: the account's own.

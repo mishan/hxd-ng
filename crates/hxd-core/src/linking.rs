@@ -31,7 +31,7 @@ impl Core {
         };
         let linked = self.linking(
             |installed| accounts.link_with(login, fp, operator, &with, installed),
-            |writing, outcome, owed| {
+            |writing, outcome, owed, _| {
                 if let LinkOutcome::Linked(a) = outcome {
                     self.claimed(writing, &Mailbox::identified(&*a.login, *fp), owed);
                     self.news_subs_claim(&a.login, fp);
@@ -46,8 +46,9 @@ impl Core {
     }
 
     /// Clear the link to `fp`, only from the account `only_if` names where
-    /// it names one: what was the key's stays the key's, and what only a
-    /// linked key keeps is owed its drop.
+    /// it names one: what was the key's stays the key's, every block of it
+    /// is the account's too, and what only a linked key keeps is owed its
+    /// drop.
     pub fn account_unlink(
         &self,
         fp: &[u8; 32],
@@ -59,8 +60,10 @@ impl Core {
                 login: login.to_owned(),
                 fp: *fp,
             };
+            let (mut parts, report) = self.blocks_kept(login, fp).map_err(auth_failed)?;
+            parts.extend(self.unlinking_parts(fp));
             Ok((std::iter::once(cursors))
-                .chain(self.relating(self.unlinking_parts(fp)))
+                .chain(self.relating(parts, report))
                 .collect())
         };
         self.linking(
@@ -70,8 +73,13 @@ impl Core {
                     self.unproved(fp);
                 })
             },
-            |writing, outcome, owed| {
+            |writing, outcome, owed, answers| {
                 if matches!(outcome, UnlinkOutcome::Unlinked(_)) {
+                    for answer in answers {
+                        if let Answer::Wrote(did, left) = answer {
+                            self.tell_blocks_kept(did, left);
+                        }
+                    }
                     self.sweep_held(writing, Vec::new(), owed);
                 }
             },
@@ -91,7 +99,7 @@ impl Core {
         let with = |_: &str| self.new_link_parts(fp);
         self.linking(
             |installed| accounts.create_linked_with(proposed, name, fp, access, &with, installed),
-            |_, _, _| {},
+            |_, _, _, _| {},
         )
     }
 
@@ -108,7 +116,7 @@ impl Core {
         let with = |_: &str| fp.map_or_else(|| Ok(Vec::new()), |fp| self.new_link_parts(&fp));
         self.linking(
             |installed| accounts.import_with(prepared, if_absent, &with, installed),
-            |_, _, _| {},
+            |_, _, _, _| {},
         )
     }
 
@@ -217,30 +225,33 @@ impl Core {
         let mut related = vec![Part::Owe(Work::Settle(*fp), Cause::Always)];
         related.extend(more);
         (std::iter::once(claim))
-            .chain(self.relating(related))
+            .chain(self.relating(related, Report::none()))
             .collect()
     }
 
     /// `parts` as a commit's, where relationships are kept.
-    fn relating(&self, parts: Vec<Part>) -> Option<TxPart> {
+    fn relating(&self, parts: Vec<Part>, report: Report) -> Option<TxPart> {
         let kept = self.relationships.is_some() && !parts.is_empty();
-        kept.then(|| TxPart::Relationships(parts, Report::none()))
+        kept.then_some(TxPart::Relationships(parts, report))
     }
 
     /// What goes with a new account linking `fp`: it has nothing to claim.
     fn new_link_parts(&self, fp: &[u8; 32]) -> Result<Vec<TxPart>, AuthError> {
         let settling = self.linking_parts(fp).map_err(auth_failed)?;
-        Ok(self.relating(settling).into_iter().collect())
+        Ok(self
+            .relating(settling, Report::none())
+            .into_iter()
+            .collect())
     }
 
     /// `change` made and installed under the locks of every act that reads a
     /// link or writes the core's rows under the mailbox it names, so each
-    /// lands wholly before it or after. `then` is given what it owes, under
-    /// the friendships' hold alone.
+    /// lands wholly before it or after. `then` is given what it owes and
+    /// answered, under the friendships' hold alone.
     fn linking<T, E>(
         &self,
         change: impl FnOnce(Installed<'_>) -> Result<T, E>,
-        then: impl FnOnce(&FriendWrites<'_>, &T, &[OwedId]),
+        then: impl FnOnce(&FriendWrites<'_>, &T, &[OwedId], &[Answer]),
     ) -> Result<T, E> {
         let _account = self.begin_account_write();
         let writing = self.friend_writes();
@@ -251,9 +262,10 @@ impl Core {
             self.follow_links();
             *committed.borrow_mut() = Some(c.clone());
         })?;
-        let owed = (committed.into_inner()).map_or_else(Vec::new, |c| self.tell_claimed(&c).1);
+        let committed = committed.into_inner().unwrap_or_default();
+        let (_, owed) = self.tell_claimed(&committed);
         drop((reacting, sends));
-        then(&writing, &out, &owed);
+        then(&writing, &out, &owed, &committed.answers);
         Ok(out)
     }
 

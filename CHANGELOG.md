@@ -543,6 +543,12 @@ as AGENTS.md's "Releasing" describes it.
 - A password changed, or an account's identity logins turned on or off,
   while a login with the old credential was still under way let that
   login in. It is now refused.
+- A blocked account with a linked identity shed the block by unlinking
+  it: the block stayed with the identity alone, and the account's mail
+  went through. An unlink now blocks the account's login too, for
+  everyone who blocks the identity; the blocker's list shows both,
+  and an unblock by login lifts the login's alone. An account that unlinked before this release is not
+  blocked again. Blocks no longer count toward `[messaging] max_roster`.
 - A session that had proved an identity, or had logged into the
   account linking it, went on making friend requests, removals, blocks,
   aliases and status changes, and sending messages, under that identity

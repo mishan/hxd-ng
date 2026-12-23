@@ -1090,8 +1090,9 @@ fn a_links_commit_settles_what_the_unlinks_owed() {
             let owed = related.owed().unwrap().len();
             (owed, related.orphaned(&K).unwrap().is_some())
         };
-        // The drops' first try fails, so what the commit owes is seen.
-        s.relationships.fail_from(1);
+        // The drops' first try fails, the read of who blocks the key before
+        // it made, so what the commit owes is seen.
+        s.relationships.fail_from(2);
         let other = s.core.account_unlink(&K, Some("alice")).unwrap();
         assert_eq!(other, UnlinkOutcome::NotLinked);
         let unlinked = s.core.account_unlink(&K, Some("bob")).unwrap();
@@ -1331,4 +1332,106 @@ fn a_link_made_without_an_inbox_leaves_the_claim_to_a_later_login() {
     assert_eq!(left(), [true, true]);
     assert_eq!(s.core.claim_at_login("alice", &K).unwrap(), 1);
     assert_eq!(left(), [false, false]);
+}
+
+/// A login as its account now stands.
+fn logged_in(s: &Served, login: &str) -> crate::Uid {
+    let read = s.accounts.stamped(login);
+    let info = crate::roster::AttachInfo {
+        identity: read.account.identity.fingerprint,
+        has_inbox: read.account.has_inbox,
+        ..crate::roster::test_attach_info(login, read.account.access)
+    };
+    let account = Some(Box::new(read));
+    let (uid, _) = (s.core.attach(crate::roster::AttachInfo { account, ..info })).unwrap();
+    s.core.announce(uid);
+    uid
+}
+
+/// A blocked account sheds the block by no order of giving its identity up
+/// and linking another, and an account the identity is linked to next is
+/// blocked by it; each block is lifted on its own.
+#[test]
+fn a_block_outlasts_every_change_of_the_blockeds_link() {
+    use crate::relationships::RelationshipStore;
+    const K: [u8; 32] = [1; 32];
+    const K2: [u8; 32] = [2; 32];
+    let s = served();
+    let root = logged_in(&s, "root");
+    let blocked = |login: &str| {
+        let from = logged_in(&s, login);
+        let hi = || "hi".to_string();
+        let by_login = s.core.msg_login(from, "root", hi(), None, None).err();
+        let by_uid = s.core.msg(from, root, hi(), None, None).err();
+        assert_eq!(by_login, by_uid, "{login}");
+        by_login == Some(crate::ChatError::Blocked)
+    };
+    let unlink = |fp: &[u8; 32]| {
+        let unlinked = s.core.account_unlink(fp, None).unwrap();
+        assert!(matches!(unlinked, UnlinkOutcome::Unlinked(_)));
+    };
+    let link = |login: &str, fp: &[u8; 32]| {
+        let linked = s.core.account_link(login, fp, true).unwrap();
+        assert!(matches!(linked, LinkOutcome::Linked(_)));
+    };
+    assert!(!blocked("bob"));
+    s.core.inbox_block(root, "bob", true).unwrap();
+    assert!(blocked("bob"));
+    unlink(&K);
+    assert!(blocked("bob"), "unlinked");
+    link("bob", &K2);
+    assert!(blocked("bob"), "another key linked");
+    unlink(&K2);
+    assert!(blocked("bob"), "and given up");
+    link("bob", &K);
+    assert!(blocked("bob"), "the first linked again");
+    unlink(&K);
+    assert!(!blocked("alice"));
+    link("alice", &K);
+    assert!(blocked("alice"), "whoever the key is linked to");
+
+    s.core.inbox_block(root, "bob", false).unwrap();
+    assert!(!blocked("bob"), "lifted");
+    assert!(blocked("alice"), "the key's still stands");
+    s.core.inbox_block(root, "alice", false).unwrap();
+    assert!(!blocked("alice"));
+    let left = s.store.relationships.blocked(&Mailbox::login("root"));
+    assert_eq!(left.unwrap(), [Mailbox::identified("bob", K2)]);
+}
+
+/// A block placed under an identity its blocker has since given up holds
+/// once the blocker links it again, whatever the blocked unlinked between.
+#[test]
+fn a_block_outlasts_an_unlink_made_while_its_blocker_was_unlinked() {
+    use crate::relationships::RelationshipStore;
+    const K: [u8; 32] = [1; 32];
+    const A: [u8; 32] = [2; 32];
+    let s = served();
+    s.core.account_link("alice", &A, true).unwrap();
+    let alice = logged_in(&s, "alice");
+    s.core.inbox_block(alice, "bob", true).unwrap();
+    s.core.account_unlink(&A, None).unwrap();
+    s.core.account_unlink(&K, None).unwrap();
+    s.core.account_link("alice", &A, true).unwrap();
+    let blocks = |m: &Mailbox| {
+        let alice = Mailbox::identified("alice", A);
+        s.store.relationships.is_blocked(&alice, m).unwrap()
+    };
+    assert!(blocks(&Mailbox::login("bob")));
+    assert!(blocks(&Mailbox::identified("bob", K)));
+}
+
+/// An unlink that cannot read who blocks the key gives nothing up.
+#[test]
+fn an_unlink_that_cannot_read_the_blocks_of_its_key_is_refused() {
+    const K: [u8; 32] = [1; 32];
+    let s = served();
+    s.core.inbox_block(s.sessions[0].0, "bob", true).unwrap();
+    let before = state(&s);
+    s.relationships.fail_nth(1);
+    assert!(s.core.account_unlink(&K, None).is_err());
+    assert!(s.relationships.failed().is_some());
+    s.relationships.fail_nth(0);
+    assert_eq!(state(&s), before);
+    assert!(s.core.account_unlink(&K, None).is_ok());
 }

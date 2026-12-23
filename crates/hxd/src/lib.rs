@@ -1653,7 +1653,7 @@ pub struct MessagingSection {
     /// Off unless turned on, as the extension has it.
     #[serde(default)]
     pub enabled: bool,
-    /// `MaxRosterSize`: friends, blocks, approvals and requests sent.
+    /// `MaxRosterSize`: friends, approvals, ignores and requests sent.
     #[serde(default = "default_max_roster")]
     pub max_roster: usize,
     /// An instant message's text, in UTF-8 bytes.

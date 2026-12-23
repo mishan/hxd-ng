@@ -188,7 +188,7 @@ impl MetaKey {
 
 /// What a commit's parts answered, in the order they were listed, and
 /// each account row they touched as it now reads.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Committed {
     pub answers: Vec<Answer>,
     pub rows: Rows,

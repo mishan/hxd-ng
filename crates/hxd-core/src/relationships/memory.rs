@@ -1379,7 +1379,9 @@ impl RelationshipStore for MemoryRelationships {
     }
 
     fn roster_size(&self, owner: &Mailbox, now: SystemTime) -> Result<usize, StoreError> {
-        Ok(self.relationships(owner, now)?.len())
+        let mut rows = self.relationships(owner, now)?;
+        rows.iter_mut().for_each(|r| r.blocked_at = None);
+        Ok(rows.iter().filter(|r| !r.is_empty()).count())
     }
 
     fn set_alias(

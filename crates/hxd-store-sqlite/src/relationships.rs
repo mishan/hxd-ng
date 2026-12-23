@@ -1935,8 +1935,7 @@ impl RelationshipStore for SqliteStore {
         let conn = self.conn.lock().unwrap();
         let text = format!(
             "SELECT COUNT(*) FROM relationship
-              WHERE {} AND (blocked_at IS NOT NULL OR friendship IS NOT NULL
-                    OR approval IS NOT NULL OR pending_lapses > ?2
+              WHERE {} AND (friendship IS NOT NULL OR approval IS NOT NULL OR pending_lapses > ?2
                     OR (ignore_mode IS NOT NULL AND (ignore_until IS NULL OR ignore_until > ?2)))",
             mailbox_sql(owner, "owner", 1)
         );

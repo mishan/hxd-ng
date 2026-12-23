@@ -776,11 +776,14 @@ fn friend_requests_are_bounded_by_what_was_sent() {
         Err(MessagingError::RateLimited)
     );
 
+    let now = std::time::SystemTime::now();
     // A waiting request takes no place in the recipient's roster, so
     // accepting it at the cap is refused and leaves it waiting.
     s.core.friend_add(d, "bob", None).unwrap();
     s.core.friend_add(d, "carol", None).unwrap();
-    s.core.inbox_block(d, "erin", true).unwrap();
+    (s.rel
+        .approve(&Mailbox::login("dave"), &Mailbox::login("erin"), now))
+    .unwrap();
     assert_eq!(
         s.core.friend_respond(d, "alice", true),
         Err(MessagingError::RosterFull)
@@ -5358,6 +5361,28 @@ fn an_unlinked_identitys_session_writes_nothing_more_under_it() {
     );
     let sent = s.core.msg(b, a, "hi".into(), None, None);
     assert_eq!(sent.map(|_| ()), given_up, "to a private message too");
+}
+
+/// An unlink's copy of a block ends what its account's login alone had with
+/// the blocker, as a block does, and shows the blocker the new entry.
+#[test]
+fn an_unlinks_copy_of_a_block_ends_what_the_login_had_and_is_told() {
+    let bob = Mailbox::identified("bob", [7; 32]);
+    let (s, _, _) = deleting(bob.clone());
+    let (a, mut ra) = messenger(&s.core, "alice");
+    let (alice, bare) = (Mailbox::login("alice"), Mailbox::login("bob"));
+    let now = std::time::SystemTime::now();
+    s.core.inbox_block(a, "bob", true).unwrap();
+    s.rel.befriend(&alice, &bare, now).unwrap();
+    drain(&mut ra);
+    unlink(&s, &[7; 32]);
+    let told = [("bob".to_string(), RosterState::Blocked)];
+    assert_eq!(entries(&drain(&mut ra)), told);
+    let row = |x, y| s.rel.relationship(x, y, now).unwrap();
+    let kept = row(&alice, &bare).unwrap();
+    assert!(kept.blocked_at.is_some() && kept.friendship.is_none());
+    assert_eq!(row(&bare, &alice), None);
+    assert!(s.rel.is_blocked(&alice, &bob).unwrap(), "the key's stands");
 }
 
 /// The key `fp` unlinked from its account, as the identity layer unlinks.

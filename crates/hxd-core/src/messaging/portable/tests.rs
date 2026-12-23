@@ -2454,12 +2454,7 @@ fn presented_by_both(s: &Server, alice: &Person, with: &Person, login: &str) -> 
 fn a_pair_a_full_roster_left_inactive_is_made_friends_once_it_has_room() {
     let (alice, bob, carol, dave, erin) = (person(1), person(2), person(3), person(4), person(5));
     type Act = fn(&Server, Uid, Uid);
-    let cases: [(&str, Act, Act); 3] = [
-        (
-            "a block of carol lifted",
-            |s, a, _| s.core.inbox_block(a, "carol", true).unwrap(),
-            |s, a, _| s.core.inbox_block(a, "carol", false).unwrap(),
-        ),
+    let cases: [(&str, Act, Act); 2] = [
         (
             "a friendship with carol removed",
             |s, a, c| {
@@ -2524,9 +2519,11 @@ fn a_presentation_the_lists_refuse_makes_no_friends() {
     for how in kinds {
         for by_tick in [true, false] {
             let case = format!("{how}, {}", if by_tick { "the tick" } else { "presenting" });
-            let block = |s: &Server, a: Uid, _: Uid| s.core.inbox_block(a, "carol", true).unwrap();
+            let ask = |s: &Server, a: Uid, _: Uid| {
+                s.core.friend_ask(a, "carol", None, None).unwrap();
+            };
             let people = [&alice, &bob, &carol, &dave, &erin];
-            let (s, a, _, _, dir) = crowded(people, 1, block);
+            let (s, a, _, _, dir) = crowded(people, 1, ask);
             presented_by_both(&s, &alice, &bob, "bob");
             // The refused party's presenting device, its drop failing and
             // owed: Alice's device 1, or Bob's device 0 under the key he
@@ -2543,7 +2540,7 @@ fn a_presentation_the_lists_refuse_makes_no_friends() {
                 (&bob, (&bob, 0))
             };
             // Room on Alice's roster, which no act judges the pair for.
-            s.core.inbox_block(a, "carol", false).unwrap();
+            s.core.friend_remove(a, "carol").unwrap();
             s.fail.fail_next("presented_by");
             match how {
                 "operator" => drop(s.core.set_revocations(Revocations {
@@ -2614,8 +2611,10 @@ fn a_presentation_the_lists_refuse_makes_no_friends() {
 #[test]
 fn a_pair_waiting_is_never_made_friends_across_a_block() {
     let (alice, bob, carol, dave, erin) = (person(1), person(2), person(3), person(4), person(5));
-    let block = |s: &Server, a: Uid, _: Uid| s.core.inbox_block(a, "carol", true).unwrap();
-    let (s, a, _, _, _) = crowded([&alice, &bob, &carol, &dave, &erin], 1, block);
+    let ask = |s: &Server, a: Uid, _: Uid| {
+        s.core.friend_ask(a, "carol", None, None).unwrap();
+    };
+    let (s, a, _, _, _) = crowded([&alice, &bob, &carol, &dave, &erin], 1, ask);
     presented_by_both(&s, &alice, &bob, "bob");
     // A block no act wrote, as a rotation's merge yet to run leaves one.
     let (x, y) = (
@@ -2624,7 +2623,7 @@ fn a_pair_waiting_is_never_made_friends_across_a_block() {
     );
     let at = std::time::SystemTime::now();
     s.rel.set_blocked(&y, &x, true, at).unwrap();
-    s.core.inbox_block(a, "carol", false).unwrap();
+    s.core.friend_remove(a, "carol").unwrap();
     s.core.owed_tick();
     assert_eq!(friendship_of(&s, &alice, &bob), None, "blocked");
     s.rel.set_blocked(&y, &x, false, at).unwrap();
@@ -2648,17 +2647,17 @@ fn of_pairs_waiting_on_one_place_the_first_held_takes_it() {
     } else {
         (&dave, &bob, ["dave", "bob"])
     };
-    let block = |s: &Server, a: Uid, _: Uid| {
+    let ask = |s: &Server, a: Uid, _: Uid| {
         for login in ["carol", "erin"] {
-            s.core.inbox_block(a, login, true).unwrap();
+            s.core.friend_ask(a, login, None, None).unwrap();
         }
     };
-    let (s, a, _, _, _) = crowded([&alice, &bob, &carol, &dave, &erin], 2, block);
+    let (s, a, _, _, _) = crowded([&alice, &bob, &carol, &dave, &erin], 2, ask);
     presented_by_both(&s, &alice, first, logins[0]);
     s.core.clock().advance(std::time::Duration::from_secs(60));
     presented_by_both(&s, &alice, second, logins[1]);
     s.core.owed_tick();
-    s.core.inbox_block(a, "carol", false).unwrap();
+    s.core.friend_remove(a, "carol").unwrap();
     s.core.owed_tick();
     let friends = |p: &Person| {
         s.rel
@@ -2739,7 +2738,7 @@ fn a_removal_by_fingerprint_takes_the_presentation_only_it_held() {
     let t = s.core.clock().unix();
     // Alice's roster is full, so the friendship stays inactive here.
     let (a, _) = device(&s.core, "alice", &alice, 1);
-    s.core.inbox_block(a, "carol", true).unwrap();
+    s.core.friend_ask(a, "carol", None, None).unwrap();
     s.core
         .friendships_present(a, vec![], vec![f.clone()])
         .unwrap();
@@ -4350,7 +4349,7 @@ fn an_orphan_a_removal_by_fingerprint_left_goes_when_judged_again() {
     let t = s.core.clock().unix();
     // Alice's roster is full, so the friendship stays inactive here.
     let (a, _) = device(&s.core, "alice", &alice, 1);
-    s.core.inbox_block(a, "carol", true).unwrap();
+    s.core.friend_ask(a, "carol", None, None).unwrap();
     s.core
         .friendships_present(a, vec![], vec![f.clone()])
         .unwrap();
@@ -5941,7 +5940,7 @@ fn orphaned_by_removal(
     );
     let t = s.core.clock().unix();
     let (a, _) = device(&s.core, "alice", &alice, 1);
-    s.core.inbox_block(a, "carol", true).unwrap();
+    s.core.friend_ask(a, "carol", None, None).unwrap();
     s.core
         .friendships_present(a, vec![], vec![f.clone()])
         .unwrap();

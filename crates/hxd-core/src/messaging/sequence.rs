@@ -314,9 +314,9 @@ enum Step {
     },
     /// The party's roster filled to its cap with requests to accounts the
     /// run never names otherwise, which a clock move lapses, or with
-    /// blocks of them; only where rosters hold [`CROWDED`] entries.
+    /// approvals of them; only where rosters hold [`CROWDED`] entries.
     Crowd {
-        block: bool,
+        approve: bool,
     },
 }
 
@@ -406,7 +406,7 @@ impl Step {
             28 => Step::RevokeIdentity,
             // A field no sequence found before draws.
             30 if (arg >> 2) & 7 == 6 => Step::Crowd {
-                block: arg & 1 == 1,
+                approve: arg & 1 == 1,
             },
             30 => Step::Alias { set: arg & 1 == 1 },
             _ => Step::Rotate {
@@ -562,14 +562,14 @@ fn crowd_out(
     me: &Mailbox,
     from: usize,
     n: usize,
-    block: bool,
+    approve: bool,
     at: std::time::SystemTime,
     lapse: Duration,
 ) {
     for k in from..from + n {
         let other = Mailbox::login(format!("crowd{k}"));
-        if block {
-            store.set_blocked(me, &other, true, at).unwrap();
+        if approve {
+            store.approve(me, &other, at).unwrap();
         } else {
             let asked = PendingOut {
                 sent_at: at,
@@ -834,6 +834,34 @@ impl Run {
     /// Whether `p`'s account links its identity.
     fn linked(&self, p: usize) -> bool {
         (self.accounts.read_account(LOGINS[p])).is_ok_and(|a| a.identity.fingerprint.is_some())
+    }
+
+    /// Who each party's account blocks of the other's, as mail between
+    /// them now would be judged, with the blocker's mailbox.
+    fn blocking(&self) -> [Option<Mailbox>; 2] {
+        let of = [0, 1].map(|q| self.account_mailbox(q));
+        [0, 1].map(|q| {
+            let (me, them) = (of[q].clone()?, of[1 - q].as_ref()?);
+            (self.store.is_blocked(&me, them).unwrap()).then_some(me)
+        })
+    }
+
+    /// Nobody sheds a block of it: each of `before`'s stands but one its
+    /// blocker lifted, left with the identity it gave up, or whose either
+    /// party's account is gone.
+    fn blocks_stand(&self, step: Step, p: usize, before: [Option<Mailbox>; 2], what: &str) {
+        for (q, had) in before.into_iter().enumerate() {
+            let Some(had) = had else { continue };
+            let lifted = matches!(step, Step::Unblock) && p == q;
+            let gave_up = had.fingerprint.is_some() && !self.linked(q);
+            let gone = (0..2).any(|q| self.account_mailbox(q).is_none());
+            assert!(
+                lifted || gave_up || gone || self.blocking()[q].is_some(),
+                "{what}: {} shed {}'s block",
+                LOGINS[1 - q],
+                LOGINS[q]
+            );
+        }
     }
 
     /// `p`'s account's mailbox, while it has one.
@@ -1237,7 +1265,7 @@ impl Run {
             }
             Step::Decline => core.friend_answer(uid, other, false, None).is_ok(),
             Step::Alias { set } => core.friend_alias(uid, other, set.then_some("pal")).is_ok(),
-            Step::Crowd { block } => {
+            Step::Crowd { approve } => {
                 let (me, wall) = (self.mailbox(p), core.clock.wall());
                 let held = self.store.roster_size(&me, wall).unwrap();
                 let n = self.policy.max_roster.saturating_sub(held);
@@ -1245,7 +1273,7 @@ impl Run {
                     return false;
                 }
                 let lapse = self.policy.request_retention;
-                crowd_out(&*self.store, &me, self.filled_with, n, block, wall, lapse);
+                crowd_out(&*self.store, &me, self.filled_with, n, approve, wall, lapse);
                 self.filled_with += n;
                 true
             }
@@ -2352,6 +2380,7 @@ impl Run {
         let upgrading = self.upgrading_now();
         let orphaned = self.orphaned();
         self.purged_linked = false;
+        let blocking = self.blocking();
         let ok = self.act(step, p, d);
         self.calls = self.fail.take_log();
         self.retired(orphaned);
@@ -2375,6 +2404,8 @@ impl Run {
             _ => failure,
         };
         let what = format!("{step:?} by {} on device {d}, {failure:?}", LOGINS[p]);
+
+        self.blocks_stand(step, p, blocking, &what);
 
         // An ask with an offer, from a party with nothing to the other,
         // answered and told alike whether or not it was taken as an
