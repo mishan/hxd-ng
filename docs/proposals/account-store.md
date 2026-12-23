@@ -784,6 +784,7 @@ pub enum Expect {
     Generation(String, u64),     // the account reads at this generation
     Absent(String),              // no account of this login
     Unlinked([u8; 32]),          // no account links this key
+    Links(String, [u8; 32]),     // the account links this key
     RoleIs(String, Option<RoleRow>),
     NoRotationFrom([u8; 32]),
     AnchorIs([u8; 32], Option<[u8; 32]>),
@@ -805,6 +806,7 @@ pub enum TxPart {
     // what an account owns in the core file
     Purge(Mailbox),                     // mail, message reactions
     Claim { login: String, fp: [u8; 32] },         // inbox and relationships claim
+    InboxUnlinked { login: String, fp: [u8; 32] }, // the bare login's cursors past the key's
     Relationships(Vec<relationships::Part>, relationships::Report),
     RotateRows { from: [u8; 32], to: [u8; 32], now: SystemTime },   // §7.2
     // what it owes the separate stores
@@ -935,8 +937,9 @@ would deadlock on the store's connection mutex if done inside a
 transaction.
 
 Where a write must share a transaction with relationships, inbox or other
-domains (delete, link, unlink, rotation), the core builds the parts
-itself and calls `Accounts::commit`, which commits and installs.
+domains (delete, link, unlink, rotation), `Accounts` decides it from the
+view, asks the core for its parts, and commits and installs them with its
+own.
 
 ### 5.3 Installing a commit
 
@@ -1008,7 +1011,7 @@ matter.
 |---|---|---|---|
 | Password hash | `password::set` (makes `PasswordChange`, always with its HOPE half), and `password::import`, in the same module, for an imported `password_hash` and `hope_sealed`: it opens the sealed secret and argon2-verifies it against the hash, dropping it with a warning when they disagree, so an import cannot pair a new hash with an old secret | `password::Verifier::verify` | `PasswordChange` and `PasswordHash` have private fields and constructors in `hxd-core::account_store::password`; `AccountRow` has no hash field |
 | HOPE secret | `password::set`, `password::import`, and `password::clear_all` (makes `ClearHopeSecrets`) | `HopeSecrets::check` | Sealed only in `password::hope`, and written only inside a `PasswordChange`; `TxPart::ClearHopeSecrets` carries a token type with a private constructor in `password`, so no other module can build the part; both stores refuse a secret under another key than `store_meta`'s `hope_key_id` |
-| Identity link | `Accounts`' link, unlink, rotate and create-linked; `Core::link_change` once the claim rides them (slice 6) | the view's `by_fp` | `LinkChange` private constructors; `AccountRow` has no fingerprint field; `UpdateAccount` cannot touch `identity_fp` (the SQL names its columns) |
+| Identity link | `Accounts`' link, unlink, rotate and create-linked; `Core`'s link methods (`linking.rs`) once the claim rides them (slice 6) | the view's `by_fp` | `LinkChange` private constructors; `AccountRow` has no fingerprint field; `UpdateAccount` cannot touch `identity_fp` (the SQL names its columns) |
 
 A password change that cannot seal a HOPE secret (no key, HOPE off) still
 deletes the old secret in the same transaction: a secret that outlived

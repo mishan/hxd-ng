@@ -885,11 +885,27 @@ impl Core {
         if let Err(e) = self.restamp(&rekeyed.merged) {
             warn!("inbox: re-stamping {login}'s merged friendships: {e}");
         }
-        self.rekey_friends(&writing, &Mailbox::login(login), claimed);
+        self.claimed(&writing, claimed, &rekeyed.owed);
+    }
+
+    /// What follows a claim of `claimed`'s login for its fingerprint, under
+    /// the hold it was made in: the roster's friend sets, and the fold
+    /// settled, which `owed` owes until it is.
+    pub(crate) fn claimed(
+        &self,
+        writing: &FriendWrites<'_>,
+        claimed: &Mailbox,
+        owed: &[crate::relationships::OwedId],
+    ) {
+        let Some(store) = self.relationships.as_ref() else {
+            return;
+        };
+        let login = claimed.login.as_str();
+        self.rekey_friends(writing, &Mailbox::login(login), claimed);
         // Settled only once its settling is whole, though nothing moved:
         // the step may have answered a `Settle` owed before it.
-        if self.after_merge(&writing, claimed) {
-            if let Err(e) = store.settle(&rekeyed.owed) {
+        if self.after_merge(writing, claimed) {
+            if let Err(e) = store.settle(owed) {
                 warn!("relationships: settling {login}'s claim: {e}");
             }
         }

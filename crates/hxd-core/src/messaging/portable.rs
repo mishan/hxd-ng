@@ -3958,11 +3958,7 @@ impl Core {
         let writing = self.friend_writes();
         let owed = RefCell::new(None);
         let out = unlink(&|| {
-            let parts = [
-                Part::Owe(Work::DropOffersNaming(*fingerprint), Cause::Unlinked),
-                Part::Owe(Work::DropPresentationsOf(*fingerprint), Cause::Unlinked),
-                Part::Orphan(*fingerprint, self.clock.wall()),
-            ];
+            let parts = self.unlinking_parts(fingerprint);
             let did = match self.relationships.as_ref() {
                 Some(store) => store.write(&parts, &Report::none())?.0,
                 None => Vec::new(),
@@ -3999,8 +3995,13 @@ impl Core {
         if self.relationships.is_none() {
             return;
         }
-        // Its sessions that proved the identity make friendship acts no
-        // more: the account no longer links it.
+        self.unproved(fingerprint);
+        self.sweep_held(writing, Vec::new(), first);
+    }
+
+    /// The sessions that proved `fingerprint` make friendship acts no more,
+    /// no account linking it.
+    pub(crate) fn unproved(&self, fingerprint: &[u8; 32]) {
         for s in self.roster.lock().unwrap().users.values_mut() {
             if s.info
                 .transport
@@ -4011,7 +4012,38 @@ impl Core {
                 s.info.transport.friendships = false;
             }
         }
-        self.sweep_held(writing, Vec::new(), first);
+    }
+
+    /// What a commit linking `fingerprint` makes moot, settled in it: every
+    /// drop an unlink of the key owes, and that the key was orphaned. Nothing
+    /// of a key rotated away: what it left is its successor's, which the
+    /// commit does not link.
+    pub(crate) fn linking_parts(&self, fingerprint: &[u8; 32]) -> Result<Vec<Part>, StoreError> {
+        let Some(store) = self.relationships.as_ref() else {
+            return Ok(Vec::new());
+        };
+        if store.moved(fingerprint)? != *fingerprint {
+            return Ok(Vec::new());
+        }
+        let mut parts: Vec<Part> = (store.owed()?.into_iter())
+            .filter(|o| o.cause == Cause::Unlinked && key_of(&o.work) == Some(*fingerprint))
+            .map(|o| Part::Settle(o.id))
+            .collect();
+        if store.orphaned(fingerprint)?.is_some() {
+            parts.push(Part::Unorphan(*fingerprint));
+        }
+        Ok(parts)
+    }
+
+    /// What a commit unlinking `fingerprint` owes: its offers and what it
+    /// presented dropped, unless it is linked again first, and its retention
+    /// counted from now.
+    pub(crate) fn unlinking_parts(&self, fingerprint: &[u8; 32]) -> Vec<Part> {
+        vec![
+            Part::Owe(Work::DropOffersNaming(*fingerprint), Cause::Unlinked),
+            Part::Owe(Work::DropPresentationsOf(*fingerprint), Cause::Unlinked),
+            Part::Orphan(*fingerprint, self.clock.wall()),
+        ]
     }
 
     /// An account links `fingerprint` through `link`, under the hold every

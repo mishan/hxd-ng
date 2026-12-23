@@ -296,6 +296,15 @@ mod tests {
 
     fn server_on(inbox: Arc<dyn MessageStore>, policy: ReactionPolicy) -> Pm {
         let rel = Arc::new(MemoryRelationships::new());
+        server_with(inbox, rel, policy, |core| core)
+    }
+
+    fn server_with(
+        inbox: Arc<dyn MessageStore>,
+        rel: Arc<MemoryRelationships>,
+        policy: ReactionPolicy,
+        with: impl FnOnce(Core) -> Core,
+    ) -> Pm {
         let core = Core::new()
             .with_history(Arc::new(MemoryLog::default()), HistoryPolicy::default())
             .with_reactions(policy)
@@ -305,7 +314,7 @@ mod tests {
                 Arc::new(MemoryModeration::default()),
                 ModerationPolicy::default(),
             );
-        let core = Arc::new(core);
+        let core = Arc::new(with(core));
         let ear = |l| attach_rx(&core, l, |i| i.transport.reactions = true);
         let [(alice, a), (dave, d), (carol, c), (_, a2), (_, d2)] =
             ["alice", "dave", "carol", "alice", "dave"].map(ear);
@@ -1248,6 +1257,40 @@ mod tests {
         };
         let both = vec![told(&sent[..50]), told(&sent[50..60])];
         assert_eq!(s.told(), [("dave", both.clone()), ("dave's other", both)]);
+    }
+
+    /// A reaction a link's claim or a login's folds into one the key holds
+    /// already is told to the message's other party.
+    #[test]
+    fn a_claim_that_loses_a_reaction_tells_it() {
+        use crate::account_store::{link, MemoryDb};
+        use crate::accounts::{account_parts, Accounts};
+        const K: [u8; 32] = [5; 32];
+        for links in [true, false] {
+            let db = Arc::new(MemoryDb::new());
+            let accounts = Accounts::for_test(db.clone());
+            accounts.put(account_parts("alice", bits(&[]), None));
+            let (inbox, rel) = (db.inbox.clone(), db.relationships.clone());
+            let served = accounts.clone();
+            let mut s = server_with(inbox, rel, ReactionPolicy::default(), |core| {
+                core.with_admin(served)
+            });
+            let (alice, linked) = (Mailbox::login("alice"), Mailbox::identified("alice", K));
+            let (r, _) = s.mail_as(alice.clone(), dave(), MessageKind::Message, None);
+            s.hold(r, &alice, "👍");
+            s.inbox.claim("alice", &K).unwrap();
+            s.hold(r, &linked, "👍");
+            s.told();
+            if links {
+                s.core.account_link("alice", &K, false).unwrap();
+            } else {
+                accounts.put(vec![link::link("alice", K)]);
+                s.core.claim_at_login("alice", &K).unwrap();
+            }
+            let told = vec![vec![(r, vec![(thumbs(), 1)], vec![])]];
+            let want = [("dave", told.clone()), ("dave's other", told)];
+            assert_eq!(s.told(), want, "links {links}");
+        }
     }
 
     /// A summary for a party that is away waits in its session's outbox

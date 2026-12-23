@@ -186,6 +186,10 @@ fn parts() -> Vec<TxPart> {
             report: Report::of(&successor(), &bob(), t(100)),
             owe: vec![(Work::Settle(B), Cause::Always)],
         },
+        TxPart::InboxUnlinked {
+            login: "dave".into(),
+            fp: A,
+        },
         TxPart::Relationships(
             vec![
                 Part::SetAlias(carol(), bob(), Some("bee".into())),
@@ -221,6 +225,10 @@ fn by_methods(c: &CoreFile, part: &TxPart) -> Result<Answer, StoreError> {
                 rekeyed,
                 restamped,
             })
+        }
+        TxPart::InboxUnlinked { login, fp } => {
+            c.inbox.unlinked(login, fp)?;
+            Answer::Nothing
         }
         TxPart::Relationships(parts, report) => {
             let (did, left) = c.relationships.write(parts, report)?;

@@ -2948,6 +2948,23 @@ pub(crate) fn claim_in(
     Ok(moved)
 }
 
+/// [`MessageStore::unlinked`] on `conn`.
+pub(crate) fn unlinked_in(
+    conn: &Connection,
+    login: &str,
+    fingerprint: &[u8; 32],
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO mailbox_seq (mailbox, last)
+           SELECT ?1, MAX(last) FROM mailbox_seq WHERE mailbox IN (?1, ?2)
+           HAVING MAX(last) IS NOT NULL
+           ON CONFLICT (mailbox) DO UPDATE SET last = excluded.last",
+        params![login, fp_hex(fingerprint)],
+    )
+    .map(drop)
+    .map_err(StoreError::new)
+}
+
 /// [`MessageStore::rotate`] in `tx`.
 pub(crate) fn rotate_in(
     tx: &Transaction,
@@ -3414,16 +3431,22 @@ impl MessageStore for SqliteStore {
     }
 
     fn unlinked(&self, login: &str, fingerprint: &[u8; 32]) -> Result<(), StoreError> {
+        unlinked_in(&self.conn.lock().unwrap(), login, fingerprint)
+    }
+
+    fn claimable(&self, login: &str) -> Result<bool, StoreError> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO mailbox_seq (mailbox, last)
-               SELECT ?1, MAX(last) FROM mailbox_seq WHERE mailbox IN (?1, ?2)
-               HAVING MAX(last) IS NOT NULL
-               ON CONFLICT (mailbox) DO UPDATE SET last = excluded.last",
-            params![login, fp_hex(fingerprint)],
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM mailbox_seq WHERE mailbox = ?1)
+                 OR EXISTS (SELECT 1 FROM message WHERE recipient = ?1 AND recipient_fp IS NULL)
+                 OR EXISTS (SELECT 1 FROM message WHERE sender = ?1 AND sender_fp IS NULL)
+                 OR EXISTS (SELECT 1 FROM message_stub WHERE recipient = ?1 AND recipient_fp IS NULL)
+                 OR EXISTS (SELECT 1 FROM message_stub WHERE sender = ?1 AND sender_fp IS NULL)
+                 OR EXISTS (SELECT 1 FROM message_reaction WHERE reactor = ?2)",
+            params![login, reactor_key(&Mailbox::login(login))],
+            |r| r.get(0),
         )
-        .map_err(StoreError::new)?;
-        Ok(())
+        .map_err(StoreError::new)
     }
 
     fn claim(&self, login: &str, fingerprint: &[u8; 32]) -> Result<usize, StoreError> {

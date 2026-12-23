@@ -4,16 +4,21 @@
 //! whatever failed in it:
 //!
 //! 1. an act or a login answered with an error leaves the store, the view
-//!    and every session as they were, and tells nothing, but for what an
-//!    unlink owes, written before its account commit and moot should that
-//!    fail; a login racing an act is held to this from its attach, its
+//!    and every session as they were, and tells nothing; a login racing an act is held to this from its attach, its
 //!    racing act apart;
 //! 2. the view is what a fresh load of the store builds;
 //! 3. every session on the roster carries its account as the view
 //!    resolves it and the color its roles give, no session is left for a login the view lacks, and one
 //!    may act for its account exactly while the account links the key it
 //!    acts under;
-//! 4. every session was last told the account the view holds for it.
+//! 4. every session was last told the account the view holds for it;
+//!
+//! every purge a commit owes names the account as that commit found it
+//! (13); and every stored
+//! message to or from an account is under the key it links only if the
+//! account has linked it since the message was sent, or since it was last
+//! seen under the bare login, and none to one that links its key is left
+//! there (14).
 //!
 //! And with nothing failing, ticks until quiet leave no job pending and
 //! no owed relationship work, and a second round changes and tells
@@ -27,14 +32,14 @@
 //! check that never ran cannot pass for one that held.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::access::bit;
 use crate::account::resolve::{AccountRow, Role};
 use crate::account::{
-    Account, AccountEdit, AuthBackend, AuthError, LinkOutcome, Proof, RoleEdit, StampedAccount,
-    UnlinkOutcome,
+    Account, AccountAdmin, AccountEdit, AuthBackend, AuthError, LinkOutcome, Proof, RoleEdit,
+    StampedAccount, UnlinkOutcome,
 };
 use crate::account_store::failing::Failing as AccountsFailing;
 use crate::account_store::{link, password, AccountStore, Committed, Snapshot, StoreTx, TxPart};
@@ -43,7 +48,7 @@ use crate::admin::WriteMode;
 use crate::inbox::Mailbox;
 use crate::inbox::StoreError;
 use crate::messaging::MessagingError;
-use crate::outbox::{conformance, JobRow, JobStore, Outbox, StoreName, Writer};
+use crate::outbox::{conformance, owed, JobKind, JobRow, JobStore, Outbox, StoreName, Writer};
 use crate::relationships::failing::Failing as RelationshipsFailing;
 use crate::roster::{AttachInfo, Event, Uid};
 use crate::{AccessBits, Core, Events, InboxPolicy};
@@ -72,6 +77,54 @@ impl AccountStore for Counted {
     }
 }
 
+/// The run's store, holding every job a commit writes to the accounts as
+/// that commit found and left them (13).
+struct JobsHeld {
+    inner: Arc<dyn AccountStore>,
+    /// How many jobs were held to them, and each that did not fit.
+    held: AtomicUsize,
+    broken: Mutex<Vec<String>>,
+}
+
+impl AccountStore for JobsHeld {
+    fn load(&self) -> Result<Snapshot, StoreError> {
+        self.inner.load()
+    }
+
+    fn commit_then(&self, tx: &StoreTx, then: &mut dyn FnMut()) -> Result<Committed, StoreError> {
+        let jobs: Vec<_> = (tx.parts.iter())
+            .filter_map(|p| match p {
+                TxPart::Job(spec) => Some(spec),
+                _ => None,
+            })
+            .collect();
+        if jobs.is_empty() {
+            return self.inner.commit_then(tx, then);
+        }
+        let before = self.inner.load()?;
+        let committed = self.inner.commit_then(tx, then)?;
+        let after = self.inner.load()?;
+        for job in jobs {
+            let login = job.login().unwrap_or_default();
+            let (was, is) = (before.accounts.get(login), after.accounts.get(login));
+            let fits = match job.kind() {
+                JobKind::Purge => is.is_none() && was.is_some_and(|a| a.fingerprint == job.fp()),
+                // No act writes one yet.
+                JobKind::Claim | JobKind::Rotate => false,
+            };
+            self.held.fetch_add(1, Ordering::SeqCst);
+            if !fits {
+                self.broken.lock().unwrap().push(format!("{job:?}"));
+            }
+        }
+        Ok(committed)
+    }
+
+    fn jobs(&self, store: StoreName, above: i64) -> Result<Vec<JobRow>, StoreError> {
+        self.inner.jobs(store, above)
+    }
+}
+
 const LOGINS: [&str; 3] = ["root", "alice", "bob"];
 /// The key each of [`LOGINS`] links, when it links one.
 const KEYS: [[u8; 32]; 3] = [[3; 32], [2; 32], [1; 32]];
@@ -80,7 +133,7 @@ const KEYS: [[u8; 32]; 3] = [[3; 32], [2; 32], [1; 32]];
 const SESSIONS: usize = 2;
 
 /// One step, read from a number so a property test can shrink a sequence
-/// of them: bit 0 is who (alice or bob), bits 1 to 4 the act, the rest
+/// of them: bit 0 is who (alice or bob), bits 1 to 5 the act, the rest
 /// its variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -96,6 +149,16 @@ pub enum Step {
     },
     Act(Act),
     RacingDelete,
+    /// A private message from root to the account by its login, or from its
+    /// newest session to root.
+    Send {
+        to: bool,
+    },
+    /// The account's newest session blocking root, or no more.
+    Block(bool),
+    /// The account's key unlinked while a login's claim for it is under
+    /// way, then mail sent to the account.
+    ClaimRacingUnlink,
     Restart,
     Tick,
     Clock(u64),
@@ -120,6 +183,9 @@ pub enum Act {
     Delete,
     Unlink,
     Link,
+    /// Made again linking its key, by the key's own login or the operator.
+    CreateLinked,
+    ImportLinked,
     /// The account made a bot, or a bot an account with a password.
     Bot(u32),
 }
@@ -127,7 +193,7 @@ pub enum Act {
 impl Step {
     pub fn of(n: u32) -> (Step, usize) {
         let who = 1 + (n & 1) as usize;
-        let v = n >> 5;
+        let v = n >> 6;
         let act = |k: u32| match k {
             0 => Act::Edit(v),
             1 => Act::Password(v),
@@ -139,7 +205,7 @@ impl Step {
             7 => Act::Link,
             _ => Act::Bot(v),
         };
-        let step = match (n >> 1) & 15 {
+        let step = match (n >> 1) & 31 {
             0 => Step::Login { right: v % 4 != 3 },
             1 => Step::LoginRacing {
                 by_key: v / 10 % 2 == 1,
@@ -153,16 +219,24 @@ impl Step {
             9 => Step::Restart,
             10 | 11 => Step::Clock(1 + u64::from(v % 12)),
             k @ 13..=15 => Step::Act(act(k - 7)),
+            16 => Step::Act(Act::CreateLinked),
+            17 => Step::Act(Act::ImportLinked),
+            // The rest are weights: what a drawn run needs often.
+            18 | 19 => Step::Send { to: v % 2 == 0 },
+            20 => Step::Block(v % 2 == 0),
+            21 | 22 => Step::ClaimRacingUnlink,
+            23 | 24 => Step::Act(Act::Link),
+            25 | 26 => Step::Login { right: true },
             _ => Step::Tick,
         };
         (step, who)
     }
 }
 
-/// The number [`Step::of`] reads as `kind` (bits 1 to 4) by `who` (1 for
+/// The number [`Step::of`] reads as `kind` (bits 1 to 5) by `who` (1 for
 /// alice, 2 for bob) with variant `v`.
 pub const fn step(kind: u32, who: u32, v: u32) -> u32 {
-    v << 5 | kind << 1 | (who - 1)
+    v << 6 | kind << 1 | (who - 1)
 }
 
 /// How many times each check ran, and how many failures were injected
@@ -186,6 +260,13 @@ pub struct Ran {
     /// Logins refused as they attached, and racing ones admitted.
     pub refused: usize,
     pub admitted: usize,
+    /// Jobs held to their commit, stored messages held to the link of
+    /// whose they are, and rows a login's claim moved.
+    pub jobs: usize,
+    pub mail: usize,
+    pub claimed: usize,
+    /// Claims an unlink was offered in the middle of.
+    pub raced: usize,
     pub told: usize,
     pub quiet: usize,
     pub injected: usize,
@@ -208,6 +289,10 @@ impl Ran {
         self.keys += o.keys;
         self.refused += o.refused;
         self.admitted += o.admitted;
+        self.jobs += o.jobs;
+        self.mail += o.mail;
+        self.claimed += o.claimed;
+        self.raced += o.raced;
         self.told += o.told;
         self.quiet += o.quiet;
         self.injected += o.injected;
@@ -251,6 +336,10 @@ impl Ran {
             keys,
             refused,
             admitted,
+            jobs,
+            mail,
+            claimed,
+            raced,
             others: _,
             others_due: _,
             raw_commits,
@@ -269,6 +358,10 @@ impl Ran {
                 keys,
                 refused,
                 admitted,
+                jobs,
+                mail,
+                claimed,
+                raced,
             ]
             .iter()
             .all(|n| *n > 0),
@@ -296,6 +389,14 @@ pub enum Ablated {
     Untold,
     /// Check 17: the push writer never stepped.
     WriterStopped,
+    /// Check 13: a delete planned before a link of the account and
+    /// committed after it, expecting nothing.
+    UncheckedPlan,
+    /// Check 14: a login's claim decided, and committed once the hold it
+    /// was decided under has gone, expecting nothing.
+    ClaimOutsideHold,
+    /// Check 14: a link's claim made after its commit, its hold gone.
+    LinkClaimsAfter,
 }
 
 struct Session {
@@ -307,11 +408,23 @@ struct Session {
     told: Account,
 }
 
+/// A message sent, and whether the account it is to or from has linked its
+/// key since, or since it was last seen under the bare login: only then may
+/// it be the key's.
+struct Sent {
+    who: usize,
+    to: bool,
+    body: String,
+    linked: bool,
+}
+
 pub struct Run {
     stores: Stores,
     dump: Dump,
     db: Arc<AccountsFailing>,
     raw: Arc<Counted>,
+    planned: Arc<JobsHeld>,
+    sent: Vec<Sent>,
     fail: Arc<RelationshipsFailing>,
     /// Whether a failure fired inside an act since the plan was last
     /// set, rather than in what the harness does around one.
@@ -385,7 +498,12 @@ impl Run {
             parts,
         };
         stores.accounts.commit(&tx).unwrap();
-        let db = Arc::new(AccountsFailing::new(stores.accounts.clone()));
+        let planned = Arc::new(JobsHeld {
+            inner: stores.accounts.clone(),
+            held: AtomicUsize::new(0),
+            broken: Mutex::default(),
+        });
+        let db = Arc::new(AccountsFailing::new(planned.clone()));
         let raw = Arc::new(Counted {
             inner: stores.accounts.clone(),
             commits: AtomicUsize::new(0),
@@ -401,6 +519,8 @@ impl Run {
             dump,
             db,
             raw,
+            planned,
+            sent: Vec::new(),
             fail,
             fired_in_act: false,
             call_failed: false,
@@ -480,22 +600,109 @@ impl Run {
         read.map_err(|e| format!("{e:?}"))
     }
 
+    /// What a login of `account` claims for the key it links: a claim that
+    /// fails leaves the login to go on, and the next to claim.
+    fn claim(&mut self, account: &Account) {
+        let Some(fp) = account.identity.fingerprint else {
+            return;
+        };
+        if let Ok(moved) = self.core.claim_at_login(&account.login, &fp) {
+            self.ran.claimed += moved;
+            let left = self.claimable(&account.login);
+            assert!(!left, "{}: a claim left something", account.login);
+        }
+    }
+
+    fn claimable(&self, login: &str) -> bool {
+        let (inbox, related) = (&self.stores.inbox, &self.stores.relationships);
+        inbox.claimable(login).unwrap() || related.claimable(login).unwrap()
+    }
+
+    /// A message to `who`'s login from root, or to root's from `who`'s
+    /// newest session.
+    fn send(&mut self, who: usize, to: bool) -> Result<(), String> {
+        let from = match to {
+            true => self.root,
+            false => self.uid_of(who).ok_or("no session")?,
+        };
+        let body = format!("message {}", self.sent.len());
+        let login = if to { LOGINS[who] } else { "root" };
+        self.sent.push(Sent {
+            who,
+            to,
+            body: body.clone(),
+            linked: self.links(who),
+        });
+        (self.core.msg_login(from, login, body, None, None))
+            .map(drop)
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    fn links(&self, who: usize) -> bool {
+        self.accounts.key_of(LOGINS[who]) == Some(Some(KEYS[who]))
+    }
+
+    /// Check 14: every message to or from an account is the key's only if
+    /// the account has linked it since the message was sent, and none to an
+    /// account that links its key is left under the bare login.
+    fn mail_follows_links(&mut self, what: &str) {
+        for who in 1..3 {
+            let links = self.links(who);
+            for s in self.sent.iter_mut().filter(|s| s.who == who) {
+                s.linked |= links;
+            }
+        }
+        let inbox = self.stores.inbox.clone();
+        let under = |m: &Mailbox| inbox.list(m, None, 1000).unwrap();
+        let mut held = 0;
+        for (who, login) in LOGINS.iter().enumerate().skip(1) {
+            let links = self.links(who);
+            let keyed = Mailbox::identified(*login, KEYS[who]);
+            let found = (under(&keyed).into_iter().map(|m| (m.body, true, true)))
+                .chain((under(&Mailbox::login(*login)).into_iter()).map(|m| (m.body, true, false)))
+                .chain(
+                    (under(&Mailbox::login("root")).into_iter()).filter_map(|m| {
+                        let from = m.sender.filter(|s| s.login == *login)?;
+                        Some((m.body, false, from.fingerprint.is_some()))
+                    }),
+                );
+            for (body, to, keyed) in found {
+                let sent = (self.sent.iter_mut())
+                    .find(|s| s.who == who && s.to == to && s.body == body)
+                    .unwrap_or_else(|| panic!("{what}: {body} is not {login}'s"));
+                assert!(
+                    sent.linked || !keyed,
+                    "{what}: {body} moved onto a key {login} had stopped linking"
+                );
+                assert!(
+                    keyed || !to || !links,
+                    "{what}: {body} left under {login}, which links a key"
+                );
+                if !keyed {
+                    sent.linked = links;
+                }
+                held += 1;
+            }
+        }
+        self.ran.mail += held;
+    }
+
     /// What races a login, made: whether it changed the account. Its own
     /// answers are held to check 1, and are not the login's.
     fn race(&mut self, racing: Racing, who: usize) -> bool {
         match racing {
-            Racing::Act(act) => self.act_checked(act, who).is_ok(),
+            Racing::Act(act) => self.checked(|run| run.act(act, who)).is_ok(),
             Racing::Recreated => {
-                let deleted = self.act_checked(Act::Delete, who).is_ok();
+                let deleted = self.checked(|run| run.act(Act::Delete, who)).is_ok();
                 self.tick(Instant::now());
-                let _ = self.act_checked(Act::Edit(1), who);
+                let _ = self.checked(|run| run.act(Act::Edit(1), who));
                 deleted
             }
         }
     }
 
-    /// A login as a frontend makes one: the account read, the session
-    /// attached, then announced; `racing` landing between the read and
+    /// A login as a frontend makes one: the account read, what its key is
+    /// owed claimed, the session attached, then announced; `racing` landing between the read and
     /// the attach. One refused as it attaches leaves everything as it
     /// was; one is refused where what it proved opens the account no
     /// more, an unlinked key aside, and never where nothing changed.
@@ -507,9 +714,12 @@ impl Run {
     ) -> Result<(), String> {
         let login = LOGINS[who];
         let read = self.read(who, given);
+        if let Ok(StampedAccount { account, .. }) = &read {
+            self.claim(account);
+        }
         let changed = racing.is_some_and(|racing| self.race(racing, who));
         self.drain();
-        let before = self.state(false);
+        let before = self.state();
         let read = read?;
         let account = read.account.clone();
         let attached = self.core.attach(AttachInfo {
@@ -535,7 +745,7 @@ impl Run {
             Ok(attached) => attached,
             Err(refused) => {
                 assert!(changed, "{login}: {refused:?}, and nothing had changed");
-                assert_eq!(self.state(false), before, "a refused attach left a change");
+                assert_eq!(self.state(), before, "a refused attach left a change");
                 assert_eq!(self.drain(), 0, "a refused attach told something");
                 self.ran.refused += 1;
                 return Err(format!("{refused:?}"));
@@ -586,7 +796,15 @@ impl Run {
                     access: Some(granting(v)),
                     ..AccountEdit::default()
                 };
-                if !matches!(self.ablated, Ablated::None | Ablated::WriterStopped) {
+                let breaks = matches!(
+                    self.ablated,
+                    Ablated::ErrorWrites
+                        | Ablated::ErrorTells
+                        | Ablated::ViewBehind
+                        | Ablated::NotGiven
+                        | Ablated::Untold
+                );
+                if breaks {
                     return self.ablated_edit(&edit);
                 }
                 (self
@@ -636,6 +854,20 @@ impl Run {
                     .map_err(|x| e(&x))
             }
             Act::RoleDelete => (self.core.role_delete(root, "mods")).map_err(|x| e(&x)),
+            Act::Delete if self.ablated == Ablated::UncheckedPlan => {
+                let of = Mailbox::login(login);
+                let jobs = owed(crate::outbox::Act::Delete(&of));
+                let linked = self.core.account_link(login, &KEYS[who], false);
+                linked.map_err(|x| e(&x))?;
+                let parts = [TxPart::DeleteAccount(login.into()), TxPart::Purge(of)];
+                (self.accounts).put(
+                    parts
+                        .into_iter()
+                        .chain(jobs.into_iter().map(TxPart::Job))
+                        .collect(),
+                );
+                Ok(())
+            }
             Act::Delete => (self.core.account_delete(root, login)).map_err(|x| e(&x)),
             Act::Bot(v) => {
                 let account = (self.accounts.lookup(login)).map_err(|x| e(&x))?;
@@ -654,24 +886,54 @@ impl Run {
                 self.passwords[who] = pw;
                 Ok(())
             }
-            Act::Unlink => {
-                let out = self.core.friendships_unlinking(&KEYS[who], |owe| {
-                    let owe = || owe().map_err(|e| AuthError::Backend(e.to_string()));
-                    self.accounts.unlink_identity(&KEYS[who], &owe)
-                });
-                match out {
-                    Ok(UnlinkOutcome::Unlinked(_)) => Ok(()),
-                    other => Err(e(&other.map(|_| "not unlinked"))),
-                }
+            Act::Unlink => match self.core.account_unlink(&KEYS[who], Some(login)) {
+                Ok(UnlinkOutcome::Unlinked(_)) => Ok(()),
+                other => Err(e(&other.map(|_| "not unlinked"))),
+            },
+            Act::Link if self.ablated == Ablated::LinkClaimsAfter => {
+                let link = || (self.accounts).link_identity(login, &KEYS[who], &|| Ok(()));
+                (self.core.friendships_linking(&KEYS[who], link)).map_err(|x| e(&x))?;
+                self.act(Act::Unlink, who)?;
+                self.send(who, true)?;
+                self.core.inbox_claim(login, &KEYS[who]);
+                Ok(())
             }
-            Act::Link => {
-                let out = (self.core).friendships_linking(&KEYS[who], || {
-                    (self.accounts).link_identity(login, &KEYS[who], &|| Ok(()))
-                });
-                match out {
-                    Ok(LinkOutcome::Linked(_)) => Ok(()),
-                    other => Err(e(&other.map(|_| "not linked"))),
+            Act::Link => match self.core.account_link(login, &KEYS[who], false) {
+                Ok(LinkOutcome::Linked(_)) => {
+                    assert!(!self.claimable(login), "{login}: a link left something");
+                    Ok(())
                 }
+                other => Err(e(&other.map(|_| "not linked"))),
+            },
+            // A login whose purges wait is passed over for one near it,
+            // which is none of the run's.
+            Act::CreateLinked
+                if !self.links(who)
+                    && (self.accounts.lookup(login).is_ok()
+                        || self.accounts.undone_jobs(&StoreName::ALL) > 0) =>
+            {
+                Err("not free".into())
+            }
+            Act::CreateLinked => {
+                let linked = self.links(who);
+                let made = (self.core).account_create_linked(login, login, &KEYS[who], granting(1));
+                let (account, new) = made.map_err(|x| e(&x))?;
+                assert_eq!((&*account.login, new), (login, !linked));
+                if new {
+                    self.passwords[who].clear();
+                }
+                Ok(())
+            }
+            Act::ImportLinked => {
+                let pw = format!("{login}-imported");
+                let row = crate::accounts::row_granting(login, granting(1));
+                let prepared = self
+                    .accounts
+                    .prepare_import(row, Some(&pw), Some(KEYS[who]));
+                let made = (self.core).account_import_linked(prepared.map_err(|x| e(&x))?, false);
+                made.map_err(|x| e(&x))?;
+                self.passwords[who] = pw;
+                Ok(())
             }
         }
     }
@@ -716,28 +978,9 @@ impl Run {
         Ok(())
     }
 
-    /// The core's store, the view and every session, as text; of the
-    /// store, where `but_owed`, its accounts, their jobs and every
-    /// account's relationships, and not what is owed them.
-    fn state(&self, but_owed: bool) -> String {
-        let store = match but_owed {
-            true => {
-                let wall = self.core.clock.wall();
-                let of = |m: Mailbox| {
-                    let rel = &self.stores.relationships;
-                    let rows = rel.relationships(&m, wall).unwrap();
-                    (rows, rel.naming(&m, wall).unwrap())
-                };
-                let rows = LOGINS.iter().zip(KEYS).map(|(login, key)| {
-                    let keyed = Mailbox::identified(*login, key);
-                    (of(Mailbox::login(*login)), of(keyed))
-                });
-                let accounts = self.stores.accounts.load().unwrap();
-                let jobs = StoreName::ALL.map(|s| self.stores.accounts.jobs(s, 0).unwrap());
-                format!("{accounts:?} {jobs:?} {:?}", rows.collect::<Vec<_>>())
-            }
-            false => (self.dump)(),
-        };
+    /// The core's store, the view and every session, as text.
+    fn state(&self) -> String {
+        let store = (self.dump)();
         let mut sessions: Vec<String> = (self.core.roster.lock().unwrap().users.iter())
             .map(|(uid, s)| format!("{uid} {:?} {:?} {:?}", s.access, s.account, s.info))
             .collect();
@@ -817,35 +1060,15 @@ impl Run {
     /// `f`, held to check 1 if it answers an error: nothing it could
     /// change changed, and nobody was told anything.
     fn checked(&mut self, f: impl FnOnce(&mut Run) -> Result<(), String>) -> Result<(), String> {
-        self.checked_but(false, f)
-    }
-
-    /// `act`, checked. An unlink writes what it owes before its account
-    /// commit, so one failing there leaves that owed, moot, and a link
-    /// refused settles it: neither is held to the relationships.
-    fn act_checked(&mut self, act: Act, who: usize) -> Result<(), String> {
-        let owes = matches!(act, Act::Unlink | Act::Link);
-        self.checked_but(owes, |run| run.act(act, who))
-    }
-
-    fn checked_but(
-        &mut self,
-        but_owed: bool,
-        f: impl FnOnce(&mut Run) -> Result<(), String>,
-    ) -> Result<(), String> {
         self.drain();
         let was = self.injected();
-        let before = self.state(but_owed);
+        let before = self.state();
         let answer = f(self);
         let fired = !was && self.injected();
         self.fired_in_act |= fired;
         if let Err(why) = &answer {
             let what = format!("an act answered {why}");
-            assert_eq!(
-                self.state(but_owed),
-                before,
-                "{what}: an error left a change"
-            );
+            assert_eq!(self.state(), before, "{what}: an error left a change");
             assert_eq!(self.drain(), 0, "{what}: an error told something");
             self.ran.unchanged += 1;
             if fired {
@@ -855,9 +1078,16 @@ impl Run {
         answer
     }
 
-    /// Checks 2 to 4.
+    /// Checks 2 to 4, 13 and 14.
     fn legal(&mut self, what: &str) {
         self.drain();
+        let broken = std::mem::take(&mut *self.planned.broken.lock().unwrap());
+        assert!(
+            broken.is_empty(),
+            "{what}: a job its commit does not fit: {broken:?}"
+        );
+        self.ran.jobs = self.planned.held.load(Ordering::SeqCst);
+        self.mail_follows_links(what);
         assert!(
             self.accounts.view_is_loaded(),
             "{what}: the view is not the store"
@@ -953,10 +1183,10 @@ impl Run {
             "{what}: owed work after clean ticks: {owed:?}"
         );
         self.drain();
-        let before = self.state(false);
+        let before = self.state();
         self.tick(later);
         assert_eq!(
-            self.state(false),
+            self.state(),
             before,
             "{what}: a second round of ticks changed it"
         );
@@ -1001,8 +1231,14 @@ impl Run {
                 let given = (!by_key).then(|| self.passwords[who].clone());
                 self.login(who, given.as_deref(), Some(racing))
             }
-            Step::Act(act) => self.act_checked(act, who),
+            Step::Act(act) => self.checked(|run| run.act(act, who)),
             Step::RacingDelete => self.racing_delete(who),
+            Step::Send { to } => self.checked(|run| run.send(who, to)),
+            Step::Block(on) => self.checked(|run| {
+                let uid = run.uid_of(who).ok_or("no session")?;
+                (run.core.inbox_block(uid, "root", on)).map_err(|e| format!("{e:?}"))
+            }),
+            Step::ClaimRacingUnlink => self.claim_racing_unlink(who),
             Step::Restart => {
                 let clock = self.core.clock.clone();
                 let started = self.serve(clock.clone());
@@ -1029,6 +1265,53 @@ impl Run {
             self.quiet(&what);
         }
         answer
+    }
+
+    /// A login's claim of `who`'s decided and held there while the key is
+    /// unlinked, and mail then sent to `who` by login.
+    fn claim_racing_unlink(&mut self, who: usize) -> Result<(), String> {
+        let (login, fp) = (LOGINS[who], KEYS[who]);
+        if self.ablated == Ablated::ClaimOutsideHold {
+            if self.links(who) {
+                self.act(Act::Unlink, who)?;
+                self.send(who, true)?;
+            }
+            self.accounts.put(vec![TxPart::Claim {
+                login: login.into(),
+                fp,
+            }]);
+            return Ok(());
+        }
+        if !self.links(who) {
+            return Err("links no key".into());
+        }
+        let core = &self.core;
+        let parked = self.accounts.park.arm("claim decided");
+        let (arrived, claimed, unlinked) = std::thread::scope(|t| {
+            let claiming = t.spawn(|| core.claim_at_login(login, &fp));
+            let arrived = parked.arrived_while(|| !claiming.is_finished());
+            assert!(
+                !arrived || core.friend_writes.is_held(),
+                "a claim decided outside the hold an unlink takes"
+            );
+            let unlinking = t.spawn(|| core.account_unlink(&fp, None));
+            parked.release();
+            (arrived, claiming.join().unwrap(), unlinking.join().unwrap())
+        });
+        self.ran.claimed += claimed.unwrap_or(0);
+        self.ran.raced += usize::from(arrived);
+        let unlinked = match unlinked {
+            Ok(UnlinkOutcome::Unlinked(_)) => Ok(()),
+            other => Err(format!("{:?}", other.map(|_| "not unlinked"))),
+        };
+        let _ = self.checked(|run| run.send(who, true));
+        // A login that read the link before the unlink, claiming after it.
+        if unlinked.is_ok() {
+            let late = self.core.claim_at_login(login, &fp);
+            let refused = late.is_err() && self.injected();
+            assert!(refused || matches!(late, Ok(0)), "claiming late: {late:?}");
+        }
+        unlinked
     }
 
     /// Root's block of `who` waiting, once it has looked the account up,
@@ -1220,6 +1503,11 @@ const TICK: u32 = 12;
 const UNLINK: u32 = 13;
 const LINK: u32 = 14;
 const BOT: u32 = 15;
+const CREATE_LINKED: u32 = 16;
+const IMPORT_LINKED: u32 = 17;
+const SEND: u32 = 18;
+const BLOCK: u32 = 20;
+const CLAIM_RACING: u32 = 21;
 
 /// The fixed scenarios every store runs, by name: a login racing each
 /// act, by password and by key; a delete, its login
@@ -1227,7 +1515,9 @@ const BOT: u32 = 15;
 /// between a delete and its purges; a block racing a delete; a role
 /// written and deleted under its holders; a password changed, the old
 /// one refused; pronouns inside their interval and past it; a key given
-/// up under its sessions and linked again.
+/// up under its sessions and linked again; mail following a link, an
+/// unlink racing a login's claim among them; an account made again with its
+/// key.
 pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
     (
         "a login racing each act",
@@ -1333,6 +1623,59 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
             (step(TICK, 1, 0), OK),
         ],
     ),
+    (
+        "mail following a key linked, given up as it is claimed, and linked again",
+        &[
+            (step(SEND, 1, 0), OK),
+            (step(LINK, 1, 0), OK),
+            (step(SEND, 1, 1), OK),
+            (step(CLAIM_RACING, 1, 0), OK),
+            (step(SEND, 1, 1), OK),
+            (step(LINK, 1, 0), OK),
+            (step(SEND, 1, 1), OK),
+            (step(BLOCK, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(CLAIM_RACING, 1, 0), OK),
+            (step(CLAIM_RACING, 1, 0), Err("links no key")),
+            (step(TICK, 1, 0), OK),
+        ],
+    ),
+    (
+        "a block made under no key, claimed with no mail beside it",
+        &[
+            (step(LINK, 1, 0), OK),
+            (step(BLOCK, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
+        ],
+    ),
+    (
+        "pronouns set beside a login",
+        &[(step(LOGIN, 2, 0), OK), (step(PRONOUNS, 2, 8), OK)],
+    ),
+    (
+        "pronouns set after a role is deleted under a login",
+        &[(step(RACING, 2, 4), OK), (step(PRONOUNS, 2, 6), OK)],
+    ),
+    (
+        "an account made again with its key",
+        &[
+            (step(CREATE_LINKED, 2, 0), OK),
+            (step(DELETE, 2, 0), OK),
+            (step(CREATE_LINKED, 2, 0), Err("not free")),
+            (step(IMPORT_LINKED, 2, 0), Err("purge")),
+            (step(TICK, 1, 0), OK),
+            (step(CREATE_LINKED, 2, 0), OK),
+            (step(SEND, 2, 0), OK),
+            (step(UNLINK, 2, 0), Err("not unlinked")),
+            (step(DELETE, 2, 0), OK),
+            (step(TICK, 1, 0), OK),
+            (step(IMPORT_LINKED, 2, 0), OK),
+            (step(LOGIN, 2, 0), OK),
+            (step(SEND, 2, 0), OK),
+            (step(UNLINK, 2, 0), OK),
+            (step(IMPORT_LINKED, 2, 0), Err("Exists")),
+        ],
+    ),
 ];
 
 /// Each ablation, and a scenario that must fail its check: pinned as
@@ -1347,6 +1690,12 @@ pub const ABLATIONS: &[(Ablated, &[u32])] = &[
         Ablated::WriterStopped,
         &[step(DELETE, 1, 0), step(TICK, 1, 0)],
     ),
+    (Ablated::UncheckedPlan, &[step(DELETE, 1, 0)]),
+    (
+        Ablated::ClaimOutsideHold,
+        &[step(LINK, 1, 0), step(CLAIM_RACING, 1, 0)],
+    ),
+    (Ablated::LinkClaimsAfter, &[step(LINK, 1, 0)]),
 ];
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ pub mod identity_records;
 pub mod inbox;
 pub mod instrument;
 pub mod limits;
+mod linking;
 pub mod media;
 pub mod messaging;
 pub mod moderation;

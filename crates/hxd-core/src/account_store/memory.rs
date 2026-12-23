@@ -210,6 +210,10 @@ impl AccountStore for MemoryDb {
                         restamped,
                     })
                 }
+                TxPart::InboxUnlinked { login, fp } => {
+                    copy(&mut i, &*inbox).unlinked(login, fp);
+                    Answer::Nothing
+                }
                 TxPart::Relationships(parts, report) => {
                     let rel = copy(&mut r, &*relationships);
                     let (did, left) = rel.write(parts, report)?;

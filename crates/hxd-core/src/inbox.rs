@@ -592,6 +592,10 @@ pub trait MessageStore: Send + Sync + 'static {
     /// call finds nothing left to stamp.
     fn claim(&self, login: &str, fingerprint: &[u8; 32]) -> Result<usize, StoreError>;
 
+    /// Whether `claim`, or the move of `login`'s message reactions beside
+    /// it, would find anything keyed by `login` alone.
+    fn claimable(&self, login: &str) -> Result<bool, StoreError>;
+
     /// Delete everything belonging to a mailbox — mail to it and mail
     /// from it, their stubs and reactions, and every reaction it made.
     /// Returns how many rows went.
