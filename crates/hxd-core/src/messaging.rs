@@ -1897,7 +1897,8 @@ impl Core {
         Ok(())
     }
 
-    /// Every block of `key` as a block of `login` alone, at its time, which
+    /// Every block of `key` as a block of `login` alone, at its time and
+    /// under its alias, which
     /// the commit of the account's unlink writes: else the account sheds
     /// each by giving the key up. Read under the hold that commit is made
     /// in, which every block is written under.
@@ -1910,7 +1911,7 @@ impl Core {
             pairs: Vec::new(),
             now: self.clock.wall(),
         };
-        let mut parts = Vec::new();
+        let (mut parts, mut aliases) = (Vec::new(), Vec::new());
         let Some(store) = self.relationships.as_ref() else {
             return Ok((parts, report));
         };
@@ -1922,9 +1923,13 @@ impl Core {
                 ..Ending::default()
             };
             let bare = Mailbox::login(login);
+            if row.alias.is_some() {
+                aliases.push(Part::SetAlias(row.owner.clone(), bare.clone(), row.alias));
+            }
             parts.push(Part::EndFriendship(row.owner.clone(), bare.clone(), end));
             report.pairs.push((row.owner, bare));
         }
+        parts.append(&mut aliases);
         Ok((parts, report))
     }
 

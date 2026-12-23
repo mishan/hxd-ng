@@ -3528,6 +3528,8 @@ fn try_attach(
 /// over a restart, beside an offer made after it before any list was read
 /// again; and a request its sender's unlink drops, its offer with it.
 pub const FOUND: &[&[u32]] = &[
+    // An unlink by someone blocked under an alias.
+    &[2603666334, 2470604657, 2343504214, 201832562],
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
     &[1073741952, 1073741843, 1073741988],
