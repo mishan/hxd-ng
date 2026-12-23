@@ -18,7 +18,7 @@
 //! which is the same failure the inbox exists to prevent, one wire
 //! further out. The three obligations a login-keyed row owes — claim on
 //! linking, purge on deletion, and rotation — are paid at the same call
-//! sites, and [`crate::roster::Core::inbox_claim`] and its siblings pay
+//! sites, and [`crate::roster::Core::account_link`] and its siblings pay
 //! all three at once so that no site can pay one and forget another.
 //!
 //! **Rotation drops rather than moves** ([`PushStore::devices_rotate`]).
@@ -440,7 +440,7 @@ pub struct Registration {
 
 /// The domain's side of the registry: registration, the three
 /// obligations a mailbox owes, paid from
-/// [`crate::roster::Core::inbox_claim`] and its siblings, and the expiry
+/// [`crate::roster::Core::account_link`] and its siblings, and the expiry
 /// sweep the binary runs on an interval.
 ///
 /// Each is a store call whose failure is logged and swallowed, as mail's
@@ -721,15 +721,18 @@ mod tests {
     /// test is for.
     #[test]
     fn linking_deleting_and_rotating_reach_the_registry() {
+        use crate::accounts::{account_parts, Accounts};
         let devices = Arc::new(MemoryDevices::new());
-        let core = Core::new().with_devices(devices.clone());
+        let accounts = Accounts::for_test(Arc::new(crate::account_store::MemoryDb::new()));
+        accounts.put(account_parts("alice", crate::AccessBits::empty(), None));
+        let core = (Core::new().with_admin(accounts)).with_devices(devices.clone());
         let fp = [7u8; 32];
         let now = SystemTime::now();
 
         devices
             .register(&device(Mailbox::login("alice"), "alices-phone"), 8)
             .unwrap();
-        core.inbox_claim("alice", &fp);
+        core.account_link("alice", &fp, true).unwrap();
         assert!(devices
             .devices(&Mailbox::login("alice"), now)
             .unwrap()
@@ -791,7 +794,7 @@ mod tests {
         devices
             .register(&device(Mailbox::login("alice"), "alices-phone"), 8)
             .unwrap();
-        core.inbox_claim("alice", &fp);
+        core.devices_claim("alice", &fp);
         assert_eq!(last(), Some((true, vec!["alices-phone".into()])));
         core.rotate_identity(&fp, &[8u8; 32]).unwrap();
         assert_eq!(last(), Some((false, vec!["alices-phone".into()])));
@@ -1424,7 +1427,7 @@ mod tests {
     #[test]
     fn without_a_registry_the_obligations_are_no_ops() {
         let core = Core::new();
-        core.inbox_claim("alice", &[7; 32]);
+        core.devices_claim("alice", &[7; 32]);
         core.rotate_identity(&[7; 32], &[8; 32]).unwrap();
         core.inbox_purge(&Mailbox::login("alice"));
         assert_eq!(core.sweep_devices(), 0);

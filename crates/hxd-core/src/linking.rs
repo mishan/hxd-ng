@@ -1,15 +1,17 @@
-//! Every change of an account's identity link as one commit
+//! Every change of an account's identity link but a rotation's, as one commit
 //! (`docs/proposals/account-store.md` §7.2): the account, what the core
 //! keeps under its login or its key, decided and installed under one hold, so that no claim is ever
 //! made of a link given up since.
 
 use std::cell::RefCell;
+use std::time::SystemTime;
 
 use crate::account::{Account, AuthError, LinkOutcome, PreparedImport, UnlinkOutcome};
 use crate::account_store::{Answer, Committed, Expect, StoreTx, TxPart};
 use crate::accounts::{auth_failed, Accounts, Installed};
 use crate::inbox::{Mailbox, StoreError};
 use crate::messaging::FriendWrites;
+use crate::push::PushStore;
 use crate::relationships::{Cause, Did, OwedId, Part, Report, Work};
 use crate::{AccessBits, AdminError, Core};
 
@@ -27,19 +29,26 @@ impl Core {
         let with = |login: &str| {
             Ok(self.claiming(login, fp, self.linking_parts(fp).map_err(auth_failed)?))
         };
-        self.linking(
+        let linked = self.linking(
             |installed| accounts.link_with(login, fp, operator, &with, installed),
-            |writing, outcome, owed| {
+            |writing, outcome, owed, _| {
                 if let LinkOutcome::Linked(a) = outcome {
                     self.claimed(writing, &Mailbox::identified(&*a.login, *fp), owed);
+                    self.news_subs_claim(&a.login, fp);
+                    self.devices_claim(&a.login, fp);
                 }
             },
-        )
+        )?;
+        if let LinkOutcome::Linked(a) = &linked {
+            self.claim_reactions(accounts, &a.login, fp);
+        }
+        Ok(linked)
     }
 
     /// Clear the link to `fp`, only from the account `only_if` names where
-    /// it names one: what was the key's stays the key's, and what only a
-    /// linked key keeps is owed its drop.
+    /// it names one: what was the key's stays the key's, every block of it
+    /// is the account's too, and what only a linked key keeps is owed its
+    /// drop.
     pub fn account_unlink(
         &self,
         fp: &[u8; 32],
@@ -51,8 +60,10 @@ impl Core {
                 login: login.to_owned(),
                 fp: *fp,
             };
+            let (mut parts, report) = self.blocks_kept(login, fp).map_err(auth_failed)?;
+            parts.extend(self.unlinking_parts(fp));
             Ok((std::iter::once(cursors))
-                .chain(self.relating(self.unlinking_parts(fp)))
+                .chain(self.relating(parts, report))
                 .collect())
         };
         self.linking(
@@ -62,8 +73,13 @@ impl Core {
                     self.unproved(fp);
                 })
             },
-            |writing, outcome, owed| {
+            |writing, outcome, owed, answers| {
                 if matches!(outcome, UnlinkOutcome::Unlinked(_)) {
+                    for answer in answers {
+                        if let Answer::Wrote(did, left) = answer {
+                            self.tell_blocks_kept(did, left);
+                        }
+                    }
                     self.sweep_held(writing, Vec::new(), owed);
                 }
             },
@@ -83,13 +99,14 @@ impl Core {
         let with = |_: &str| self.new_link_parts(fp);
         self.linking(
             |installed| accounts.create_linked_with(proposed, name, fp, access, &with, installed),
-            |_, _, _| {},
+            |_, _, _, _| {},
         )
     }
 
-    /// A prepared account made with the key it links, `None` where the
-    /// login has an account and `if_absent` leaves it be.
-    pub fn account_import_linked(
+    /// A prepared account made for the operator, with the key it links if
+    /// any, `None` where the login has an account and `if_absent` leaves it
+    /// be.
+    pub fn operator_account_import(
         &self,
         prepared: PreparedImport,
         if_absent: bool,
@@ -99,16 +116,29 @@ impl Core {
         let with = |_: &str| fp.map_or_else(|| Ok(Vec::new()), |fp| self.new_link_parts(&fp));
         self.linking(
             |installed| accounts.import_with(prepared, if_absent, &with, installed),
-            |_, _, _| {},
+            |_, _, _, _| {},
         )
     }
 
     /// Claim for `fp` what a session of `login`'s that acted under no key
     /// left keyed by the login alone, as a login of the account does:
     /// nothing where nothing is, or where the account no longer links the
-    /// key. How much mail moved.
+    /// key. How much mail moved; a claim that fails is the next login's to
+    /// make, and no reason to refuse this one.
     pub fn claim_at_login(&self, login: &str, fp: &[u8; 32]) -> Result<usize, StoreError> {
         let accounts = self.served_accounts()?;
+        let kept = self.claim_kept(accounts, login, fp);
+        self.claim_apart(accounts, login, fp);
+        kept
+    }
+
+    /// [`Self::claim_at_login`], of what the core's own stores keep.
+    fn claim_kept(
+        &self,
+        accounts: &Accounts,
+        login: &str,
+        fp: &[u8; 32],
+    ) -> Result<usize, StoreError> {
         let mail = (self.inbox.as_ref()).map_or(Ok(false), |s| s.claimable(login))?;
         let related = (self.relationships.as_ref()).map_or(Ok(false), |s| s.claimable(login))?;
         if !mail && !related {
@@ -121,16 +151,59 @@ impl Core {
             return Ok(0);
         }
         accounts.at("claim decided");
+        self.claim_by(&writing, login, fp, |parts| {
+            let expect = vec![Expect::Links(login.to_owned(), *fp)];
+            accounts.commit(&StoreTx { expect, parts })
+        })
+    }
+
+    /// A claim's parts made by `commit`, told and settled. How much mail
+    /// moved.
+    pub(crate) fn claim_by(
+        &self,
+        writing: &FriendWrites<'_>,
+        login: &str,
+        fp: &[u8; 32],
+        commit: impl FnOnce(Vec<TxPart>) -> Result<Committed, StoreError>,
+    ) -> Result<usize, StoreError> {
         let sends = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
         let reacting = self.pm_reacting.lock().unwrap_or_else(|e| e.into_inner());
-        let committed = accounts.commit(&StoreTx {
-            expect: vec![Expect::Links(login.to_owned(), *fp)],
-            parts: self.claiming(login, fp, Vec::new()),
-        })?;
+        let committed = commit(self.claiming(login, fp, Vec::new()))?;
         let (mail, owed) = self.tell_claimed(&committed);
         drop((reacting, sends));
-        self.claimed(&writing, &Mailbox::identified(login, *fp), &owed);
+        self.claimed(writing, &Mailbox::identified(login, *fp), &owed);
         Ok(mail)
+    }
+
+    /// [`Self::claim_at_login`], of what the stores apart from the core
+    /// file keep, each logging its own failure. A login with nothing there
+    /// takes no hold for them.
+    fn claim_apart(&self, accounts: &Accounts, login: &str, fp: &[u8; 32]) {
+        let bare = Mailbox::login(login);
+        // One that cannot be read is claimed from all the same, which logs
+        // why it cannot be.
+        let news = (self.news.as_ref())
+            .is_some_and(|s| s.subscriptions(&bare).map_or(true, |rows| !rows.is_empty()));
+        // At a time none has expired by.
+        let devices = (self.devices.as_ref()).is_some_and(|s| {
+            (s.devices(&bare, SystemTime::UNIX_EPOCH)).map_or(true, |rows| !rows.is_empty())
+        });
+        if news || devices {
+            let _writing = self.friend_writes();
+            if accounts.key_of(login) == Some(Some(*fp)) {
+                self.news_subs_claim(login, fp);
+                self.devices_claim(login, fp);
+            }
+        }
+        self.claim_reactions(accounts, login, fp);
+    }
+
+    /// What the reaction desk keeps of `login`'s, on lines and waiting for
+    /// it, `fp`'s: after the locks, which the desk is not waited on under.
+    fn claim_reactions(&self, accounts: &Accounts, login: &str, fp: &[u8; 32]) {
+        if accounts.key_of(login) == Some(Some(*fp)) {
+            self.rekey_reactions(&Mailbox::login(login), &Mailbox::identified(login, *fp));
+        }
     }
 
     fn served_accounts(&self) -> Result<&Accounts, StoreError> {
@@ -138,8 +211,13 @@ impl Core {
     }
 
     /// The claim of what `login` keeps alone for `fp`, with what its fold
-    /// leaves to settle owed and `more` written beside it.
+    /// leaves to settle owed and `more` written beside it. None where the
+    /// core keeps no mail and no relationships: what the file holds from
+    /// when it did is claimed at a login once it does again.
     fn claiming(&self, login: &str, fp: &[u8; 32], more: Vec<Part>) -> Vec<TxPart> {
+        if self.inbox.is_none() && self.relationships.is_none() {
+            return Vec::new();
+        }
         let claim = TxPart::Claim {
             login: login.to_owned(),
             fp: *fp,
@@ -147,30 +225,33 @@ impl Core {
         let mut related = vec![Part::Owe(Work::Settle(*fp), Cause::Always)];
         related.extend(more);
         (std::iter::once(claim))
-            .chain(self.relating(related))
+            .chain(self.relating(related, Report::none()))
             .collect()
     }
 
     /// `parts` as a commit's, where relationships are kept.
-    fn relating(&self, parts: Vec<Part>) -> Option<TxPart> {
+    fn relating(&self, parts: Vec<Part>, report: Report) -> Option<TxPart> {
         let kept = self.relationships.is_some() && !parts.is_empty();
-        kept.then(|| TxPart::Relationships(parts, Report::none()))
+        kept.then_some(TxPart::Relationships(parts, report))
     }
 
     /// What goes with a new account linking `fp`: it has nothing to claim.
     fn new_link_parts(&self, fp: &[u8; 32]) -> Result<Vec<TxPart>, AuthError> {
         let settling = self.linking_parts(fp).map_err(auth_failed)?;
-        Ok(self.relating(settling).into_iter().collect())
+        Ok(self
+            .relating(settling, Report::none())
+            .into_iter()
+            .collect())
     }
 
     /// `change` made and installed under the locks of every act that reads a
     /// link or writes the core's rows under the mailbox it names, so each
-    /// lands wholly before it or after. `then` is given what it owes, under
-    /// the friendships' hold alone.
+    /// lands wholly before it or after. `then` is given what it owes and
+    /// answered, under the friendships' hold alone.
     fn linking<T, E>(
         &self,
         change: impl FnOnce(Installed<'_>) -> Result<T, E>,
-        then: impl FnOnce(&FriendWrites<'_>, &T, &[OwedId]),
+        then: impl FnOnce(&FriendWrites<'_>, &T, &[OwedId], &[Answer]),
     ) -> Result<T, E> {
         let _account = self.begin_account_write();
         let writing = self.friend_writes();
@@ -181,9 +262,10 @@ impl Core {
             self.follow_links();
             *committed.borrow_mut() = Some(c.clone());
         })?;
-        let owed = (committed.into_inner()).map_or_else(Vec::new, |c| self.tell_claimed(&c).1);
+        let committed = committed.into_inner().unwrap_or_default();
+        let (_, owed) = self.tell_claimed(&committed);
         drop((reacting, sends));
-        then(&writing, &out, &owed);
+        then(&writing, &out, &owed, &committed.answers);
         Ok(out)
     }
 
@@ -205,5 +287,25 @@ impl Core {
             }
         }
         (mail, owed)
+    }
+}
+
+#[cfg(test)]
+impl Core {
+    /// A login's claim, as [`Core::claim_at_login`] makes one, on a core
+    /// that serves no accounts, its stores `db`'s.
+    pub(crate) fn claim_on(
+        &self,
+        db: &crate::account_store::MemoryDb,
+        login: &str,
+        fp: &[u8; 32],
+    ) -> usize {
+        use crate::account_store::AccountStore;
+        let mail = self.claim_by(&self.friend_writes(), login, fp, |parts| {
+            let expect = Vec::new();
+            db.commit(&StoreTx { expect, parts })
+        });
+        self.rekey_reactions(&Mailbox::login(login), &Mailbox::identified(login, *fp));
+        mail.unwrap()
     }
 }

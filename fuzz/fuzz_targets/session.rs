@@ -4,10 +4,13 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
+use std::time::UNIX_EPOCH;
 
+use hxd_core::access::bit;
+use hxd_core::account_store::{link, password, MemoryDb, TxPart};
+use hxd_core::accounts::{row_granting, Accounts};
 use hxd_core::{
-    AttachInfo, AuthBackend, Core, HistoryPolicy, InboxPolicy, MemoryLog, MemoryStore,
-    ReactionPolicy, Transport,
+    AccessBits, AttachInfo, Core, HistoryPolicy, InboxPolicy, MemoryLog, ReactionPolicy, Transport,
 };
 use hxd_session::{cap, run_session, Caps, ServerConfig, ServerCtx};
 use libfuzzer_sys::fuzz_target;
@@ -15,55 +18,54 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Env {
     rt: tokio::runtime::Runtime,
-    auth: Arc<hxd_auth_file::FileAuth>,
     cfg: Arc<ServerConfig>,
-    _dir: tempfile::TempDir,
 }
 
 fn env() -> &'static Env {
     static ENV: OnceLock<Env> = OnceLock::new();
-    ENV.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let accounts = dir.path().join("accounts");
-        hxd_auth_file::FileAuth::bootstrap(&accounts).unwrap();
-        // An account that may react and answer mail, which a guest may not,
-        // linked to an identity so its sessions are one person's.
-        std::fs::write(
-            accounts.join("fuzz.toml"),
-            format!(
-                "name = \"fuzz\"\npassword = \"fuzz\"\n[access]\nread_chat = true\n\
-                 send_chat = true\nsend_msgs = true\n[identity]\nfingerprint = \"{FINGERPRINT}\"\n"
-            ),
-        )
-        .unwrap();
-        Env {
-            rt: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap(),
-            auth: Arc::new(hxd_auth_file::FileAuth::new(accounts)),
-            cfg: Arc::new(ServerConfig {
-                agreement: Some("agreement".into()),
-                caps: Caps::empty()
-                    .with(cap::TEXT_ENCODING)
-                    .with(cap::CHAT_HISTORY)
-                    .with(cap::STRUCTURED_CHAT)
-                    .with(cap::REPLIES)
-                    .with(cap::REACTIONS),
-                ..ServerConfig::default()
-            }),
-            _dir: dir,
-        }
+    ENV.get_or_init(|| Env {
+        rt: tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+        cfg: Arc::new(ServerConfig {
+            agreement: Some("agreement".into()),
+            caps: Caps::empty()
+                .with(cap::TEXT_ENCODING)
+                .with(cap::CHAT_HISTORY)
+                .with(cap::STRUCTURED_CHAT)
+                .with(cap::REPLIES)
+                .with(cap::REACTIONS),
+            ..ServerConfig::default()
+        }),
     })
 }
 
-/// `[7; 32]`, as the account file spells it.
-const FINGERPRINT: &str = "0w3ge1r70w3ge1r70w3ge1r70w3ge1r70w3ge1r70w3ge1r70w3g";
+/// A guest, and an account that may react and answer mail, which a guest
+/// may not, linked to an identity so its sessions are one person's.
+fn accounts(db: Arc<MemoryDb>) -> Arc<Accounts> {
+    let (guest, member) = (
+        AccessBits::empty(),
+        AccessBits::empty()
+            .with(bit::READ_CHAT)
+            .with(bit::SEND_CHAT)
+            .with(bit::SEND_MSGS),
+    );
+    let accounts = Accounts::for_test(db);
+    accounts.put(vec![
+        TxPart::CreateAccount(row_granting("guest", guest), UNIX_EPOCH),
+        TxPart::CreateAccount(row_granting("fuzz", member), UNIX_EPOCH),
+        password::set("fuzz", "fuzz", &password::Hasher::cheap(), None).unwrap(),
+        link::link("fuzz", [7; 32]),
+    ]);
+    accounts
+}
 
 /// Another device of the fuzzed login's person, there before it connects,
 /// so every row, kick and room the input reaches is a person's.
-fn other_device(core: &Core, auth: &dyn AuthBackend) -> hxd_core::Events {
-    let account = auth.lookup("fuzz").unwrap();
+fn other_device(core: &Core, accounts: &Accounts) -> hxd_core::Events {
+    let read = accounts.stamped("fuzz");
+    let account = &read.account;
     let (uid, events) = core
         .attach(AttachInfo {
             nick: "fuzz".into(),
@@ -85,7 +87,7 @@ fn other_device(core: &Core, auth: &dyn AuthBackend) -> hxd_core::Events {
             reads_on_delivery: false,
             identity: account.identity.fingerprint,
             system: false,
-            account: Some(Box::new(account.into())),
+            account: Some(Box::new(read.clone())),
         })
         .unwrap();
     core.announce(uid);
@@ -98,20 +100,19 @@ fuzz_target!(|data: &[u8]| {
         // A core per input, so no ban or flood count carries between them,
         // with a log for its lines to be reacted to on and an inbox for
         // its messages to be answered by.
+        let db = Arc::new(MemoryDb::new());
+        let accounts = accounts(db.clone());
         let core = Core::new()
+            .with_admin(accounts.clone())
             .with_coalesce(true)
             .with_history(Arc::new(MemoryLog::default()), HistoryPolicy::default())
             .with_reactions(ReactionPolicy::default())
-            .with_inbox(
-                Arc::new(MemoryStore::new()),
-                env.auth.clone(),
-                InboxPolicy::default(),
-            );
+            .with_inbox(db.inbox.clone(), accounts.clone(), InboxPolicy::default());
         // Held for the input, so the device stays on while it runs.
-        let _device = other_device(&core, env.auth.as_ref());
+        let _device = other_device(&core, &accounts);
         let ctx = ServerCtx {
             core: Arc::new(core),
-            auth: env.auth.clone() as Arc<dyn AuthBackend>,
+            auth: accounts,
             cfg: env.cfg.clone(),
             files: None,
             banner: None,

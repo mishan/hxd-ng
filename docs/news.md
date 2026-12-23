@@ -1518,7 +1518,7 @@ durable to address.
 **And a subscription moves the way mail does.** Linking an identity,
 rotating one and deleting an account each owe the mailbox an obligation
 (private-messages.md §4), and each is paid for subscriptions in the same
-call — `inbox_claim`, `rotate_identity`, `inbox_purge` — so a link site
+call (`account_link`, `rotate_identity`, `inbox_purge`), so a link site
 that remembers one cannot forget the other. A link does not re-stamp
 authorship: an article records its author as they were when they wrote
 it (§3.1). A rotation does, since the successor is the same person and

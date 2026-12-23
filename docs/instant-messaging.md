@@ -41,7 +41,7 @@ for friendship first.
 | Offline queue, `OfflineQueued` | the inbox (`private-messages.md`), `queued: true` | `delivered_at` stamped at the 812 ack where there is one (§5); the friendship, approval or request a row came on |
 | `DATA_MESSAGE_GUID`, dedup | the `guid` column (`private-messages.md` §5) | none |
 | Read receipts held for the sender | the `kind` column (`private-messages.md` §5) | a wire to carry them |
-| Blocks | the block list, keyed by mailbox (`private-messages.md` §9) | moved into the relationship store (§3), with the alias a row keeps and a `Blocked` row's count toward `MaxRosterSize` |
+| Blocks | the block list, keyed by mailbox (`private-messages.md` §9) | moved into the relationship store (§3), with the alias a row keeps |
 | Login to sessions | the roster's sessions per account | presence summed across them |
 | Mailbox keyed by fingerprint, strict matching | `Mailbox` (`private-messages.md` §4) | relationships keyed the same way |
 | `AccessMessaging` (58) | reserved in `access.rs`; roles can grant it | the gate |
@@ -583,17 +583,24 @@ hear of one looks.
 The inbox's obligations (`private-messages.md` §4) extend to the
 relationship store, through the same calls:
 
-- **Linking** (`Core::inbox_claim`) stamps the account's relationships
+- **Linking** (`Core::account_link`) stamps the account's relationships
   with its new fingerprint, as it stamps its mail: its rows and the
   rows naming it, friendships, approvals, holds, pending requests and
   the ledger (§4.4) alike, so that a held sender who links an identity
   starts from where it was.
-- **Unlinking** owes nothing, as for mail: friendships keyed by the
+- **Unlinking** moves nothing, as for mail: friendships keyed by the
   identity leave with it, and the friends are told `Removed`. A hold
   survives it, being recorded under both keys (§4.4). A friend request
   the identity has waiting goes, since no account could cancel it nor
   its recipient answer it, both told as a cancel tells them; one
   waiting on the identity stays, for it to answer once it links again.
+  A block of the identity stays on it, and the unlink's commit writes the
+  same block of the account's Login, so that no order of linking and
+  unlinking sheds one. The blocker lists both. An unblock by Login lifts
+  the one the account has then; the identity's is lifted by its
+  fingerprint, or by the Login of an account that links it.
+  The blocks the account itself placed leave with the identity, as its
+  friendships do.
 - **Rotation** (`Core::rotate_identity`) re-stamps the same set to the
   successor.
 - **Renaming.** hxd-ng has no rename in the server; an operator renames
@@ -998,7 +1005,8 @@ hxd-ng's own policy and is not.
   and ignores of someone who is no entry (§10), counted toward
   `MaxRosterSize` though they are not roster entries, so a client that
   knows nothing of them can be told `RosterFull` below the roster it
-  sees.
+  sees. A `Blocked` entry does not count toward it, since the account it
+  names can add another by unlinking (§6).
 - **Friend requests** (§4.4), as a server MAY bound them: one from a
   held sender, or past the recipient's `max_friend_requests`, is
   dropped, no 804 sent, though it is answered `PendingOut`; a
@@ -1128,7 +1136,7 @@ whole again at the client's next roster read. Setting an ignore again
 replaces its duration too, so an ignore made permanent loses its lapse
 and one given a new duration counts from then. An ignore of someone
 who is otherwise no entry counts toward the ignorer's `MaxRosterSize`,
-as a `Blocked` row does, which bounds the ignores and the classic
+which bounds the ignores and the classic
 session's set.
 
 A period client reaches it as `/ignore <who> [mode] [duration]` (`all`

@@ -206,7 +206,7 @@ fn parts() -> Vec<TxPart> {
     ]
 }
 
-/// What each part does, by the store methods an act calls today.
+/// What each part does, by the store methods that do it alone.
 fn by_methods(c: &CoreFile, part: &TxPart) -> Result<Answer, StoreError> {
     let reactor = |fp: &[u8; 32]| Mailbox::identified("", *fp);
     Ok(match part {

@@ -2517,9 +2517,36 @@ impl Core {
     }
 
     /// [`Core::msg_login`], as [`Core::msg_signed`] is [`Core::msg`]:
-    /// the account's linked identity is the fingerprint it must name.
+    /// the account's linked identity is the fingerprint it must name. One
+    /// refused as the account changed under it is judged again from the
+    /// start, for the mailbox the account has now.
     #[allow(clippy::too_many_arguments)]
     pub fn msg_login_signed(
+        &self,
+        from: Uid,
+        serial: u64,
+        to: &str,
+        text: String,
+        guid: Option<MessageGuid>,
+        media: Option<crate::media::Handle>,
+        signed: Option<SignedMsg>,
+        re: Option<Reply>,
+        emoji: &[EmojiRef],
+    ) -> Result<MsgOutcome, ChatError> {
+        let read = || (self.admin.as_deref()).and_then(|a| a.generation_of(to));
+        loop {
+            let was = read();
+            let (text, guid) = (text.clone(), guid.clone());
+            let (signed, re) = (signed.clone(), re.clone());
+            let sent = self.msg_login_once(from, serial, to, text, guid, media, signed, re, emoji);
+            if sent != Err(ChatError::NoSuchUser) || read() == was {
+                return sent;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn msg_login_once(
         &self,
         from: Uid,
         serial: u64,
@@ -3758,50 +3785,6 @@ impl Core {
         self.block_changed(&writing, store, &mailbox, &other, false)
             .map_err(store_failed)?;
         Ok(())
-    }
-
-    /// An account gave up its link to `fingerprint`: its bare login's
-    /// cursors count on past the identity mailbox's
-    /// ([`MessageStore::unlinked`]).
-    pub fn inbox_unlinked(&self, login: &str, fingerprint: &[u8; 32]) {
-        if let Some(Err(e)) = self.inbox.as_ref().map(|s| s.unlinked(login, fingerprint)) {
-            warn!("inbox: {login} unlinking: {e}");
-        }
-    }
-
-    /// An account has linked an identity: move its mail onto the
-    /// fingerprint. The account-linking path owes this call — see
-    /// [`crate::inbox::MessageStore::claim`]. Relationships, news
-    /// subscriptions and push devices are keyed the same way and move in
-    /// the same call, so every link site that pays one obligation pays
-    /// them all. Returns how much mail moved.
-    pub fn inbox_claim(&self, login: &str, fingerprint: &[u8; 32]) -> usize {
-        self.news_subs_claim(login, fingerprint);
-        self.devices_claim(login, fingerprint);
-        let claimed = Mailbox::identified(login, *fingerprint);
-        self.claim_relationships(&claimed);
-        let moved = match self.inbox.as_ref() {
-            Some(store) => {
-                // A reaction falls before the move and its rekey, or after
-                // both. Between them a session of the new key would be
-                // checked against the new key's reactions alone: a remove
-                // of a key still under the old one would be Held and come
-                // back with the rekey, and `max_per_user` undercounted.
-                let _reacting = self.pm_reacting.lock().unwrap_or_else(|e| e.into_inner());
-                let moved = store.claim(login, fingerprint).unwrap_or_else(|e| {
-                    warn!("inbox: claiming {login}'s mail: {e}");
-                    0
-                });
-                match store.rekey_message_reactions(&Mailbox::login(login), &claimed) {
-                    Ok(lost) => self.pm_announce(&lost),
-                    Err(e) => warn!("inbox: moving {login}'s reactions: {e}"),
-                }
-                moved
-            }
-            None => 0,
-        };
-        self.rekey_reactions(&Mailbox::login(login), &claimed);
-        moved
     }
 
     /// Messages sent on a friendship or approval a merge ended now

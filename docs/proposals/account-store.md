@@ -902,8 +902,8 @@ existing FileAuth tests' expectations.
 
 `Accounts` takes no core lock of its own: the core's acts hold
 `account_writes`, `friend_writes` and the rest in §9's order and call it.
-On #511, `friendships_linking` and `friendships_unlinking` already take
-`begin_account_write` before `friend_writes` and call the link or unlink
+A change of a link (`linking.rs`) takes
+`begin_account_write` before `friend_writes` and commits
 inside, and the rotation calls `rotate_link` with `account_writes` held;
 a trait method that took `account_writes` itself would deadlock on
 itself. So the trait methods take no core lock, from the slice that
@@ -959,7 +959,7 @@ own.
 4. apply each changed account to its sessions (the existing
    `apply_accounts` code); end the sessions of a deleted login and of a
    key rotated away; for an unlink, set the session flags
-   `unlinked_held` sets today (they stay, and #511 refuses their friend
+   an unlink sets today (they stay, and #511 refuses their friend
    acts), its `sweep_held` running in step 5, since it writes the
    relationship store; announce rows; enqueue the commit's jobs on their
    stores' queues (in id order), so the view change, the sessions ended
@@ -1294,7 +1294,7 @@ anything. Jobs (§4.4) are written in that commit and applied after it;
 | Bootstrap | fresh store, no accounts dir to import | `PutRole(everyone)`, `CreateAccount(guest)`, `Meta(bootstrapped)` | - | guest present | nobody |
 | Import (§11) | `imported` unset, a source present | every row, every tombstone's core purge, `Meta(imported)` | a tombstone's separate-store purges | the files' state | log |
 | Plain login | - | none (or the rehash and capture of open questions 2, 3: `Password`) | - | - | - |
-| Login of a linked account (core claim) | the account links a key; core rows under the bare login (`claimable`); under `friend_writes`, as `claim_relationships` is today, with `Expect` that the account still links the key | `Claim` | - (the separate stores resolve at write time, §4.4) | the core rows under the key | `pm_announce` of reactions lost in the merge |
+| Login of a linked account (core claim) | the account links a key; core rows under the bare login (`claimable`); under `friend_writes`, with `Expect` that the account still links the key | `Claim` | - (the separate stores resolve at write time, §4.4) | the core rows under the key | `pm_announce` of reactions lost in the merge |
 | Create (1.5 New User, ng `account_create`, CLI add, import) | absent, valid, actor may (a delete's jobs still queued do not stop it, §7.1) | `CreateAccount`, `Password` | - | present | ng accounts readers as now |
 | Modify (1.5 Set User, ng `account_update`, CLI access/roles/bot/passwd, edit) | present, actor may, not beyond | `UpdateAccount` and/or `Password`, `Expect::Generation` | - | generation moves | its sessions: account and rows, rooms reconciled |
 | Pronouns | present, policy | `UpdateAccount` | - | | `user_changed` |
@@ -1303,7 +1303,7 @@ anything. Jobs (§4.4) are written in that commit and applied after it;
 | Operator link (`hxd account link`, or `edit`/`import --replace` naming another key) | key unlinked, not rotated away; the operator may link a password-less account | as Link; changing an existing link is an unlink then a link in one commit | as Link | linked | as Link, and as Unlink for the old key |
 | Operator unlink (`hxd account unlink`) | linked, password (else `WouldOrphan`, as today) | as Unlink | - | unlinked | as Unlink |
 | Create linked (`new_accounts = create`) | key unlinked and no pending rotation's successor, the hour's ceiling | `CreateAccount`, `Link`, `Expect::Unlinked` | - | present, linked | - |
-| Unlink (ng identity unlink) | linked, password (a claim job into the key still queued is applied first, the unlink's own jobs, none, coming after it in commit order; what the claim moved under the key stays the account's to claim again if it links the key once more) | `Link(unlink)`, `inbox_unlinked`'s store half, `Relationships([Owe(DropOffersNaming, Unlinked), Owe(DropPresentationsOf, Unlinked), Orphan])` | - | unlinked, orphaned | sessions that proved it keep their session and lose friendships (`unlinked_held`; #511 refuses their friend acts); the drops run after |
+| Unlink (ng identity unlink) | linked, password (a claim job into the key still queued is applied first, the unlink's own jobs, none, coming after it in commit order; what the claim moved under the key stays the account's to claim again if it links the key once more) | `Link(unlink)`, `inbox_unlinked`'s store half, `Relationships([Owe(DropOffersNaming, Unlinked), Owe(DropPresentationsOf, Unlinked), Orphan])` | - | unlinked, orphaned | sessions that proved it keep their session and lose friendships (#511 refuses their friend acts); the drops run after |
 | Rotation accepted | `Expect::NoRotationFrom`, the anchor rules of §4.3 | `Rotation(accept)`, `Anchor(to, next, via_next)`, the record into `identity_rotation` | - | pending | predecessor's sessions refused and ended |
 | Rotation held | as accepted, trusted registrar, successor refused | `Rotation(hold)` | - | held | predecessor's sessions ended |
 | Rotation record shown later | the rotation stands here and is not a held one, no record kept | `Rotation(record)`; where the acceptance is only in the unwritten set, the record is folded into the upserted `Rotation(accept)` with `Expect::NoRotationFrom`, as for a move, since the store refuses a record of a rotation it does not hold | - | | - |
@@ -1476,8 +1476,8 @@ can no longer fail.
 
 ## 9. Lock order
 
-Today: `account_writes`, then `rotations`, then `friend_writes`, then
-`FileAuth`'s `assoc`, then `flushing`, then `pm_reacting`, then the
+Today: `account_writes`, then `rotations`, then `friend_writes`,
+then `flushing`, then `pm_reacting`, then the
 roster or a store (the publication lock read beneath it).
 
 Then, adding the locks today's list leaves out but the account acts
@@ -1558,7 +1558,7 @@ waits on it, and a desk op takes neither.
 Every account write takes `account_writes`. Those that change a link or
 remove an account (link, unlink, create-linked, rotation, delete) also
 take `friend_writes` for the commit and the install; that is what
-`friendships_linking` and `friendships_unlinking` take now. A login that
+`linking.rs` takes now. A login that
 links takes `account_writes` before `friend_writes`, at a point where it
 holds neither.
 
@@ -1958,7 +1958,7 @@ it without anyone listing it.
    mask; no session exists for a login the view lacks; a session acting
    under a key its account does not link has friendships off and is
    refused every friend act (#511's invariant, and the sessions
-   `unlinked_held` keeps).
+   an unlink leaves on).
 4. **Every visible change is told.** Each session's last-told account
    equals its account in the view (a session told nothing of a change
    that changed it fails).
@@ -2547,10 +2547,8 @@ waits for the last.
      - **5b-3** (built): `hxd account link <login> <fingerprint>` and
        `hxd account unlink <login>`, the ops `account.link` and
        `.unlink` over the socket and directly, made as a client's link
-       and unlink are: under `friendships_linking` and
-       `friendships_unlinking`, through `AccountAdmin::operator_link`
-       and `operator_unlink`, which `Accounts` serves with its own link
-       and unlink, the mail following the key. Where the build says
+       and unlink are: through `Core::account_link` and
+       `account_unlink`, the mail following the key. Where the build says
        more: the operator's link is held to the account's rules as a
        client's is (a password, no other key, not the guest), but for
        `allow_self_link`, which marks the accounts the operator links,
@@ -2602,7 +2600,7 @@ waits for the last.
        password, the file held to §11.2's rules against the store's
        roles, its password hashed before `account_writes` is taken,
        and the account, its password and its link one transaction
-       under `friendships_linking` where it links a key. An existing
+       under the holds a link takes. An existing
        login is refused, or with `--if-absent` left as it is; a login
        or key a delete still holds is refused busy; a refusal is whole
        and names no password. A new account has no sessions to tell.

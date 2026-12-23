@@ -420,20 +420,12 @@ fn acts() -> Vec<(&'static str, Act)> {
             s.core.role_delete(root(s), "mods").is_ok()
         }),
         ("link", |s| {
-            let link = || s.accounts.link_identity("alice", &[2; 32], &|| Ok(()));
-            s.core.friendships_linking(&[2; 32], link).is_ok()
+            s.core.account_link("alice", &[2; 32], false).is_ok()
         }),
-        ("unlink", |s| {
-            (s.core.friendships_unlinking(&[1; 32], |owe| {
-                let owe = || owe().map_err(|e| AuthError::Backend(e.to_string()));
-                s.accounts.unlink_identity(&[1; 32], &owe)
-            }))
-            .is_ok()
-        }),
+        ("unlink", |s| s.core.account_unlink(&[1; 32], None).is_ok()),
         ("create linked", |s| {
             let none = AccessBits::empty();
-            let made = || (s.accounts).find_or_create_linked("x", "X", &[3; 32], none, &|| Ok(()));
-            s.core.friendships_linking(&[3; 32], made).is_ok()
+            (s.core.account_create_linked("x", "X", &[3; 32], none)).is_ok()
         }),
         ("rotate", |s| {
             let _writing = s.core.begin_account_write();
@@ -1063,7 +1055,7 @@ fn a_links_commit_settles_what_the_unlinks_owed() {
                 .accounts
                 .prepare_import(row("new"), None, Some(K))
                 .unwrap();
-            s.core.account_import_linked(prepared, false).is_ok()
+            s.core.operator_account_import(prepared, false).is_ok()
         }),
     ];
     for (how, link) in links {
@@ -1098,8 +1090,9 @@ fn a_links_commit_settles_what_the_unlinks_owed() {
             let owed = related.owed().unwrap().len();
             (owed, related.orphaned(&K).unwrap().is_some())
         };
-        // The drops' first try fails, so what the commit owes is seen.
-        s.relationships.fail_from(1);
+        // The drops' first try fails, the read of who blocks the key before
+        // it made, so what the commit owes is seen.
+        s.relationships.fail_from(2);
         let other = s.core.account_unlink(&K, Some("alice")).unwrap();
         assert_eq!(other, UnlinkOutcome::NotLinked);
         let unlinked = s.core.account_unlink(&K, Some("bob")).unwrap();
@@ -1150,4 +1143,295 @@ fn the_operator_links_an_account_that_may_not_link_itself() {
     let link = |operator| s.core.account_link("alice", &[2; 32], operator).unwrap();
     assert!(matches!(link(false), LinkOutcome::Refused(_)));
     assert!(matches!(link(true), LinkOutcome::Linked(_)));
+}
+
+/// What the stores apart from the core file keep under the bare login goes
+/// to the key with a link, and with a login where a session under no key
+/// left more since; none does once the key is given up. A login takes the
+/// friendships' hold for it, as an unlink does, only where there is any.
+#[test]
+fn a_link_and_a_login_claim_what_the_separate_stores_keep() {
+    const K: [u8; 32] = [7; 32];
+    let of = [StoreName::History, StoreName::News, StoreName::Push];
+    let (bare, keyed) = (Mailbox::login("alice"), Mailbox::identified("alice", K));
+    // By a link, or by a login with rows in both stores it asks, or in one.
+    for (links, emptied) in [
+        (true, None),
+        (false, None),
+        (false, Some(StoreName::News)),
+        (false, Some(StoreName::Push)),
+    ] {
+        let s = served();
+        match emptied {
+            Some(StoreName::News) => drop(s.stores.news.1.subs_purge(&bare).unwrap()),
+            Some(_) => drop(s.stores.push.1.devices_purge(&bare).unwrap()),
+            None => {}
+        }
+        let core = crate::Core::new()
+            .with_admin(s.accounts.clone())
+            .with_inbox(
+                s.store.inbox.clone(),
+                s.accounts.clone(),
+                Default::default(),
+            )
+            .with_relationships(s.relationships.clone())
+            .with_history(s.stores.history.1.clone(), Default::default())
+            .with_news(s.stores.news.1.clone(), Default::default())
+            .with_devices(s.stores.push.1.clone());
+        let held = |m: &Mailbox| of.map(|store| conformance::held(&s.stores, store, m));
+        let (was, none) = (held(&bare), of.map(|_| String::new()));
+        let kept = |i: usize| emptied != Some(of[i]);
+        assert!((0..3).all(|i| was[i].is_empty() != kept(i)), "{was:?}");
+        core.claim_at_login("alice", &K).unwrap();
+        assert_eq!(held(&bare), was, "a key the account does not link");
+
+        if links {
+            core.account_link("alice", &K, false).unwrap();
+        } else {
+            s.accounts.put(vec![link::link("alice", K)]);
+            std::thread::scope(|t| {
+                let writing = core.friend_writes();
+                let claim = t.spawn(|| core.claim_at_login("alice", &K));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert_eq!(held(&bare)[1..], was[1..], "claimed outside the hold");
+                drop(writing);
+                claim.join().unwrap().unwrap();
+            });
+        }
+        assert_eq!(held(&bare), none, "links {links}, {emptied:?}");
+        assert_eq!(held(&keyed), was, "links {links}, {emptied:?}");
+
+        std::thread::scope(|t| {
+            let _writing = core.friend_writes();
+            let claim = t.spawn(|| core.claim_at_login("alice", &K));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !claim.is_finished() {
+                assert!(std::time::Instant::now() < until, "a hold for nothing");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+    }
+}
+
+/// Mail to a login whose key changes as it is sent is judged for the
+/// mailbox it is stored in: refused by a block that one holds, or where it
+/// was signed for the key before.
+#[test]
+fn mail_whose_recipient_links_as_it_is_sent_is_judged_for_the_key() {
+    use crate::chat::SignedMsg;
+    use crate::inbox::MessageStore;
+    use crate::relationships::RelationshipStore;
+    use crate::ChatError;
+    const K: [u8; 32] = [2; 32];
+    let signed = |to| SignedMsg {
+        signature: crate::history::Signature {
+            form: vec![1],
+            content: [1; 32],
+        },
+        to,
+    };
+    // To alice as she links K, or bob as he gives up his key.
+    for (case, to, key, sign, want) in [
+        ("linked", "alice", Some(K), None, None),
+        ("unlinked", "bob", None, None, None),
+        ("blocked", "alice", Some(K), None, Some(ChatError::Blocked)),
+        (
+            "signed",
+            "bob",
+            None,
+            Some(signed([1; 32])),
+            Some(ChatError::NoIdentity),
+        ),
+        (
+            "signed for another",
+            "bob",
+            Some(K),
+            Some(signed([1; 32])),
+            Some(ChatError::SignedElsewhere),
+        ),
+    ] {
+        let s = served();
+        let root = s.sessions[0].0;
+        let now_of = Mailbox {
+            login: to.into(),
+            fingerprint: key,
+        };
+        if case == "blocked" {
+            let (related, from) = (&s.store.relationships, Mailbox::login("root"));
+            related
+                .set_blocked(&now_of, &from, true, UNIX_EPOCH)
+                .unwrap();
+        }
+        let parked = s.accounts.park.arm("by login");
+        let sent = std::thread::scope(|t| {
+            let sending = t.spawn(|| {
+                let (serial, hi) = (s.core.session_serial(root).unwrap(), "hi".into());
+                (s.core).msg_login_signed(root, serial, to, hi, None, None, sign, None, &[])
+            });
+            parked.arrived();
+            s.accounts.put(vec![match key {
+                Some(key) => link::link(to, key),
+                None => link::unlink(to),
+            }]);
+            parked.release();
+            sending.join().unwrap()
+        });
+        assert_eq!(sent.err(), want, "{case}");
+        let stored = s.store.inbox.list(&now_of, None, 10).unwrap().len();
+        assert_eq!(stored, usize::from(want.is_none()), "{case}");
+    }
+}
+
+/// Mail named for a key its recipient links and gives up again before it is
+/// stored reaches the account all the same.
+#[test]
+fn mail_whose_recipient_links_and_unlinks_as_it_is_sent_is_stored() {
+    use crate::inbox::MessageStore;
+    let s = served();
+    let root = s.sessions[0].0;
+    let naming = s.accounts.park.arm("naming");
+    let sent = std::thread::scope(|t| {
+        let sending = t.spawn(|| s.core.msg_login(root, "alice", "hi".into(), None, None));
+        naming.arrived();
+        s.accounts.put(vec![link::link("alice", [2; 32])]);
+        let named = s.accounts.park.arm("by login");
+        naming.release();
+        named.arrived();
+        s.accounts.put(vec![link::unlink("alice")]);
+        named.release();
+        sending.join().unwrap()
+    });
+    assert!(sent.is_ok(), "{sent:?}");
+    let stored = (s.store.inbox).list(&Mailbox::login("alice"), None, 10);
+    assert_eq!(stored.unwrap().len(), 1);
+}
+
+/// A link made while the core keeps no mail and no relationships leaves
+/// what the file holds of them under the bare login, for a login to claim
+/// and settle once it does.
+#[test]
+fn a_link_made_without_an_inbox_leaves_the_claim_to_a_later_login() {
+    use crate::inbox::MessageStore;
+    use crate::relationships::RelationshipStore;
+    const K: [u8; 32] = [2; 32];
+    let s = served();
+    let root = s.sessions[0].0;
+    (s.core.msg_login(root, "alice", "hi".into(), None, None)).unwrap();
+    let (alice, other) = (Mailbox::login("alice"), Mailbox::login("root"));
+    (s.store
+        .relationships
+        .set_blocked(&alice, &other, true, UNIX_EPOCH))
+    .unwrap();
+    let left = || {
+        let (mail, related) = (&s.store.inbox, &s.store.relationships);
+        [mail.claimable("alice"), related.claimable("alice")].map(Result::unwrap)
+    };
+    let bare = crate::Core::new().with_admin(s.accounts.clone());
+    let linked = bare.account_link("alice", &K, true).unwrap();
+    assert!(matches!(linked, LinkOutcome::Linked(_)));
+    assert_eq!(left(), [true, true]);
+    assert_eq!(s.core.claim_at_login("alice", &K).unwrap(), 1);
+    assert_eq!(left(), [false, false]);
+}
+
+/// A login as its account now stands.
+fn logged_in(s: &Served, login: &str) -> crate::Uid {
+    let read = s.accounts.stamped(login);
+    let info = crate::roster::AttachInfo {
+        identity: read.account.identity.fingerprint,
+        has_inbox: read.account.has_inbox,
+        ..crate::roster::test_attach_info(login, read.account.access)
+    };
+    let account = Some(Box::new(read));
+    let (uid, _) = (s.core.attach(crate::roster::AttachInfo { account, ..info })).unwrap();
+    s.core.announce(uid);
+    uid
+}
+
+/// A blocked account sheds the block by no order of giving its identity up
+/// and linking another, and an account the identity is linked to next is
+/// blocked by it; each block is lifted on its own.
+#[test]
+fn a_block_outlasts_every_change_of_the_blockeds_link() {
+    use crate::relationships::RelationshipStore;
+    const K: [u8; 32] = [1; 32];
+    const K2: [u8; 32] = [2; 32];
+    let s = served();
+    let root = logged_in(&s, "root");
+    let blocked = |login: &str| {
+        let from = logged_in(&s, login);
+        let hi = || "hi".to_string();
+        let by_login = s.core.msg_login(from, "root", hi(), None, None).err();
+        let by_uid = s.core.msg(from, root, hi(), None, None).err();
+        assert_eq!(by_login, by_uid, "{login}");
+        by_login == Some(crate::ChatError::Blocked)
+    };
+    let unlink = |fp: &[u8; 32]| {
+        let unlinked = s.core.account_unlink(fp, None).unwrap();
+        assert!(matches!(unlinked, UnlinkOutcome::Unlinked(_)));
+    };
+    let link = |login: &str, fp: &[u8; 32]| {
+        let linked = s.core.account_link(login, fp, true).unwrap();
+        assert!(matches!(linked, LinkOutcome::Linked(_)));
+    };
+    assert!(!blocked("bob"));
+    s.core.inbox_block(root, "bob", true).unwrap();
+    assert!(blocked("bob"));
+    unlink(&K);
+    assert!(blocked("bob"), "unlinked");
+    link("bob", &K2);
+    assert!(blocked("bob"), "another key linked");
+    unlink(&K2);
+    assert!(blocked("bob"), "and given up");
+    link("bob", &K);
+    assert!(blocked("bob"), "the first linked again");
+    unlink(&K);
+    assert!(!blocked("alice"));
+    link("alice", &K);
+    assert!(blocked("alice"), "whoever the key is linked to");
+
+    s.core.inbox_block(root, "bob", false).unwrap();
+    assert!(!blocked("bob"), "lifted");
+    assert!(blocked("alice"), "the key's still stands");
+    s.core.inbox_block(root, "alice", false).unwrap();
+    assert!(!blocked("alice"));
+    let left = s.store.relationships.blocked(&Mailbox::login("root"));
+    assert_eq!(left.unwrap(), [Mailbox::identified("bob", K2)]);
+}
+
+/// A block placed under an identity its blocker has since given up holds
+/// once the blocker links it again, whatever the blocked unlinked between.
+#[test]
+fn a_block_outlasts_an_unlink_made_while_its_blocker_was_unlinked() {
+    use crate::relationships::RelationshipStore;
+    const K: [u8; 32] = [1; 32];
+    const A: [u8; 32] = [2; 32];
+    let s = served();
+    s.core.account_link("alice", &A, true).unwrap();
+    let alice = logged_in(&s, "alice");
+    s.core.inbox_block(alice, "bob", true).unwrap();
+    s.core.account_unlink(&A, None).unwrap();
+    s.core.account_unlink(&K, None).unwrap();
+    s.core.account_link("alice", &A, true).unwrap();
+    let blocks = |m: &Mailbox| {
+        let alice = Mailbox::identified("alice", A);
+        s.store.relationships.is_blocked(&alice, m).unwrap()
+    };
+    assert!(blocks(&Mailbox::login("bob")));
+    assert!(blocks(&Mailbox::identified("bob", K)));
+}
+
+/// An unlink that cannot read who blocks the key gives nothing up.
+#[test]
+fn an_unlink_that_cannot_read_the_blocks_of_its_key_is_refused() {
+    const K: [u8; 32] = [1; 32];
+    let s = served();
+    s.core.inbox_block(s.sessions[0].0, "bob", true).unwrap();
+    let before = state(&s);
+    s.relationships.fail_nth(1);
+    assert!(s.core.account_unlink(&K, None).is_err());
+    assert!(s.relationships.failed().is_some());
+    s.relationships.fail_nth(0);
+    assert_eq!(state(&s), before);
+    assert!(s.core.account_unlink(&K, None).is_ok());
 }

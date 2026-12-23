@@ -56,7 +56,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use hl_identity::friendship::Pair;
 use hl_identity::{
@@ -314,9 +314,9 @@ enum Step {
     },
     /// The party's roster filled to its cap with requests to accounts the
     /// run never names otherwise, which a clock move lapses, or with
-    /// blocks of them; only where rosters hold [`CROWDED`] entries.
+    /// approvals of them; only where rosters hold [`CROWDED`] entries.
     Crowd {
-        block: bool,
+        approve: bool,
     },
 }
 
@@ -406,7 +406,7 @@ impl Step {
             28 => Step::RevokeIdentity,
             // A field no sequence found before draws.
             30 if (arg >> 2) & 7 == 6 => Step::Crowd {
-                block: arg & 1 == 1,
+                approve: arg & 1 == 1,
             },
             30 => Step::Alias { set: arg & 1 == 1 },
             _ => Step::Rotate {
@@ -562,14 +562,14 @@ fn crowd_out(
     me: &Mailbox,
     from: usize,
     n: usize,
-    block: bool,
+    approve: bool,
     at: std::time::SystemTime,
     lapse: Duration,
 ) {
     for k in from..from + n {
         let other = Mailbox::login(format!("crowd{k}"));
-        if block {
-            store.set_blocked(me, &other, true, at).unwrap();
+        if approve {
+            store.approve(me, &other, at).unwrap();
         } else {
             let asked = PendingOut {
                 sent_at: at,
@@ -836,6 +836,34 @@ impl Run {
         (self.accounts.read_account(LOGINS[p])).is_ok_and(|a| a.identity.fingerprint.is_some())
     }
 
+    /// Who each party's account blocks of the other's, as mail between
+    /// them now would be judged, with the blocker's mailbox.
+    fn blocking(&self) -> [Option<Mailbox>; 2] {
+        let of = [0, 1].map(|q| self.account_mailbox(q));
+        [0, 1].map(|q| {
+            let (me, them) = (of[q].clone()?, of[1 - q].as_ref()?);
+            (self.store.is_blocked(&me, them).unwrap()).then_some(me)
+        })
+    }
+
+    /// Nobody sheds a block of it: each of `before`'s stands but one its
+    /// blocker lifted, left with the identity it gave up, or whose either
+    /// party's account is gone.
+    fn blocks_stand(&self, step: Step, p: usize, before: [Option<Mailbox>; 2], what: &str) {
+        for (q, had) in before.into_iter().enumerate() {
+            let Some(had) = had else { continue };
+            let lifted = matches!(step, Step::Unblock) && p == q;
+            let gave_up = had.fingerprint.is_some() && !self.linked(q);
+            let gone = (0..2).any(|q| self.account_mailbox(q).is_none());
+            assert!(
+                lifted || gave_up || gone || self.blocking()[q].is_some(),
+                "{what}: {} shed {}'s block",
+                LOGINS[1 - q],
+                LOGINS[q]
+            );
+        }
+    }
+
     /// `p`'s account's mailbox, while it has one.
     fn account_mailbox(&self, p: usize) -> Option<Mailbox> {
         let account = self.accounts.read_account(LOGINS[p]).ok()?;
@@ -843,26 +871,6 @@ impl Run {
             login: account.login,
             fingerprint: account.identity.fingerprint,
         })
-    }
-
-    /// What a failed unlink's commit must leave as it was, beside the
-    /// rows it owed and its orphan: the accounts and their jobs, each
-    /// party's mail, the pair's rows and pending state, and the friend
-    /// state the core holds.
-    fn rest(&self) -> String {
-        let jobs = StoreName::ALL.map(|s| self.db.jobs(s, 0).unwrap());
-        let mail: Vec<usize> = (0..2)
-            .map(|q| self.mailbox(q))
-            .chain([Mailbox::login("carol")])
-            .map(|m| self.inbox.purge_count(&m).unwrap())
-            .collect();
-        format!(
-            "{:?}\n{jobs:?}\n{mail:?}\n{:?}\n{:?}\n{}",
-            self.db.load().unwrap(),
-            self.pairing(),
-            self.waiting(),
-            self.core.friend_state()
-        )
     }
 
     /// [`Step::Tick`]: whether any job was recorded done.
@@ -1257,7 +1265,7 @@ impl Run {
             }
             Step::Decline => core.friend_answer(uid, other, false, None).is_ok(),
             Step::Alias { set } => core.friend_alias(uid, other, set.then_some("pal")).is_ok(),
-            Step::Crowd { block } => {
+            Step::Crowd { approve } => {
                 let (me, wall) = (self.mailbox(p), core.clock.wall());
                 let held = self.store.roster_size(&me, wall).unwrap();
                 let n = self.policy.max_roster.saturating_sub(held);
@@ -1265,7 +1273,7 @@ impl Run {
                     return false;
                 }
                 let lapse = self.policy.request_retention;
-                crowd_out(&*self.store, &me, self.filled_with, n, block, wall, lapse);
+                crowd_out(&*self.store, &me, self.filled_with, n, approve, wall, lapse);
                 self.filled_with += n;
                 true
             }
@@ -1798,10 +1806,9 @@ impl Run {
         // A device still refused stays signed out, its slot holding uid 0,
         // which no core hands out, so it reads as ended whatever core runs.
         let who = &self.people[p];
-        // Each frontend claims a linked account's rows at every login, so
-        // a claim a link left unfinished is finished there.
+        // As each frontend claims a linked account's rows at every login.
         if self.linked(p) {
-            self.core.inbox_claim(LOGINS[p], &who.fp());
+            (self.core.claim_at_login(LOGINS[p], &who.fp())).expect("a claim");
         }
         self.ended.insert(0);
         for d in 0..2 {
@@ -1824,13 +1831,10 @@ impl Run {
         self.resync(p);
     }
 
-    /// `p`'s account gives up its link to `fp`, as the identity layer
-    /// unlinks: refused where its drops cannot be owed.
+    /// `p`'s account gives up its link to `fp`: refused where the commit
+    /// fails.
     fn unlink(&mut self, p: usize, fp: &[u8; 32]) -> bool {
-        let unlinked = self.core.friendships_unlinking(fp, |owe| {
-            let owe = || owe().map_err(|e| crate::AuthError::Backend(e.to_string()));
-            self.accounts.unlink_identity(fp, &owe)
-        });
+        let unlinked = self.core.account_unlink(fp, None);
         let unlinked = matches!(unlinked, Ok(UnlinkOutcome::Unlinked(_)));
         if unlinked {
             self.unlinking.push(*fp);
@@ -1923,21 +1927,18 @@ impl Run {
         );
     }
 
-    /// `p`'s account links `fp` again, as the identity layer links, and
-    /// claims what its login kept.
-    /// Whether it was written: only a failing commit refuses it.
+    /// `p`'s account links `fp` again, claiming what its login kept.
+    /// Whether it was written: only a failing commit, or a failing read of
+    /// what it settles, refuses it.
     fn relink(&self, p: usize, fp: &[u8; 32]) -> bool {
-        let linked = (self.core).friendships_linking(fp, || {
-            self.accounts.link_identity(LOGINS[p], fp, &|| Ok(()))
-        });
-        if linked.is_err() && self.db_fail.failed() {
+        let linked = self.core.account_link(LOGINS[p], fp, true);
+        if linked.is_err() && (self.db_fail.failed() || self.fail.has_failed()) {
             return false;
         }
         assert!(
             matches!(linked, Ok(LinkOutcome::Linked(_))),
-            "the link is written: {linked:?}"
+            "the link is written"
         );
-        self.core.inbox_claim(LOGINS[p], fp);
         true
     }
 
@@ -2379,6 +2380,7 @@ impl Run {
         let upgrading = self.upgrading_now();
         let orphaned = self.orphaned();
         self.purged_linked = false;
+        let blocking = self.blocking();
         let ok = self.act(step, p, d);
         self.calls = self.fail.take_log();
         self.retired(orphaned);
@@ -2402,6 +2404,8 @@ impl Run {
             _ => failure,
         };
         let what = format!("{step:?} by {} on device {d}, {failure:?}", LOGINS[p]);
+
+        self.blocks_stand(step, p, blocking, &what);
 
         // An ask with an offer, from a party with nothing to the other,
         // answered and told alike whether or not it was taken as an
@@ -3524,6 +3528,8 @@ fn try_attach(
 /// over a restart, beside an offer made after it before any list was read
 /// again; and a request its sender's unlink drops, its offer with it.
 pub const FOUND: &[&[u32]] = &[
+    // An unlink by someone blocked under an alias.
+    &[2603666334, 2470604657, 2343504214, 201832562],
     &[1519627266, 1929379840, 3054421803],
     &[438445040, 1676041906, 1998886976, 2415919104, 2986571058],
     &[1073741952, 1073741843, 1073741988],
@@ -3805,12 +3811,6 @@ pub fn run_failing_each_call(new_store: &dyn Fn() -> (Stores, Dump), steps: &[u3
                 run.fail.fail_nth(0);
                 run.fail.failed();
                 run.db_fail.fail_nth(0);
-                if how == 2 {
-                    // What the steps before left due, or could only keep in
-                    // memory, done before the tick after a failed commit is
-                    // held to what that commit left.
-                    run.core.owed_tick();
-                }
                 run.resync(0);
                 run.resync(1);
                 run.told();
@@ -3818,10 +3818,6 @@ pub fn run_failing_each_call(new_store: &dyn Fn() -> (Stores, Dump), steps: &[u3
                 run.upgrading = run.upgrading_now();
                 let held = |run: &Run| format!("{}\n{}", dump(), run.core.friend_state());
                 let before = held(&run);
-                let wall = run.core.clock.wall() + Duration::from_secs(365 * DAY);
-                let owed_before = run.store.owed().unwrap();
-                let orphans_before = run.store.orphans(wall).unwrap();
-                let rest_before = run.rest();
                 match how {
                     0 => run.fail.fail_nth(k),
                     1 => run.fail.fail_write_part(k),
@@ -3848,56 +3844,6 @@ pub fn run_failing_each_call(new_store: &dyn Fn() -> (Stores, Dump), steps: &[u3
                 let what = format!("{what} after {writes:?}");
                 if how == 2 {
                     checked[i] += 1;
-                }
-                // An unlink writes what it owes, and its orphan, before its
-                // account commit: one whose commit fails leaves those alone,
-                // the owed rows drained by the next tick and the orphan
-                // retiring nothing while the link stands.
-                if how == 2 && !ok && matches!(step, Step::Link | Step::Unlink) {
-                    let fp = run.people[p].fp();
-                    let new = |owed: Vec<Owed>| -> Vec<(Work, Cause)> {
-                        (owed.into_iter())
-                            .filter(|o| !owed_before.iter().any(|b| b.id == o.id))
-                            .map(|o| (o.work, o.cause))
-                            .collect()
-                    };
-                    let owes = new(run.store.owed().unwrap());
-                    let want = vec![
-                        (Work::DropOffersNaming(fp), Cause::Unlinked),
-                        (Work::DropPresentationsOf(fp), Cause::Unlinked),
-                    ];
-                    assert_eq!(owes, want, "{what}: owed");
-                    let orphans = run.store.orphans(wall).unwrap();
-                    let orphaned: Vec<[u8; 32]> = (orphans.iter())
-                        .filter(|(k, _)| !orphans_before.iter().any(|(b, _)| b == k))
-                        .map(|(k, _)| *k)
-                        .collect();
-                    let again = orphans_before.iter().any(|(k, _)| *k == fp);
-                    let want: Vec<[u8; 32]> = if again { vec![] } else { vec![fp] };
-                    assert_eq!(orphaned, want, "{what}: orphaned");
-                    assert!(run.linked(p), "{what}: the link stands");
-                    run.core.owed_tick();
-                    assert_eq!(
-                        run.store.owed().unwrap(),
-                        owed_before,
-                        "{what}: after a tick"
-                    );
-                    // The orphan's clock retires nothing while the link
-                    // stands: the tick past its window unorphans it.
-                    assert!(!run.core.retire_owed(&fp, wall).unwrap(), "{what}");
-                    let others = |o: Vec<([u8; 32], SystemTime)>| {
-                        o.into_iter().filter(|(k, _)| *k != fp).collect::<Vec<_>>()
-                    };
-                    let orphans = others(run.store.orphans(wall).unwrap());
-                    assert_eq!(orphans, others(orphans_before.clone()), "{what}");
-                    assert_eq!(run.rest(), rest_before, "{what}: an error left a change");
-                    let told = run.told();
-                    assert!(
-                        told.iter().flatten().all(Vec::is_empty) && run.requested == 0,
-                        "{what}: an error told {told:?}, and {} requests",
-                        run.requested
-                    );
-                    continue;
                 }
                 if !ok && !run.refused_over {
                     assert_eq!(held(&run), before, "{what}: an error left a change");

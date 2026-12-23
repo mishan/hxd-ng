@@ -625,7 +625,7 @@ fn linking_an_identity_takes_the_subscriptions_along() {
     let s = Server::new(NotifyPolicy::default());
     let fp = [9u8; 32];
     let root = s.post_as("alice", None, "a question");
-    s.core.inbox_claim("alice", &fp);
+    s.core.news_subs_claim("alice", &fp);
     // As the file backend answers once the link is in alice's file.
     s.dir.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp);
 

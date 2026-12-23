@@ -28,6 +28,7 @@ pub fn run(new_store: &dyn Fn() -> Box<dyn RelationshipStore>) {
     a_friendship_is_one_id_for_the_pair_and_never_reused(&*new_store());
     an_approval_is_its_approvers_alone(&*new_store());
     a_friendship_ends_the_pairs_approvals(&*new_store());
+    a_block_alone_takes_no_place_in_the_roster(&*new_store());
     an_alias_lives_only_beside_a_friendship_or_a_block(&*new_store());
     what_lapses_reads_as_gone_and_counts_for_nothing(&*new_store());
     a_hold_matches_either_key_and_lapses(&*new_store());
@@ -1310,6 +1311,20 @@ fn an_approval_is_its_approvers_alone(s: &dyn RelationshipStore) {
     assert_eq!(s.end_approval(&me, &stranger).unwrap(), Some(id));
     assert_eq!(s.end_approval(&me, &stranger).unwrap(), None);
     assert_ne!(s.approve(&me, &stranger, at(4)).unwrap(), id, "{case}");
+}
+
+fn a_block_alone_takes_no_place_in_the_roster(s: &dyn RelationshipStore) {
+    let case = "a_block_alone_takes_no_place_in_the_roster";
+    let (me, them) = (Mailbox::login("me"), Mailbox::login("them"));
+    s.set_blocked(&me, &them, true, at(1)).unwrap();
+    assert!(s.relationship(&me, &them, at(2)).unwrap().is_some());
+    assert_eq!(s.roster_size(&me, at(2)).unwrap(), 0, "{case}");
+    let ignore = Ignore {
+        mode: IgnoreMode::All,
+        until: None,
+    };
+    s.set_ignore(&me, &them, Some(&ignore)).unwrap();
+    assert_eq!(s.roster_size(&me, at(2)).unwrap(), 1, "{case}: an ignore");
 }
 
 fn an_alias_lives_only_beside_a_friendship_or_a_block(s: &dyn RelationshipStore) {

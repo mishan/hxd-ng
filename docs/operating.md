@@ -1439,7 +1439,7 @@ needs `[inbox]`, which keeps the messages. Only accounts holding
 ```toml
 [messaging]
 enabled = true
-max_roster = 500             # friends, blocks, approvals and requests sent, per account
+max_roster = 500             # friends, approvals, ignores and requests sent, per account
 max_message_bytes = 4096     # an instant message's text
 request_messages = 5         # message requests one sender sends one recipient
 requests_per_day = 20        # distinct people one account sends requests in a day

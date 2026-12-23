@@ -503,7 +503,7 @@ sites:
 - **Deleting an account unregisters its devices** (`inbox_purge`'s twin).
 - **Linking an identity moves them from `hx-l-` to `hx-f-`.** That means
   an `/unsubscribe` and a `/subscribe` per device, which the gateway can do
-  because its device index holds each triple (`inbox_claim`'s twin).
+  because its device index holds each triple (a claim's twin).
 - **A rename by an operator is a deletion and a registration** as far as
   the gateway is concerned. The devices re-register at their next login.
 

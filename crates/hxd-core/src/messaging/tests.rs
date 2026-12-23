@@ -59,6 +59,8 @@ pub(super) struct Server {
     /// What the core reaches `rel` through, to fail a call of it.
     pub(super) fail: Arc<crate::relationships::failing::Failing>,
     pub(super) inbox: Arc<MemoryStore>,
+    /// What `rel` and `inbox` are of.
+    pub(super) db: Arc<MemoryDb>,
 }
 
 pub(super) fn server_with(policy: MessagingPolicy, accounts: &[(&str, AccessBits)]) -> Server {
@@ -85,8 +87,8 @@ pub(super) fn server_of(
     inbox_policy: InboxPolicy,
     gateway: Option<Arc<dyn crate::NotificationGateway>>,
 ) -> Server {
-    let rel = Arc::new(MemoryRelationships::new());
-    let inbox = Arc::new(MemoryStore::gated(rel.clone()));
+    let db = Arc::new(MemoryDb::new());
+    let (rel, inbox) = (db.relationships.clone(), db.inbox.clone());
     let fail = Arc::new(crate::relationships::failing::Failing::new(rel.clone()));
     let mut core = Core::new()
         .with_inbox(inbox.clone(), Arc::new(dir), inbox_policy)
@@ -103,6 +105,7 @@ pub(super) fn server_of(
         rel,
         fail,
         inbox,
+        db,
     }
 }
 
@@ -773,11 +776,14 @@ fn friend_requests_are_bounded_by_what_was_sent() {
         Err(MessagingError::RateLimited)
     );
 
+    let now = std::time::SystemTime::now();
     // A waiting request takes no place in the recipient's roster, so
     // accepting it at the cap is refused and leaves it waiting.
     s.core.friend_add(d, "bob", None).unwrap();
     s.core.friend_add(d, "carol", None).unwrap();
-    s.core.inbox_block(d, "erin", true).unwrap();
+    (s.rel
+        .approve(&Mailbox::login("dave"), &Mailbox::login("erin"), now))
+    .unwrap();
     assert_eq!(
         s.core.friend_respond(d, "alice", true),
         Err(MessagingError::RosterFull)
@@ -840,7 +846,7 @@ fn a_claim_that_folds_a_block_beside_a_friendship_ends_it() {
     s.rel.set_blocked(&alice_fp, &bob, true, now).unwrap();
     let (b, mut rb) = messenger(&s.core, "bob");
 
-    s.core.inbox_claim("alice", &[7u8; 32]);
+    s.core.claim_on(&s.db, "alice", &[7u8; 32]);
     assert_eq!(
         entries(&drain(&mut rb)),
         [("alice".into(), RosterState::Removed)]
@@ -891,7 +897,7 @@ fn a_claim_settles_a_fold_in_a_row_that_names_it_alone() {
         drain(&mut ra);
         let (_b, mut rb) = messenger(&s.core, "bob");
 
-        s.core.inbox_claim("alice", &[7u8; 32]);
+        s.core.claim_on(&s.db, "alice", &[7u8; 32]);
         let row = s.rel.relationship(&bob, &alice_fp, now).unwrap().unwrap();
         assert!(row.blocked_at.is_some(), "the block");
         assert_eq!(row.pending_out, None, "the request beside it");
@@ -940,7 +946,7 @@ fn a_claim_restamps_what_was_sent_on_a_friendship_it_merged() {
             10,
         )
         .unwrap();
-    s.core.inbox_claim("alice", &[7u8; 32]);
+    s.core.claim_on(&s.db, "alice", &[7u8; 32]);
     assert_eq!(s.inbox.all()[0].friendship, Some(SentOn::Relation(kept)));
 }
 
@@ -2468,7 +2474,7 @@ fn a_claim_rekeys_its_friends_presence() {
     let (b, mut rb) = messenger(&s.core, "bob");
     friends(&s, a, &mut ra, b, &mut rb);
     s.core.end_session(a);
-    s.core.inbox_claim("alice", &fp);
+    s.core.claim_on(&s.db, "alice", &fp);
     let (a, mut ra) = attach_identified(&s.core, "alice", fp);
     s.core.friends_roster(a).unwrap();
     drain(&mut ra);
@@ -2741,9 +2747,9 @@ fn an_unfriend_beside_a_claim_leaves_the_roster_as_the_store() {
     let (b, _rb) = messenger(&s.core, "bob");
     let unfriended = beside(
         || {
-            s.core.inbox_claim("alice", &fp);
+            s.core.claim_on(&s.db, "alice", &fp);
         },
-        s.fail.park.arm("claim"),
+        s.fail.park.arm("relationships"),
         || s.core.friend_unfriend(b, "alice", None),
     );
     assert_eq!(unfriended, Ok(()));
@@ -3029,22 +3035,6 @@ fn a_session_of_the_old_key_is_ended_once_and_takes_no_place_in_presence() {
             .is_none_or(|e| !e.uids.contains(&pending)),
         "no place under the old key"
     );
-}
-
-#[test]
-fn a_claim_with_nothing_keyed_by_the_login_alone_waits_on_no_friendship_act() {
-    let s = server(&["alice"]);
-    let writing = s.core.friend_writes();
-    let core = s.core.clone();
-    let claim = std::thread::spawn(move || core.inbox_claim("alice", &[7; 32]));
-    let until = std::time::Instant::now() + Duration::from_secs(2);
-    while !claim.is_finished() && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let finished = claim.is_finished();
-    drop(writing);
-    claim.join().unwrap();
-    assert!(finished, "a routine login's claim takes no hold");
 }
 
 #[test]
@@ -4374,8 +4364,8 @@ fn reacting_on(
 ) -> Server {
     let bits = messaging_bits().with(bit::SEND_CHAT);
     let dir = Directory(logins.iter().map(|l| (Mailbox::login(*l), bits)).collect());
-    let rel = Arc::new(MemoryRelationships::new());
-    let inbox = Arc::new(MemoryStore::gated(rel.clone()));
+    let db = Arc::new(MemoryDb::new());
+    let (rel, inbox) = (db.relationships.clone(), db.inbox.clone());
     let fail = Arc::new(crate::relationships::failing::Failing::new(rel.clone()));
     let mut core = Core::new()
         .with_inbox(inbox.clone(), Arc::new(dir), InboxPolicy::default())
@@ -4390,6 +4380,7 @@ fn reacting_on(
         rel,
         fail,
         inbox,
+        db,
     }
 }
 
@@ -4873,7 +4864,7 @@ fn waiting_im_reactions_follow_a_link() {
     s.core
         .react_im(a, &im_on("bob", 1), "bob", &thumbs, true)
         .unwrap();
-    s.core.inbox_claim("bob", &[1; 32]);
+    s.core.claim_on(&s.db, "bob", &[1; 32]);
     let (_, got) = identified_reading(&s.core, "bob", [1; 32]);
     assert_eq!(heard(got), [guid(1)], "the link");
 }
@@ -5152,7 +5143,7 @@ fn deleting_with(
         .with_relationships(fail.clone())
         .with_messaging(policy())
         .with_admin(accounts.clone());
-    let core = with(core).with_job_writers(db, stores);
+    let core = with(core).with_job_writers(db.clone(), stores);
     accounts
         .install_through(core.job_outbox().unwrap())
         .unwrap();
@@ -5161,6 +5152,7 @@ fn deleting_with(
         rel,
         fail,
         inbox,
+        db,
     };
     let (r, _) = attach_as(&s.core, "root", root, "10.0.0.9");
     (s, accounts, r)
@@ -5345,11 +5337,11 @@ fn stored_under(s: &Server, of: &Mailbox) -> String {
 #[test]
 fn an_unlinked_identitys_session_writes_nothing_more_under_it() {
     let bob = Mailbox::identified("bob", [7; 32]);
-    let (s, accounts, _) = deleting(bob.clone());
+    let (s, _, _) = deleting(bob.clone());
     let (a, _ra) = messenger(&s.core, "alice");
     let (b, _rb) = session_of(&s.core, &bob);
     let before = stored_under(&s, &bob);
-    unlink(&s, &accounts, &[7; 32]);
+    unlink(&s, &[7; 32]);
     assert_eq!(stale_acts(&s, b), [""; 0], "every act refused");
     assert_eq!(
         stored_under(&s, &bob),
@@ -5371,18 +5363,37 @@ fn an_unlinked_identitys_session_writes_nothing_more_under_it() {
     assert_eq!(sent.map(|_| ()), given_up, "to a private message too");
 }
 
+/// An unlink's copy of a block ends what its account's login alone had with
+/// the blocker, as a block does, and shows the blocker the new entry.
+#[test]
+fn an_unlinks_copy_of_a_block_ends_what_the_login_had_and_is_told() {
+    let bob = Mailbox::identified("bob", [7; 32]);
+    let (s, _, _) = deleting(bob.clone());
+    let (a, mut ra) = messenger(&s.core, "alice");
+    let (alice, bare) = (Mailbox::login("alice"), Mailbox::login("bob"));
+    let now = std::time::SystemTime::now();
+    s.core.inbox_block(a, "bob", true).unwrap();
+    s.rel.befriend(&alice, &bare, now).unwrap();
+    drain(&mut ra);
+    unlink(&s, &[7; 32]);
+    let told = [("bob".to_string(), RosterState::Blocked)];
+    assert_eq!(entries(&drain(&mut ra)), told);
+    let row = |x, y| s.rel.relationship(x, y, now).unwrap();
+    let kept = row(&alice, &bare).unwrap();
+    assert!(kept.blocked_at.is_some() && kept.friendship.is_none());
+    assert_eq!(row(&bare, &alice), None);
+    assert!(s.rel.is_blocked(&alice, &bob).unwrap(), "the key's stands");
+}
+
 /// The key `fp` unlinked from its account, as the identity layer unlinks.
-fn unlink(s: &Server, accounts: &Accounts, fp: &[u8; 32]) {
-    let unlinked = s.core.friendships_unlinking(fp, |owe| {
-        let owe = || owe().map_err(|e| crate::AuthError::Backend(e.to_string()));
-        accounts.unlink_identity(fp, &owe)
-    });
+fn unlink(s: &Server, fp: &[u8; 32]) {
+    let unlinked = s.core.account_unlink(fp, None);
     assert!(matches!(unlinked, Ok(crate::UnlinkOutcome::Unlinked(_))));
 }
 
 /// The key `fp` linked to `login`, as the identity layer links.
-fn link(s: &Server, accounts: &Accounts, login: &str, fp: &[u8; 32]) {
-    let linked = (s.core).friendships_linking(fp, || accounts.link_identity(login, fp, &|| Ok(())));
+fn link(s: &Server, login: &str, fp: &[u8; 32]) {
+    let linked = s.core.account_link(login, fp, true);
     assert!(matches!(linked, Ok(crate::LinkOutcome::Linked(_))));
 }
 
@@ -5424,7 +5435,7 @@ fn a_session_acts_under_its_key_only_while_its_account_links_it() {
                 Err(MessagingError::NotDeviceProved),
                 "never linked"
             );
-            link(&s, &accounts, "bob", &KEY);
+            link(&s, "bob", &KEY);
             s.core.announce(b);
             s.core.friends_roster(b).unwrap();
             b
@@ -5439,9 +5450,9 @@ fn a_session_acts_under_its_key_only_while_its_account_links_it() {
             s.core.set_presence(b, away)
         };
         assert_eq!(act(), Ok(()), "its account's key, proved {proves}");
-        unlink(&s, &accounts, &KEY);
+        unlink(&s, &KEY);
         assert_eq!(act(), Err(MessagingError::NotDeviceProved), "given up");
-        link(&s, &accounts, "bob", &KEY);
+        link(&s, "bob", &KEY);
         assert_eq!(act(), Ok(()), "linked again");
         // Whoever changed the link, and whether or not they told anyone.
         accounts.put(vec![crate::account_store::link::unlink("bob")]);
@@ -5454,7 +5465,7 @@ fn a_session_acts_under_its_key_only_while_its_account_links_it() {
 #[test]
 fn a_session_that_gave_up_its_key_sends_nothing_live_either() {
     let bob = Mailbox::identified("bob", [7; 32]);
-    let (s, accounts, _) = deleting_with(bob.clone(), JobStores::default(), |mut core| {
+    let (s, _, _) = deleting_with(bob.clone(), JobStores::default(), |mut core| {
         core.inbox_policy.max_sent_per_day = 1;
         core
     });
@@ -5463,7 +5474,7 @@ fn a_session_that_gave_up_its_key_sends_nothing_live_either() {
     let (b, _rb) = session_of(&s.core, &bob);
     let stored = s.core.msg(b, a, "stored".into(), None, None);
     assert!(stored.is_ok(), "{stored:?}");
-    unlink(&s, &accounts, &[7; 32]);
+    unlink(&s, &[7; 32]);
     for (to, path) in [(a, "past its quota"), (g, "to a guest")] {
         let sent = s.core.msg(b, to, "hi".into(), None, None);
         assert_eq!(
@@ -5759,7 +5770,7 @@ fn sending_to_bob(old: [u8; 32], send: &str) -> (Server, Arc<Accounts>, [Uid; 3]
 }
 
 #[test]
-fn a_send_that_found_its_recipient_before_a_rotation_or_a_delete_stores_nothing() {
+fn a_send_that_found_its_recipient_before_a_rotation_or_a_delete_strands_nothing() {
     let (old, new) = ([4u8; 32], [5u8; 32]);
     for act in ["rotate", "delete"] {
         for send in ["im", "pm by uid", "pm by login"] {
@@ -5783,8 +5794,15 @@ fn a_send_that_found_its_recipient_before_a_rotation_or_a_delete_stores_nothing(
                 parked.release();
                 sending.join().unwrap()
             });
-            assert!(refused, "{act}, {send}: refused as a recipient not there");
-            assert_eq!(s.inbox.all(), [], "{act}, {send}: nothing stored");
+            // Mail to an account by its login is stored for the key it
+            // links now; any other names who is there no more.
+            let follows = (act, send) == ("rotate", "pm by login");
+            assert_eq!(refused, !follows, "{act}, {send}");
+            let to: Vec<_> = (s.inbox.all().into_iter())
+                .map(|m| m.recipient.fingerprint)
+                .collect();
+            let want = if follows { vec![Some(new)] } else { vec![] };
+            assert_eq!(to, want, "{act}, {send}");
         }
     }
 }
@@ -5847,8 +5865,8 @@ fn what_a_session_makes_keeps_the_identity_it_proved_and_no_other() {
             (Mailbox::identified("carol", key(3)), messaging_bits()),
             (Mailbox::identified("dave", key(4)), mail_only),
         ]);
-        let rel = Arc::new(MemoryRelationships::new());
-        let inbox = Arc::new(MemoryStore::gated(rel.clone()));
+        let db = Arc::new(MemoryDb::new());
+        let (rel, inbox) = (db.relationships.clone(), db.inbox.clone());
         let fail = Arc::new(crate::relationships::failing::Failing::new(rel.clone()));
         let log = Arc::new(crate::history::MemoryLog::default());
         let core = Core::new()
@@ -5861,6 +5879,7 @@ fn what_a_session_makes_keeps_the_identity_it_proved_and_no_other() {
             rel,
             fail,
             inbox,
+            db,
         };
         let (a, mut ra) = attach_identified_on(&s.core, "alice", key(1), transport);
         s.core.friends_roster(a).unwrap();

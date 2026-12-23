@@ -167,15 +167,13 @@ elsewhere.** `Core` spells each of them so the identity work calls the
 domain rather than the store, and so the calls cannot skip the §6.2
 locking discipline.
 
-- **Linking an identity must call `claim`** (`Core::inbox_claim`). Without
-  it, an account's mail is stranded the moment it gains an identity.
-  There are four link sites in the identity work — link-at-auth,
-  `/identity/link`, the tunnel's self-link, and account creation — and
-  the last has nothing to claim but calls anyway, so that "linking
-  claims" has no exceptions to remember. **Wired.** Three of them go
-  through `IdentityState::link_exclusive`, which is one place to forget
-  it rather than three; the fourth is the tunnel's, in the legacy
-  frontend's `reconcile_login`.
+- **Linking an identity must claim.** Without it, an account's mail is
+  stranded the moment it gains an identity. **Wired:** the claim is part
+  of the link's own commit (`Core::account_link`), which every link site
+  calls, so there is no link without it. An account made linking its
+  identity has nothing to claim. A session under no key that was up when
+  its account linked one still writes under the bare login, so each login
+  claims too (`Core::claim_at_login`).
 - **Rotating a key must call `rotate`** (`Core::rotate_identity`), which
   re-stamps mail in both directions and both sides of every block.
   Without it a rotated identity loses its mailbox, and — the worse half —
@@ -191,9 +189,9 @@ locking discipline.
   the mailbox key while it is still there and takes the fingerprint by
   hand when it is not.
 - **Unlinking owes the mail nothing**, and that is a decision rather
-  than an oversight; it owes the cursors one call, `Core::inbox_unlinked`,
-  which counts the bare login's mailbox on past the identity's so its
-  owner is never shown a place twice (§5). Mail is addressed to a person; under the strict rule the
+  than an oversight; its commit (`Core::account_unlink`) counts the bare
+  login's mailbox on past the identity's, so its owner is never shown a
+  place twice (§5). Mail is addressed to a person; under the strict rule the
   fingerprint *is* the person, so an account that gives up its link gives
   up the mailbox that link addressed, and that mail travels with the
   identity to wherever it links next. The alternative — an `unclaim` that
@@ -201,12 +199,12 @@ locking discipline.
   person's correspondence to whoever links to that account afterwards.
 
 An account's reactions on public lines (hotline-ng.md §7.3) are keyed
-by the same rule and ride the same calls: `inbox_claim` and
+by the same rule and ride the same calls: a link, a login's claim and
 `rotate_identity` move them, and `inbox_purge` and `hxd inbox purge`
 delete them. Its reactions on stored private messages (§5) are kept by
 the same rule in the store, whose `purge` takes them with the mailbox,
 those it made on anyone's mail too, and `hxd inbox purge --dry-run`
-counts them. `inbox_claim` and `rotate_identity` move them with the
+counts them. A claim and `rotate_identity` move them with the
 mail (`rekey_message_reactions`), under the lock a reaction to one is
 made under, so a reaction falls before the move and its rekey or after
 both.

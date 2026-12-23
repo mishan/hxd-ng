@@ -37,8 +37,8 @@ use tracing::warn;
 use crate::access::bit;
 use crate::inbox::{Mailbox, StoreError};
 use crate::relationships::{
-    AccountUpdate, Cause, Charge, Did, Ending, LedgerEntry, Left, Part, PendingOut, Profile,
-    RelationId, Relationship, RelationshipStore, Report, RequestKind, Requester, Work,
+    AccountUpdate, Charge, Did, Ended, Ending, LedgerEntry, Left, Part, PendingOut, Profile,
+    RelationId, Relationship, RelationshipStore, Report, RequestKind, Requester,
 };
 use crate::roster::{Announced, Event, RosterInner, SessionStatus, Uid, UserSession};
 use crate::Core;
@@ -68,8 +68,8 @@ pub(crate) type FriendWrites<'a> = crate::instrument::TimedGuard<'a, crate::rost
 pub struct MessagingPolicy {
     /// Off unless an operator turns it on, as the extension has it.
     pub enabled: bool,
-    /// `MaxRosterSize`: what an account's rows may hold, every state and
-    /// a request it sent counted, a request it was sent not.
+    /// `MaxRosterSize`: what an account's rows may hold, a block aside: a
+    /// request it sent counted, a request it was sent not.
     pub max_roster: usize,
     /// How long a friend request waits before it lapses, and a hold
     /// lasts (`request_retention_days`).
@@ -855,37 +855,6 @@ impl Core {
             }
             Some(_) => Ok(()),
         }
-    }
-
-    /// Claim what `claimed`'s login keeps alone for its fingerprint, and
-    /// settle the fold, under one hold. A login with nothing so keyed
-    /// takes none: a row written after the read is claimed at its next
-    /// login.
-    pub(crate) fn claim_relationships(&self, claimed: &Mailbox) {
-        let (Some(store), Some(fp)) = (self.relationships.as_ref(), claimed.fingerprint) else {
-            return;
-        };
-        let login = claimed.login.as_str();
-        match store.claimable(login) {
-            Ok(false) => return,
-            Ok(true) => {}
-            Err(e) => warn!("relationships: reading what {login} keeps alone: {e}"),
-        }
-        let writing = self.friend_writes();
-        // What the fold leaves to settle is owed in its step, and settled
-        // once it is.
-        let settling = [(Work::Settle(fp), Cause::Always)];
-        let rekeyed = match store.claim(login, &fp, &settling) {
-            Ok(rekeyed) => rekeyed,
-            Err(e) => {
-                warn!("relationships: claiming {login}'s: {e}");
-                return;
-            }
-        };
-        if let Err(e) = self.restamp(&rekeyed.merged) {
-            warn!("inbox: re-stamping {login}'s merged friendships: {e}");
-        }
-        self.claimed(&writing, claimed, &rekeyed.owed);
     }
 
     /// What follows a claim of `claimed`'s login for its fingerprint, under
@@ -1926,6 +1895,58 @@ impl Core {
             self.block_deletes_requests(blocker, blocked);
         }
         Ok(())
+    }
+
+    /// Every block of `key` as a block of `login` alone, at its time and
+    /// under its alias, which
+    /// the commit of the account's unlink writes: else the account sheds
+    /// each by giving the key up. Read under the hold that commit is made
+    /// in, which every block is written under.
+    pub(crate) fn blocks_kept(
+        &self,
+        login: &str,
+        key: &[u8; 32],
+    ) -> Result<(Vec<Part>, Report), StoreError> {
+        let mut report = Report {
+            pairs: Vec::new(),
+            now: self.clock.wall(),
+        };
+        let (mut parts, mut aliases) = (Vec::new(), Vec::new());
+        let Some(store) = self.relationships.as_ref() else {
+            return Ok((parts, report));
+        };
+        for row in store.naming(&Mailbox::identified(login, *key), report.now)? {
+            let Some(at) = row.blocked_at else { continue };
+            let end = Ending {
+                block: Some(at),
+                friendship: true,
+                ..Ending::default()
+            };
+            let bare = Mailbox::login(login);
+            if row.alias.is_some() {
+                aliases.push(Part::SetAlias(row.owner.clone(), bare.clone(), row.alias));
+            }
+            parts.push(Part::EndFriendship(row.owner.clone(), bare.clone(), end));
+            report.pairs.push((row.owner, bare));
+        }
+        parts.append(&mut aliases);
+        Ok((parts, report))
+    }
+
+    /// What [`Self::blocks_kept`] did told as [`Self::block_changed`] tells
+    /// a block: `did` begins with its answers, one for each of `left`.
+    pub(crate) fn tell_blocks_kept(&self, did: &[Did], left: &[Left]) {
+        for (did, left) in did.iter().zip(left) {
+            let Did::Ended(Ended { ended, .. }) = did else {
+                unreachable!("an ending answers what it ended");
+            };
+            if let Some(e) = ended {
+                let [a, b] = &e.parties;
+                self.roster.lock().unwrap().friends_changed(a, b, false);
+            }
+            self.tell_left(left, [true, ended.is_some()]);
+            self.block_deletes_requests(&left.pair[0], &left.pair[1]);
+        }
     }
 
     /// The fold a claim or a rotation made can leave a block beside a

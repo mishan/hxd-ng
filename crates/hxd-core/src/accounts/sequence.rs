@@ -38,8 +38,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use crate::access::bit;
 use crate::account::resolve::{AccountRow, Role};
 use crate::account::{
-    Account, AccountAdmin, AccountEdit, AuthBackend, AuthError, LinkOutcome, Proof, RoleEdit,
-    StampedAccount, UnlinkOutcome,
+    Account, AccountAdmin, AccountDirectory, AccountEdit, AuthBackend, AuthError, LinkOutcome,
+    Proof, RoleEdit, StampedAccount, UnlinkOutcome,
 };
 use crate::account_store::failing::Failing as AccountsFailing;
 use crate::account_store::{link, password, AccountStore, Committed, Snapshot, StoreTx, TxPart};
@@ -159,6 +159,10 @@ pub enum Step {
     /// The account's key unlinked while a login's claim for it is under
     /// way, then mail sent to the account.
     ClaimRacingUnlink,
+    /// Mail to the account by its login, its mailbox read before the
+    /// account's key is linked, or unlinked where it links one, and stored
+    /// after.
+    SendRacingLink,
     Restart,
     Tick,
     Clock(u64),
@@ -224,7 +228,8 @@ impl Step {
             // The rest are weights: what a drawn run needs often.
             18 | 19 => Step::Send { to: v % 2 == 0 },
             20 => Step::Block(v % 2 == 0),
-            21 | 22 => Step::ClaimRacingUnlink,
+            21 => Step::ClaimRacingUnlink,
+            22 => Step::SendRacingLink,
             23 | 24 => Step::Act(Act::Link),
             25 | 26 => Step::Login { right: true },
             _ => Step::Tick,
@@ -267,6 +272,8 @@ pub struct Ran {
     pub claimed: usize,
     /// Claims an unlink was offered in the middle of.
     pub raced: usize,
+    /// Sends a link or an unlink landed in the middle of.
+    pub crossed: usize,
     pub told: usize,
     pub quiet: usize,
     pub injected: usize,
@@ -293,6 +300,7 @@ impl Ran {
         self.mail += o.mail;
         self.claimed += o.claimed;
         self.raced += o.raced;
+        self.crossed += o.crossed;
         self.told += o.told;
         self.quiet += o.quiet;
         self.injected += o.injected;
@@ -340,6 +348,7 @@ impl Ran {
             mail,
             claimed,
             raced,
+            crossed,
             others: _,
             others_due: _,
             raw_commits,
@@ -362,6 +371,7 @@ impl Ran {
                 mail,
                 claimed,
                 raced,
+                crossed,
             ]
             .iter()
             .all(|n| *n > 0),
@@ -900,11 +910,13 @@ impl Run {
                 other => Err(e(&other.map(|_| "not unlinked"))),
             },
             Act::Link if self.ablated == Ablated::LinkClaimsAfter => {
-                let link = || (self.accounts).link_identity(login, &KEYS[who], &|| Ok(()));
-                (self.core.friendships_linking(&KEYS[who], link)).map_err(|x| e(&x))?;
+                self.accounts.put(vec![link::link(login, KEYS[who])]);
                 self.act(Act::Unlink, who)?;
                 self.send(who, true)?;
-                self.core.inbox_claim(login, &KEYS[who]);
+                self.accounts.put(vec![TxPart::Claim {
+                    login: login.into(),
+                    fp: KEYS[who],
+                }]);
                 Ok(())
             }
             Act::Link => match self.core.account_link(login, &KEYS[who], false) {
@@ -939,7 +951,7 @@ impl Run {
                 let prepared = self
                     .accounts
                     .prepare_import(row, Some(&pw), Some(KEYS[who]));
-                let made = (self.core).account_import_linked(prepared.map_err(|x| e(&x))?, false);
+                let made = (self.core).operator_account_import(prepared.map_err(|x| e(&x))?, false);
                 made.map_err(|x| e(&x))?;
                 self.passwords[who] = pw;
                 Ok(())
@@ -1248,6 +1260,7 @@ impl Run {
                 (run.core.inbox_block(uid, "root", on)).map_err(|e| format!("{e:?}"))
             }),
             Step::ClaimRacingUnlink => self.claim_racing_unlink(who),
+            Step::SendRacingLink => self.send_racing_link(who),
             Step::Restart => {
                 let clock = self.core.clock.clone();
                 let started = self.serve(clock.clone());
@@ -1321,6 +1334,42 @@ impl Run {
             assert!(refused || matches!(late, Ok(0)), "claiming late: {late:?}");
         }
         unlinked
+    }
+
+    /// Root's mail to `who` waiting, once it has read the account's
+    /// mailbox, while the account's key is linked or unlinked: refused by
+    /// that no more than it would be before or after.
+    fn send_racing_link(&mut self, who: usize) -> Result<(), String> {
+        let login = LOGINS[who];
+        let (core, root) = (self.core.clone(), self.root);
+        let links = self.links(who);
+        let body = format!("message {}", self.sent.len());
+        let says = body.clone();
+        let parked = self.accounts.park.arm("by login");
+        let (sent, crossed, changed) = std::thread::scope(|t| {
+            let sending = t.spawn(|| core.msg_login(root, login, says, None, None));
+            let arrived = parked.arrived_while(|| !sending.is_finished());
+            let act = if links { Act::Unlink } else { Act::Link };
+            let changed = self.checked(|run| run.act(act, who));
+            parked.release();
+            let crossed = arrived && changed.is_ok();
+            (sending.join().expect("the send"), crossed, changed)
+        });
+        self.ran.crossed += usize::from(crossed);
+        // Stored after the change it crossed, so never the key given up's.
+        self.sent.push(Sent {
+            who,
+            to: true,
+            body,
+            linked: links && !crossed,
+        });
+        let fair = matches!(sent, Ok(_) | Err(crate::ChatError::Blocked));
+        let known = self.accounts.inbox_account(login).is_some();
+        assert!(
+            fair || !known || self.injected(),
+            "{login}: mail refused for a link beside it: {sent:?}"
+        );
+        changed
     }
 
     /// Root's block of `who` waiting, once it has looked the account up,
@@ -1517,6 +1566,7 @@ const IMPORT_LINKED: u32 = 17;
 const SEND: u32 = 18;
 const BLOCK: u32 = 20;
 const CLAIM_RACING: u32 = 21;
+const SEND_RACING: u32 = 22;
 
 /// The fixed scenarios every store runs, by name: a login racing each
 /// act, by password and by key; a delete, its login
@@ -1646,6 +1696,14 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
             (step(LOGIN, 1, 0), OK),
             (step(CLAIM_RACING, 1, 0), OK),
             (step(CLAIM_RACING, 1, 0), Err("links no key")),
+            (step(TICK, 1, 0), OK),
+        ],
+    ),
+    (
+        "mail whose recipient links and unlinks as it is sent",
+        &[
+            (step(SEND_RACING, 1, 0), OK),
+            (step(SEND_RACING, 1, 0), OK),
             (step(TICK, 1, 0), OK),
         ],
     ),

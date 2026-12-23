@@ -833,8 +833,9 @@ pub trait RelationshipStore: Send + Sync + 'static {
         -> Result<Vec<Relationship>, StoreError>;
 
     /// What counts toward `owner`'s `MaxRosterSize`: each of its rows that
-    /// holds anything, a friendship, a block, an approval, a request it
-    /// sent or an ignore, once. Requests others sent it do not count.
+    /// holds a friendship, an approval, a request it sent or an ignore,
+    /// once. Requests others sent it do not count, nor does a block, which
+    /// the blocked can add to ([`crate::Core::account_unlink`]).
     fn roster_size(&self, owner: &Mailbox, now: SystemTime) -> Result<usize, StoreError>;
 
     /// Set or clear the alias. One is kept only beside a friendship or a
