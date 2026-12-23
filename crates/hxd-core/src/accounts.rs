@@ -517,9 +517,8 @@ impl Accounts {
 
     /// Whether a login that read `read` may attach a session acting under
     /// `key`: `Ok` with the account as it reads now where that has changed,
-    /// or why not. A link is judged by the session's key alone: a session
-    /// under none stands whatever its account links since, and one whose
-    /// account unlinked its key stands and makes no friend act.
+    /// or why not. The key is the one the account links, or none where it
+    /// links none: a change of the link ends the sessions of any other.
     ///
     /// Asked under the roster lock, so it reads memory alone and takes no
     /// lock another is taken under: a write swaps the view before it tells
@@ -544,8 +543,9 @@ impl Accounts {
         if entry.stored.cred_gen != stamp.cred_gen {
             return Err(AttachRefused::Account("its credentials changed"));
         }
-        if key.is_some() && entry.stored.fingerprint.is_some_and(|fp| Some(fp) != key) {
-            return Err(AttachRefused::Account("it links another key"));
+        // The guest's key is its transport's, which no account links.
+        if login != "guest" && entry.stored.fingerprint != key {
+            return Err(AttachRefused::Relinked);
         }
         Ok((entry.account != read.account).then(|| entry.account.clone()))
     }

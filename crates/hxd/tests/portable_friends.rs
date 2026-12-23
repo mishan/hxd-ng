@@ -851,47 +851,7 @@ async fn a_rotation_is_followed_and_its_friendships_move_to_the_successor() {
 }
 
 #[tokio::test]
-async fn an_unlinked_identity_makes_no_more_friendship_acts() {
-    let (alice, bob) = (person(1), person(2));
-    let d = tempfile::tempdir().unwrap();
-    let s = start(d.path(), &alice, &bob, false, true).await;
-    let mut alice0 = device(&s, &alice, 0, "alice").await;
-    let mut bob0 = device(&s, &bob, 0, "bob").await;
-    let f = befriend(&mut alice0, &mut bob0, &alice, &bob).await;
-    let t = token(&s, &alice, 1, &card(&alice, "alice"), json!({}))
-        .await
-        .unwrap();
-    let unlinked = http_as(s.ng, "/identity/unlink", b"", Some(&t)).await;
-    assert_eq!(unlinked["unlinked"], "alice", "{unlinked}");
-    let refused = ask(
-        &mut alice0,
-        "friendships_present",
-        json!({ "friendships": [b64(&f)] }),
-    )
-    .await;
-    assert_eq!(refused, Err("access_denied".to_string()));
-}
-
-#[tokio::test]
-async fn an_unlinked_identitys_session_asks_nobody_under_it() {
-    let (alice, bob) = (person(1), person(2));
-    let d = tempfile::tempdir().unwrap();
-    let s = start(d.path(), &alice, &bob, false, true).await;
-    let mut alice0 = device(&s, &alice, 0, "alice").await;
-    let mut bob0 = device(&s, &bob, 0, "bob").await;
-    let t = token(&s, &alice, 1, &card(&alice, "alice"), json!({}))
-        .await
-        .unwrap();
-    let unlinked = http_as(s.ng, "/identity/unlink", b"", Some(&t)).await;
-    assert_eq!(unlinked["unlinked"], "alice", "{unlinked}");
-    let refused = ask(&mut alice0, "friend_add", json!({ "login": "bob" })).await;
-    assert_eq!(refused, Err("access_denied".to_string()));
-    let listed = ok(&mut bob0, "friends", json!({})).await;
-    assert_eq!(listed["friends"], json!([]), "{listed}");
-}
-
-#[tokio::test]
-async fn a_request_an_unlink_leaves_unanswerable_is_told_gone_to_both_parties() {
+async fn a_request_an_unlink_leaves_unanswerable_is_told_gone_and_its_senders_session_ends() {
     let (alice, bob) = (person(1), person(2));
     let d = tempfile::tempdir().unwrap();
     let s = start(d.path(), &alice, &bob, false, true).await;
@@ -906,7 +866,8 @@ async fn a_request_an_unlink_leaves_unanswerable_is_told_gone_to_both_parties() 
     let unlinked = http_as(s.ng, "/identity/unlink", b"", Some(&t)).await;
     assert_eq!(unlinked["unlinked"], "alice", "{unlinked}");
     event(&mut bob0, "friend", |d| is_entry(d, "alice", "removed")).await;
-    event(&mut alice0, "friend", |d| is_entry(d, "bob", "removed")).await;
+    // Her session ends with the link, before it could be told.
+    event(&mut alice0, "kicked", |_| true).await;
     let listed = ok(&mut bob0, "friends", json!({})).await;
     assert_eq!(listed["friends"], json!([]), "{listed}");
 }

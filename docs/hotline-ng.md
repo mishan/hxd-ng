@@ -274,6 +274,7 @@ connection. Clients MUST answer pings (every WebSocket library does).
 | 1000 | `logout` | After the `logout` reply. |
 | 1000 | `kicked` | After the `kicked` event. |
 | 1000 | `ended` | After the `ended` event: another of the person's devices, or this one, ended it (§7.6). |
+| 1000 | `relinked` | After the `relinked` event: the account linked an identity or gave one up. The session is over; the client may log in again. |
 | 1008 | `replaced` | Another connection resumed this session (§2). |
 
 A connection closed for any other reason — a failed handshake, a dead
@@ -435,10 +436,12 @@ by a revocation is sent `kicked` while attached, but its resume is
 `revoked`, the answer its login would get, so a client learns the key
 is refused rather than taking it for a kick; one banned as well is
 `banned`. A session ended because its identity was frozen at its
-registrar, or its key was rotated away from, is `session_expired`: a
-freeze can be lifted, a successor logging in is the point of a
-rotation, and the next `auth` says which it was, `rotated` naming the
-successor (hotline-ng-identity.md §5.3).
+registrar, or its key was rotated away from, or its account's link
+changed, is `session_expired`: a freeze can be lifted, a successor
+logging in is the point of a rotation, an account goes on under its new
+link, and the next `auth` says which it was, `rotated` naming the
+successor (hotline-ng-identity.md §5.3). One that proved the identity
+its account gave up is `kicked`, attached or not (§7.4).
 
 ### 6.3 Sync
 
@@ -1128,6 +1131,7 @@ blind (identity-registrar.md §7.3).
 | `msg` | `{ "from": { uid, nick, login?, fingerprint?, device? }, "text", "at", "queued", "id"?, "ref"?, "media"?, "signed"?, "sealed"?, "sealed_lost"?, "re"?, "emoji"? }` | A private message (§7.1). `signed` is a signed message's detached form as it was sent, and on its `inbox` row too (e2e-messages.md §4.9). `sealed` is a sealed message's box as it was sent, with `from.fingerprint`, `text` the placeholder `[Encrypted message]` and no `id` or `ref`; `sealed_lost` stands in its place for one held for a session that lost `sealed` (e2e-messages.md §4.1, §4.4). `from.device`, on a sealed message alone, to a session with `persons`, is the device of a person that sealed it (e2e-messages.md §4.14). |
 | `kicked` | `{}` | This session was kicked. The server then closes the connection (§5) and the session is over. |
 | `ended` | `{}` | With `persons`: another of this person's devices, or this one, ended this session (§7.6). The server then closes the connection with `ended` (§5) and the session is over. |
+| `relinked` | `{}` | This session's account linked an identity or gave one up, which moves the mailbox it acts under. *hxd-ng* sends `kicked` instead to a session that proved an identity its account gave up: its client, logging in again by itself, would reach another account. The server then closes the connection with `relinked` (§5) and the session is over; the client may log in again. |
 
 Timestamps (`at`) are integer Unix seconds. Events of the extension
 families — `voice_*`, `video_status`, `news_*`, `room_*`, `emoji_changed` — are specified where §4
@@ -1616,8 +1620,9 @@ shows every account's link to anyone, so it has no hidden links
 presented by the other party is `[messaging] max_roster`. Unlinking an
 identity drops what the account presented under it and the friend
 requests it has waiting, each request told gone to both parties as a
-cancel is, and its sessions that proved it make friendship acts no
-more, but its friends are told nothing until instant-messaging.md's
+cancel is, and ends the account's sessions (`relinked`, or `kicked` for one that
+proved it, §7.4), but its
+friends are told nothing until instant-messaging.md's
 IM2b tells them of an unlink.
 
 ### 7.6 Persons

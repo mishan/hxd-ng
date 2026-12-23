@@ -554,9 +554,11 @@ impl Core {
             // the only place this can reach them. `reads_on_delivery` is
             // exactly "this is the legacy wire".
             uids.iter().any(|uid| {
-                r.users
-                    .get(uid)
-                    .is_some_and(|s| s.info.status == SessionStatus::Active && !s.reads_on_delivery)
+                r.users.get(uid).is_some_and(|s| {
+                    s.info.status == SessionStatus::Active
+                        && crate::roster::is_live(s)
+                        && !s.reads_on_delivery
+                })
             })
         };
         if attentive || !rings {

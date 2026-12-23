@@ -5335,10 +5335,24 @@ fn stored_under(s: &Server, of: &Mailbox) -> String {
 }
 
 #[test]
+fn a_message_to_a_friend_says_the_senders_identity_was_given_up() {
+    let bob = Mailbox::identified("bob", [7; 32]);
+    let (s, _, _) = deleting(bob.clone());
+    let (_a, _ra) = messenger(&s.core, "alice");
+    let (b, _rb) = session_of(&s.core, &bob);
+    let now = std::time::SystemTime::now();
+    s.rel.befriend(&bob, &Mailbox::login("alice"), now).unwrap();
+    let send = || s.core.msg_login(b, "alice", "hi".into(), None, None);
+    assert!(send().is_ok());
+    unlink(&s, &[7; 32]);
+    assert_eq!(send().err(), Some(crate::ChatError::IdentityGivenUp));
+}
+
+#[test]
 fn an_unlinked_identitys_session_writes_nothing_more_under_it() {
     let bob = Mailbox::identified("bob", [7; 32]);
     let (s, _, _) = deleting(bob.clone());
-    let (a, _ra) = messenger(&s.core, "alice");
+    let (_a, _ra) = messenger(&s.core, "alice");
     let (b, _rb) = session_of(&s.core, &bob);
     let before = stored_under(&s, &bob);
     unlink(&s, &[7; 32]);
@@ -5353,14 +5367,6 @@ fn an_unlinked_identitys_session_writes_nothing_more_under_it() {
         Err(MessagingError::NotDeviceProved),
         "refused as an unproved session is"
     );
-    let given_up = Err(crate::ChatError::IdentityGivenUp);
-    assert_eq!(
-        s.core.inbox_block(b, "alice", true),
-        given_up,
-        "and said so"
-    );
-    let sent = s.core.msg(b, a, "hi".into(), None, None);
-    assert_eq!(sent.map(|_| ()), given_up, "to a private message too");
 }
 
 /// An unlink's copy of a block ends what its account's login alone had with
@@ -5389,12 +5395,6 @@ fn an_unlinks_copy_of_a_block_ends_what_the_login_had_and_is_told() {
 fn unlink(s: &Server, fp: &[u8; 32]) {
     let unlinked = s.core.account_unlink(fp, None);
     assert!(matches!(unlinked, Ok(crate::UnlinkOutcome::Unlinked(_))));
-}
-
-/// The key `fp` linked to `login`, as the identity layer links.
-fn link(s: &Server, login: &str, fp: &[u8; 32]) {
-    let linked = s.core.account_link(login, fp, true);
-    assert!(matches!(linked, Ok(crate::LinkOutcome::Linked(_))));
 }
 
 #[test]
@@ -5429,13 +5429,15 @@ fn a_session_acts_under_its_key_only_while_its_account_links_it() {
                 sealed: None,
                 device_cert: None,
             };
-            assert!(s.core.device_proved(b, tag));
+            assert!(!s.core.device_proved(b, tag.clone()), "never linked");
+            let linked = s.core.account_link_proving("bob", &KEY, true, Some(b));
+            assert!(matches!(linked, Ok(crate::LinkOutcome::Linked(_))));
             assert_eq!(
                 s.core.friend_act(b).map(drop),
                 Err(MessagingError::NotDeviceProved),
-                "never linked"
+                "linked, and not yet proved"
             );
-            link(&s, "bob", &KEY);
+            assert!(s.core.device_proved(b, tag));
             s.core.announce(b);
             s.core.friends_roster(b).unwrap();
             b
@@ -5450,10 +5452,6 @@ fn a_session_acts_under_its_key_only_while_its_account_links_it() {
             s.core.set_presence(b, away)
         };
         assert_eq!(act(), Ok(()), "its account's key, proved {proves}");
-        unlink(&s, &KEY);
-        assert_eq!(act(), Err(MessagingError::NotDeviceProved), "given up");
-        link(&s, "bob", &KEY);
-        assert_eq!(act(), Ok(()), "linked again");
         // Whoever changed the link, and whether or not they told anyone.
         accounts.put(vec![crate::account_store::link::unlink("bob")]);
         assert_eq!(act(), Err(MessagingError::NotDeviceProved), "untold");
@@ -5507,19 +5505,6 @@ fn rotate_bob(s: &Server, accounts: &Accounts) {
 }
 
 #[test]
-fn a_session_under_no_key_carries_the_one_its_account_rotated_to() {
-    let (s, accounts, _) = deleting(Mailbox::identified("bob", [7; 32]));
-    let info = AttachInfo {
-        account: Some(Box::new(accounts.stamped("bob"))),
-        ..crate::roster::test_attach_info("bob", messaging_bits())
-    };
-    let (b, _rb) = s.core.attach(info).unwrap();
-    rotate_bob(&s, &accounts);
-    let carried = s.core.session_account(b).expect("still on");
-    assert_eq!(carried.identity.fingerprint, Some([8; 32]));
-}
-
-#[test]
 fn a_session_admitted_under_a_key_being_rotated_away_writes_nothing_under_it() {
     let old = Mailbox::identified("bob", [7; 32]);
     let (s, accounts, _) = deleting(old.clone());
@@ -5554,7 +5539,7 @@ fn a_login_that_read_its_account_before_its_key_rotated_away_is_refused() {
     };
     let refused = attach([7; 32]).map(|(uid, _)| uid);
     assert!(
-        matches!(refused, Err(crate::AttachRefused::Account(_))),
+        matches!(refused, Err(crate::AttachRefused::Relinked)),
         "under the old key: {refused:?}"
     );
     assert!(attach([8; 32]).is_ok(), "under the new");
@@ -5805,17 +5790,6 @@ fn a_send_that_found_its_recipient_before_a_rotation_or_a_delete_strands_nothing
             assert_eq!(to, want, "{act}, {send}");
         }
     }
-}
-
-#[test]
-fn mail_to_a_session_by_its_own_key_reaches_an_account_that_links_none() {
-    let (s, _, _) = deleting(Mailbox::login("bob"));
-    let (a, _) = messenger(&s.core, "alice");
-    let (b, _rb) = attach_stale(&s.core, &Mailbox::identified("bob", [4u8; 32]));
-    let sent = s.core.msg(a, b, "hi".into(), None, None);
-    assert!(sent.is_ok(), "{sent:?}");
-    let stored: Vec<_> = s.inbox.all().into_iter().map(|m| m.recipient).collect();
-    assert_eq!(stored, [Mailbox::identified("bob", [4u8; 32])]);
 }
 
 /// Every line and message a session makes keeps the identity the session

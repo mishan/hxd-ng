@@ -3951,21 +3951,6 @@ impl Core {
         }
     }
 
-    /// The sessions that proved `fingerprint` make friendship acts no more,
-    /// no account linking it.
-    pub(crate) fn unproved(&self, fingerprint: &[u8; 32]) {
-        for s in self.roster.lock().unwrap().users.values_mut() {
-            if s.info
-                .transport
-                .identity
-                .as_ref()
-                .is_some_and(|t| t.fingerprint == *fingerprint)
-            {
-                s.info.transport.friendships = false;
-            }
-        }
-    }
-
     /// What a commit linking `fingerprint` makes moot, settled in it: every
     /// drop an unlink of the key owes, and that the key was orphaned. Nothing
     /// of a key rotated away: what it left is its successor's, which the

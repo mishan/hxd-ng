@@ -12,7 +12,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use hxd_core::IdentityTag;
+use hxd_core::{IdentityTag, Uid};
 use hxproto::messages::{tag, ClientHdr};
 use hxproto::messaging::{MAX_DEVICE_CERT_LEN, MAX_DEVICE_PROOF_LEN, MAX_USER_CARD_LEN};
 
@@ -47,7 +47,8 @@ pub struct ProveRequest {
     pub host: String,
     /// The connection's exporter value, on TLS 1.3 alone.
     pub exporter: Option<[u8; 32]>,
-    /// The session's account.
+    /// The session, and its account.
+    pub uid: Uid,
     pub login: String,
     /// `hotline-ng-auth.md` §8 counts the session encrypted: TLS, or HOPE
     /// with a cipher.
@@ -135,7 +136,7 @@ pub(crate) fn request(
     f: &Frame,
     held: Option<Held>,
     arrival: Arrival,
-    login: &str,
+    (uid, login): (Uid, &str),
     encrypted: bool,
 ) -> Option<ProveRequest> {
     let held = held.filter(|h| h.at.elapsed() < CHALLENGE_TTL)?;
@@ -156,6 +157,7 @@ pub(crate) fn request(
         challenge: held.challenge,
         host: held.host,
         exporter: arrival.exporter,
+        uid,
         login: login.to_owned(),
         encrypted,
         may_link: encrypted && (arrival.exporter.is_some() || !arrival.tls),

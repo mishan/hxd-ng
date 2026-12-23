@@ -2831,6 +2831,8 @@ impl Core {
                     None => to.uid.into_iter().collect(),
                 }
             };
+            // One on its way out reads nothing more.
+            let uids: Vec<Uid> = uids.into_iter().filter(|u| !r.leaving(*u)).collect();
             if uids.is_empty() {
                 return Err(ChatError::NoSuchUser);
             }
@@ -2982,13 +2984,9 @@ impl Core {
         let (sender_nick, body) = (sender.nick.clone(), text);
         // Under the hold an instant message takes: whether the sender is
         // on its way out, and whether the recipient found before it is
-        // still that account. A session's own key names an account that
-        // links none.
+        // still that account.
         let writing = self.friend_act(sender.uid).map_err(act_refused)?;
-        match self.still_blockable(&writing, &to.mailbox) {
-            Err(ChatError::NoSuchUser) if to.uid.is_some() && self.links_none(&to.mailbox)? => {}
-            checked => checked?,
-        }
+        self.still_blockable(&writing, &to.mailbox)?;
         // Held from the write to this send's own flush, so no other flush
         // (the recipient's login flush above all) hands the row over in
         // between as one that waited. The hold above is kept through the
@@ -3698,18 +3696,6 @@ impl Core {
         self.block_changed(&writing, store, &mailbox, &other, blocked)
             .map_err(store_failed)?;
         Ok(())
-    }
-
-    /// The account `of`'s login names links no key, as a session's own
-    /// key stands in for.
-    fn links_none(&self, of: &Mailbox) -> Result<bool, ChatError> {
-        let Some(directory) = self.directory.as_ref() else {
-            return Ok(false);
-        };
-        match directory.account_by_login(&of.login) {
-            Ok(found) => Ok(found.is_some_and(|(m, _)| m.fingerprint.is_none())),
-            Err(_) => Err(ChatError::ServerError),
-        }
     }
 
     /// [`Core::still_account`], answered as a block answers.

@@ -171,9 +171,10 @@ locking discipline.
   stranded the moment it gains an identity. **Wired:** the claim is part
   of the link's own commit (`Core::account_link`), which every link site
   calls, so there is no link without it. An account made linking its
-  identity has nothing to claim. A session under no key that was up when
-  its account linked one still writes under the bare login, so each login
-  claims too (`Core::claim_at_login`).
+  identity has nothing to claim, and a link ends the account's sessions,
+  so none is left writing under the bare login. Each login claims too
+  (`Core::claim_at_login`), for a link made while the server kept no mail
+  or by a version that ended no session.
 - **Rotating a key must call `rotate`** (`Core::rotate_identity`), which
   re-stamps mail in both directions and both sides of every block.
   Without it a rotated identity loses its mailbox, and — the worse half —

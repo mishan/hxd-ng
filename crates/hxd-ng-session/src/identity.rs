@@ -32,7 +32,7 @@ use hl_identity::{caps, Attestation, Fingerprint, LoginContext, PublicKey, Recor
 use hxd_auth_file::successors::{self, Moves};
 use hxd_core::{
     AccessBits, Account, AuthBackend, AuthError, IdentityTag, LinkOutcome, Proof, StampedAccount,
-    UnlinkOutcome,
+    Uid, UnlinkOutcome,
 };
 use sha2::{Digest, Sha256};
 use tracing::{debug, info};
@@ -987,7 +987,7 @@ impl IdentityState {
     pub fn admit_device(
         &self,
         v: Verified,
-        login: &str,
+        (uid, login): (Uid, &str),
         card_shown: bool,
         encrypted: bool,
     ) -> Result<TransportIdentity, AuthRefused> {
@@ -1021,7 +1021,12 @@ impl IdentityState {
                 {
                     return Err(AuthRefused::Banned);
                 }
-                match self.link_exclusive(&account.login, &fingerprint, &cert_ref(&v.cert))? {
+                match self.link_exclusive(
+                    &account.login,
+                    &fingerprint,
+                    &cert_ref(&v.cert),
+                    Some(uid),
+                )? {
                     LinkOutcome::Linked(a) => {
                         info!(login = %a.login, fingerprint = %fingerprint.short(), "identity linked by device proof");
                         a
@@ -1282,7 +1287,7 @@ impl IdentityState {
                 // One call: the backend reads, decides and writes under
                 // its own lock, so two concurrent auths by this identity
                 // can't both conclude "not linked yet".
-                match self.link_exclusive(&account.login, &fingerprint, &cert_ref(&cert))? {
+                match self.link_exclusive(&account.login, &fingerprint, &cert_ref(&cert), None)? {
                     LinkOutcome::Linked(a) => {
                         info!(login = %a.login, fingerprint = %fingerprint.short(), "identity linked at auth");
                         linked = Some(a);
@@ -1702,7 +1707,8 @@ impl IdentityState {
         })
     }
 
-    /// `login` linked to `fp`, its mail claimed with it.
+    /// `login` linked to `fp`, its mail claimed with it, by the proof
+    /// `proving` makes where a session's did.
     ///
     /// The key is asked again first, as close to the write as there is: a
     /// revocation or a floor installed since it was admitted links nothing.
@@ -1711,6 +1717,7 @@ impl IdentityState {
         login: &str,
         fp: &Fingerprint,
         cert: &hxd_core::CertRef,
+        proving: Option<Uid>,
     ) -> Result<LinkOutcome, AuthRefused> {
         match self.core.key_refusal(cert) {
             Some(hxd_core::KeyRefusal::Revoked) => return Err(AuthRefused::Revoked),
@@ -1720,7 +1727,7 @@ impl IdentityState {
             Some(hxd_core::KeyRefusal::Unrevoked) => return Err(AuthRefused::Denied),
             None => {}
         }
-        self.core.account_link(login, &fp.0, false).map_err(|e| {
+        (self.core.account_link_proving(login, &fp.0, false, proving)).map_err(|e| {
             tracing::warn!("link write failed: {e}");
             AuthRefused::Backend
         })
@@ -1795,7 +1802,7 @@ impl IdentityState {
         {
             return Err(AuthRefused::Banned);
         }
-        match self.link_exclusive(&account.login, &ident.fingerprint, &ident.cert())? {
+        match self.link_exclusive(&account.login, &ident.fingerprint, &ident.cert(), None)? {
             LinkOutcome::Linked(a) => {
                 info!(login = %a.login, fingerprint = %ident.fingerprint.short(), "identity linked");
                 Ok(a)

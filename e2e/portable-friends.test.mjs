@@ -575,23 +575,29 @@ describe('the device-act gate', () => {
     assert.deepEqual(await sam0.conn.friendRespond('rex', true, b64(f)), { state: 'accepted' }, 'answered with friend_respond instead');
   });
 
-  test('an identity unlinked makes friendship acts no more', async () => {
+  test('an unlink ends the sessions of the account: a password client comes back by itself, one with the key does not', async () => {
     // Unlinking is account management, which a `web` certificate is not
     // allowed.
     const olga = await person('olga', [server, server], { caps: 'all' });
     const pete = await twice('pete');
     const olga0 = await signIn(crew, olga, olga.devices[0]);
     const pete0 = await signIn(crew, pete, pete.devices[0]);
-    const f = await befriend(olga, olga0, olga.devices[0], pete, pete0, pete.devices[0]);
+    await befriend(olga, olga0, olga.devices[0], pete, pete0, pete.devices[0]);
+    const byPassword = await crew.connect({ login: 'olga', password: 'pw-olga', nick: 'olga', messaging: true });
+    const [here, there] = [olga0.mark(), byPassword.mark()];
     const res = await fetch(new URL('/identity/unlink', server.httpBase), {
       method: 'POST',
       headers: { authorization: `Bearer ${await olga.devices[1].getToken()}` },
     });
     assert.equal(res.status, 200, await res.clone().text());
     assert.equal((await res.json()).unlinked, 'olga');
-    assert.equal(await code(olga0.conn.friendshipsPresent({ friendships: [b64(f)] })), 'access_denied');
-    assert.equal(await code(olga0.conn.friendAdd('pete', undefined, b64(await offer(olga.devices[0], pete.devices[0])))), 'access_denied');
-    assert.equal(await code(olga0.conn.friendRemove('pete')), 'access_denied', 'nor a plain act under the key');
+    await olga0.waitFor('kicked', () => true, { since: here });
+    await olga0.waitForHook('onEnded', () => true, { since: here });
+    await byPassword.waitFor('relinked', () => true, { since: there });
+    const again = await byPassword.waitForHook('onLogin', () => true, { since: there, timeout: 20_000 });
+    assert.equal(again.data.self.identity, undefined, 'under the login alone');
+    assert.deepEqual(await byPassword.conn.friendAdd('pete'), { state: 'pending_out' }, 'and acts under it');
+    assert.deepEqual(olga0.seen('hook', 'onLogin').filter((r) => r.n >= here), [], 'the key logs in nowhere');
   });
 });
 

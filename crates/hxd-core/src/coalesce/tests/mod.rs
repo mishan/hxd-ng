@@ -311,33 +311,40 @@ fn a_personal_account_linked_while_its_row_is_on_keeps_one_row() {
     assert_eq!(rows(&core).len(), 1);
 }
 
+/// One that proves the key its account links as it joins, as Prove Device
+/// does, joins the row of its identity; and a person ended by an unlink
+/// takes no session of the next.
 #[test]
-fn a_session_joining_after_its_account_is_linked_joins_its_person() {
+fn a_session_joins_the_person_of_the_key_its_account_links_as_it_joins() {
     use crate::accounts::{account_parts, Accounts};
-    // One that has no key joins a personal account's row; one that
-    // proves the key it links, as Prove Device does, its identity's.
-    for proves in [false, true] {
-        let store = std::sync::Arc::new(crate::account_store::MemoryDb::new());
-        let accounts = Accounts::for_test(store);
-        accounts.put(account_parts("carol", chatting(), None));
-        let mut row = crate::accounts::row_granting("carol", chatting());
-        row.extra.insert("personal".into(), !proves);
-        accounts.put(vec![crate::account_store::TxPart::UpdateAccount(row)]);
-        let core = Core::new().with_admin(accounts.clone()).with_coalesce(true);
-        let (pending, _rx) = core.attach(login_of(&accounts, "carol")).unwrap();
-        let linked = core.account_link("carol", &ALICE, true);
-        assert!(matches!(linked, Ok(crate::LinkOutcome::Linked(_))));
-        if proves {
-            assert!(core.device_proved(
-                pending,
-                devices::proved(Transport::default()).identity.unwrap()
-            ));
-        }
-        let (linked, _rx) = core.attach(login_of(&accounts, "carol")).unwrap();
-        core.announce(linked);
-        core.announce(pending);
-        assert_eq!(rows(&core).len(), 1, "proves {proves}");
+    let store = std::sync::Arc::new(crate::account_store::MemoryDb::new());
+    let accounts = Accounts::for_test(store);
+    accounts.put(account_parts("carol", chatting(), None));
+    let core = Core::new().with_admin(accounts.clone()).with_coalesce(true);
+    let join = || {
+        let (uid, rx) = core.attach(login_of(&accounts, "carol")).unwrap();
+        core.announce(uid);
+        (uid, rx)
+    };
+    let (pending, _rx) = core.attach(login_of(&accounts, "carol")).unwrap();
+    let linked = core.account_link_proving("carol", &ALICE, true, Some(pending));
+    assert!(matches!(linked, Ok(crate::LinkOutcome::Linked(_))));
+    let tag = devices::proved(Transport::default()).identity.unwrap();
+    assert!(core.device_proved(pending, tag));
+    let (second, _r2) = join();
+    core.announce(pending);
+    assert_eq!(rows(&core).len(), 1);
+
+    core.account_unlink(&ALICE, None).unwrap();
+    core.account_link("carol", &ALICE, true).unwrap();
+    // The old ones not yet torn down.
+    let ((third, _r3), (_fourth, _r4)) = (join(), join());
+    assert_eq!(rows(&core).len(), 2);
+    for uid in [pending, second] {
+        core.end_session(uid);
     }
+    assert_eq!(rows(&core).len(), 1);
+    assert!(core.roster.lock().unwrap().person_members(third).is_some());
 }
 
 #[test]

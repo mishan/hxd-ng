@@ -1,8 +1,7 @@
 use proptest::prelude::*;
 
 use super::{
-    memory_dumped, run, run_ablated, run_failing_each_call, run_scenarios, step, Ablated,
-    ABLATIONS, CLAIM_RACING, LINK, SEND, UNLINK,
+    memory_dumped, run, run_ablated, run_failing_each_call, run_scenarios, Ablated, ABLATIONS,
 };
 
 #[test]
@@ -41,6 +40,12 @@ fn check_3_catches_a_session_not_given_its_account() {
 }
 
 #[test]
+#[should_panic(expected = "key is not its account's")]
+fn check_3_catches_a_link_that_ends_none_of_its_sessions() {
+    ablated(Ablated::LinkEndsNone);
+}
+
+#[test]
 #[should_panic(expected = "was told an account that is not the view's")]
 fn check_4_catches_a_change_not_told() {
     ablated(Ablated::Untold);
@@ -64,21 +69,6 @@ fn check_14_catches_a_claim_committed_outside_its_hold() {
     ablated(Ablated::ClaimOutsideHold);
 }
 
-/// A message a session under no key sent while its account linked one, left
-/// under the bare login by an unlink, is no more the key's than one sent
-/// after it.
-#[test]
-#[should_panic(expected = "moved onto a key alice had stopped linking")]
-fn check_14_catches_a_claim_of_what_an_unlink_left() {
-    let steps = [
-        step(LINK, 1, 0),
-        step(SEND, 1, 1),
-        step(UNLINK, 1, 0),
-        step(CLAIM_RACING, 1, 0),
-    ];
-    run_ablated(&memory_dumped, &steps, Ablated::ClaimOutsideHold);
-}
-
 #[test]
 #[should_panic(expected = "moved onto a key alice had stopped linking")]
 fn check_14_catches_a_links_claim_made_after_its_commit() {
@@ -89,8 +79,8 @@ proptest! {
     // Held after every drawn step, with nothing failing:
     // - check 2, the view is what a fresh load builds;
     // - check 3, every session carries the view's account for its login,
-    //   none is left for a login the view lacks, and one may act for its
-    //   account exactly while the account links the key it acts under;
+    //   none is left for a login the view lacks, and each acts under the
+    //   key its account links;
     // - check 4, every session was last told the view's account;
     // - check 1 on every step answered with an error (a wrong password, a
     //   busy login, a refused act): nothing changed, nothing told;

@@ -70,6 +70,7 @@ async fn admit(
         challenge,
         host,
         exporter,
+        uid,
         login,
         may_link,
         ..
@@ -100,7 +101,7 @@ async fn admit(
     }
     let st = st.clone();
     crate::spawn_blocking("identity", move || {
-        let admitted = st.admit_device(verified, &login, shown.is_some(), may_link);
+        let admitted = st.admit_device(verified, (uid, &login), shown.is_some(), may_link);
         // A card shown is recorded by this server's registrar as one shown
         // at the ng port's `auth` is.
         if let (Ok(_), Some(reg), Some(bytes)) = (&admitted, &registrar, &shown) {

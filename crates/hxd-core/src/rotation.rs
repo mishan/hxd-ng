@@ -74,7 +74,6 @@ impl Core {
         // until the rows follow, and a drop between would take its offers.
         self.settle_relinked(from)?;
         link(to)?;
-        self.follow_links();
         for (uid, nick) in self.end_identity(*from) {
             tracing::info!(uid, nick = %nick, "session ended: its key rotated away");
         }
@@ -206,8 +205,8 @@ impl Core {
         }
         #[cfg(test)]
         self.rotated.at("moved");
-        // Again, for a session attached since under `from`, which an
-        // attach admits where the account had unlinked it.
+        // Again, for a guest's session attached since under `from`, which no
+        // account links.
         for (uid, nick) in self.end_identity(*from) {
             tracing::info!(uid, nick = %nick, "session ended: its key rotated away");
         }

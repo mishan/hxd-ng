@@ -588,7 +588,11 @@ relationship store, through the same calls:
   rows naming it, friendships, approvals, holds, pending requests and
   the ledger (§4.4) alike, so that a held sender who links an identity
   starts from where it was.
-- **Unlinking** moves nothing, as for mail: friendships keyed by the
+  The sessions the account had under its Login alone end, told
+  `relinked`, since what they wrote and were sent would be the Login's;
+  only the session whose Prove Device makes the link, not yet on the user
+  list, goes on, under the identity.
+- **Unlinking** ends the account's sessions likewise. It moves nothing, as for mail: friendships keyed by the
   identity leave with it, and the friends are told `Removed`. A hold
   survives it, being recorded under both keys (§4.4). A friend request
   the identity has waiting goes, since no account could cancel it nor

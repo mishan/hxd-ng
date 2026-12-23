@@ -265,13 +265,21 @@ fn someone_reading_gets_the_event_and_no_push() {
 }
 
 #[test]
-fn a_detached_session_is_rung() {
-    let s = Server::new(NotifyPolicy::default());
-    let (alice, _rx) = s.login("alice");
-    let root = s.post(alice, None, "a question");
-    assert!(s.core.connection_lost(alice, 8));
-    s.post_as("bob", Some(root), "an answer");
-    assert_eq!(s.gw.to("alice"), 1, "the phone is what the push is for");
+fn a_detached_session_or_one_on_its_way_out_is_rung() {
+    for kicked in [false, true] {
+        let s = Server::new(NotifyPolicy::default());
+        let (alice, _rx) = s.login("alice");
+        let root = s.post(alice, None, "a question");
+        match kicked {
+            true => drop(crate::chat::kick_in(
+                &mut s.core.roster.lock().unwrap(),
+                alice,
+            )),
+            false => assert!(s.core.connection_lost(alice, 8)),
+        }
+        s.post_as("bob", Some(root), "an answer");
+        assert_eq!(s.gw.to("alice"), 1, "the phone is what the push is for");
+    }
 }
 
 #[test]

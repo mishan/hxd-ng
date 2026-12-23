@@ -819,18 +819,20 @@ impl Core {
     #[track_caller]
     pub(crate) fn friend_act(&self, uid: Uid) -> Result<FriendWrites<'_>, MessagingError> {
         let writing = self.friend_writes();
-        self.staying(uid)?;
+        // The key first: one a change of the link ended is told of that, not
+        // of a kick.
         self.holds_its_key(&writing, uid)?;
+        self.staying(uid)?;
         Ok(writing)
     }
 
-    /// Whether `uid`'s account still stands, and still links the identity
-    /// its session writes under where the session has one: a request
+    /// Whether `uid`'s account still stands, and links the identity its
+    /// session writes under, or none where it has none: a request
     /// written under a key its account gave up, or by an account deleted
     /// since its login read it, is a row nobody can answer. Refused as an
     /// ending session is where the account is gone, and as an unproved one
-    /// where its key is. A session with no key whose account linked one
-    /// since writes under its login, which that link's next login claims.
+    /// where its key is. A change of the link ends the session
+    /// (`Core::end_relinked`), but for one proving a device that links.
     ///
     /// Read from the accounts as they are served, no store asked: every
     /// change of a link is installed under the hold `_writing` is.
@@ -850,9 +852,7 @@ impl Core {
         };
         match accounts.key_of(&login) {
             None => Err(MessagingError::NotEnabled),
-            Some(key) if identity.is_some() && key != identity => {
-                Err(MessagingError::NotDeviceProved)
-            }
+            Some(key) if key != identity => Err(MessagingError::NotDeviceProved),
             Some(_) => Ok(()),
         }
     }
