@@ -606,11 +606,20 @@ impl Run {
         let Some(fp) = account.identity.fingerprint else {
             return;
         };
-        if let Ok(moved) = self.core.claim_at_login(&account.login, &fp) {
-            self.ran.claimed += moved;
+        let claimed = self.core.claim_at_login(&account.login, &fp);
+        if self.count_claim(claimed) {
             let left = self.claimable(&account.login);
-            assert!(!left, "{}: a claim left something", account.login);
+            assert!(!left, "a claim left something");
         }
+    }
+
+    /// Whether a claim was made: only an injected failure may refuse one.
+    fn count_claim<E: std::fmt::Debug>(&mut self, claimed: Result<usize, E>) -> bool {
+        match &claimed {
+            Ok(moved) => self.ran.claimed += moved,
+            Err(why) => assert!(self.injected(), "a claim failed: {why:?}"),
+        }
+        claimed.is_ok()
     }
 
     fn claimable(&self, login: &str) -> bool {
@@ -1298,7 +1307,7 @@ impl Run {
             parked.release();
             (arrived, claiming.join().unwrap(), unlinking.join().unwrap())
         });
-        self.ran.claimed += claimed.unwrap_or(0);
+        self.count_claim(claimed);
         self.ran.raced += usize::from(arrived);
         let unlinked = match unlinked {
             Ok(UnlinkOutcome::Unlinked(_)) => Ok(()),
