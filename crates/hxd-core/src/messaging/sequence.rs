@@ -1909,7 +1909,7 @@ impl Run {
         }
         assert!(
             matches!(linked, Ok(LinkOutcome::Linked(_))),
-            "the link is written: {linked:?}"
+            "the link is written"
         );
         true
     }

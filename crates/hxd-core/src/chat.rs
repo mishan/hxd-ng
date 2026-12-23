@@ -2518,8 +2518,8 @@ impl Core {
 
     /// [`Core::msg_login`], as [`Core::msg_signed`] is [`Core::msg`]:
     /// the account's linked identity is the fingerprint it must name. One
-    /// refused as the account's key changed under it is judged again from
-    /// the start, for the mailbox the account has now.
+    /// refused as the account changed under it is judged again from the
+    /// start, for the mailbox the account has now.
     #[allow(clippy::too_many_arguments)]
     pub fn msg_login_signed(
         &self,
@@ -2533,13 +2533,13 @@ impl Core {
         re: Option<Reply>,
         emoji: &[EmojiRef],
     ) -> Result<MsgOutcome, ChatError> {
-        let key = || self.admin.as_deref().and_then(|a| a.key_of(to));
+        let read = || (self.admin.as_deref()).and_then(|a| a.generation_of(to));
         loop {
-            let was = key();
+            let was = read();
             let (text, guid) = (text.clone(), guid.clone());
             let (signed, re) = (signed.clone(), re.clone());
             let sent = self.msg_login_once(from, serial, to, text, guid, media, signed, re, emoji);
-            if sent != Err(ChatError::NoSuchUser) || key() == was {
+            if sent != Err(ChatError::NoSuchUser) || read() == was {
                 return sent;
             }
         }

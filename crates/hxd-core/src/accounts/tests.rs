@@ -1281,6 +1281,30 @@ fn mail_whose_recipient_links_as_it_is_sent_is_judged_for_the_key() {
     }
 }
 
+/// Mail named for a key its recipient links and gives up again before it is
+/// stored reaches the account all the same.
+#[test]
+fn mail_whose_recipient_links_and_unlinks_as_it_is_sent_is_stored() {
+    use crate::inbox::MessageStore;
+    let s = served();
+    let root = s.sessions[0].0;
+    let naming = s.accounts.park.arm("naming");
+    let sent = std::thread::scope(|t| {
+        let sending = t.spawn(|| s.core.msg_login(root, "alice", "hi".into(), None, None));
+        naming.arrived();
+        s.accounts.put(vec![link::link("alice", [2; 32])]);
+        let named = s.accounts.park.arm("by login");
+        naming.release();
+        named.arrived();
+        s.accounts.put(vec![link::unlink("alice")]);
+        named.release();
+        sending.join().unwrap()
+    });
+    assert!(sent.is_ok(), "{sent:?}");
+    let stored = (s.store.inbox).list(&Mailbox::login("alice"), None, 10);
+    assert_eq!(stored.unwrap().len(), 1);
+}
+
 /// A link made while the core keeps no mail and no relationships leaves
 /// what the file holds of them under the bare login, for a login to claim
 /// and settle once it does.

@@ -509,6 +509,12 @@ impl Accounts {
         self.entry(login).map(|e| e.stored.fingerprint)
     }
 
+    /// The generation of `login`'s account, which every write of it moves
+    /// on: a key given up and taken back in between reads the same.
+    pub(crate) fn generation_of(&self, login: &str) -> Option<u64> {
+        self.entry(login).map(|e| e.stored.generation)
+    }
+
     /// Whether a login that read `read` may attach a session acting under
     /// `key`: `Ok` with the account as it reads now where that has changed,
     /// or why not. A link is judged by the session's key alone: a session
@@ -1241,6 +1247,7 @@ impl AccountAdmin for Accounts {
 
 impl AccountDirectory for Accounts {
     fn inbox_account(&self, login: &str) -> Option<Mailbox> {
+        self.at("naming");
         // An empty login addresses nobody, never the guest.
         let entry = self.entry(login).filter(|e| e.account.has_inbox);
         let found = entry.map(|e| keyed(&e.account).0);
