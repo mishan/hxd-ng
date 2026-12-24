@@ -3715,13 +3715,13 @@ impl Core {
         Ok(())
     }
 
-    /// [`Core::still_account`], answered as a block answers.
+    /// [`Core::still_named`], answered as a block answers.
     fn still_blockable(
         &self,
         writing: &crate::messaging::FriendWrites<'_>,
         other: &Mailbox,
     ) -> Result<(), ChatError> {
-        match self.still_account(writing, other) {
+        match self.still_named(writing, other) {
             true => Ok(()),
             false => Err(ChatError::NoSuchUser),
         }

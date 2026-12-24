@@ -1718,3 +1718,40 @@ fn an_unblock_by_fingerprint_finds_its_block_under_the_hold() {
     });
     assert!(s.core.inbox_blocked(root).unwrap().is_empty());
 }
+
+/// An act on a login whose key moves to another account as it is made lands
+/// on the login's account, not on the one the key names by then.
+#[test]
+fn an_act_by_login_does_not_follow_a_key_moved_to_another_account() {
+    use crate::inbox::MessageStore;
+    use crate::relationships::RelationshipStore;
+    const K: [u8; 32] = [1; 32];
+    type On = fn(&Served, crate::Uid) -> bool;
+    let acts: [(&str, On); 2] = [
+        ("a block", |s, root| {
+            s.core.inbox_block(root, "bob", true).is_ok()
+        }),
+        ("mail", |s, root| {
+            (s.core.msg_login(root, "bob", "hi".into(), None, None)).is_ok()
+        }),
+    ];
+    for (what, act) in acts {
+        let s = served();
+        let root = logged_in(&s, "root");
+        let parked = s.accounts.park.arm("by login");
+        std::thread::scope(|t| {
+            let acting = t.spawn(|| act(&s, root));
+            parked.arrived();
+            s.core.account_unlink(&K, None).unwrap();
+            s.core.account_link("alice", &K, true).unwrap();
+            parked.release();
+            assert!(acting.join().unwrap(), "{what}");
+        });
+        let reached = |m: &Mailbox| {
+            let blocked = s.store.relationships.is_blocked(&Mailbox::login("root"), m);
+            blocked.unwrap() || !s.store.inbox.list(m, None, 10).unwrap().is_empty()
+        };
+        assert!(reached(&Mailbox::login("bob")), "{what}");
+        assert!(!reached(&Mailbox::identified("alice", K)), "{what}: alice");
+    }
+}

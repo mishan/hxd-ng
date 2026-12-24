@@ -388,7 +388,7 @@ impl Core {
         // hand-over, so what the gate lets through is handed over before
         // a block or an unfriending is told, never after.
         let writing = self.friend_act(uid)?;
-        if !self.still_account(&writing, them) {
+        if !self.still_named(&writing, them) {
             return Err(MessagingError::AccountNotFound);
         }
         // And whether the relation it was sent on still stands, so no row

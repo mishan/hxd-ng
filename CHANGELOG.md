@@ -561,7 +561,8 @@ as AGENTS.md's "Releasing" describes it.
   by an unlink instead, since the key no longer reaches the account.
 - A block or an unblock of an account that linked or unlinked an
   identity at that moment was not made, and a classic client was told it
-  was. It is now made of the account as it is linked by then. An unblock
+  was. It is now made of the account as it is linked by then, never of
+  another that the identity was linked to meanwhile. An unblock
   by fingerprint made as that identity's key was rotated likewise said it
   had lifted a block that stood.
 - A private message sent to someone as they were being kicked was marked
