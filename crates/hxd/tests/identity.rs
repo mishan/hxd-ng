@@ -1274,6 +1274,98 @@ async fn plain_tcp_legacy_session_is_marked_cleartext_on_both_wires() {
     assert!(row.get("identity").is_none());
 }
 
+/// A link and an unlink each end the account's sessions, whoever holds
+/// them: an ng client is told `relinked` and closed with it, a detached one
+/// finds its session expired, a classic connection closes, and each is let
+/// back in at once, under the account as it is linked now.
+#[tokio::test]
+async fn a_link_and_an_unlink_end_the_accounts_sessions_which_log_in_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (legacy, ng, ctx) = start_server(dir.path()).await;
+    let p = person(4, "Bob");
+    let on = || async {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{ng}/ng"))
+            .await
+            .unwrap();
+        let mut c = Ng::from_ws(ws).await;
+        let login = json!({ "login": "bob", "password": "s3cret" });
+        let ok = c.request("login", login).await;
+        assert!(ok.get("ok").is_some(), "{ok}");
+        (c, ok["ok"].clone())
+    };
+    for change in ["link", "unlink"] {
+        let (mut here, _) = on().await;
+        let before = ctx.core.census().detached;
+        let (away, theirs) = on().await;
+        drop(away);
+        // One logged in with the key, where the account links it.
+        let by_key = match change {
+            "link" => None,
+            _ => {
+                let auth = authenticate(ng, &p).await;
+                Some(ng_login(ng, auth["token"].as_str().unwrap(), "Bob").await)
+            }
+        };
+        let by_key = by_key.map(|(_dropped, theirs)| theirs);
+        let away = before + 1 + usize::from(by_key.is_some());
+        let mut classic = hxd_testclient::legacy::Client::connect(legacy)
+            .await
+            .unwrap();
+        let login = hxd_testclient::legacy::Login::account("bob", "bob", "s3cret");
+        classic.login(&login).await.unwrap();
+        let until = tokio::time::Instant::now() + Duration::from_secs(10);
+        while ctx.core.census().detached < away {
+            assert!(tokio::time::Instant::now() < until, "never detached");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let auth = authenticate(ng, &p).await;
+        let bearer = format!("Bearer {}", auth["token"].as_str().unwrap());
+        let body = json!({ "login": "bob", "password": "s3cret" }).to_string();
+        let r = http(
+            ng,
+            "POST",
+            &format!("/identity/{change}"),
+            &[("Authorization", &bearer)],
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+
+        here.event("relinked").await;
+        let closed = timeout(Duration::from_secs(5), here.ws.next()).await;
+        let Ok(Some(Ok(Message::Close(Some(frame))))) = closed else {
+            panic!("{change}: {closed:?}");
+        };
+        assert_eq!(frame.reason, "relinked", "{change}");
+        let gone = loop {
+            if let Err(e) = classic.recv().await {
+                break e;
+            }
+        };
+        assert!(
+            matches!(gone, hxd_testclient::Error::Closed),
+            "{change}: {gone:?}"
+        );
+
+        let told = [(Some(theirs), "session_expired"), (by_key, "kicked")];
+        for (theirs, code) in told {
+            let Some(theirs) = theirs else { continue };
+            let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{ng}/ng"))
+                .await
+                .unwrap();
+            let resume = json!({
+                "session": theirs["session"], "token": theirs["token"], "last_seq": 0
+            });
+            let back = Ng::from_ws(ws).await.request("resume", resume).await;
+            assert_eq!(back["error"]["code"], code, "{change}: {back}");
+        }
+        let (mut again, _) = on().await;
+        again.request("logout", json!({})).await;
+        assert_eq!(linked_to(&dir, "bob").is_some(), change == "link");
+    }
+}
+
 #[tokio::test]
 async fn linking_at_auth_lands_on_the_account_and_survives_unlink_rules() {
     let dir = tempfile::tempdir().unwrap();

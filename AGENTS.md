@@ -244,15 +244,19 @@ is the bug class to fear here. And a connection's task holds
 panic that unwinds past those calls still lets the session go; a new
 frontend holds one too.
 
-**A login attaches only as its account stands then.** The account a login
-read goes to `Core::attach` with its stamp (`StampedAccount`, from
+**A login attaches only as its account stands then.** The account a
+login read goes to `Core::attach` with its stamp (`StampedAccount`, from
 `authenticate_stamped` or `find_by_fingerprint_stamped`), and is held
 under the roster lock against the accounts' view (`Accounts::admits`):
 one gone, with a credential changed or linking another key is refused,
 and any other change is given to the session there. An account write
 swaps the view before it tells the roster, so no session misses it. A
-new login path passes the account and the stamp it read: an account with
-no stamp is refused, and only the system's own session has no account.
+change of a link ends, in its install, every session of the account
+under another key than it links now, so a session acts only under its
+account's mailbox; one proving the device that links, not yet announced,
+is spared until its proof is answered. A new login path passes the
+account and the stamp it read: an account with no stamp is refused, and
+only the system's own session has no account.
 
 **A client that will not drain is disconnected, not buffered for.**
 Everything held for a connection is bounded: an attached session's
@@ -745,7 +749,7 @@ Three layers, all `cargo test --workspace`:
   kept while its identity was away dropped when the server starts again
   and one taken before kept, an offer refused from a
   password session, under another device's signature or out of time, an
-  unlinked identity's session making no more acts, a block standing
+  unlinked identity's sessions ended, a block standing
   whatever becomes of its withdrawal, a rotation's record fetched and
   the friendship moved to the successor by an upgrade offer, and a
   login that never asks, a server without messaging, a password client

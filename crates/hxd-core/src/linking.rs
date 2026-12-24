@@ -13,7 +13,7 @@ use crate::inbox::{Mailbox, StoreError};
 use crate::messaging::FriendWrites;
 use crate::push::PushStore;
 use crate::relationships::{Cause, Did, OwedId, Part, Report, Work};
-use crate::{AccessBits, AdminError, Core};
+use crate::{AccessBits, AdminError, Core, Uid};
 
 impl Core {
     /// Link `login` to `fp`, by the operator or by a client the account
@@ -25,11 +25,25 @@ impl Core {
         fp: &[u8; 32],
         operator: bool,
     ) -> Result<LinkOutcome, AuthError> {
+        self.account_link_proving(login, fp, operator, None)
+    }
+
+    /// [`Self::account_link`] by the proof session `proving` makes, which
+    /// is not ended with the account's others unless it is announced: a
+    /// proof that then fails ends it ([`Self::end_if_relinked`]).
+    pub fn account_link_proving(
+        &self,
+        login: &str,
+        fp: &[u8; 32],
+        operator: bool,
+        proving: Option<Uid>,
+    ) -> Result<LinkOutcome, AuthError> {
         let accounts = self.served_accounts().map_err(auth_failed)?;
         let with = |login: &str| {
             Ok(self.claiming(login, fp, self.linking_parts(fp).map_err(auth_failed)?))
         };
         let linked = self.linking(
+            proving,
             |installed| accounts.link_with(login, fp, operator, &with, installed),
             |writing, outcome, owed, _| {
                 if let LinkOutcome::Linked(a) = outcome {
@@ -67,12 +81,8 @@ impl Core {
                 .collect())
         };
         self.linking(
-            |installed| {
-                accounts.unlink_with(fp, only_if, &with, &|c| {
-                    installed(c);
-                    self.unproved(fp);
-                })
-            },
+            None,
+            |installed| accounts.unlink_with(fp, only_if, &with, installed),
             |writing, outcome, owed, answers| {
                 if matches!(outcome, UnlinkOutcome::Unlinked(_)) {
                     for answer in answers {
@@ -98,6 +108,7 @@ impl Core {
         let accounts = self.served_accounts().map_err(auth_failed)?;
         let with = |_: &str| self.new_link_parts(fp);
         self.linking(
+            None,
             |installed| accounts.create_linked_with(proposed, name, fp, access, &with, installed),
             |_, _, _, _| {},
         )
@@ -115,13 +126,15 @@ impl Core {
         let fp = prepared.fingerprint;
         let with = |_: &str| fp.map_or_else(|| Ok(Vec::new()), |fp| self.new_link_parts(&fp));
         self.linking(
+            None,
             |installed| accounts.import_with(prepared, if_absent, &with, installed),
             |_, _, _, _| {},
         )
     }
 
-    /// Claim for `fp` what a session of `login`'s that acted under no key
-    /// left keyed by the login alone, as a login of the account does:
+    /// Claim for `fp` what a link left keyed by `login` alone, made while the
+    /// server kept no mail or by one that let a session under no key
+    /// outlive it, as a login of the account does:
     /// nothing where nothing is, or where the account no longer links the
     /// key. How much mail moved; a claim that fails is the next login's to
     /// make, and no reason to refuse this one.
@@ -246,10 +259,12 @@ impl Core {
 
     /// `change` made and installed under the locks of every act that reads a
     /// link or writes the core's rows under the mailbox it names, so each
-    /// lands wholly before it or after. `then` is given what it owes and
-    /// answered, under the friendships' hold alone.
+    /// lands wholly before it or after; the sessions it leaves under another
+    /// key than their account's end in it, but `proving`. `then` is given
+    /// what it owes and answered, under the friendships' hold alone.
     fn linking<T, E>(
         &self,
+        proving: Option<Uid>,
         change: impl FnOnce(Installed<'_>) -> Result<T, E>,
         then: impl FnOnce(&FriendWrites<'_>, &T, &[OwedId], &[Answer]),
     ) -> Result<T, E> {
@@ -260,6 +275,8 @@ impl Core {
         let committed = RefCell::new(None);
         let out = change(&|c| {
             self.follow_links();
+            let changed: Vec<&str> = c.rows.accounts.keys().map(String::as_str).collect();
+            self.end_relinked(&changed, proving);
             *committed.borrow_mut() = Some(c.clone());
         })?;
         let committed = committed.into_inner().unwrap_or_default();

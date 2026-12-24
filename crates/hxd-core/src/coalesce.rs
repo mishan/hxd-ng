@@ -180,8 +180,8 @@ fn rank(status: SessionStatus) -> u8 {
 impl RosterInner {
     /// Whether `sess` shares a row with its account's other sessions: a
     /// person's own account, logged in to as the identity linked to it
-    /// or, where it is `personal`, with no identity at all, whether or
-    /// not it has linked one since, and not the system account or a
+    /// or, where it is `personal`, with no identity at all, and not the
+    /// system account or a
     /// messenger session. Comparing with the account's link keeps a
     /// session under a key it does not link apart (a guest's identity
     /// login). A mask does not set a session apart: it is the person's
@@ -210,9 +210,8 @@ impl RosterInner {
         // A person is one identity: a session of the login under another
         // (its link changed while the first was on) stands apart.
         let identity = sess.identity;
-        // A personal account's row may hold password devices with no
-        // identity beside ones carrying the link made since: those agree.
-        // Any two identities that differ do not, whichever member has one.
+        // A personal account's row may hold devices with no identity beside
+        // ones carrying one: those agree. Any two identities that differ do not, whichever member has one.
         let personal = sess.account.as_ref().is_some_and(|a| a.config.personal);
         let forming = self.persons.forming.get(&login).copied();
         let other_identity = forming
@@ -371,7 +370,7 @@ impl RosterInner {
         };
         // The person's identity, from whichever device shows one: a
         // password session of a linked account shows none of its own, and
-        // a personal account's row shows the identity linked since (§12 J).
+        // a personal account's row shows the one any of them has (§12 J).
         info.transport.identity = members
             .iter()
             .find_map(|s| s.info.transport.identity.clone())

@@ -679,9 +679,9 @@ async fn handle_login(
                 .map_err(Refused::Auth)
         };
         // A linked account's mail is claimed onto the fingerprint before
-        // the session starts: the link claimed what there was, and a
-        // session of the account up since, under no key, writes under the
-        // bare login still, where nothing would look again.
+        // the session starts: the link claimed what there was, but not
+        // where the server kept no mail then, or let a session under no key
+        // outlive the link.
         if let Ok(StampedAccount { account: a, .. }) = &account {
             if let Some(fp) = a.identity.fingerprint {
                 match core.claim_at_login(&a.login, &fp) {
@@ -932,6 +932,10 @@ async fn handle_login(
                 AttachRefused::Account(why) => {
                     info!(login = %account.login, "ng login refused while attaching: {why}");
                     reply_err(req.id, "login_failed", "Login failed.")
+                }
+                AttachRefused::Relinked => {
+                    info!(login = %account.login, "ng login refused: its account's link changed as it attached");
+                    reply_err_retry(req.id, "rate_limited", "Server busy.", 1)
                 }
                 AttachRefused::Server(why) => {
                     warn!(login = %account.login, "ng login refused while attaching: {why}");
@@ -1664,6 +1668,7 @@ fn ended_by(ev: &hxd_core::Event) -> Option<&'static str> {
     match ev {
         hxd_core::Event::Kicked => Some("kicked"),
         hxd_core::Event::Ended => Some("ended"),
+        hxd_core::Event::Relinked => Some("relinked"),
         _ => None,
     }
 }
@@ -2471,7 +2476,7 @@ async fn dispatch(
                     Err(ChatError::IdentityGivenUp) => reply_err(
                         req.id,
                         "access_denied",
-                        "Your account no longer links the identity this session logged in with.",
+                        "Your account's identity changed. Log in again.",
                     ),
                     Err(ChatError::Equivocation) => equivocation(req.id),
                     Err(ChatError::SignedElsewhere) => {
@@ -2674,7 +2679,7 @@ async fn dispatch(
                     Some(Err(ChatError::IdentityGivenUp)) => reply_err(
                         req.id,
                         "access_denied",
-                        "Your account no longer links the identity this session logged in with.",
+                        "Your account's identity changed. Log in again.",
                     ),
                     // Otherwise the same one answer msg_login gives, so
                     // this cannot be used to find out which accounts

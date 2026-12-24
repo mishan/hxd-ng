@@ -612,6 +612,10 @@ pub enum Event {
     /// itself (`Core::device_end`): its transport should close, and its
     /// client must not take that for a takeover and log back in.
     Ended,
+    /// Its account linked an identity or gave one up, so the session's
+    /// mailbox is no longer its account's: its transport should close, and
+    /// its client may log in again.
+    Relinked,
     /// An administrator changed the account this session is logged in
     /// as (`Core::account_write`), or its mask changed
     /// (`Core::set_session_mask`): the account as the session now has
@@ -980,6 +984,7 @@ impl Event {
             Event::Broadcast { .. } => "broadcast",
             Event::Kicked => "kicked",
             Event::Ended => "ended",
+            Event::Relinked => "relinked",
             Event::AccountChanged(..) => "account_changed",
             Event::RolesChanged(..) => "roles_changed",
             Event::RosterStale => "roster_stale",
@@ -1474,6 +1479,9 @@ pub enum AttachRefused {
     Key(crate::KeyRefusal),
     /// Its account is gone or no longer what it proved, said for the log.
     Account(&'static str),
+    /// Its account's link changed as it logged in: the login made again
+    /// stands.
+    Relinked,
     /// Its account cannot be judged, the server's fault, said for the log.
     Server(&'static str),
 }
@@ -2881,7 +2889,14 @@ impl Core {
             }
         }
         let changed = match (&self.admin, &info.account) {
-            (Some(accounts), Some(read)) => accounts.admits(read, info.identity)?,
+            (Some(accounts), Some(read)) => match accounts.admits(read, info.identity) {
+                // Not to be made again: the key it proved no longer reaches
+                // the account.
+                Err(AttachRefused::Relinked) if info.transport.identity.is_some() => {
+                    return Err(AttachRefused::Account("its key was given up"))
+                }
+                judged => judged?,
+            },
             _ => None,
         };
         let account = info.account.map(|read| Box::new(read.account));
@@ -3133,7 +3148,9 @@ impl Core {
     /// here and not to the links, and its mailbox stays the one its
     /// presence was taken under. `false`, and nothing changed, for a
     /// session that proved a device already, the tunnel's included, for
-    /// a tag the revocations refuse, and for a session that has gone.
+    /// a tag the revocations refuse or the session's account does not link,
+    /// and for a session that has gone. One the proof's own link ended
+    /// changes nothing more, and is answered as proved.
     pub fn device_proved(&self, uid: Uid, tag: IdentityTag) -> bool {
         let mut r = self.roster.lock().unwrap();
         if self.revoked.read().unwrap().refuses(&tag) {
@@ -3146,6 +3163,13 @@ impl Core {
             return false;
         }
         let fingerprint = tag.fingerprint;
+        if (self.admin.as_deref()).is_some_and(|a| a.key_of(&sess.login) != Some(Some(fingerprint)))
+        {
+            return false;
+        }
+        if sess.kicked {
+            return true;
+        }
         sess.info.transport.identity = Some(tag);
         if sess.announced == Announced::Pending {
             if sess.identity.is_none() {
@@ -3578,12 +3602,12 @@ pub(crate) fn is_buffering(sess: &UserSession) -> bool {
 }
 
 /// Does an event pushed to this session now reach a connection? Not when
-/// it is detached, and not when its connection has been cut off for
+/// it is detached, and not when it was ended or its connection cut off for
 /// falling behind and is on its way out: what is decided on delivery —
 /// mail stamped delivered, a notification skipped — must not be decided
 /// on a sink that drops.
 pub(crate) fn is_live(sess: &UserSession) -> bool {
-    matches!(sess.outbox.sink, Sink::Live(..))
+    !sess.kicked && matches!(sess.outbox.sink, Sink::Live(..))
 }
 
 /// Whether `conn` is the connection `uid`'s session is attached to: one

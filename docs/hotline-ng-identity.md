@@ -720,6 +720,12 @@ account's side, which is why the reply says how much:
 
 Re-linking the same identity to the same account brings it all back.
 
+*hxd-ng:* a link or an unlink moves the mailbox the account's sessions
+act under, so it ends those open at the time, each closed with
+`relinked` (`hotline-ng.md` §5) and free to log in again at once, but
+one that proved the identity given up: that is `kicked`, since the key
+no longer reaches the account.
+
 ### 8.5 Rotation
 
 A rotation is its own signed object (`identity-registrar.md` §4.6),

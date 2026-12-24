@@ -880,8 +880,9 @@ fn an_attach_is_judged_by_what_its_account_is_by_then() {
         &'static str,
         Option<[u8; 32]>,
         fn(&Accounts) -> Vec<TxPart>,
-        Result<bool, &'static str>,
+        Result<bool, crate::AttachRefused>,
     );
+    use crate::AttachRefused::{Account, Relinked};
     const K: [u8; 32] = [2; 32];
     fn mods(color: u32) -> TxPart {
         TxPart::PutRole(Role {
@@ -917,7 +918,7 @@ fn an_attach_is_judged_by_what_its_account_is_by_then() {
             "a password",
             None,
             |_| vec![password::set("alice", PW, &Hasher::cheap(), None).unwrap()],
-            Err("its credentials changed"),
+            Err(Account("its credentials changed")),
         ),
         (
             "identity logins off",
@@ -929,13 +930,13 @@ fn an_attach_is_judged_by_what_its_account_is_by_then() {
                     ..row("alice")
                 })]
             },
-            Err("its credentials changed"),
+            Err(Account("its credentials changed")),
         ),
         (
             "a delete",
             None,
             |_| vec![TxPart::DeleteAccount("alice".into())],
-            Err("the account is gone"),
+            Err(Account("the account is gone")),
         ),
         (
             "a delete, and the login made again",
@@ -947,25 +948,25 @@ fn an_attach_is_judged_by_what_its_account_is_by_then() {
                     password::set("alice", PW, &Hasher::cheap(), None).unwrap(),
                 ]
             },
-            Err("its credentials changed"),
+            Err(Account("its credentials changed")),
         ),
         (
             "a link, the login under no key",
             None,
             |_| vec![link::link("alice", K)],
-            Ok(true),
+            Err(Relinked),
         ),
         (
             "a link of another key",
             Some(K),
             |_| vec![link::link("alice", [3; 32])],
-            Err("it links another key"),
+            Err(Relinked),
         ),
         (
             "an unlink",
             Some(K),
             |_| vec![link::unlink("alice")],
-            Ok(true),
+            Err(Relinked),
         ),
     ];
     for (what, key, between, want) in cases {
@@ -999,7 +1000,7 @@ fn an_attach_is_judged_by_what_its_account_is_by_then() {
                 assert_eq!(!heard.is_empty(), *told, "{what}: {heard:?}");
             }
             (Err(refused), Err(why)) => {
-                assert_eq!(refused, crate::AttachRefused::Account(why), "{what}");
+                assert_eq!(refused, *why, "{what}");
                 assert!(r.users.is_empty(), "{what}");
             }
             (got, _) => panic!("{what}: {:?}", got.map(|(uid, _)| uid)),
@@ -1099,7 +1100,7 @@ fn a_links_commit_settles_what_the_unlinks_owed() {
         assert!(matches!(unlinked, UnlinkOutcome::Unlinked(_)));
         s.relationships.fail_nth(0);
         assert_eq!(owes(), (2, true));
-        assert!(!transport(&|_| {}));
+        assert!(s.core.roster.lock().unwrap().leaving(bob), "{how}");
         let last = |m: &Mailbox| s.store.inbox.last_cursor(m).unwrap();
         assert_eq!(last(&Mailbox::login("bob")), 1);
 
@@ -1146,8 +1147,8 @@ fn the_operator_links_an_account_that_may_not_link_itself() {
 }
 
 /// What the stores apart from the core file keep under the bare login goes
-/// to the key with a link, and with a login where a session under no key
-/// left more since; none does once the key is given up. A login takes the
+/// to the key with a link, and with a login where more was left since;
+/// none does once the key is given up. A login takes the
 /// friendships' hold for it, as an unlink does, only where there is any.
 #[test]
 fn a_link_and_a_login_claim_what_the_separate_stores_keep() {
@@ -1343,8 +1344,10 @@ fn logged_in(s: &Served, login: &str) -> crate::Uid {
         ..crate::roster::test_attach_info(login, read.account.access)
     };
     let account = Some(Box::new(read));
-    let (uid, _) = (s.core.attach(crate::roster::AttachInfo { account, ..info })).unwrap();
+    let (uid, rx) = (s.core.attach(crate::roster::AttachInfo { account, ..info })).unwrap();
     s.core.announce(uid);
+    // Attached for the test's length.
+    std::mem::forget(rx);
     uid
 }
 
@@ -1434,4 +1437,225 @@ fn an_unlink_that_cannot_read_the_blocks_of_its_key_is_refused() {
     s.relationships.fail_nth(0);
     assert_eq!(state(&s), before);
     assert!(s.core.account_unlink(&K, None).is_ok());
+}
+
+/// A change of an account's link ends its sessions, attached or detached,
+/// and no other's; one refused, or whose commit fails, ends none.
+#[test]
+fn a_change_of_an_accounts_link_ends_its_sessions_and_no_others() {
+    use crate::roster::drain;
+    const K: [u8; 32] = [1; 32];
+    const K2: [u8; 32] = [2; 32];
+    type Change = fn(&Served) -> bool;
+    let changes: [(&str, &str, Change); 2] = [
+        ("a link", "alice", |s| {
+            let linked = s.core.account_link("alice", &K2, true);
+            matches!(linked, Ok(LinkOutcome::Linked(_)))
+        }),
+        ("an unlink", "bob", |s| {
+            let unlinked = s.core.account_unlink(&K, None);
+            matches!(unlinked, Ok(UnlinkOutcome::Unlinked(_)))
+        }),
+    ];
+    for (what, login, change) in changes {
+        let mut s = served();
+        let (root, own) = (s.sessions[0].0, logged_in(&s, login));
+        s.core
+            .roster
+            .lock()
+            .unwrap()
+            .users
+            .get_mut(&own)
+            .unwrap()
+            .can_detach = true;
+        assert!(s.core.connection_lost(own, 8), "{what}: detached");
+        let relinked = |s: &mut Served| -> Vec<usize> {
+            (s.sessions.iter_mut())
+                .map(|(_, rx)| {
+                    drain(rx)
+                        .into_iter()
+                        .filter(|e| *e == crate::Event::Relinked)
+                        .count()
+                })
+                .collect()
+        };
+        s.failing.fail.store(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(!change(&s), "{what}: its commit failing");
+        assert_eq!(relinked(&mut s), [0, 0, 0], "{what}: failed");
+        assert!(s.core.roster.lock().unwrap().users.contains_key(&own));
+
+        assert!(change(&s), "{what}");
+        let told = ["root", "alice", "bob"].map(|l| usize::from(l == login));
+        assert_eq!(relinked(&mut s), told, "{what}");
+        assert!(
+            matches!(s.core.resume(own, 0), crate::Resume::Gone),
+            "{what}"
+        );
+        let left = s
+            .sessions
+            .iter()
+            .find(|x| x.0 != root && s.core.roster.lock().unwrap().leaving(x.0))
+            .unwrap()
+            .0;
+        assert!(s.core.friend_act(left).is_err(), "{what}: acts no more");
+        assert!(!s.core.connection_lost(left, 8), "{what}: nor detaches");
+        assert!(s.core.friend_act(logged_in(&s, login)).is_ok(), "{what}");
+        assert!(!change(&s), "{what}: made already");
+        assert_eq!(relinked(&mut s), [0, 0, 0], "{what}: refused");
+    }
+}
+
+/// A session that proved the key an unlink gives up is kicked, attached or
+/// detached, so that its client does not log in with the key again.
+#[test]
+fn an_unlink_kicks_the_sessions_that_proved_its_key() {
+    use crate::roster::drain;
+    let mut s = served();
+    let away = logged_in(&s, "bob");
+    let serial = {
+        let mut r = s.core.roster.lock().unwrap();
+        for uid in [s.sessions[2].0, away] {
+            let u = r.users.get_mut(&uid).unwrap();
+            u.info.transport.identity = Some(tag([1; 32]));
+            u.can_detach = true;
+        }
+        r.users[&away].serial
+    };
+    assert!(s.core.connection_lost(away, 8));
+    s.core.account_unlink(&[1; 32], None).unwrap();
+    let told = drain(&mut s.sessions[2].1);
+    assert!(told.contains(&crate::Event::Kicked), "{told:?}");
+    assert!(!told.contains(&crate::Event::Relinked), "{told:?}");
+    let hour = std::time::Duration::from_secs(3600);
+    let why = s.core.ended_by(away, serial, hour);
+    assert_eq!(why, Some(crate::EndedBy::Kicked));
+}
+
+fn tag(fingerprint: [u8; 32]) -> crate::IdentityTag {
+    crate::IdentityTag {
+        fingerprint,
+        device: [9; 32],
+        handle: None,
+        quiet_until: None,
+        signs: false,
+        can_sign: false,
+        device_expires: u64::MAX,
+        device_epoch: 0,
+        sealed: None,
+        device_cert: None,
+    }
+}
+
+/// A login that proved a key its account gave up before it attached is
+/// refused for good, not told to try again.
+#[test]
+fn a_login_by_a_key_given_up_as_it_attaches_is_not_made_again() {
+    use crate::AttachRefused::{Account, Relinked};
+    let s = served();
+    let read = s.accounts.stamped("bob");
+    s.core.account_unlink(&[1; 32], None).unwrap();
+    let attach = |identity: Option<crate::IdentityTag>| {
+        let info = crate::roster::test_attach_info("bob", read.account.access);
+        let transport = crate::Transport {
+            identity,
+            ..info.transport.clone()
+        };
+        let account = Some(Box::new(read.clone()));
+        let info = crate::roster::AttachInfo {
+            account,
+            transport,
+            identity: Some([1; 32]),
+            ..info
+        };
+        s.core.attach(info).map(drop).unwrap_err()
+    };
+    assert_eq!(attach(None), Relinked);
+    assert!(matches!(attach(Some(tag([1; 32]))), Account(_)));
+}
+
+/// A session not yet announced outlives the link its own proof makes, and
+/// no other's: a link of another account leaves it be, one of its own by
+/// anyone else ends it, and so does its proof's failing.
+#[test]
+fn a_link_spares_the_session_proving_it_until_the_proof_fails() {
+    const K: [u8; 32] = [2; 32];
+    let joining = |s: &Served| {
+        let read = s.accounts.stamped("alice");
+        let info = crate::roster::test_attach_info("alice", read.account.access);
+        let account = Some(Box::new(read));
+        (s.core.attach(crate::roster::AttachInfo { account, ..info }))
+            .unwrap()
+            .0
+    };
+    let on = |s: &Served, uid| !s.core.roster.lock().unwrap().leaving(uid);
+    let link = |s: &Served, by| {
+        let linked = s.core.account_link_proving("alice", &K, false, by).unwrap();
+        assert!(matches!(linked, LinkOutcome::Linked(_)));
+    };
+
+    let s = served();
+    let proving = joining(&s);
+    assert!(!s.core.device_proved(proving, tag(K)), "a key not linked");
+    s.core.account_unlink(&[1; 32], None).unwrap();
+    assert!(on(&s, proving), "another account's");
+    link(&s, Some(proving));
+    assert!(on(&s, proving) && !on(&s, s.sessions[1].0));
+    assert!(s.core.device_proved(proving, tag(K)));
+    s.core.end_if_relinked(proving);
+    s.core.announce(proving);
+    assert!(on(&s, proving) && s.core.friend_act(proving).is_ok());
+
+    let s = served();
+    let failing = joining(&s);
+    link(&s, Some(failing));
+    s.core.end_if_relinked(failing);
+    assert!(!on(&s, failing), "its proof failed");
+
+    let s = served();
+    let (bystander, announced) = (joining(&s), s.sessions[1].0);
+    link(&s, Some(announced));
+    assert!(!on(&s, bystander), "another's proof");
+    assert!(!on(&s, announced), "announced under the login alone");
+    assert!(
+        s.core.device_proved(announced, tag(K)),
+        "proved all the same"
+    );
+}
+
+/// Mail for a session on its way out waits for the next: handed to it, it
+/// would be stamped delivered and read by nobody.
+#[test]
+fn mail_is_not_handed_to_a_session_on_its_way_out() {
+    use crate::MsgOutcome::{Delivered, Queued};
+    let s = served();
+    let (root, alice) = (logged_in(&s, "root"), logged_in(&s, "alice"));
+    s.core.end_session(s.sessions[1].0);
+    let send = |uid: Option<crate::Uid>| match uid {
+        Some(uid) => s.core.msg(root, uid, "hi".into(), None, None),
+        None => s.core.msg_login(root, "alice", "hi".into(), None, None),
+    };
+    for uid in [None, Some(alice)] {
+        assert!(matches!(send(uid), Ok(Delivered(_))), "{uid:?}: before");
+    }
+    crate::chat::kick_in(&mut s.core.roster.lock().unwrap(), alice).unwrap();
+    for uid in [None, Some(alice)] {
+        let sent = send(uid);
+        assert!(matches!(sent, Ok(Queued { .. })), "{uid:?}: {sent:?}");
+    }
+    assert_eq!(s.core.flush_inbox(logged_in(&s, "alice")), 2);
+
+    // One with no inbox is not there at all.
+    let info = crate::roster::test_attach_info("bob", AccessBits::empty());
+    let account = Some(Box::new(s.accounts.stamped("bob")));
+    let identity = Some([1; 32]);
+    let bob = crate::roster::AttachInfo {
+        account,
+        identity,
+        ..info
+    };
+    let (bob, _rx) = s.core.attach(bob).unwrap();
+    s.core.announce(bob);
+    assert!(matches!(send(Some(bob)), Ok(Delivered(None))));
+    crate::chat::kick_in(&mut s.core.roster.lock().unwrap(), bob).unwrap();
+    assert_eq!(send(Some(bob)).err(), Some(crate::ChatError::NoSuchUser));
 }

@@ -631,7 +631,43 @@ async fn a_proof_with_the_card_links_an_account_on_an_encrypted_session() {
             .await
             .unwrap_or_else(|e| panic!("{account}: {e}"));
         assert_eq!(linked_to(&s, account), Some(fingerprint(&p).0));
+        // Joined before the link, so it ends with the account's others.
+        assert!(closed(&mut c).await, "{account}");
     }
+}
+
+/// Whether the server closed `c`, whatever it sent first.
+async fn closed(c: &mut Client) -> bool {
+    loop {
+        if let Err(e) = c.recv().await {
+            return matches!(e, hxd_testclient::Error::Closed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_proof_that_links_before_joining_joins_under_the_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(dir.path(), "classic_hosts = [\"{plain}\", \"{tls}\"]").await;
+    let (mut watcher, _) = ng::Client::guest(s.ng, "watcher").await.unwrap();
+    let mut other = Client::login_at(s.plain, &login("bob")).await.unwrap();
+    let (mut c, exporter) = unannounced(&s, Port::Tls13, "bob").await;
+    challenge_and_prove(&s, &mut c, Port::Tls13, exporter, &bob(), true)
+        .await
+        .unwrap();
+    assert!(closed(&mut other).await, "the account's other session");
+    c.join(&login("bob")).await.unwrap();
+    let uid = c.uid.unwrap();
+    let joined = watcher
+        .event_where("user_joined", |d| d["user"]["uid"] == uid)
+        .await
+        .unwrap();
+    assert_eq!(shown(&joined), &fingerprint(&bob()).to_string());
+    c.chat(b"still here").await.unwrap();
+    watcher
+        .event_where("chat", |d| d["text"] == "still here")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

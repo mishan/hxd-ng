@@ -550,14 +550,17 @@ as AGENTS.md's "Releasing" describes it.
   an unblock by login lifts the login's alone. An account that unlinked
   before this release is not blocked again. Blocks no longer count
   toward `[messaging] max_roster`.
-- A session that had proved an identity, or had logged into the
-  account linking it, went on making friend requests, removals, blocks,
-  aliases and status changes, and sending messages, under that identity
-  after its account unlinked it, on both wires; a request so sent could
-  be neither accepted nor declined. Every friendship act, instant and
-  private message and reaction to a stored private message is now
-  refused to a session whose account no longer links the identity it
-  acts under (`access_denied` on ng), until it logs in again.
+- An account's sessions went on under its old mailbox after its link
+  changed. One open since before a link got past a block of the account,
+  could not be written to by name, and placed blocks that held for
+  nobody; one open since before an unlink could make requests nobody
+  could answer. Linking an identity to an account or giving it up now
+  ends the account's open sessions, on both wires, and each logs in
+  again: an ng client is closed with the new reason `relinked` and may
+  log in at once. One that logged in with the identity's key is `kicked`
+  by an unlink instead, since the key no longer reaches the account.
+- A private message sent to someone as they were being kicked was marked
+  delivered and never shown. It now waits for their next login.
 - A login that read its account while an administrator was deleting
   it, and joined once the delete had ended the account's sessions, got
   in and stayed, acting for the deleted account. It is now refused as a

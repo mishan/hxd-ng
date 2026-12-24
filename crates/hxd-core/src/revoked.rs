@@ -23,7 +23,9 @@ use tracing::info;
 use crate::ending::EndedBy;
 use crate::push::Unrevoked;
 use crate::relationships::{Cause, Work};
-use crate::roster::{is_buffering, Core, Event, IdentityTag, Uid, UserSession};
+use crate::roster::{
+    is_buffering, Announced, Core, Event, IdentityTag, RosterInner, Uid, UserSession,
+};
 
 /// A device certificate as the lists judge it: the identity that signed
 /// it, the device key it certifies, and the device epoch it was issued
@@ -614,6 +616,49 @@ impl Core {
         )
     }
 
+    /// End each session of the accounts `changed` names whose key is not
+    /// the one its account links now, but `spared`, whose proof the change
+    /// is part of, while it is not announced. In the install of a change of
+    /// a link, once the view is swapped: a login after it is judged by the
+    /// new view.
+    pub(crate) fn end_relinked(&self, changed: &[&str], spared: Option<Uid>) {
+        let mut r = self.roster.lock().unwrap();
+        let ending: Vec<Uid> = (r.users.values())
+            .filter(|s| changed.contains(&s.login.as_str()) && self.relinked(s))
+            .filter(|s| Some(s.info.uid) != spared || s.announced != Announced::Pending)
+            .map(|s| s.info.uid)
+            .collect();
+        // A person ends whole, but where a login under the new link has
+        // joined it already: that one keeps the row.
+        for uid in &ending {
+            let row = r.row_uid(*uid);
+            let mut members = r.person_members(row).into_iter().flatten();
+            if members.all(|m| ending.contains(m) || r.leaving(*m)) {
+                r.person_ending(*uid);
+            }
+        }
+        for uid in ending {
+            info!(uid, "ending a session: its account's link changed");
+            r.end_relinked(uid);
+        }
+    }
+
+    /// End `uid` if its key is not the one its account links: a session a
+    /// link spared for a proof that then failed.
+    pub fn end_if_relinked(&self, uid: Uid) {
+        let mut r = self.roster.lock().unwrap();
+        if r.users.get(&uid).is_some_and(|s| self.relinked(s)) {
+            r.end_relinked(uid);
+        }
+    }
+
+    /// Whether `s`, not yet on its way out, acts under another key than its
+    /// account links. A guest's key stands for no account.
+    fn relinked(&self, s: &UserSession) -> bool {
+        let links = (self.admin.as_deref()).and_then(|a| a.key_of(&s.login));
+        !s.kicked && !s.system && s.login != "guest" && links.is_some_and(|k| k != s.identity)
+    }
+
     /// The sessions `list` refuses, ended, each that `revoked` names a
     /// reason for as revoked. Run after the list is written, and with
     /// nothing held but the friendship hold: an `attach` from then on is
@@ -646,24 +691,46 @@ impl Core {
             .collect();
         for (uid, nick, why) in &ended {
             info!(uid, nick = %nick, revoked = why.is_some(), "ending a session its key no longer admits");
-            // On its way out, as a kicked session is: no kick or device
-            // act takes it for a target meanwhile.
-            if let Some(sess) = r.users.get_mut(uid) {
-                sess.kicked = true;
-            }
             if let Some(why) = why {
                 r.remember_end(*uid, why.clone());
             }
-            r.send_to(*uid, Event::Kicked);
-            r.export_leaving(*uid);
-            if r.users.get(uid).is_some_and(is_buffering) {
-                r.end_session(*uid);
-            }
+            r.end_told(*uid, Event::Kicked);
         }
         ended
             .into_iter()
             .map(|(uid, nick, _)| (uid, nick))
             .collect()
+    }
+}
+
+impl RosterInner {
+    /// End `uid`, whose account's link changed. One that proved the key
+    /// given up is kicked: logging in again by itself, its client would
+    /// reach another account, or have one made that takes the key.
+    fn end_relinked(&mut self, uid: Uid) {
+        let proved = (self.users.get(&uid)).is_some_and(|s| s.info.transport.identity.is_some());
+        if proved {
+            self.remember_end(uid, EndedBy::Kicked);
+        }
+        let why = if proved {
+            Event::Kicked
+        } else {
+            Event::Relinked
+        };
+        self.end_told(uid, why);
+    }
+
+    /// `uid` on its way out, told `why`: no kick or device act takes it for
+    /// a target meanwhile, and a detached one, with nobody to tell, ends.
+    fn end_told(&mut self, uid: Uid, why: Event) {
+        if let Some(sess) = self.users.get_mut(&uid) {
+            sess.kicked = true;
+        }
+        self.send_to(uid, why);
+        self.export_leaving(uid);
+        if self.users.get(&uid).is_some_and(is_buffering) {
+            self.end_session(uid);
+        }
     }
 }
 

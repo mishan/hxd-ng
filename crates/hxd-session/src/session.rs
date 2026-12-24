@@ -1225,9 +1225,7 @@ fn err_text(e: ChatError) -> &'static str {
         // This wire names no stored message by its cursor, and
         // `replies::parse` drops a reference the core would refuse.
         ChatError::UnknownCursor | ChatError::ReplyScope => "No such message.",
-        ChatError::IdentityGivenUp => {
-            "Your account no longer links the identity this session logged in with. Log in again."
-        }
+        ChatError::IdentityGivenUp => "Your account's identity changed. Log in again.",
         ChatError::ServerError => "Server error.",
     }
 }
@@ -2005,9 +2003,8 @@ fn reconcile_login(
 ) -> Result<StampedAccount, LoginRefused> {
     // Whatever this login resolves to, an account that links an identity
     // has its mail claimed onto the fingerprint before it is handed a
-    // session: the link claimed what there was, and a session of the
-    // account up since, under no key, writes under the bare login still,
-    // where nothing would look again.
+    // session: the link claimed what there was, but not where the server
+    // kept no mail then, or let a session under no key outlive the link.
     let claim = |StampedAccount { account: a, .. }: &StampedAccount| {
         if let Some(f) = a.identity.fingerprint {
             match core.claim_at_login(&a.login, &f) {
@@ -2677,6 +2674,10 @@ async fn login_phase(
                 AttachRefused::Account(why) => {
                     info!(login = %account.login, "login refused while attaching: {why}");
                     "Login failed."
+                }
+                AttachRefused::Relinked => {
+                    info!(login = %account.login, "login refused: its account's link changed as it attached");
+                    BUSY
                 }
                 AttachRefused::Server(why) => {
                     warn!(login = %account.login, "login refused while attaching: {why}");
@@ -3585,7 +3586,7 @@ async fn deliver_event(tx: &Tx, ctx: &ServerCtx, sess: &mut Session, ev: Event) 
         }
         // A 1.5 client has nothing to say "another device ended you" with:
         // it sees the connection go.
-        Event::Kicked | Event::Ended => return false,
+        Event::Kicked | Event::Ended | Event::Relinked => return false,
         Event::AccountChanged(account) => {
             sess.account = *account;
             push_self_info(tx, ctx, sess);
@@ -6278,8 +6279,14 @@ async fn dispatch(f: &Frame, tx: &Tx, ctx: &ServerCtx, sess: &mut Session) {
             let me = ctx.core.user(sess.uid);
             let unproved = me.as_ref().is_some_and(|u| u.transport.identity.is_none());
             let encrypted = me.is_some_and(|u| u.transport.encrypted);
-            let req = device::request(f, held, sess.arrival, &sess.account.login, encrypted)
-                .filter(|_| unproved && ctx.core.device_proof_spend(sess.uid).is_ok());
+            let req = device::request(
+                f,
+                held,
+                sess.arrival,
+                (sess.uid, &sess.account.login),
+                encrypted,
+            )
+            .filter(|_| unproved && ctx.core.device_proof_spend(sess.uid).is_ok());
             let proved = match req {
                 Some(req) => (prover.prove(req).await)
                     .map(|identity| ctx.core.device_proved(sess.uid, identity)),
@@ -6293,6 +6300,8 @@ async fn dispatch(f: &Frame, tx: &Tx, ctx: &ServerCtx, sess: &mut Session) {
                 Err(device::ProveRefused::ClockSkew) => reply_error(tx, f.trans, device::SKEWED),
                 _ => reply_error(tx, f.trans, device::NOT_PROVED),
             }
+            // One that failed once its card had linked the account.
+            ctx.core.end_if_relinked(sess.uid);
         }
 
         // --- Server emoji (docs/server-emoji.md) ----------------------

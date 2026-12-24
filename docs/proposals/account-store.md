@@ -958,9 +958,8 @@ own.
    every account again, their rows and generations left as they are;
 4. apply each changed account to its sessions (the existing
    `apply_accounts` code); end the sessions of a deleted login and of a
-   key rotated away; for an unlink, set the session flags
-   an unlink sets today (they stay, and #511 refuses their friend
-   acts), its `sweep_held` running in step 5, since it writes the
+   key rotated away, and of an account whose link changed; an unlink's
+   `sweep_held` running in step 5, since it writes the
    relationship store; announce rows; enqueue the commit's jobs on their
    stores' queues (in id order), so the view change, the sessions ended
    and the jobs queued are one step against every live write;
@@ -1299,11 +1298,11 @@ anything. Jobs (§4.4) are written in that commit and applied after it;
 | Modify (1.5 Set User, ng `account_update`, CLI access/roles/bot/passwd, edit) | present, actor may, not beyond | `UpdateAccount` and/or `Password`, `Expect::Generation` | - | generation moves | its sessions: account and rows, rooms reconciled |
 | Pronouns | present, policy | `UpdateAccount` | - | | `user_changed` |
 | Delete (1.5, ng, CLI) | present, actor may, not beyond | `DeleteAccount`, `Purge(mailbox)` and the bare login's, `Relationships([Part::Purge ..])`, for the account's key and, where a rotation moved its rows on, for the key they moved to (`purge_relationships` does both today) | purge in history, news, avatars, push | absent (its jobs queued) | parties `FriendEntry` removed; sessions ended; devices told to the gateway as its job completes |
-| Link (self-link at ng login, Prove Device with card) | password, no link, `allow_self_link`, key unlinked, not rotated away | `Link(link)`, `Claim`, the settle of an unlink's moot drops, `Relationships([Unorphan])` | claim in history, news, push | linked (its jobs queued) | session transport; its friendships flag |
+| Link (self-link at ng login, Prove Device with card) | password, no link, `allow_self_link`, key unlinked, not rotated away | `Link(link)`, `Claim`, the settle of an unlink's moot drops, `Relationships([Unorphan])` | claim in history, news, push | linked (its jobs queued) | the account's sessions under no key end, but one proving the device before it is announced |
 | Operator link (`hxd account link`, or `edit`/`import --replace` naming another key) | key unlinked, not rotated away; the operator may link a password-less account | as Link; changing an existing link is an unlink then a link in one commit | as Link | linked | as Link, and as Unlink for the old key |
 | Operator unlink (`hxd account unlink`) | linked, password (else `WouldOrphan`, as today) | as Unlink | - | unlinked | as Unlink |
 | Create linked (`new_accounts = create`) | key unlinked and no pending rotation's successor, the hour's ceiling | `CreateAccount`, `Link`, `Expect::Unlinked` | - | present, linked | - |
-| Unlink (ng identity unlink) | linked, password (a claim job into the key still queued is applied first, the unlink's own jobs, none, coming after it in commit order; what the claim moved under the key stays the account's to claim again if it links the key once more) | `Link(unlink)`, `inbox_unlinked`'s store half, `Relationships([Owe(DropOffersNaming, Unlinked), Owe(DropPresentationsOf, Unlinked), Orphan])` | - | unlinked, orphaned | sessions that proved it keep their session and lose friendships (#511 refuses their friend acts); the drops run after |
+| Unlink (ng identity unlink) | linked, password (a claim job into the key still queued is applied first, the unlink's own jobs, none, coming after it in commit order; what the claim moved under the key stays the account's to claim again if it links the key once more) | `Link(unlink)`, `inbox_unlinked`'s store half, `Relationships([Owe(DropOffersNaming, Unlinked), Owe(DropPresentationsOf, Unlinked), Orphan])` | - | unlinked, orphaned | the account's sessions end; the drops run after |
 | Rotation accepted | `Expect::NoRotationFrom`, the anchor rules of §4.3 | `Rotation(accept)`, `Anchor(to, next, via_next)`, the record into `identity_rotation` | - | pending | predecessor's sessions refused and ended |
 | Rotation held | as accepted, trusted registrar, successor refused | `Rotation(hold)` | - | held | predecessor's sessions ended |
 | Rotation record shown later | the rotation stands here and is not a held one, no record kept | `Rotation(record)`; where the acceptance is only in the unwritten set, the record is folded into the upserted `Rotation(accept)` with `Expect::NoRotationFrom`, as for a move, since the store refuses a record of a rotation it does not hold | - | | - |
@@ -1427,17 +1426,14 @@ as a leaf under the roster lock, `Accounts::admits`):
   the account from the view before the lock is let go. The accounts are
   compared as resolved, not by generation, so a role's change is seen
   with no generation of its own and a rehash changes nothing;
-- gone, `cred_gen` moved, or linking a key other than the one a session
-  that acts under a key acts under (#511's rule: a password session of an
-  account linked since is admitted): refuse the attach.
+- gone, `cred_gen` moved, or linking another key than the session acts
+  under, none for none: refuse the attach, the last as busy, since the
+  same login made again stands.
 
 `cred_gen` takes a new counter value at create and at every change to how
 the account authenticates by a secret: its password, `identity_login`,
-`bot`. A link change is not in it: #511's rule, kept, judges a link by
-the session's key (a password session of an account linked since is
-admitted; an identity session whose account now links another key is
-refused; one whose account unlinked its key is admitted and refused
-every friend act by `holds_its_key`). So a delete and re-create of the
+`bot`. A link change is not in it: a link is judged by the session's
+key, which must be the account's. So a delete and re-create of the
 login, a password changed because it leaked, and `identity_login =
 false` set because a key leaked each refuse a login that proved the old
 credential a moment before; a rehash
@@ -1460,9 +1456,9 @@ attach alone: a classic session that proves a device while still
 attached and not yet announced (`Announced::Pending`) takes the key then
 (`Core::device_proved`); one that proves after it was announced changes
 only its transport identity and keeps no key. So the marks go, and the
-check becomes a comparison under `friend_writes`: a session with no key
-passes, as #511 admits it; one with a key passes only while the view's
-link for its login is that key. Every install that moves a link runs under `friend_writes`, so the
+check becomes a comparison under `friend_writes`: a session
+passes only while its key is the view's link for its login, none for
+none. Every install that moves a link runs under `friend_writes`, so the
 two cannot disagree in a way the hold lets an act see. It can no longer
 fail with a backend error, so `MessagingError::ServerError` from it
 goes.

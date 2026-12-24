@@ -47,7 +47,6 @@ use crate::accounts::Accounts;
 use crate::admin::WriteMode;
 use crate::inbox::Mailbox;
 use crate::inbox::StoreError;
-use crate::messaging::MessagingError;
 use crate::outbox::{conformance, owed, JobKind, JobRow, JobStore, Outbox, StoreName, Writer};
 use crate::relationships::failing::Failing as RelationshipsFailing;
 use crate::roster::{AttachInfo, Event, Uid};
@@ -259,8 +258,7 @@ pub struct Ran {
     /// Commits made around the failing store once the run is set up: a
     /// commit there is one no failure can reach.
     pub raw_commits: usize,
-    /// Check 3's key half: a session refused, its account no longer
-    /// linking the key it acts under.
+    /// Check 3's key half: a session held to the key its account links.
     pub keys: usize,
     /// Logins refused as they attached, and racing ones admitted.
     pub refused: usize,
@@ -395,6 +393,8 @@ pub enum Ablated {
     ViewBehind,
     /// Check 3: an edit installed and given to no session.
     NotGiven,
+    /// Check 3's key half: a link that ends none of its sessions.
+    LinkEndsNone,
     /// Check 4: an edit given to its sessions and told to none.
     Untold,
     /// Check 17: the push writer never stepped.
@@ -657,6 +657,22 @@ impl Run {
             .map_err(|e| format!("{e:?}"))
     }
 
+    /// A message to root's under `who`'s bare login while its account links
+    /// its key, as a session a link did not end sent one: what a login is
+    /// left to claim.
+    fn left_by_an_older_server(&mut self, who: usize) {
+        let body = format!("message {}", self.sent.len());
+        let (to, from) = (Mailbox::login("root"), Mailbox::login(LOGINS[who]));
+        let left = crate::inbox::conformance::msg(&to, &from, &body, self.core.clock.wall());
+        self.stores.inbox.push(&left, usize::MAX).unwrap();
+        self.sent.push(Sent {
+            who,
+            to: false,
+            body,
+            linked: true,
+        });
+    }
+
     fn links(&self, who: usize) -> bool {
         self.accounts.key_of(LOGINS[who]) == Some(Some(KEYS[who]))
     }
@@ -724,7 +740,7 @@ impl Run {
     /// owed claimed, the session attached, then announced; `racing` landing between the read and
     /// the attach. One refused as it attaches leaves everything as it
     /// was; one is refused where what it proved opens the account no
-    /// more, an unlinked key aside, and never where nothing changed.
+    /// more, and never where nothing changed.
     fn login(
         &mut self,
         who: usize,
@@ -909,6 +925,11 @@ impl Run {
                 Ok(UnlinkOutcome::Unlinked(_)) => Ok(()),
                 other => Err(e(&other.map(|_| "not unlinked"))),
             },
+            Act::Link if self.ablated == Ablated::LinkEndsNone => {
+                self.accounts.put(vec![link::link(login, KEYS[who])]);
+                self.core.follow_links();
+                Ok(())
+            }
             Act::Link if self.ablated == Ablated::LinkClaimsAfter => {
                 self.accounts.put(vec![link::link(login, KEYS[who])]);
                 self.act(Act::Unlink, who)?;
@@ -1135,8 +1156,12 @@ impl Run {
                 crate::admin::role_color(&roles, &view.roles),
                 "{what}: session {uid}'s color is not its roles'"
             );
-            let given_up = s.identity.is_some() && view.identity.fingerprint != s.identity;
-            acting.push((*uid, given_up));
+            assert_eq!(
+                s.identity, view.identity.fingerprint,
+                "{what}: a session's key is not its account's"
+            );
+            self.ran.keys += usize::from(s.identity.is_some());
+            acting.push(*uid);
             self.ran.sessions += 1;
             self.ran.others += usize::from(s.login != "root");
             let mine = self.sessions.iter().find(|m| m.uid == *uid);
@@ -1149,14 +1174,9 @@ impl Run {
             self.ran.told += 1;
         }
         drop(r);
-        for (uid, given_up) in acting {
-            let want = match given_up {
-                true => Err(MessagingError::NotDeviceProved),
-                false => Ok(()),
-            };
+        for uid in acting {
             let acts = self.core.friend_act(uid).map(drop);
-            assert_eq!(acts, want, "{what}: session {uid} under its key");
-            self.ran.keys += usize::from(given_up);
+            assert_eq!(acts, Ok(()), "{what}: a session under its key");
         }
     }
 
@@ -1307,6 +1327,7 @@ impl Run {
         if !self.links(who) {
             return Err("links no key".into());
         }
+        self.left_by_an_older_server(who);
         let core = &self.core;
         let parked = self.accounts.park.arm("claim decided");
         let (arrived, claimed, unlinked) = std::thread::scope(|t| {
@@ -1546,6 +1567,7 @@ pub fn differential(
 }
 
 const OK: Answer = Ok(());
+const RELINKED: Answer = Err("Relinked");
 const LOGIN: u32 = 0;
 const RACING: u32 = 1;
 const EDIT: u32 = 2;
@@ -1604,7 +1626,7 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
             (step(RACING, 2, 12), OK),
             (step(RACING, 2, 13), OK),
             (step(RACING, 2, 14), OK),
-            (step(RACING, 2, 16), OK),
+            (step(RACING, 2, 16), RELINKED),
             (step(RACING, 2, 17), Err("NoSuchAccount")),
             (step(RACING, 2, 17), OK),
             (step(RACING, 2, 19), Err("credentials changed")),
@@ -1677,8 +1699,8 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
             (step(LOGIN, 2, 0), OK),
             (step(LINK, 2, 0), OK),
             (step(LINK, 2, 0), Err("not linked")),
-            (step(RACING, 2, 6), OK),
-            (step(RACING, 2, 7), OK),
+            (step(RACING, 2, 6), RELINKED),
+            (step(RACING, 2, 7), RELINKED),
             (step(TICK, 1, 0), OK),
         ],
     ),
@@ -1687,10 +1709,13 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
         &[
             (step(SEND, 1, 0), OK),
             (step(LINK, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
             (step(SEND, 1, 1), OK),
             (step(CLAIM_RACING, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
             (step(SEND, 1, 1), OK),
             (step(LINK, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
             (step(SEND, 1, 1), OK),
             (step(BLOCK, 1, 0), OK),
             (step(LOGIN, 1, 0), OK),
@@ -1708,10 +1733,10 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
         ],
     ),
     (
-        "a block made under no key, claimed with no mail beside it",
+        "a block made under no key, claimed by a link with no mail beside it",
         &[
-            (step(LINK, 1, 0), OK),
             (step(BLOCK, 1, 0), OK),
+            (step(LINK, 1, 0), OK),
             (step(LOGIN, 1, 0), OK),
         ],
     ),
@@ -1753,6 +1778,10 @@ pub const ABLATIONS: &[(Ablated, &[u32])] = &[
     (Ablated::ViewBehind, &[step(EDIT, 1, 0)]),
     (Ablated::NotGiven, &[step(EDIT, 1, 1)]),
     (Ablated::Untold, &[step(EDIT, 1, 1)]),
+    (
+        Ablated::LinkEndsNone,
+        &[step(LOGIN, 1, 0), step(LINK, 1, 0)],
+    ),
     (
         Ablated::WriterStopped,
         &[step(DELETE, 1, 0), step(TICK, 1, 0)],

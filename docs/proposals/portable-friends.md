@@ -199,7 +199,9 @@ the session must have logged in with its password and be encrypted
 riding it could link the account to an identity of their own, and the
 identity must be linked to no other account here; otherwise it answers
 with the ordinary error reply, as any failure is, and links nothing.
-So a server with no ng port can link as one with one does. A
+The link ends the account's other sessions, whose mailbox it moves, and
+this one too where it was announced already: it is answered, then
+closed, and its next login is under the identity. So a server with no ng port can link as one with one does. A
 password-less linked account cannot make the classic Login (107) that
 comes first (§8.3 there), and proves its device in the tunnel alone.
 

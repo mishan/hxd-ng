@@ -178,7 +178,12 @@ fn unlinked(s: &Server, dir: &Switch, fingerprint: &[u8; 32]) {
             *m = Mailbox::login(&m.login);
         }
     }
-    s.core.unproved(fingerprint);
+    // Its sessions, which a server ends, act no more.
+    for u in s.core.roster.lock().unwrap().users.values_mut() {
+        if (u.info.transport.identity.as_ref()).is_some_and(|t| t.fingerprint == *fingerprint) {
+            u.info.transport.friendships = false;
+        }
+    }
     let owed: Vec<_> = (did.into_iter())
         .filter_map(|d| match d {
             Did::Owed(id) => Some(id),

@@ -279,7 +279,10 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
             let fp = crate::parse_fingerprint(fingerprint)?;
             let shown = hl_identity::Fingerprint(fp);
             match (core.account_link(login, &fp, true)).map_err(|e| linking(login, e))? {
-                LinkOutcome::Linked(a) => Ok(format!("{} is linked to {shown}", a.login)),
+                LinkOutcome::Linked(a) => Ok(format!(
+                    "{} is linked to {shown}; its open sessions were ended",
+                    a.login
+                )),
                 LinkOutcome::Already(a) => Ok(format!("{} was linked to {shown} already", a.login)),
                 LinkOutcome::Taken(other) => {
                     Err(format!("{shown} is linked to {} already", other.login))
@@ -305,7 +308,7 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
             tests::before_the_write();
             match (core.account_unlink(&fp, Some(login))).map_err(|e| linking(login, e))? {
                 UnlinkOutcome::Unlinked(a) => Ok(format!(
-                    "{} no longer links {}",
+                    "{} no longer links {}; its open sessions were ended",
                     a.login,
                     hl_identity::Fingerprint(fp)
                 )),

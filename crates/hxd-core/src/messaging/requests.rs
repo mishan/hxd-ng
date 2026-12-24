@@ -1194,6 +1194,7 @@ fn chat_error(e: MessagingError) -> ChatError {
         MessagingError::SignedElsewhere => ChatError::SignedElsewhere,
         MessagingError::ReplyScope => ChatError::ReplyScope,
         MessagingError::Equivocation => ChatError::Equivocation,
+        MessagingError::NotDeviceProved => ChatError::IdentityGivenUp,
         // A request a block has just deleted reads as no account, as the
         // block does.
         MessagingError::AccountNotFound
@@ -1202,7 +1203,6 @@ fn chat_error(e: MessagingError) -> ChatError {
         MessagingError::MessageTooLong
         | MessagingError::AlreadyFriends
         | MessagingError::RequestPending
-        | MessagingError::NotDeviceProved
         | MessagingError::BadSignature
         | MessagingError::Withdrawn
         | MessagingError::Stale

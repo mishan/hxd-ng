@@ -187,7 +187,8 @@ one whose IPv6 /48 holds as many as `connections_per_v6_48` (or, on
 the ng port, `http_connections_per_v6_48`) lets it, `full` for a
 connection past `[limits] ng_connections`, `handshake` and `login` for a connection that never got a
 session, `kicked`, `ended` for an ng device its own person ended
-(`device_end`), `logout`, `replaced`,
+(`device_end`), `relinked` for one whose account's link changed (`kicked` on the
+classic wire), `logout`, `replaced`,
 `send_failed`, `pong_deadline`, `unsendable` for a classic reply its
 HOPE transport cannot carry (`docs/hope.md` §3), the ends of a server link accepted on the
 TLS port (`docs/server-link.md`: `closed_here`, `closed_by_peer`,
