@@ -559,6 +559,11 @@ as AGENTS.md's "Releasing" describes it.
   again: an ng client is closed with the new reason `relinked` and may
   log in at once. One that logged in with the identity's key is `kicked`
   by an unlink instead, since the key no longer reaches the account.
+- A block or an unblock of an account that linked or unlinked an
+  identity at that moment was not made, and a classic client was told it
+  was. It is now made of the account as it is linked by then. An unblock
+  by fingerprint made as that identity's key was rotated likewise said it
+  had lifted a block that stood.
 - A private message sent to someone as they were being kicked was marked
   delivered and never shown. It now waits for their next login.
 - A login that read its account while an administrator was deleting
