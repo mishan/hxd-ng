@@ -2211,6 +2211,17 @@ impl Core {
         matches!(found, Ok(Some((m, _))) if Key::of(&m) == Key::of(of))
     }
 
+    /// [`Self::still_account`] of `of` found by its login, or by a session
+    /// of it: whether that login's account is still `of`, and not that
+    /// another account links its key by now.
+    pub(crate) fn still_named(&self, _writing: &FriendWrites<'_>, of: &Mailbox) -> bool {
+        let Some(directory) = self.directory.as_ref().filter(|_| of.login != "guest") else {
+            return true;
+        };
+        let found = directory.account_by_login(&of.login);
+        matches!(found, Ok(Some((m, _))) if Key::of(&m) == Key::of(of))
+    }
+
     // --- Discovery -----------------------------------------------------
 
     /// Find User (822): the account `login` names, as the caller may see

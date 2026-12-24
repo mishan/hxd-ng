@@ -2533,14 +2533,26 @@ impl Core {
         re: Option<Reply>,
         emoji: &[EmojiRef],
     ) -> Result<MsgOutcome, ChatError> {
-        let read = || (self.admin.as_deref()).and_then(|a| a.generation_of(to));
-        loop {
-            let was = read();
+        self.while_it_changes(to, || {
             let (text, guid) = (text.clone(), guid.clone());
             let (signed, re) = (signed.clone(), re.clone());
-            let sent = self.msg_login_once(from, serial, to, text, guid, media, signed, re, emoji);
-            if sent != Err(ChatError::NoSuchUser) || read() == was {
-                return sent;
+            self.msg_login_once(from, serial, to, text, guid, media, signed, re, emoji)
+        })
+    }
+
+    /// `act`, which finds `login`'s account and then acts on it under a hold,
+    /// made again where it found nobody and the account changed under it.
+    fn while_it_changes<T>(
+        &self,
+        login: &str,
+        act: impl Fn() -> Result<T, ChatError>,
+    ) -> Result<T, ChatError> {
+        let read = || (self.admin.as_deref()).and_then(|a| a.generation_of(login));
+        loop {
+            let was = read();
+            let done = act();
+            if !matches!(done, Err(ChatError::NoSuchUser)) || read() == was {
+                return done;
             }
         }
     }
@@ -3678,8 +3690,13 @@ impl Core {
     /// what a durable block can be about: an account with no inbox cannot
     /// queue anything for you and has no identity to hold the block
     /// against. Naming anything else answers `NoSuchUser`, the same one
-    /// answer `msg_login` gives.
+    /// answer `msg_login` gives. One whose link changes as it is found is
+    /// found again: a period client is told that answer as success.
     pub fn inbox_block(&self, uid: Uid, other: &str, blocked: bool) -> Result<(), ChatError> {
+        self.while_it_changes(other, || self.inbox_block_once(uid, other, blocked))
+    }
+
+    fn inbox_block_once(&self, uid: Uid, other: &str, blocked: bool) -> Result<(), ChatError> {
         let (store, mailbox) = self.relationships_of(uid)?;
         let directory = self.directory.as_ref().ok_or(ChatError::NoSuchUser)?;
         let other = directory
@@ -3698,13 +3715,13 @@ impl Core {
         Ok(())
     }
 
-    /// [`Core::still_account`], answered as a block answers.
+    /// [`Core::still_named`], answered as a block answers.
     fn still_blockable(
         &self,
         writing: &crate::messaging::FriendWrites<'_>,
         other: &Mailbox,
     ) -> Result<(), ChatError> {
-        match self.still_account(writing, other) {
+        match self.still_named(writing, other) {
             true => Ok(()),
             false => Err(ChatError::NoSuchUser),
         }
@@ -3761,13 +3778,14 @@ impl Core {
         fingerprint: &[u8; 32],
     ) -> Result<(), ChatError> {
         let (store, mailbox) = self.relationships_of(uid)?;
+        // Found under the hold, which a rotation takes to move it.
+        let writing = self.friend_act(uid).map_err(act_refused)?;
         let other = store
             .blocked(&mailbox)
             .map_err(store_failed)?
             .into_iter()
             .find(|m| m.fingerprint.as_ref() == Some(fingerprint))
             .ok_or(ChatError::NoSuchUser)?;
-        let writing = self.friend_act(uid).map_err(act_refused)?;
         self.block_changed(&writing, store, &mailbox, &other, false)
             .map_err(store_failed)?;
         Ok(())

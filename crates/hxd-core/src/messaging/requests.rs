@@ -468,7 +468,7 @@ impl Core {
         // `route` looked is seen here or deletes what this stores, and
         // the bounds are read and the ledger written as one.
         let writing = self.friend_act(uid)?;
-        if !self.still_account(&writing, them) {
+        if !self.still_named(&writing, them) {
             return Err(MessagingError::AccountNotFound);
         }
         if rel.is_blocked(them, me).map_err(store_failed)? {

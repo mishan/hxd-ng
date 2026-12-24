@@ -1659,3 +1659,99 @@ fn mail_is_not_handed_to_a_session_on_its_way_out() {
     crate::chat::kick_in(&mut s.core.roster.lock().unwrap(), bob).unwrap();
     assert_eq!(send(Some(bob)).err(), Some(crate::ChatError::NoSuchUser));
 }
+
+/// A block or an unblock by login lands on the account as it is linked by
+/// then, whatever its link did since it was looked up.
+#[test]
+fn a_block_by_login_follows_a_link_changed_as_it_is_made() {
+    use crate::relationships::RelationshipStore;
+    const K: [u8; 32] = [1; 32];
+    const K2: [u8; 32] = [2; 32];
+    for on in [true, false] {
+        for (login, to) in [("alice", Some(K2)), ("bob", None)] {
+            let s = served();
+            let root = logged_in(&s, "root");
+            if !on {
+                s.core.inbox_block(root, login, true).unwrap();
+            }
+            let now_of = Mailbox {
+                login: login.into(),
+                fingerprint: to,
+            };
+            let blocks = || {
+                let root = Mailbox::login("root");
+                (s.store.relationships.is_blocked(&root, &now_of)).unwrap()
+            };
+            let parked = s.accounts.park.arm("by login");
+            let made = std::thread::scope(|t| {
+                let blocking = t.spawn(|| s.core.inbox_block(root, login, on));
+                parked.arrived();
+                match to {
+                    Some(key) => drop(s.core.account_link(login, &key, true).unwrap()),
+                    None => drop(s.core.account_unlink(&K, None).unwrap()),
+                }
+                assert_eq!(blocks(), !on, "{login}: not made yet");
+                parked.release();
+                blocking.join().unwrap()
+            });
+            assert_eq!(made, Ok(()), "{login} {on}");
+            assert_eq!(blocks(), on, "{login}");
+        }
+    }
+}
+
+/// The block an unblock by fingerprint lifts is found under the hold it is
+/// lifted in, which a rotation takes to move it to another key.
+#[test]
+fn an_unblock_by_fingerprint_finds_its_block_under_the_hold() {
+    let s = served();
+    let root = logged_in(&s, "root");
+    s.core.inbox_block(root, "bob", true).unwrap();
+    let parked = s.relationships.park.arm("blocked");
+    std::thread::scope(|t| {
+        let lifting = t.spawn(|| s.core.inbox_unblock_fingerprint(root, &[1; 32]));
+        parked.arrived();
+        let held = s.core.friend_writes.is_held();
+        parked.release();
+        assert_eq!(lifting.join().unwrap(), Ok(()));
+        assert!(held, "a rotation could move the block found");
+    });
+    assert!(s.core.inbox_blocked(root).unwrap().is_empty());
+}
+
+/// An act on a login whose key moves to another account as it is made lands
+/// on the login's account, not on the one the key names by then.
+#[test]
+fn an_act_by_login_does_not_follow_a_key_moved_to_another_account() {
+    use crate::inbox::MessageStore;
+    use crate::relationships::RelationshipStore;
+    const K: [u8; 32] = [1; 32];
+    type On = fn(&Served, crate::Uid) -> bool;
+    let acts: [(&str, On); 2] = [
+        ("a block", |s, root| {
+            s.core.inbox_block(root, "bob", true).is_ok()
+        }),
+        ("mail", |s, root| {
+            (s.core.msg_login(root, "bob", "hi".into(), None, None)).is_ok()
+        }),
+    ];
+    for (what, act) in acts {
+        let s = served();
+        let root = logged_in(&s, "root");
+        let parked = s.accounts.park.arm("by login");
+        std::thread::scope(|t| {
+            let acting = t.spawn(|| act(&s, root));
+            parked.arrived();
+            s.core.account_unlink(&K, None).unwrap();
+            s.core.account_link("alice", &K, true).unwrap();
+            parked.release();
+            assert!(acting.join().unwrap(), "{what}");
+        });
+        let reached = |m: &Mailbox| {
+            let blocked = s.store.relationships.is_blocked(&Mailbox::login("root"), m);
+            blocked.unwrap() || !s.store.inbox.list(m, None, 10).unwrap().is_empty()
+        };
+        assert!(reached(&Mailbox::login("bob")), "{what}");
+        assert!(!reached(&Mailbox::identified("alice", K)), "{what}: alice");
+    }
+}
