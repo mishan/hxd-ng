@@ -2246,3 +2246,339 @@ async fn a_file_put_over_an_account_reaches_its_sessions() {
     put("password = \"alice-pw\"\n").await.unwrap();
     assert_eq!(seen(), ("alice".into(), None));
 }
+
+/// [`pinned`], keeping its identity successors in the core file, or with
+/// `on` false in `dir/successors` as a server does today.
+fn successors_config(dir: &Path, on: bool) -> hxd::Config {
+    let d = dir.display();
+    let mut config = config(
+        dir,
+        &format!(
+            "[store]\npath = \"{d}/core.db\"\n[inbox]\ndb = \"{d}/core.db\"\n\
+             [identity]\nkey = \"{d}/server.key\"\nsuccessors = \"{d}/successors\"\n\
+             hosts = [\"hl.example\"]"
+        ),
+    );
+    config.rotations_in_store = on;
+    config
+}
+
+/// An install whose accounts an earlier build imported, with a rotation
+/// in every state a successors file can leave them: `carol` (3) and `dave` (4)
+/// link their keys, `eve` 6 and `hana` 10.
+fn with_successors(dir: &Path) -> String {
+    install(dir);
+    for (login, n) in [("eve", 6), ("hana", 10)] {
+        std::fs::write(
+            dir.join("accounts").join(format!("{login}.toml")),
+            format!(
+                "password = \"pw\"\n[identity]\nfingerprint = \"{}\"\n",
+                key(n)
+            ),
+        )
+        .unwrap();
+    }
+    drop(hxd::start_accounts(&successors_config(dir, false), Stop::Never).unwrap());
+    let rotations = [
+        (3, 20, ""),
+        // Landing on another account's key, past one that has moved.
+        (4, 22, ""),
+        (22, 6, " moved"),
+        (7, 8, ""),
+        (11, 12, " moved"),
+        (13, 12, " held"),
+        // Landing past a rotation that has moved, and past one that has not
+        // though hana's link has come that far.
+        (14, 15, ""),
+        (15, 16, " moved"),
+        (19, 10, ""),
+        (10, 21, ""),
+    ];
+    let mut text: String = (rotations.iter())
+        .map(|(from, to, m)| format!("{} => {}{m}\n", key(*from), key(*to)))
+        .collect();
+    let b64 = |n| hxd_ng_session::identity::b64(&[n; 32]);
+    text += &format!("{} = {}\n", key(17), b64(18));
+    // One a rotation brought its successor.
+    text += &format!("{0} = {1}\n{0} = next {1}\n", key(8), b64(9));
+    std::fs::write(dir.join("successors"), &text).unwrap();
+    text
+}
+
+type Kept = (
+    std::collections::BTreeMap<[u8; 32], hxd_core::account_store::AnchorRow>,
+    std::collections::BTreeMap<[u8; 32], hxd_core::account_store::RotationRow>,
+    Option<Vec<u8>>,
+);
+
+/// The commitments, the rotations and the import's marker the core file
+/// holds.
+fn kept_successors(dir: &Path) -> Kept {
+    use hxd_core::account_store::{AccountStore, MetaKey};
+    let path = dir.join("core.db");
+    let store =
+        hxd_store_sqlite::SqliteStore::open(&path, hxd_store_sqlite::Synchronous::Normal).unwrap();
+    let snap = store.load().unwrap();
+    let marker = snap.meta.get(MetaKey::SuccessorsImported.as_str()).cloned();
+    (snap.anchors, snap.rotations, marker)
+}
+
+/// The successors file imported once into a core file whose accounts are
+/// in: each pending rotation marked by what its keys' links say became of
+/// it, the file renamed aside, and one written there later never read.
+#[test]
+fn a_successors_file_is_imported_once_by_what_its_links_say() {
+    use hxd_core::account_store::RotationState as S;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    with_successors(dir);
+    let config = successors_config(dir, true);
+    drop(hxd::start_accounts(&config, Stop::Never).unwrap());
+    let kept = kept_successors(dir);
+    let states: Vec<_> = (kept.1.iter())
+        .map(|(from, r)| (from[0], r.successor[0], r.state.clone()))
+        .collect();
+    let want = [
+        (3, 20, S::Pending),
+        (4, 22, S::Waiting),
+        (7, 8, S::Finishing(None)),
+        (10, 21, S::Pending),
+        (11, 12, S::Moved),
+        (13, 12, S::Held),
+        (14, 15, S::Finishing(None)),
+        (15, 16, S::Moved),
+        (19, 10, S::Finishing(Some("hana".into()))),
+        (22, 6, S::Moved),
+    ];
+    assert_eq!(states, want);
+    let anchors = (kept.0.iter()).map(|(id, a)| (id[0], a.successor[0], a.via_next));
+    assert_eq!(anchors.collect::<Vec<_>>(), [(8, 9, true), (17, 18, false)]);
+    assert!(!dir.join("successors").exists() && dir.join("successors.imported").exists());
+
+    std::fs::write(
+        dir.join("successors"),
+        format!("{} => {}\n", key(30), key(31)),
+    )
+    .unwrap();
+    drop(hxd::start_accounts(&config, Stop::Never).unwrap());
+    assert_eq!(kept_successors(dir), kept);
+    assert!(dir.join("successors").exists(), "left where it is");
+}
+
+/// A start stopped with the import committed is finished by the next,
+/// importing nothing again; a file changed meanwhile is not the one
+/// imported, and stays.
+#[test]
+fn a_successors_import_stopped_before_its_rename_is_finished() {
+    for changed in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let text = with_successors(dir);
+        let config = successors_config(dir, true);
+        hxd::start_accounts(&config, Stop::BeforeRenames).unwrap_err();
+        let kept = kept_successors(dir);
+        assert_eq!(kept.1.len(), 10, "committed");
+        assert!(dir.join("successors").exists());
+        if changed {
+            let more = format!("{text}{} => {}\n", key(30), key(31));
+            std::fs::write(dir.join("successors"), more).unwrap();
+        }
+        drop(hxd::start_accounts(&config, Stop::Never).unwrap());
+        assert_eq!(kept_successors(dir), kept, "{changed}");
+        assert_eq!(dir.join("successors").exists(), changed);
+        assert_eq!(dir.join("successors.imported").exists(), !changed);
+    }
+}
+
+/// A start that cannot say what the file holds, or finds it renamed aside
+/// by an import this core file does not have, is refused and changes
+/// nothing: started, it would let a rotated key in and forget every
+/// commitment. A command's start, and a server keeping the file, leave
+/// both as they were.
+#[test]
+fn a_successors_file_not_imported_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    with_successors(dir);
+    let (file, aside) = (dir.join("successors"), dir.join("successors.imported"));
+    let on = successors_config(dir, true);
+    let nothing = kept_successors(dir);
+    assert_eq!((nothing.1.len(), &nothing.2), (0, &None));
+
+    drop(hxd::start_accounts(&successors_config(dir, false), Stop::Never).unwrap());
+    drop(hxd::start_accounts(&on, Stop::BeforeImport).unwrap());
+    let mut off = successors_config(dir, true);
+    off.identity.as_mut().unwrap().successors = Default::default();
+    drop(hxd::start_accounts(&off, Stop::Never).unwrap());
+    assert_eq!(kept_successors(dir), nothing);
+    assert!(file.exists());
+
+    std::fs::rename(&file, &aside).unwrap();
+    let refused = hxd::start_accounts(&on, Stop::Never).unwrap_err();
+    assert!(refused.contains("successors.imported"), "{refused}");
+    #[cfg(unix)]
+    {
+        // Renamed as the link it was, its volume not mounted.
+        let volume = dir.join("volume");
+        std::fs::rename(&aside, &volume).unwrap();
+        std::os::unix::fs::symlink(dir.join("gone"), &aside).unwrap();
+        let refused = hxd::start_accounts(&on, Stop::Never).unwrap_err();
+        assert!(refused.contains("successors.imported"), "{refused}");
+        std::fs::rename(&volume, &aside).unwrap();
+    }
+    // Nor with a new file begun beside it, which its rename would lose.
+    std::fs::write(&file, "").unwrap();
+    let refused = hxd::start_accounts(&on, Stop::Never).unwrap_err();
+    assert!(refused.contains("successors.imported"), "{refused}");
+    std::fs::remove_file(&file).unwrap();
+    let away = dir.join("away");
+    std::fs::rename(&aside, &away).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let refused = hxd::start_accounts(&on, Stop::Never).unwrap_err();
+    assert!(refused.contains("not imported"), "{refused}");
+    assert_eq!(kept_successors(dir), nothing);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&away, &aside).unwrap();
+
+    std::fs::rename(&aside, &file).unwrap();
+    drop(hxd::start_accounts(&on, Stop::Never).unwrap());
+    assert_eq!(kept_successors(dir).1.len(), 10, "fixed, it imports");
+}
+
+/// No file is no import: one a volume not mounted hid is imported by the
+/// start that finds it, unless the core file took what it does not say
+/// meanwhile, which is refused with the lines that say it. A link to
+/// nothing is refused at once.
+#[cfg(unix)]
+#[test]
+fn a_successors_file_found_by_a_later_start_is_not_ignored() {
+    use hxd_core::account_store::{AccountStore, RotationChange, RotationState, StoreTx, TxPart};
+    let anchor = |id: u8, to: u8| TxPart::Anchor {
+        identity: [id; 32],
+        successor: [to; 32],
+        via_next: false,
+    };
+    let at = std::time::SystemTime::now();
+    let rotation = |from: u8, to: u8| {
+        TxPart::Rotation(RotationChange::Accept {
+            from: [from; 32],
+            to: [to; 32],
+            at,
+            record: None,
+        })
+    };
+    let hold = TxPart::Rotation(RotationChange::Hold {
+        from: [3; 32],
+        to: [20; 32],
+        at,
+    });
+    for (meanwhile, wrong) in [
+        (vec![], None),
+        (vec![anchor(17, 18), rotation(7, 8)], None),
+        (vec![anchor(17, 40)], Some((17, true))),
+        (vec![rotation(3, 40)], Some((3, true))),
+        (vec![hold], Some((3, true))),
+        (vec![rotation(40, 20)], Some((40, true))),
+        // From a key the file commits to another, by a card where its
+        // rotation brought none, and back again.
+        (vec![rotation(17, 40)], Some((17, true))),
+        (vec![anchor(20, 40)], Some((20, false))),
+        (vec![rotation(20, 3)], Some((20, true))),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        with_successors(dir);
+        let (file, volume) = (dir.join("successors"), dir.join("volume"));
+        std::fs::rename(&file, &volume).unwrap();
+        let config = successors_config(dir, true);
+        drop(hxd::start_accounts(&config, Stop::Never).unwrap());
+        std::os::unix::fs::symlink(dir.join("gone"), &file).unwrap();
+        hxd::start_accounts(&config, Stop::Never).unwrap_err();
+        std::fs::remove_file(&file).unwrap();
+        let sync = hxd_store_sqlite::Synchronous::Normal;
+        let store = hxd_store_sqlite::SqliteStore::open(dir.join("core.db"), sync).unwrap();
+        let (expect, parts) = (Vec::new(), meanwhile);
+        store.commit(&StoreTx { expect, parts }).unwrap();
+        drop(store);
+        let before = kept_successors(dir);
+        std::fs::rename(&volume, &file).unwrap();
+        let started = hxd::start_accounts(&config, Stop::Never).map(drop);
+        assert_eq!(file.exists(), wrong.is_some());
+        let kept = kept_successors(dir);
+        match wrong {
+            Some((n, sayable)) => {
+                let refused = started.unwrap_err();
+                let line = refused.lines().find(|l| l.starts_with(&key(n).to_string()));
+                let line = line.unwrap_or_else(|| panic!("no line for {n}: {refused}"));
+                assert_eq!(kept, before);
+                // Made to say it, the file lets no key in it named in.
+                let text = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(&file, format!("{line}\n{text}")).unwrap();
+                let started = hxd::start_accounts(&config, Stop::Never).map(drop);
+                let kept = kept_successors(dir);
+                // A commitment a rotation's successor may not have is not
+                // the file's to say.
+                assert_eq!(started.is_ok(), sayable, "{started:?}");
+                if started.is_ok() {
+                    for from in [3, 4, 7, 10, 11, 13, 14, 15, 19, 22] {
+                        assert!(kept.1.contains_key(&[from; 32]), "{line}: {from} let in");
+                    }
+                }
+            }
+            None => {
+                started.unwrap();
+                assert_eq!((kept.0.len(), kept.1.len()), (2, 10));
+                let seventh = &kept.1[&[7; 32]].state;
+                assert_eq!(*seventh, RotationState::Finishing(None));
+            }
+        }
+    }
+}
+
+/// A server started on the imported rows refuses every key rotated away
+/// and finishes what was pending, and the next start knows it all from
+/// the core file alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_on_the_imported_successors_refuses_and_finishes_as_on_the_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    install(dir);
+    std::fs::write(
+        dir.join("successors"),
+        format!(
+            "{} => {}\n{} => {} held\n",
+            key(3),
+            key(20),
+            key(4),
+            key(21)
+        ),
+    )
+    .unwrap();
+    for start in ["the import", "a restart"] {
+        let config = successors_config(dir, true);
+        tokio::task::spawn_blocking(move || {
+            let ctx = hxd::build_ctx(&config, None, None, None, None).unwrap();
+            let ng = hxd::build_ng_ctx(&config, &ctx, None, None, None)
+                .unwrap()
+                .unwrap();
+            let identity = ng.identity.unwrap();
+            for (from, to) in [(3, 20), (4, 21)] {
+                let fp = |n| hl_identity::Fingerprint([n; 32]);
+                assert_eq!(identity.rotated_to(&fp(from)), Some(fp(to)), "{start}");
+                let cert = hxd_core::CertRef {
+                    identity: [from; 32],
+                    device: [9; 32],
+                    epoch: 0,
+                };
+                assert!(ctx.core.refuses(&cert), "{start}: let in");
+            }
+            let linking = |n| ctx.auth.find_by_fingerprint(&[n; 32]).unwrap();
+            assert_eq!(linking(20).unwrap().login, "carol", "{start}");
+            assert!(linking(4).is_some(), "{start}: a held one moves nothing");
+        })
+        .await
+        .unwrap();
+    }
+    use hxd_core::account_store::RotationState;
+    assert_eq!(kept_successors(dir).1[&[3; 32]].state, RotationState::Moved);
+}

@@ -22,7 +22,8 @@ use crate::account_store::password::{
     self, Hasher, HopeSecrets, PasswordHash, Verifier, VerifyError,
 };
 use crate::account_store::{
-    link, AccountStore, Committed, Expect, Rows, Snapshot, StoreTx, StoredAccount, TxPart,
+    link, AccountStore, AnchorRow, Committed, Expect, RotationRow, Rows, Snapshot, StoreTx,
+    StoredAccount, TxPart,
 };
 use crate::admin::EVERYONE;
 use crate::inbox::{Mailbox, StoreError};
@@ -36,6 +37,7 @@ use crate::{
     StampedAccount, UnlinkOutcome, WriteCheck,
 };
 
+pub mod rotations;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod sequence;
@@ -80,6 +82,27 @@ struct View {
     /// `everyone` whether it holds it or not.
     stored_roles: BTreeMap<String, Role>,
     roles: Arc<Roles>,
+    /// Each shared with the view before it by a commit that writes none.
+    anchors: Arc<BTreeMap<[u8; 32], AnchorRow>>,
+    rotations: Arc<BTreeMap<[u8; 32], RotationRow>>,
+}
+
+/// `held` with each row `rows` answers as it now reads.
+fn with_rows<T: Clone>(
+    held: &Arc<BTreeMap<[u8; 32], T>>,
+    rows: &BTreeMap<[u8; 32], Option<T>>,
+) -> Arc<BTreeMap<[u8; 32], T>> {
+    if rows.is_empty() {
+        return held.clone();
+    }
+    let mut next = (**held).clone();
+    for (key, row) in rows {
+        match row {
+            Some(row) => next.insert(*key, row.clone()),
+            None => next.remove(key),
+        };
+    }
+    Arc::new(next)
 }
 
 impl View {
@@ -87,6 +110,8 @@ impl View {
         let mut view = View {
             roles: Arc::new(snap.roles.values().cloned().collect()),
             stored_roles: snap.roles,
+            anchors: Arc::new(snap.anchors),
+            rotations: Arc::new(snap.rotations),
             ..View::default()
         };
         for stored in snap.accounts.into_values() {
@@ -139,6 +164,8 @@ impl View {
             by_fp: self.by_fp.clone(),
             stored_roles,
             roles,
+            anchors: with_rows(&self.anchors, &rows.anchors),
+            rotations: with_rows(&self.rotations, &rows.rotations),
         };
         if !rows.roles.is_empty() {
             for entry in self.accounts.values() {
@@ -207,6 +234,11 @@ pub struct Accounts {
     /// Held from a write's read of the view through its install, so a
     /// rehash at a login does not move a generation a write decided on.
     writes: TimedMutex<()>,
+    /// Held over the commit that writes a commitment or notes a rotation
+    /// moved, so none is written twice. A rotation's own is written under
+    /// `Core::friend_writes`.
+    anchor_writes: TimedMutex<()>,
+    unwritten: Mutex<rotations::Unwritten>,
     /// The logins whose secret did not open, said once a run each.
     unopened: Mutex<HashSet<String>>,
     /// Every login and key a purge job not yet done names, and perhaps
@@ -459,6 +491,8 @@ impl Accounts {
             hope,
             reserved: reserved.map(str::to_ascii_lowercase),
             writes: TimedMutex::named("AccountsWrites", ()),
+            anchor_writes: TimedMutex::named("AnchorWrites", ()),
+            unwritten: Mutex::default(),
             unopened: Mutex::new(HashSet::new()),
             #[cfg(any(test, feature = "test-support"))]
             park: Default::default(),

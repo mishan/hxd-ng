@@ -175,6 +175,9 @@ impl TxPart {
 pub enum MetaKey {
     Bootstrapped,
     Imported,
+    /// The successors file imported: written once, apart from
+    /// [`MetaKey::Imported`], which older builds wrote without it.
+    SuccessorsImported,
 }
 
 impl MetaKey {
@@ -182,6 +185,7 @@ impl MetaKey {
         match self {
             MetaKey::Bootstrapped => "bootstrapped",
             MetaKey::Imported => "imported",
+            MetaKey::SuccessorsImported => "successors_imported",
         }
     }
 }

@@ -295,6 +295,7 @@ pub(crate) mod order {
         "BanWriting",
         "InboxFlush",
         "PmReactions",
+        "AnchorWrites",
         "AccountsWrites",
         "LogSerial",
         "Install",

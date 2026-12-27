@@ -4452,6 +4452,25 @@ fn a_friendship_moved_by_a_rotation_whose_record_was_not_kept_goes_with_its_pred
     assert!(moved().is_none());
 }
 
+/// A rotation accepted with its record makes every pass over its keys
+/// due again.
+#[test]
+fn a_rotation_accepted_with_its_record_unjudges_its_keys() {
+    let (alice, successor) = (person(1), person(4));
+    let s = linked(&[("alice", &fp(&alice))]);
+    let accounts =
+        crate::accounts::Accounts::for_test(Arc::new(crate::account_store::MemoryDb::new()));
+    let keys = [fp(&alice), fp(&successor)];
+    let before = s.core.reconciled.lock().unwrap().of(&keys);
+    let record = rotation(&alice, &successor);
+    assert!(accounts.accept_rotation(&keys[0], &keys[1], None, Some(&record)));
+    assert!(s.core.rotation_written(&accounts, &keys[0]));
+    let after = s.core.reconciled.lock().unwrap().of(&keys);
+    for (b, a) in before.iter().zip(&after) {
+        assert!(a.1 > b.1, "{b:?} {a:?}");
+    }
+}
+
 #[test]
 fn a_grant_judged_before_an_install_is_judged_by_the_pass_after_it() {
     let (mut alice, bob) = (person(1), person(2));

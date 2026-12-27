@@ -38,7 +38,7 @@ impl ReadRows for AccountRows {
         Ok(self.anchors.get(id).copied())
     }
     fn rotation(&self, from: &[u8; 32]) -> Result<Option<RotationRow>, StoreError> {
-        Ok(self.rotations.get(from).copied())
+        Ok(self.rotations.get(from).cloned())
     }
 }
 
@@ -203,14 +203,13 @@ impl AccountRows {
             RotationChange::Accept { from, to, at, .. } => (from, to, at, RotationState::Pending),
             RotationChange::Hold { from, to, at } => (from, to, at, RotationState::Held),
             RotationChange::Record { .. } => return Ok(()),
-            RotationChange::Moved(from) => {
-                return match self.rotations.get_mut(from) {
-                    Some(r) if r.state == RotationState::Pending => {
-                        r.state = RotationState::Moved;
-                        Ok(())
-                    }
-                    _ => Err(refused("only a pending rotation moves")),
-                }
+            step => {
+                let r = self.rotations.get_mut(&step.from());
+                let (r, state) = r
+                    .and_then(|r| step.step(&r.state).map(|s| (r, s)))
+                    .ok_or_else(|| refused("no rotation on file takes that step"))?;
+                r.state = state;
+                return Ok(());
             }
         };
         if self.rotations.contains_key(from) {

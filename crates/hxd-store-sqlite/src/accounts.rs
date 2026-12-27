@@ -199,7 +199,7 @@ impl ReadRows for Read<'_> {
         let found = sql(self
             .0
             .query_row(
-                "SELECT successor, state, accepted_at FROM identity_rotation_state
+                "SELECT successor, state, accepted_at, login FROM identity_rotation_state
                  WHERE predecessor = ?1",
                 params![&from[..]],
                 |r| {
@@ -207,15 +207,16 @@ impl ReadRows for Read<'_> {
                         r.get::<_, Vec<u8>>(0)?,
                         r.get::<_, i64>(1)?,
                         r.get::<_, i64>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional())?;
         found
-            .map(|(s, state, at)| {
+            .map(|(s, state, at, login)| {
                 Ok(RotationRow {
                     successor: key(s)?,
-                    state: RotationState::from_code(state)
+                    state: RotationState::from_code(state, login)
                         .ok_or_else(|| refused(format!("rotation state {state}")))?,
                     accepted_at: at as u64,
                 })
@@ -561,17 +562,15 @@ fn rotate(c: &Connection, change: &RotationChange) -> Result<(), StoreError> {
         RotationChange::Record { from, to, record } => {
             return crate::relationships::keep_rotation_in(c, from, to, record)
         }
-        RotationChange::Moved(from) => {
-            let n = sql(c.execute(
-                "UPDATE identity_rotation_state SET state = ?2
-                 WHERE predecessor = ?1 AND state = ?3",
-                params![
-                    &from[..],
-                    RotationState::Moved.code(),
-                    RotationState::Pending.code()
-                ],
-            ))?;
-            return one(n, || "only a pending rotation moves".into());
+        step => {
+            let state = (Read(c).rotation(&step.from())?)
+                .and_then(|r| step.step(&r.state))
+                .ok_or_else(|| refused("no rotation on file takes that step"))?;
+            return sql(c.execute(
+                "UPDATE identity_rotation_state SET state = ?2, login = ?3 WHERE predecessor = ?1",
+                params![&step.from()[..], state.code(), state.login()],
+            ))
+            .map(drop);
         }
     };
     sql(c.execute(

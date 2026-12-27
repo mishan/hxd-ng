@@ -129,7 +129,7 @@ as AGENTS.md's "Releasing" describes it.
   is refused `proof_invalid`. Mint new codes with `hxd registrar
   invites --add` for anyone holding one.
 
-- The main SQLite store migrates from schema 41 to 49 on first start,
+- The main SQLite store migrates from schema 41 to 50 on first start,
   adding an empty `store_meta` table, where the core file records where
   each store was placed (below), an `owed_job` table, where an account's
   delete keeps what it owes the other stores, tables for accounts, roles

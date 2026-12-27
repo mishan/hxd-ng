@@ -87,7 +87,7 @@ pub use registrar::SqliteRegistrarStore;
 
 /// The schema this build writes. Bumping it means adding an arm to
 /// [`migrate`].
-pub const SCHEMA_VERSION: i64 = 49;
+pub const SCHEMA_VERSION: i64 = 50;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE message (
@@ -1316,6 +1316,25 @@ CREATE UNIQUE INDEX identity_rotation_state_into
   ON identity_rotation_state (successor) WHERE state <> 2;
 ";
 
+/// A rotation waiting, or left half done by a build that kept them in
+/// the successors file, with the login that then linked where it lands.
+/// The table is rebuilt, its state's check being wider.
+const SCHEMA_V50: &str = "
+CREATE TABLE identity_rotation_state_new (
+  predecessor BLOB PRIMARY KEY CHECK (length(predecessor) = 32),
+  successor   BLOB NOT NULL    CHECK (length(successor) = 32),
+  state       INTEGER NOT NULL CHECK (state IN (0, 1, 2, 3, 4)),
+  accepted_at INTEGER NOT NULL,
+  login       TEXT CHECK (login IS NULL OR state = 4)
+) WITHOUT ROWID;
+INSERT INTO identity_rotation_state_new (predecessor, successor, state, accepted_at)
+  SELECT predecessor, successor, state, accepted_at FROM identity_rotation_state;
+DROP TABLE identity_rotation_state;
+ALTER TABLE identity_rotation_state_new RENAME TO identity_rotation_state;
+CREATE UNIQUE INDEX identity_rotation_state_into
+  ON identity_rotation_state (successor) WHERE state <> 2;
+";
+
 /// The bans this server asked linked servers for (`docs/server-link.md`
 /// §7.5), which its operator lists and lifts: a ban of another server's
 /// user is that server's row, and this is only the record of asking.
@@ -2262,6 +2281,9 @@ fn migrate(
     }
     if version < 49 {
         steps.push_str(SCHEMA_V49);
+    }
+    if version < 50 {
+        steps.push_str(SCHEMA_V50);
     }
     steps.push_str(&first);
     steps.push_str(&format!(
@@ -6053,6 +6075,72 @@ mod tests {
         let since = UNIX_EPOCH + Duration::from_secs(5);
         assert_eq!(store.orphaned(&[7; 32]).unwrap(), Some(since), "clocked");
         assert_eq!(store.owed().unwrap()[1].work, retire, "and owed");
+    }
+
+    /// Rotations of every state from before one could wait keep their
+    /// rows and the one live rotation into a key.
+    #[test]
+    fn version_forty_nine_migrates_keeping_its_rotations() {
+        use hxd_core::account_store::{
+            AccountStore, RotationChange, RotationRow, RotationState, StoreTx, TxPart,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("messages.db");
+        let old = SCHEMA_V49
+            .split_once("CREATE TABLE identity_rotation_state")
+            .unwrap()
+            .1;
+        {
+            let store = SqliteStore::open(&path, Synchronous::Normal).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(&format!(
+                "DROP TABLE identity_rotation_state;
+                 CREATE TABLE identity_rotation_state{old}
+                 PRAGMA user_version = 49;"
+            ))
+            .unwrap();
+            for (from, to, state) in [(1u8, 2u8, 0), (3, 4, 1), (5, 2, 2)] {
+                conn.execute(
+                    "INSERT INTO identity_rotation_state VALUES (?1, ?2, ?3, 7)",
+                    params![[from; 32], [to; 32], state],
+                )
+                .unwrap();
+            }
+            // As an old file refuses it.
+            conn.execute(
+                "INSERT INTO identity_rotation_state VALUES (?1, ?2, 3, 7)",
+                params![[6u8; 32], [8u8; 32]],
+            )
+            .unwrap_err();
+        }
+        let store = SqliteStore::open(&path, Synchronous::Normal).unwrap();
+        let row = |to: u8, state| RotationRow {
+            successor: [to; 32],
+            state,
+            accepted_at: 7,
+        };
+        let mut want = std::collections::BTreeMap::from([
+            ([1; 32], row(2, RotationState::Pending)),
+            ([3; 32], row(4, RotationState::Moved)),
+            ([5; 32], row(2, RotationState::Held)),
+        ]);
+        assert_eq!(store.load().unwrap().rotations, want);
+        let commit = |change| {
+            store.commit(&StoreTx {
+                expect: vec![],
+                parts: vec![TxPart::Rotation(change)],
+            })
+        };
+        let second = RotationChange::Accept {
+            from: [6; 32],
+            to: [2; 32],
+            at: UNIX_EPOCH,
+            record: None,
+        };
+        commit(second).unwrap_err();
+        commit(RotationChange::Finishing([1; 32], Some("al".into()))).unwrap();
+        want.get_mut(&[1; 32]).unwrap().state = RotationState::Finishing(Some("al".into()));
+        assert_eq!(store.load().unwrap().rotations, want);
     }
 
     #[test]

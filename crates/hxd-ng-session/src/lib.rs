@@ -43,7 +43,7 @@ use tokio::net::TcpListener;
 use tracing::{info, warn, Instrument};
 
 pub use identity::{
-    AuthRequest, ClassicLogin, ClassicProof, Downstream, IdentityConfig, IdentityState,
+    AnchorsIn, AuthRequest, ClassicLogin, ClassicProof, Downstream, IdentityConfig, IdentityState,
     NewAccounts, Unattested,
 };
 pub use registry::Registry;

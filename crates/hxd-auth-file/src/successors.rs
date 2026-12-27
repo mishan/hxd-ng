@@ -213,3 +213,8 @@ fn unb64(s: &str) -> Option<Vec<u8>> {
         .decode(s)
         .ok()
 }
+
+pub(crate) fn b64(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}

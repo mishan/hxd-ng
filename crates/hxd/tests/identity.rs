@@ -3052,7 +3052,7 @@ async fn a_successor_commitment_survives_a_restart() {
     // `create`, so the identity has an account here and therefore the
     // standing an anchor asks for (§3.4, §13).
     let cfg = || IdentityConfig {
-        anchors: Some(anchors.clone()),
+        anchors: Some(hxd_ng_session::AnchorsIn::File(anchors.clone())),
         new_accounts: hxd_ng_session::NewAccounts::Create,
         unattested: hxd_ng_session::Unattested::Allow,
         ..Default::default()
@@ -3084,7 +3084,7 @@ async fn a_successor_commitment_survives_a_restart() {
     let dir2 = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir2.path()).unwrap();
     let cfg2 = IdentityConfig {
-        anchors: Some(anchors.clone()),
+        anchors: Some(hxd_ng_session::AnchorsIn::File(anchors.clone())),
         new_accounts: hxd_ng_session::NewAccounts::Create,
         unattested: hxd_ng_session::Unattested::Allow,
         ..Default::default()
@@ -3121,7 +3121,7 @@ async fn an_identity_with_no_standing_here_is_not_anchored() {
     let dir = tempfile::tempdir().unwrap();
     let anchors = dir.path().join("successors");
     let cfg = IdentityConfig {
-        anchors: Some(anchors.clone()),
+        anchors: Some(hxd_ng_session::AnchorsIn::File(anchors.clone())),
         ..Default::default()
     };
     let (_legacy, ng, _ctx) =
@@ -3168,7 +3168,7 @@ async fn a_handle_too_young_for_the_policy_is_not_anchored() {
     let anchors = dir.path().join("successors");
     let reg = ServerKey::from_seed(&[0x37; 32]);
     let mut cfg = IdentityConfig {
-        anchors: Some(anchors.clone()),
+        anchors: Some(hxd_ng_session::AnchorsIn::File(anchors.clone())),
         min_attestation_age: 86_400,
         unattested: hxd_ng_session::Unattested::Guest,
         ..Default::default()
