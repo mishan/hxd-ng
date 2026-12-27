@@ -75,7 +75,11 @@ impl Core {
                 login: login.to_owned(),
                 fp: *fp,
             };
-            let (mut parts, report) = self.blocks_kept(login, fp).map_err(auth_failed)?;
+            // Those a rotation half done has yet to bring to the key too.
+            let half = accounts.half_rotated(&Mailbox::identified(login, *fp));
+            let half = half.into_iter().filter_map(|m| m.fingerprint);
+            let keys: Vec<_> = std::iter::once(*fp).chain(half).collect();
+            let (mut parts, report) = self.blocks_kept(login, &keys).map_err(auth_failed)?;
             parts.extend(self.unlinking_parts(fp));
             Ok((std::iter::once(cursors))
                 .chain(self.relating(parts, report))

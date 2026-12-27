@@ -2527,6 +2527,35 @@ fn a_rotation_tells_a_friend_with_no_row_naming_the_successor() {
     );
 }
 
+/// The same of one made as one commit, which alone moves the link.
+#[test]
+fn a_committed_rotation_tells_a_friend_the_merge_leaves_nothing_with() {
+    let (old, new) = ([7u8; 32], [8u8; 32]);
+    let (s, accounts, _) = deleting(Mailbox::identified("bob", old));
+    let alice = Mailbox::login("alice");
+    let now = s.core.clock.wall();
+    let asked = PendingOut {
+        sent_at: now,
+        lapses_at: now + Duration::from_secs(3600),
+        delivered: true,
+        note: None,
+        offer: None,
+        upgrade: false,
+    };
+    let of = |key| Mailbox::identified("bob", key);
+    (s.rel.set_pending_out(&of(old), &alice, Some(&asked))).unwrap();
+    s.rel.set_blocked(&of(new), &alice, true, now).unwrap();
+    let (_a, mut ra) = messenger(&s.core, "alice");
+    assert!(accounts.accept_rotation(&old, &new, None, None));
+    assert!(s.core.rotation_written(&accounts, &old));
+    assert_eq!(s.core.rotate_committed(&accounts, &old, false), Ok(true));
+    assert_eq!(accounts.key_of("bob"), Some(Some(new)));
+    assert_eq!(
+        entries(&drain(&mut ra)),
+        [("bob".into(), RosterState::Removed)]
+    );
+}
+
 /// A rotation into a key that rotated on before it finishes moves the
 /// mail where the relationship store moves the rows: to where that key's
 /// went, not to the key it retired.

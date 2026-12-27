@@ -390,9 +390,10 @@ link had moved, or never was (`login` is the account it went to), under a
 build that kept rotations in the successors file. Any of the three can move or wait; only the import makes
 one finishing. The successors file is imported apart from the accounts,
 which earlier builds imported without it, in one commit with
-`successors_imported`; that import and the anchors and rotations served
-from these rows (`hxd_core::accounts::rotations`) are built and tested,
-and off (`Config::rotations_in_store`) until a rotation is one commit.
+`successors_imported`. That import, the anchors and rotations served
+from these rows (`hxd_core::accounts::rotations`) and §7.2's one commit
+that moves a rotation (`Core::rotate_committed`) are built and tested,
+and off (`Config::rotations_in_store`).
 
 The existing `identity_rotation` table (the records `keep_rotation_record`
 keeps) is unchanged; a record now goes there in the same transaction that

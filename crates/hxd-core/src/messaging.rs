@@ -1897,15 +1897,15 @@ impl Core {
         Ok(())
     }
 
-    /// Every block of `key` as a block of `login` alone, at its time and
-    /// under its alias, which
+    /// Every block of any of `keys` as a block of `login` alone, at its time
+    /// and under its alias, the first key's before the next's, which
     /// the commit of the account's unlink writes: else the account sheds
     /// each by giving the key up. Read under the hold that commit is made
     /// in, which every block is written under.
     pub(crate) fn blocks_kept(
         &self,
         login: &str,
-        key: &[u8; 32],
+        keys: &[[u8; 32]],
     ) -> Result<(Vec<Part>, Report), StoreError> {
         let mut report = Report {
             pairs: Vec::new(),
@@ -1915,8 +1915,16 @@ impl Core {
         let Some(store) = self.relationships.as_ref() else {
             return Ok((parts, report));
         };
-        for row in store.naming(&Mailbox::identified(login, *key), report.now)? {
+        let mut naming = Vec::new();
+        for key in keys {
+            naming.extend(store.naming(&Mailbox::identified(login, *key), report.now)?);
+        }
+        let mut kept = std::collections::HashSet::new();
+        for row in naming {
             let Some(at) = row.blocked_at else { continue };
+            if !kept.insert(Key::of(&row.owner)) {
+                continue;
+            }
             let end = Ending {
                 block: Some(at),
                 friendship: true,

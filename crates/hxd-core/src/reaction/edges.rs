@@ -638,6 +638,21 @@ fn a_reader_that_never_reads_is_cut_off_by_the_weight_of_its_batches() {
 /// so either is still the account's under its successor.
 #[test]
 fn waiting_im_reactions_follow_a_rotation_as_recipient_and_reactor() {
+    let accounts =
+        crate::accounts::Accounts::for_test(Arc::new(crate::account_store::MemoryDb::new()));
+    let committed = |core: &Core, from: [u8; 32], to: [u8; 32]| {
+        assert!(accounts.accept_rotation(&from, &to, None, None));
+        assert!(core.rotation_written(&accounts, &from));
+        assert_eq!(core.rotate_committed(&accounts, &from, false), Ok(true));
+    };
+    let apart = |core: &Core, from: [u8; 32], to: [u8; 32]| {
+        core.rotate_identity(&from, &to).unwrap();
+    };
+    waiting_reactions_follow(apart);
+    waiting_reactions_follow(committed);
+}
+
+fn waiting_reactions_follow(rotate: impl Fn(&Core, [u8; 32], [u8; 32])) {
     let (core, _log) = server(ReactionPolicy::default());
     let now = core.clock.now();
     let guid = crate::inbox::MessageGuid::parse("5f5e1000-1234-4abc-89ab-000000000001").unwrap();
@@ -648,8 +663,8 @@ fn waiting_im_reactions_follow_a_rotation_as_recipient_and_reactor() {
         let target = Reply::im("bob".into(), guid).unwrap();
         r.keep(to, Waiting::new(from, target, thumbs(), true, now), now);
     }
-    core.rotate_identity(&[1; 32], &[2; 32]).unwrap();
-    core.rotate_identity(&[3; 32], &[4; 32]).unwrap();
+    rotate(&core, [1; 32], [2; 32]);
+    rotate(&core, [3; 32], [4; 32]);
     let r = core.desk.live();
     let queue = r
         .waiting

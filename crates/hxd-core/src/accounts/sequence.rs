@@ -42,7 +42,9 @@ use crate::account::{
     Proof, RoleEdit, StampedAccount, UnlinkOutcome,
 };
 use crate::account_store::failing::Failing as AccountsFailing;
-use crate::account_store::{link, password, AccountStore, Committed, Snapshot, StoreTx, TxPart};
+use crate::account_store::{
+    link, password, AccountStore, Committed, RotationState, Snapshot, StoreTx, TxPart,
+};
 use crate::accounts::Accounts;
 use crate::admin::WriteMode;
 use crate::inbox::Mailbox;
@@ -109,7 +111,25 @@ impl AccountStore for JobsHeld {
             let fits = match job.kind() {
                 JobKind::Purge => is.is_none() && was.is_some_and(|a| a.fingerprint == job.fp()),
                 // No act writes one yet.
-                JobKind::Claim | JobKind::Rotate => false,
+                JobKind::Claim => false,
+                // The link and the row moved in the commit that owes it.
+                JobKind::Rotate => {
+                    let from = job.fp().unwrap();
+                    let moved = |s: &Snapshot| {
+                        (s.rotations.get(&from)).is_some_and(|r| r.state == RotationState::Moved)
+                    };
+                    let links = |s: &Snapshot, k: Option<[u8; 32]>| {
+                        (s.accounts.values()).any(|a| a.fingerprint == k)
+                    };
+                    let linked = match job.login() {
+                        Some(_) => {
+                            was.is_some_and(|a| a.fingerprint == Some(from))
+                                && is.is_some_and(|a| a.fingerprint == job.to_fp())
+                        }
+                        None => !links(&before, Some(from)) && !links(&after, job.to_fp()),
+                    };
+                    linked && !moved(&before) && moved(&after)
+                }
             };
             self.held.fetch_add(1, Ordering::SeqCst);
             if !fits {
@@ -127,6 +147,9 @@ impl AccountStore for JobsHeld {
 const LOGINS: [&str; 3] = ["root", "alice", "bob"];
 /// The key each of [`LOGINS`] links, when it links one.
 const KEYS: [[u8; 32]; 3] = [[3; 32], [2; 32], [1; 32]];
+/// The key of an account no step acts on, which a rotation onto it waits
+/// for.
+const TAKEN: [u8; 32] = [9; 32];
 /// How many sessions a login keeps at most: more add nothing a check
 /// reads.
 const SESSIONS: usize = 2;
@@ -191,6 +214,11 @@ pub enum Act {
     ImportLinked,
     /// The account made a bot, or a bot an account with a password.
     Bot(u32),
+    /// The key rotated, linked or not: to a new one, or onto one another
+    /// account links.
+    Rotate {
+        taken: bool,
+    },
 }
 
 impl Step {
@@ -231,6 +259,7 @@ impl Step {
             22 => Step::SendRacingLink,
             23 | 24 => Step::Act(Act::Link),
             25 | 26 => Step::Login { right: true },
+            27 => Step::Act(Act::Rotate { taken: v % 4 == 3 }),
             _ => Step::Tick,
         };
         (step, who)
@@ -272,6 +301,9 @@ pub struct Ran {
     pub raced: usize,
     /// Sends a link or an unlink landed in the middle of.
     pub crossed: usize,
+    /// Rotations moved, and those found waiting for the key they land on.
+    pub rotated: usize,
+    pub waited: usize,
     pub told: usize,
     pub quiet: usize,
     pub injected: usize,
@@ -299,6 +331,8 @@ impl Ran {
         self.claimed += o.claimed;
         self.raced += o.raced;
         self.crossed += o.crossed;
+        self.rotated += o.rotated;
+        self.waited += o.waited;
         self.told += o.told;
         self.quiet += o.quiet;
         self.injected += o.injected;
@@ -347,6 +381,8 @@ impl Ran {
             claimed,
             raced,
             crossed,
+            rotated,
+            waited,
             others: _,
             others_due: _,
             raw_commits,
@@ -370,6 +406,8 @@ impl Ran {
                 claimed,
                 raced,
                 crossed,
+                rotated,
+                waited,
             ]
             .iter()
             .all(|n| *n > 0),
@@ -448,6 +486,10 @@ pub struct Run {
     core: Arc<Core>,
     sessions: Vec<Session>,
     passwords: [String; 3],
+    /// The key each login links or would, its last rotation's successor.
+    keys: [[u8; 32]; 3],
+    /// How many successors were made.
+    made: u8,
     root: Uid,
     ablated: Ablated,
     pub ran: Ran,
@@ -503,6 +545,7 @@ impl Run {
             parts.push(password::set(login, pw, &hasher, None).unwrap());
         }
         parts.push(link::link("bob", KEYS[2]));
+        parts.extend(super::account_parts("taken", granting(0), Some(TAKEN)));
         let tx = StoreTx {
             expect: Vec::new(),
             parts,
@@ -538,6 +581,8 @@ impl Run {
             writers: Vec::new(),
             sessions: Vec::new(),
             passwords,
+            keys: KEYS,
+            made: 0,
             root: 0,
             ablated,
             ran: Ran::default(),
@@ -604,7 +649,7 @@ impl Run {
             Some(given) => {
                 (self.accounts).authenticate_stamped(LOGINS[who], Proof::Plain(given.as_bytes()))
             }
-            None => (self.accounts.find_by_fingerprint_stamped(&KEYS[who]))
+            None => (self.accounts.find_by_fingerprint_stamped(&self.keys[who]))
                 .and_then(|found| found.ok_or(AuthError::NoSuchAccount)),
         };
         read.map_err(|e| format!("{e:?}"))
@@ -674,7 +719,7 @@ impl Run {
     }
 
     fn links(&self, who: usize) -> bool {
-        self.accounts.key_of(LOGINS[who]) == Some(Some(KEYS[who]))
+        matches!(self.accounts.key_of(LOGINS[who]), Some(Some(_)))
     }
 
     /// Check 14: every message to or from an account is the key's only if
@@ -692,7 +737,7 @@ impl Run {
         let mut held = 0;
         for (who, login) in LOGINS.iter().enumerate().skip(1) {
             let links = self.links(who);
-            let keyed = Mailbox::identified(*login, KEYS[who]);
+            let keyed = Mailbox::identified(*login, self.keys[who]);
             let found = (under(&keyed).into_iter().map(|m| (m.body, true, true)))
                 .chain((under(&Mailbox::login(*login)).into_iter()).map(|m| (m.body, true, false)))
                 .chain(
@@ -790,7 +835,7 @@ impl Run {
             let link = self.accounts.key_of(login);
             let opens = match given {
                 Some(_) => self.read(who, given).is_ok(),
-                None => link == Some(None) || link == Some(Some(KEYS[who])),
+                None => link == Some(None) || link == Some(Some(self.keys[who])),
             };
             assert!(opens, "{login}: admitted by what no longer opens it");
             let another = changed && racing == Some(Racing::Recreated);
@@ -892,7 +937,7 @@ impl Run {
             Act::Delete if self.ablated == Ablated::UncheckedPlan => {
                 let of = Mailbox::login(login);
                 let jobs = owed(crate::outbox::Act::Delete(&of));
-                let linked = self.core.account_link(login, &KEYS[who], false);
+                let linked = self.core.account_link(login, &self.keys[who], false);
                 linked.map_err(|x| e(&x))?;
                 let parts = [TxPart::DeleteAccount(login.into()), TxPart::Purge(of)];
                 (self.accounts).put(
@@ -921,26 +966,26 @@ impl Run {
                 self.passwords[who] = pw;
                 Ok(())
             }
-            Act::Unlink => match self.core.account_unlink(&KEYS[who], Some(login)) {
+            Act::Unlink => match self.core.account_unlink(&self.keys[who], Some(login)) {
                 Ok(UnlinkOutcome::Unlinked(_)) => Ok(()),
                 other => Err(e(&other.map(|_| "not unlinked"))),
             },
             Act::Link if self.ablated == Ablated::LinkEndsNone => {
-                self.accounts.put(vec![link::link(login, KEYS[who])]);
+                self.accounts.put(vec![link::link(login, self.keys[who])]);
                 self.core.follow_links();
                 Ok(())
             }
             Act::Link if self.ablated == Ablated::LinkClaimsAfter => {
-                self.accounts.put(vec![link::link(login, KEYS[who])]);
+                self.accounts.put(vec![link::link(login, self.keys[who])]);
                 self.act(Act::Unlink, who)?;
                 self.send(who, true)?;
                 self.accounts.put(vec![TxPart::Claim {
                     login: login.into(),
-                    fp: KEYS[who],
+                    fp: self.keys[who],
                 }]);
                 Ok(())
             }
-            Act::Link => match self.core.account_link(login, &KEYS[who], false) {
+            Act::Link => match self.core.account_link(login, &self.keys[who], false) {
                 Ok(LinkOutcome::Linked(_)) => {
                     assert!(!self.claimable(login), "{login}: a link left something");
                     Ok(())
@@ -958,11 +1003,24 @@ impl Run {
             }
             Act::CreateLinked => {
                 let linked = self.links(who);
-                let made = (self.core).account_create_linked(login, login, &KEYS[who], granting(1));
+                let made =
+                    (self.core).account_create_linked(login, login, &self.keys[who], granting(1));
                 let (account, new) = made.map_err(|x| e(&x))?;
                 assert_eq!((&*account.login, new), (login, !linked));
                 if new {
                     self.passwords[who].clear();
+                }
+                Ok(())
+            }
+            Act::Rotate { taken } => {
+                let from = self.keys[who];
+                self.made += 1;
+                let to = if taken { TAKEN } else { [100 + self.made; 32] };
+                if !self.accounts.accept_rotation(&from, &to, None, None) {
+                    return Err("not accepted".into());
+                }
+                if !taken {
+                    self.keys[who] = to;
                 }
                 Ok(())
             }
@@ -971,12 +1029,56 @@ impl Run {
                 let row = crate::accounts::row_granting(login, granting(1));
                 let prepared = self
                     .accounts
-                    .prepare_import(row, Some(&pw), Some(KEYS[who]));
+                    .prepare_import(row, Some(&pw), Some(self.keys[who]));
                 let made = (self.core).operator_account_import(prepared.map_err(|x| e(&x))?, false);
                 made.map_err(|x| e(&x))?;
                 self.passwords[who] = pw;
                 Ok(())
             }
+        }
+    }
+
+    /// Every unfinished rotation moved, as the owed tick asks: one that
+    /// fails leaves everything as it was.
+    fn move_rotations(&mut self) {
+        for (from, _) in self.accounts.unfinished(None) {
+            self.core.rotation_written(&self.accounts, &from);
+            self.drain();
+            let (was, before) = (self.injected(), self.state());
+            match self.core.rotate_committed(&self.accounts, &from, false) {
+                Ok(true) => self.ran.rotated += 1,
+                Ok(false) => self.ran.waited += 1,
+                Err(e) => {
+                    assert_eq!(self.state(), before, "a rotation failed with {e} and moved");
+                    assert_eq!(self.drain(), 0, "a rotation failed with {e} and told");
+                    self.ran.unchanged += 1;
+                    self.ran.injected += usize::from(!was && self.injected());
+                }
+            }
+        }
+    }
+
+    /// Nothing the core keeps is under a key whose rotation has moved, nor
+    /// is one linked.
+    fn rotated_away(&self, what: &str) {
+        let snap = self.stores.accounts.load().unwrap();
+        let wall = self.core.clock.wall();
+        for (from, _) in (snap.rotations.iter()).filter(|(_, r)| r.state == RotationState::Moved) {
+            let of = Mailbox::identified("", *from);
+            assert!(
+                snap.accounts.values().all(|a| a.fingerprint != Some(*from)),
+                "{what}: a key rotated away is linked"
+            );
+            let rel = &self.stores.relationships;
+            let rows = [rel.relationships(&of, wall), rel.naming(&of, wall)];
+            assert!(
+                rows.iter().all(|r| r.as_ref().unwrap().is_empty()),
+                "{what}: a friendship left under a key rotated away"
+            );
+            assert!(
+                self.stores.inbox.list(&of, None, 1000).unwrap().is_empty(),
+                "{what}: mail left under a key rotated away"
+            );
         }
     }
 
@@ -1129,6 +1231,7 @@ impl Run {
             "{what}: a job its commit does not fit: {broken:?}"
         );
         self.ran.jobs = self.planned.held.load(Ordering::SeqCst);
+        self.rotated_away(what);
         self.mail_follows_links(what);
         assert!(
             self.accounts.view_is_loaded(),
@@ -1209,6 +1312,9 @@ impl Run {
         let hour = Duration::from_secs(3600);
         let later = Instant::now() + hour;
         self.core.clock.advance(hour);
+        // A rotation a purge held up moves once the purge is done.
+        self.tick(later);
+        self.move_rotations();
         self.tick(later);
         for s in StoreName::ALL {
             let jobs = self.stores.accounts.jobs(s, 0).unwrap();
@@ -1218,6 +1324,13 @@ impl Run {
                 "{what}: a job pending after clean ticks: {undone:?}"
             );
         }
+        let stuck: Vec<_> = (self.accounts.unfinished(None).into_iter())
+            .filter(|(_, to)| self.accounts.lands(to) != TAKEN)
+            .collect();
+        assert!(
+            stuck.is_empty(),
+            "{what}: a rotation stranded after clean ticks: {stuck:?}"
+        );
         let owed = self.stores.relationships.owed().unwrap();
         assert!(
             owed.is_empty(),
@@ -1225,6 +1338,7 @@ impl Run {
         );
         self.drain();
         let before = self.state();
+        self.move_rotations();
         self.tick(later);
         assert_eq!(
             self.state(),
@@ -1272,7 +1386,13 @@ impl Run {
                 let given = (!by_key).then(|| self.passwords[who].clone());
                 self.login(who, given.as_deref(), Some(racing))
             }
-            Step::Act(act) => self.checked(|run| run.act(act, who)),
+            Step::Act(act) => {
+                let acted = self.checked(|run| run.act(act, who));
+                if matches!(act, Act::Rotate { .. }) {
+                    self.move_rotations();
+                }
+                acted
+            }
             Step::RacingDelete => self.racing_delete(who),
             Step::Send { to } => self.checked(|run| run.send(who, to)),
             Step::Block(on) => self.checked(|run| {
@@ -1292,6 +1412,7 @@ impl Run {
                 started
             }
             Step::Tick => {
+                self.move_rotations();
                 self.tick(Instant::now());
                 Ok(())
             }
@@ -1312,7 +1433,7 @@ impl Run {
     /// A login's claim of `who`'s decided and held there while the key is
     /// unlinked, and mail then sent to `who` by login.
     fn claim_racing_unlink(&mut self, who: usize) -> Result<(), String> {
-        let (login, fp) = (LOGINS[who], KEYS[who]);
+        let (login, fp) = (LOGINS[who], self.keys[who]);
         if self.ablated == Ablated::ClaimOutsideHold {
             if self.links(who) {
                 self.act(Act::Unlink, who)?;
@@ -1589,6 +1710,7 @@ const SEND: u32 = 18;
 const BLOCK: u32 = 20;
 const CLAIM_RACING: u32 = 21;
 const SEND_RACING: u32 = 22;
+const ROTATE: u32 = 27;
 
 /// The fixed scenarios every store runs, by name: a login racing each
 /// act, by password and by key; a delete, its login
@@ -1747,6 +1869,63 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
     (
         "pronouns set after a role is deleted under a login",
         &[(step(RACING, 2, 4), OK), (step(PRONOUNS, 2, 6), OK)],
+    ),
+    (
+        "a key rotated under its sessions, stopped before its jobs, and rotated on",
+        &[
+            (step(LINK, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(SEND, 1, 0), OK),
+            (step(SEND, 1, 1), OK),
+            (step(BLOCK, 1, 0), OK),
+            (step(ROTATE, 1, 0), OK),
+            (step(RESTART, 1, 0), OK),
+            (step(SEND, 1, 1), OK),
+            (step(TICK, 1, 0), OK),
+            (step(ROTATE, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(UNLINK, 1, 0), OK),
+            (step(LINK, 1, 0), OK),
+        ],
+    ),
+    (
+        "a key no account links rotated, and its successor linked",
+        &[
+            (step(SEND, 2, 0), OK),
+            (step(UNLINK, 2, 0), OK),
+            (step(ROTATE, 2, 0), OK),
+            (step(TICK, 1, 0), OK),
+            (step(LINK, 2, 0), OK),
+            (step(LOGIN, 2, 0), OK),
+        ],
+    ),
+    (
+        "a key rotated onto one another account links",
+        &[
+            (step(SEND, 2, 0), OK),
+            (step(ROTATE, 2, 3), OK),
+            (step(TICK, 1, 0), OK),
+            (step(LOGIN, 2, 0), OK),
+            (step(ROTATE, 2, 0), Err("not accepted")),
+            (step(UNLINK, 2, 0), OK),
+            (step(LINK, 2, 0), Err("rotated to another key")),
+            (step(CREATE_LINKED, 2, 0), Err("not free")),
+            (step(DELETE, 2, 0), OK),
+            (step(TICK, 1, 0), OK),
+            (step(CREATE_LINKED, 2, 0), Err("rotated to another key")),
+            (step(IMPORT_LINKED, 2, 0), Err("rotated to another key")),
+        ],
+    ),
+    (
+        "a key rotated while a deleted account's purge names it",
+        &[
+            (step(DELETE, 2, 0), OK),
+            (step(ROTATE, 2, 0), OK),
+            (step(CREATE_LINKED, 2, 0), Err("not free")),
+            (step(TICK, 1, 0), OK),
+            (step(CREATE_LINKED, 2, 0), OK),
+            (step(SEND, 2, 0), OK),
+        ],
     ),
     (
         "an account made again with its key",

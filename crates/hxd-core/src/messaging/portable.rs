@@ -3972,6 +3972,26 @@ impl Core {
         Ok(parts)
     }
 
+    /// What a rotation's commit moving a link from `from` to `to` makes moot,
+    /// settled in it after the rows have moved: every drop owed because
+    /// either key was linked by nobody, and that either was orphaned.
+    pub(crate) fn rotated_link_parts(
+        &self,
+        store: &Arc<dyn RelationshipStore>,
+        from: &[u8; 32],
+        to: &[u8; 32],
+    ) -> Result<Vec<Part>, StoreError> {
+        let either = |k: Option<[u8; 32]>| k.is_some_and(|k| k == *from || k == *to);
+        let mut parts: Vec<Part> = (store.owed()?.into_iter())
+            .filter(|o| o.cause == Cause::Unlinked && either(key_of(&o.work)))
+            .map(|o| Part::Settle(o.id))
+            .collect();
+        if store.orphaned(from)?.is_some() || store.orphaned(to)?.is_some() {
+            parts.push(Part::Unorphan(*to));
+        }
+        Ok(parts)
+    }
+
     /// What a commit unlinking `fingerprint` owes: its offers and what it
     /// presented dropped, unless it is linked again first, and its retention
     /// counted from now.
