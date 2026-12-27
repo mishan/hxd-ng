@@ -13,6 +13,7 @@ use proptest::prelude::*;
 
 use super::differential::check;
 use super::{Import, Refused, Sources};
+use crate::successors::b64;
 
 const SECRET: &str = "hunter2";
 /// A password as a number, which a parser's message would quote.
@@ -20,11 +21,6 @@ const NUMBER: &str = "123456";
 
 fn fp(n: u8) -> String {
     Fingerprint([n; 32]).to_string()
-}
-
-fn b64(bytes: &[u8]) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// A server's sources: `accounts/`, `roles.toml` and `successors` under

@@ -26,6 +26,7 @@ const T: [u8; 32] = [24; 32];
 
 pub(super) fn run(new: &dyn Fn() -> CoreFile) {
     each_account_part_writes_its_rows_and_answers_them(new);
+    a_rotation_takes_only_its_states_steps(new);
     every_expectation_is_checked_and_one_unmet_changes_nothing(new);
     a_constraint_refuses_the_whole_commit(new);
     account_parts_apply_in_the_stores_order(new);
@@ -436,6 +437,81 @@ fn each_account_part_writes_its_rows_and_answers_them(new: &dyn Fn() -> CoreFile
     commit(&c, vec![], vec![accept]).unwrap();
     let kept = c.relationships.rotation_from(&K).unwrap();
     assert_eq!(kept, Some((L, b"record".to_vec())));
+}
+
+/// Every step from every state a rotation can be in: the ones that are
+/// steps, where they lead, and the rest refused and changing nothing.
+fn a_rotation_takes_only_its_states_steps(new: &dyn Fn() -> CoreFile) {
+    use RotationState as State;
+    let finishing = || State::Finishing(Some("alice".into()));
+    let accept = TxPart::Rotation(RotationChange::Accept {
+        from: K,
+        to: L,
+        at: t(300),
+        record: None,
+    });
+    let hold = TxPart::Rotation(RotationChange::Hold {
+        from: K,
+        to: L,
+        at: t(300),
+    });
+    let step = |c| TxPart::Rotation(c);
+    let states = [
+        (State::Pending, vec![accept.clone()]),
+        (State::Held, vec![hold]),
+        (
+            State::Moved,
+            vec![accept.clone(), step(RotationChange::Moved(K))],
+        ),
+        (
+            State::Waiting,
+            vec![accept.clone(), step(RotationChange::Wait(K))],
+        ),
+        (
+            finishing(),
+            vec![
+                accept.clone(),
+                step(RotationChange::Finishing(K, Some("alice".into()))),
+            ],
+        ),
+        (
+            State::Finishing(None),
+            vec![accept, step(RotationChange::Finishing(K, None))],
+        ),
+    ];
+    for (was, made) in states {
+        let steps = [
+            (RotationChange::Moved(K), was.unfinished(), State::Moved),
+            (RotationChange::Wait(K), was.unfinished(), State::Waiting),
+            (
+                RotationChange::Finishing(K, Some("alice".into())),
+                was == State::Pending,
+                finishing(),
+            ),
+        ];
+        for (change, taken, then) in steps {
+            let c = seeded(new);
+            commit(&c, vec![], made.clone()).unwrap();
+            let before = c.store.load().unwrap().rotations[&K].clone();
+            assert_eq!(before.state, was);
+            let did = commit(&c, vec![], vec![step(change.clone())]);
+            assert_eq!(did.is_ok(), taken, "{change:?} from {was:?}");
+            let after = c.store.load().unwrap().rotations[&K].clone();
+            let state = if taken { then } else { was.clone() };
+            assert_eq!(after, RotationRow { state, ..before }, "{change:?}");
+        }
+        // One live rotation into a key, whatever is left of it to move.
+        let c = seeded(new);
+        commit(&c, vec![], made).unwrap();
+        let second = step(RotationChange::Accept {
+            from: [30; 32],
+            to: L,
+            at: t(301),
+            record: None,
+        });
+        let did = commit(&c, vec![], vec![second]);
+        assert_eq!(did.is_ok(), was == State::Held, "a second beside {was:?}");
+    }
 }
 
 fn every_expectation_is_checked_and_one_unmet_changes_nothing(new: &dyn Fn() -> CoreFile) {

@@ -46,36 +46,60 @@ pub struct AnchorRow {
 }
 
 /// What a rotation accepted or held here has done (§7.1): none, then
-/// pending, then moved; or none, then held.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// unfinished ([`Self::unfinished`]), then moved; or none, then held.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RotationState {
     Pending,
     Moved,
     /// Nothing, ever: the predecessor is refused, and its successor takes
     /// nothing of it.
     Held,
+    /// Pending, and kept from moving by the account that links where it
+    /// lands.
+    Waiting,
+    /// Left half done by a build that kept rotations in the successors
+    /// file: its link has moved, and perhaps not all its rows. The login
+    /// is the one the link went to when it was imported: linking where it
+    /// lands, or a key it lands through.
+    Finishing(Option<String>),
 }
 
 impl RotationState {
-    pub fn code(self) -> i64 {
+    /// Whether it has moves still to make.
+    pub fn unfinished(&self) -> bool {
+        !matches!(self, RotationState::Moved | RotationState::Held)
+    }
+
+    pub fn code(&self) -> i64 {
         match self {
             RotationState::Pending => 0,
             RotationState::Moved => 1,
             RotationState::Held => 2,
+            RotationState::Waiting => 3,
+            RotationState::Finishing(_) => 4,
         }
     }
 
-    pub fn from_code(code: i64) -> Option<Self> {
+    pub fn login(&self) -> Option<&str> {
+        match self {
+            RotationState::Finishing(login) => login.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn from_code(code: i64, login: Option<String>) -> Option<Self> {
         Some(match code {
             0 => RotationState::Pending,
             1 => RotationState::Moved,
             2 => RotationState::Held,
+            3 => RotationState::Waiting,
+            4 => RotationState::Finishing(login),
             _ => return None,
         })
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RotationRow {
     pub successor: [u8; 32],
     pub state: RotationState,
@@ -106,8 +130,13 @@ pub enum RotationChange {
         to: [u8; 32],
         record: Vec<u8>,
     },
-    /// Everything a pending rotation moves has moved.
+    /// Everything an unfinished rotation moves has moved.
     Moved([u8; 32]),
+    /// An unfinished rotation waits.
+    Wait([u8; 32]),
+    /// A pending rotation is one left half done, whose link the login
+    /// given, if any, has.
+    Finishing([u8; 32], Option<String>),
 }
 
 impl RotationChange {
@@ -117,7 +146,22 @@ impl RotationChange {
             RotationChange::Accept { from, .. }
             | RotationChange::Hold { from, .. }
             | RotationChange::Record { from, .. }
-            | RotationChange::Moved(from) => *from,
+            | RotationChange::Moved(from)
+            | RotationChange::Wait(from)
+            | RotationChange::Finishing(from, _) => *from,
+        }
+    }
+
+    /// Where the step takes a rotation on file from the state `was`, for
+    /// one that does: both stores' one answer to which steps there are.
+    pub fn step(&self, was: &RotationState) -> Option<RotationState> {
+        match self {
+            RotationChange::Moved(_) => was.unfinished().then_some(RotationState::Moved),
+            RotationChange::Wait(_) => was.unfinished().then_some(RotationState::Waiting),
+            RotationChange::Finishing(_, login) => {
+                (*was == RotationState::Pending).then(|| RotationState::Finishing(login.clone()))
+            }
+            _ => None,
         }
     }
 }
@@ -311,7 +355,8 @@ pub fn rotation_refusal(
         RotationChange::Hold { .. } => kept
             .is_some()
             .then(|| "a held rotation takes no record, and one is kept".into()),
-        RotationChange::Moved(_) => None,
+        // Held to its state where it is made ([`RotationChange::step`]).
+        RotationChange::Moved(_) | RotationChange::Wait(_) | RotationChange::Finishing(..) => None,
     })
 }
 

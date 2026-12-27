@@ -82,7 +82,8 @@ one's write, and a claim or rotation from its move through its rekey),
 block and request is written and told (and an instant message, its
 receipt or a reaction to it from the relation read through its tell),
 `BanWriting` for the bans' writes (a place, a lift or a reread, from
-its store call through its matcher update), `AccountsWrites` for an
+its store call through its matcher update), `AnchorWrites` for a
+successor commitment written to the core file or a rotation noted moved, `AccountsWrites` for an
 account write, from its read of the view through its install, `sqlite`
 and `sqlite_registrar` for the two databases' connections. `site` is
 the file and line that took it (`hxd-core/src/chat.rs:256`), so the

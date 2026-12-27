@@ -329,8 +329,11 @@ CREATE TABLE identity_anchor (
 CREATE TABLE identity_rotation_state (
   predecessor BLOB PRIMARY KEY CHECK (length(predecessor) = 32),
   successor   BLOB NOT NULL,
-  state       INTEGER NOT NULL CHECK (state IN (0, 1, 2)),  -- pending, moved, held
-  accepted_at INTEGER NOT NULL
+  -- pending, moved, held, waiting, finishing
+  state       INTEGER NOT NULL CHECK (state IN (0, 1, 2, 3, 4)),
+  accepted_at INTEGER NOT NULL,
+  -- the login a finishing one's link had gone to, at its import
+  login       TEXT CHECK (login IS NULL OR state = 4)
 ) WITHOUT ROWID;
 -- One rotation into a key that moves, as Anchors::rotate refuses a
 -- second; a held one is what `hold` records when rotate refused a
@@ -379,6 +382,17 @@ serves (job ids are global and several stores can share a file, so one
 marker per file would let one store's writer skip another's jobs), and
 `run_id:<store>`, the run id of the last start that stamped it
 ("A store that is not what it was", below). No row is stamped.
+
+A rotation is unfinished while it is pending; *waiting*, one kept from
+moving because another account links the key it lands on; or *finishing*,
+one the import found pending with nobody linking its predecessor, whose
+link had moved, or never was (`login` is the account it went to), under a
+build that kept rotations in the successors file. Any of the three can move or wait; only the import makes
+one finishing. The successors file is imported apart from the accounts,
+which earlier builds imported without it, in one commit with
+`successors_imported`; that import and the anchors and rotations served
+from these rows (`hxd_core::accounts::rotations`) are built and tested,
+and off (`Config::rotations_in_store`) until a rotation is one commit.
 
 The existing `identity_rotation` table (the records `keep_rotation_record`
 keeps) is unchanged; a record now goes there in the same transaction that
@@ -826,8 +840,8 @@ view is replaced from that (§8), never from the parts.
 The `Expect` list is how a decision made from the view is held to the
 database. Each kind of row has one lock its writers decide under:
 account and role rows `account_writes`, anchors and a rotation's
-acceptance `anchor_writes` (§9), a rotation's pending-to-moved
-`rotations`, and a link's key `friend_writes` beside `account_writes`. Under its lock the view is the database for those
+acceptance the lock of the *unwritten* set (§7.2), a rotation's
+pending-to-moved `rotations`, and a link's key `friend_writes` beside `account_writes`. Under its lock the view is the database for those
 rows, so an unmet expectation is a bug or a hand edit: the act is
 refused, logged at error, and the view marked stale, so the server
 exits and its next start builds the view from `load` (below, §5.3)
@@ -1258,11 +1272,14 @@ refused with its key; and when the rotation is held, which moves
 nothing, the link included. Linked and rotated-away-pending hold until the
 move (§7.2); held refuses the key for good and moves nothing.
 
-**Anchor**, per identity: none, or a successor that never changes; a
+**Anchor**, per identity: none, or a successor that never changes, and
+that a key rotated away is not given; a
 rotation's successor is anchored only by that rotation's `next`.
 
 **Rotation**, per predecessor: none -> *pending* -> *moved*; none ->
-*held*. No other transition. A rotation lands through every rotation of
+*held*; pending -> *waiting* and, at its import alone, pending ->
+*finishing* (§4.2), each of which moves as a pending one does. No other
+transition. A rotation lands through every rotation of
 its successor that moves (`lands`), and waits while one it lands through
 is pending (`waits`), as now.
 
@@ -1305,8 +1322,8 @@ anything. Jobs (§4.4) are written in that commit and applied after it;
 | Unlink (ng identity unlink) | linked, password (a claim job into the key still queued is applied first, the unlink's own jobs, none, coming after it in commit order; what the claim moved under the key stays the account's to claim again if it links the key once more) | `Link(unlink)`, `inbox_unlinked`'s store half, `Relationships([Owe(DropOffersNaming, Unlinked), Owe(DropPresentationsOf, Unlinked), Orphan])` | - | unlinked, orphaned | the account's sessions end; the drops run after |
 | Rotation accepted | `Expect::NoRotationFrom`, the anchor rules of §4.3 | `Rotation(accept)`, `Anchor(to, next, via_next)`, the record into `identity_rotation` | - | pending | predecessor's sessions refused and ended |
 | Rotation held | as accepted, trusted registrar, successor refused | `Rotation(hold)` | - | held | predecessor's sessions ended |
-| Rotation record shown later | the rotation stands here and is not a held one, no record kept | `Rotation(record)`; where the acceptance is only in the unwritten set, the record is folded into the upserted `Rotation(accept)` with `Expect::NoRotationFrom`, as for a move, since the store refuses a record of a rotation it does not hold | - | | - |
-| Rotation moved | pending and on file (an acceptance only in the unwritten set is upserted by this commit, `Rotation(accept)` with `Expect::NoRotationFrom`, so a move never stands on an acceptance that is not durable), not waiting; under `rotations`, which alone guards pending to moved; jobs of an earlier act still queued in a store do not stop it, since its own jobs queue after them | `Link(move)` where the successor is unlinked, `RotateRows` (inbox, message reactions, `rotate_reporting`, `restamp`, bans copied, and the bans index updated before `ban_writes` is released), `Rotation(moved)` | rotate in history, news, avatars, push | moved | as `rotate_identity_linking` tells today |
+| Rotation record shown later | the rotation stands here and is not a held one, no record kept | `Rotation(record)`, once the acceptance is on file: one only in the unwritten set is written first, and until it is the record is held beside it for the run | - | | - |
+| Rotation moved | unfinished and on file (an acceptance only in the unwritten set is written first, in its own commit, so a move never stands on an acceptance that is not durable), not waiting; under `rotations`, which alone guards pending to moved; jobs of an earlier act still queued in a store do not stop it, since its own jobs queue after them | `Link(move)` where the successor is unlinked, `RotateRows` (inbox, message reactions, `rotate_reporting`, `restamp`, bans copied, and the bans index updated before `ban_writes` is released), `Rotation(moved)` | rotate in history, news, avatars, push | moved | as `rotate_identity_linking` tells today |
 | Anchor | a card with a successor, standing; not a rotation's successor; under the ceiling; under `anchor_writes` | `Anchor`, `Expect::AnchorIs(None)` | - | anchored | - |
 | Role create/modify | manages roles, `role_may` | `PutRole`, `Expect::RoleIs` | - | | holders reapplied from the view; `roles_changed` |
 | Role delete | not `everyone`, no gate names it | `DeleteRole` (cascade) | - | | holders reapplied; `roles_changed` |
@@ -1340,16 +1357,19 @@ disk, and is retried at each start, each owed tick and each admission of
 the key it lands on, as now. Combining them would make the refusal wait
 on the move.
 
-An acceptance takes `anchor_writes` and, for its record, `friend_writes`
-(where `keep_rotation_record` writes today, followed by `unjudge`), and
-releases both before `finish_rotation` runs the move under the locks §9
-gives it. An anchor alone takes `anchor_writes` and the store's
-connection for one insert; it can still wait on the connection behind
-another commit, as any write can. The move does not take `anchor_writes`:
-its `Rotation(moved)` is guarded by `rotations`, which it holds anyway,
-and the only writer that could race it, a second acceptance of the same
-predecessor, is refused by `Expect::NoRotationFrom` whatever the move is
-doing. So a card update never waits behind a move (C8).
+An acceptance, a hold and an anchor are each decided in memory, in the
+*unwritten* set (below) under its own lock, which waits on no commit and
+is held across none, and are answered from then on; the predecessor's
+sessions end next, and only then is the act written. A rotation is
+written under `friend_writes`, since its record changes which rows an act
+judges as the identity's (followed by `unjudge`), released before
+`finish_rotation` runs the move under the locks §9 gives it. A commitment
+of its successor's own still unwritten, and an earlier rotation into either
+of its keys, are written before it: a restart that forgot one would refuse
+it with this on file. An anchor is
+written under `anchor_writes`, over its one insert; it can still wait on
+the store's connection behind another commit, as any write can, and never
+on `friend_writes`. So a card update never waits behind a move (C8).
 
 An acceptance or an anchor whose commit fails is not dropped (D11).
 `Anchors::rotate`, `hold` and `commit` keep a refusal or an anchor in
@@ -1481,10 +1501,10 @@ already take:
 
 `account_writes`, then `room_state.writes` (an account write and a role
 delete take it under `account_writes` today, so no gate comes to name a
-role meanwhile), then `rotations`, then `anchor_writes` (new: anchors and
-acceptances, §7.2; never held by a move), then `friend_writes`, then
+role meanwhile), then `rotations`, then `friend_writes`, then
 `ban_writes` (a rotation's ban copy, held through its commit and the
-bans index update), then `flushing`, then `pm_reacting`, then the roster or
+bans index update), then `flushing`, then `pm_reacting`, then
+`anchor_writes` (new: an anchor's insert, §7.2), then the roster or
 the store, one at a time as AGENTS.md has it (a commit holds the store's
 connection mutex and releases it before the install takes the roster),
 then the account view (a leaf: read anywhere, written only inside an
@@ -1684,7 +1704,8 @@ mailbox is keyed as before. A differential test checks it (§14).
 | Successors file unreadable (absent aside) | no anchor is loaded, and none written, for the run | refuse: imported empty, every anchor would be forgotten for good |
 | `find_or_create_linked`'s login choice | skips tombstoned logins | after slice 6, needs no skip: a login whose delete's jobs are queued may be taken, the new account queuing behind them; until then the store passes a held login over, as the files pass a tombstone's (§17, 5a-2 part 3) |
 | Successors: a record whose rotation is not on file | dropped | the same |
-| Successors: a rotation pending | finished by the next tick | imported pending; finished by the first owed tick |
+| Successors: a rotation pending | finished by the next tick | imported pending, *finishing* where nobody links its predecessor any more, or *waiting* where another account links the key it lands on (§4.2) |
+| Successors: the core file holds a commitment or a rotation the file does not say, taken by a start that did not find it | - | refuse, with the lines that say it: the file might have refused it. The operator puts all those lines in the file, or, where one is wrong or the file cannot say it (a commitment a rotation's successor may not have), puts back an older core file. What the file does say is not written again |
 | Successors: a record not yet kept | kept by a later finish | written to `identity_rotation` in the import |
 | Tombstone that reads | finished by the tick | its core purge in the import's transaction, and jobs for its separate-store purges, replayed before the stores serve (§4.4) |
 | A fingerprint spelled other than canonically (Crockford's `o`, `i`, `l`) | parses, but the lookup compares text, so the identity does not reach the account, while the account's mailbox is keyed by the key | refuse, giving the canonical spelling to rewrite it as: linked, the identity would reach an account it does not; unlinked, its mail and relationships would be keyed by nobody |

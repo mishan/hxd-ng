@@ -4,9 +4,10 @@
 //! directory, makes the guest; every start serves the accounts from the
 //! core file.
 //!
-//! The identity successors file stays the server's until the anchors and
-//! rotations move into the store (§17, slice 7), so it is neither read
-//! nor renamed here.
+//! The identity successors file stays the server's, neither read nor
+//! renamed here, unless [`Config::rotations_in_store`] is set, which
+//! nothing but a test sets until a rotation is one commit: today's, run
+//! over the store's rows, would leave one half made unmarked.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -78,7 +79,15 @@ pub(crate) fn open(
             return Err("stopped before the renames".into());
         }
     }
-    finish(config, record.as_deref().unwrap_or_default());
+    let sources = [&*config.paths.accounts, &*config.roles.file];
+    finish(
+        &sources,
+        record.as_deref().unwrap_or_default(),
+        ACCOUNTS_KEPT,
+    );
+    if config.rotations_in_store {
+        successors(config, &core, stop)?;
+    }
     let reserved = config.system.as_ref().map(|s| s.login.as_str());
     let running = accounts::verify_running();
     let waiting = config.server.logins_in_flight;
@@ -89,6 +98,88 @@ pub(crate) fn open(
     let commits = SqliteStore::open_for_commits(&path, sync, &core).map_err(|e| failed(&e))?;
     Accounts::open(Arc::new(commits), hasher, running, waiting, hope, reserved)
         .map_err(|e| failed(&e))
+}
+
+/// The successors file imported, once, into a core file whose accounts
+/// are in, and renamed aside. With `[identity] successors = ""` rotations
+/// are off, and nothing is imported. With no file there, nothing is noted
+/// either: the server makes one only once it has something to keep, so
+/// none may be a volume not mounted, whose file a later start imports.
+fn successors(config: &Config, core: &SqliteStore, stop: Stop) -> Result<(), String> {
+    let Some(path) = (config.identity.as_ref())
+        .map(|i| i.successors.as_path())
+        .filter(|p| !p.as_os_str().is_empty())
+    else {
+        return Ok(());
+    };
+    let failed =
+        |e: &dyn std::fmt::Display| format!("{}: {e}", crate::store::core_path(config).display());
+    let snap = core.load().map_err(|e| failed(&e))?;
+    let key = MetaKey::SuccessorsImported;
+    let mut record = snap.meta.get(key.as_str()).cloned();
+    if record.is_none() {
+        if stop == Stop::BeforeImport {
+            return Ok(());
+        }
+        // A link counts, whatever it leads to: a volume may not be mounted.
+        if aside(path).symlink_metadata().is_ok() {
+            // Taken as none to import, or as all there is, every commitment
+            // in it would be forgotten.
+            return Err(format!(
+                "{} has imported no identity successors, but {} is there: they were imported into another \
+                 core file, or into this one since it was backed up. Point [store] path at the \
+                 file that holds them, or rename that file back to {} to import it here",
+                crate::store::core_path(config).display(),
+                aside(path).display(),
+                path.display()
+            ));
+        }
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::info!("no identity successors to import: no {}", path.display());
+                return Ok(());
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+            Ok(_) => {}
+        }
+        let not = |e: &dyn std::fmt::Display| {
+            format!("the identity successors were not imported, and their file is as it was:\n{e}")
+        };
+        let source = (digest(path)?, absolute(path)?);
+        let (mut parts, report) = import::successors_alone(path, core, &snap, SystemTime::now())
+            .map_err(|refused| not(&refused))?;
+        for f in &report {
+            tracing::warn!("import: {f}");
+        }
+        let found = recorded(&[source])?;
+        tracing::info!("importing the identity successors from {}", path.display());
+        parts.push(TxPart::Meta(key, found.clone()));
+        let expect = Vec::new();
+        core.commit(&StoreTx { expect, parts })
+            .map_err(|e| not(&failed(&e)))?;
+        if stop == Stop::BeforeRenames {
+            return Err("stopped before the renames".into());
+        }
+        record = Some(found);
+    }
+    let kept = "ignored, as the identity successors are kept in the core file";
+    finish(&[path], &record.unwrap_or_default(), kept);
+    Ok(())
+}
+
+/// What the import records of `sources`, each still as its digest says.
+fn recorded(sources: &[(String, PathBuf)]) -> Result<Vec<u8>, String> {
+    let mut record = String::new();
+    for (want, path) in sources {
+        if digest(path)? != *want {
+            return Err(format!(
+                "{} changed while it was imported, and nothing was changed: start again",
+                path.display()
+            ));
+        }
+        record.push_str(&format!("{want}\t{}\n", hex(&path_bytes(path))));
+    }
+    Ok(record.into_bytes())
 }
 
 /// The commit of a core file's first start: the sources imported, or
@@ -162,18 +253,8 @@ fn first(
         return Err(adopted(config));
     };
     if !sources.is_empty() {
-        let mut record = String::new();
-        for (want, path) in &sources {
-            if digest(path)? != *want {
-                return Err(format!(
-                    "{} changed while it was imported, and nothing was changed: start again",
-                    path.display()
-                ));
-            }
-            record.push_str(&format!("{want}\t{}\n", hex(&path_bytes(path))));
-        }
         tx.parts
-            .push(TxPart::Meta(MetaKey::Imported, record.into_bytes()));
+            .push(TxPart::Meta(MetaKey::Imported, recorded(&sources)?));
     }
     Ok(tx)
 }
@@ -256,8 +337,9 @@ fn aside(path: &Path) -> PathBuf {
 }
 
 /// The sources the import recorded renamed aside, where they are still
-/// as it read them; any other source found is ignored, and said so.
-fn finish(config: &Config, record: &[u8]) {
+/// as it read them; any other of `sources` found is ignored, and `kept`
+/// said of it.
+fn finish(sources: &[&Path], record: &[u8], kept: &str) {
     let record = String::from_utf8_lossy(record);
     let recorded: Vec<(&str, PathBuf)> = (record.lines())
         .filter_map(|l| l.split_once('\t'))
@@ -275,13 +357,13 @@ fn finish(config: &Config, record: &[u8]) {
                     path.display()
                 ),
             },
-            _ => ignored(path),
+            _ => ignored(path, kept),
         }
     }
-    for path in [&config.paths.accounts, &config.roles.file] {
+    for path in sources {
         let at = absolute(path).ok();
         if path.exists() && !recorded.iter().any(|(_, p)| Some(p) == at.as_ref()) {
-            ignored(path);
+            ignored(path, kept);
         }
     }
 }
@@ -322,12 +404,11 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn ignored(path: &Path) {
-    tracing::warn!(
-        "{}: ignored, as the accounts are kept in the core file; `hxd account import` \
-         is how to load it",
-        path.display()
-    );
+const ACCOUNTS_KEPT: &str = "ignored, as the accounts are kept in the core file; `hxd account \
+                             import` is how to load it";
+
+fn ignored(path: &Path, kept: &str) {
+    tracing::warn!("{}: {kept}", path.display());
 }
 
 /// A source's contents as a hash: a file's bytes, or a directory's

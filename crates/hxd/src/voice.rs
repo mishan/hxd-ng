@@ -136,6 +136,7 @@ mod tests {
 
     fn config(server_bind: &str, voice: Option<VoiceSection>) -> Config {
         Config {
+            rotations_in_store: false,
             server: ServerSection {
                 bind: server_bind.into(),
                 ..ServerSection::default()

@@ -150,10 +150,10 @@ anything. Locks go `account_writes` (an account write or delete, the
 tick finishing one, an unlink, a link and a rotation from start to end
 hold it), then the rooms' writes, then `rotations`, then
 `friend_writes`, then `ban_writes`, then `flushing`, then
-`pm_reacting`, then, on the store, `Accounts`' `writes`, which a delete
-and a change of a link take under `pm_reacting`, then a room's serial,
-then the install lock,
-then the roster
+`pm_reacting`, then, on the store, `Accounts`' `anchor_writes` (a
+commitment written, a rotation noted moved), then its `writes`, which a
+delete and a change of a link take under `pm_reacting`, then a room's
+serial, then the install lock, then the roster
 or a store (the publication lock read beneath it); nothing holding one of
 those takes `friend_writes`. A step that must share its caller's hold
 takes the guard (`FriendWrites`). But for a rotation's, a link changes
@@ -403,7 +403,9 @@ Three layers, all `cargo test --workspace`:
   operator's write before the import refused as due and writing no file;
   cases of
   `accounts.rs`, `identity.rs` and `portable_friends.rs` that write
-  accounts run again on it, in each file's `on_store`),
+  accounts run again on it, in each file's `on_store`; and the successors
+  file imported once by a config keeping rotations in the store, which no
+  operator's does yet),
   `accounts.rs` (the 1.5 user editor and the ng `accounts` family: each
   act under its bit, an administrator outranked by an account it would
   touch, an edit keeping the file's comments, a change reaching the

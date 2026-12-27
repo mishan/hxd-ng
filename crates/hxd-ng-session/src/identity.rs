@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use hl_identity::{caps, Attestation, Fingerprint, LoginContext, PublicKey, Record, ServerKey};
 use hxd_auth_file::successors::{self, Moves};
+use hxd_core::accounts::rotations::MAX_ANCHORS;
 use hxd_core::{
     AccessBits, Account, AuthBackend, AuthError, IdentityTag, LinkOutcome, Proof, StampedAccount,
     Uid, UnlinkOutcome,
@@ -90,7 +91,7 @@ pub struct IdentityConfig {
     pub max_new_accounts_per_hour: Option<usize>,
     /// Where successor commitments (§3.4) are persisted. `None` keeps
     /// them per-process, which the spec's §12 marks as the weaker mode.
-    pub anchors: Option<std::path::PathBuf>,
+    pub anchors: Option<AnchorsIn>,
     pub frozen: Frozen,
     /// Registrar hosts whose identities are refused outright
     /// (`identity-registrar.md` §7.3).
@@ -117,6 +118,15 @@ pub struct IdentityConfig {
     pub classic_hosts: Vec<(String, u16)>,
     /// Which classic sessions may prove a device.
     pub classic_proof: ClassicProof,
+}
+
+/// Where the successor commitments and the rotations are kept.
+#[derive(Debug, Clone)]
+pub enum AnchorsIn {
+    /// The successors file, `[identity] successors`.
+    File(std::path::PathBuf),
+    /// The core file, through the accounts the core serves from it.
+    Store,
 }
 
 /// `[identity] classic_proof`.
@@ -512,7 +522,7 @@ pub struct IdentityState {
     /// Persisted successor commitments (§3.4), by fingerprint. `None`
     /// when the operator configured no path, in which case anchoring is
     /// per-process and `docs/hotline-ng-identity.md` §12 says so.
-    anchors: Option<Anchors>,
+    anchors: Option<AnchorBook>,
     /// This server's registrar, when it is one. The commitments it holds
     /// bind a card shown here as the anchors do (§3.4): its `PUT` path
     /// checks them, and admission must too, or `auth` with the card is a
@@ -780,8 +790,14 @@ impl IdentityState {
         auth: Arc<dyn AuthBackend>,
         core: Arc<hxd_core::Core>,
     ) -> Self {
-        let anchors = cfg.anchors.clone().map(Anchors::load);
-        for from in anchors.iter().flat_map(Anchors::rotated_from) {
+        let anchors = cfg.anchors.clone().map(|at| match at {
+            AnchorsIn::File(path) => AnchorBook::File(Anchors::load(path)),
+            AnchorsIn::Store => {
+                let accounts = core.accounts().expect("a core serving its accounts");
+                AnchorBook::Store(accounts, core.clone())
+            }
+        });
+        for from in anchors.iter().flat_map(AnchorBook::rotated_from) {
             core.refuse_rotated(from.0);
         }
         let clock = core.clock().clone();
@@ -2483,9 +2499,10 @@ impl IdentityState {
     /// The rotation's `record`, where the caller has it, is kept with the
     /// core once the rotation stands here, for the friends of the identity
     /// to fetch and check it by (`docs/proposals/portable-friends.md` §10).
-    /// It is written to the successors file with the rotation, and its
-    /// finish keeps it: one the store refuses is kept by a later finish,
-    /// after a restart too.
+    /// It is written with the rotation, and its finish keeps it: one the
+    /// store refuses is kept by a later finish, after a restart too. One
+    /// shown later and refused is held in the successors file, or, with the
+    /// rotations in the core file, for the run.
     fn accept_rotation(
         &self,
         from: Fingerprint,
@@ -2501,6 +2518,11 @@ impl IdentityState {
         let record = record.filter(|r| !r.is_empty());
         if let Some(stands) = anchors.rotated(&from) {
             if let Some(r) = record.filter(|_| stands == to && !anchors.held(&from)) {
+                // Never beside a rotation a restart would forget, whose
+                // key could then not be held.
+                if !anchors.written(&from) {
+                    return anchors.note_record(&from, &to, r);
+                }
                 // Kept on file until the store takes it, whatever became of
                 // the rotation meanwhile; one held from before is let go.
                 match self.core.keep_rotation_record(r) {
@@ -2545,7 +2567,11 @@ impl IdentityState {
                 .retain(|_, d| Fingerprint::of(&d.identity) != from);
             t.tokens.retain(|_, (ident, _)| ident.fingerprint != from);
         }
-        if !held {
+        // Written after the predecessor is refused and its sessions ended,
+        // which wait on no write.
+        if held {
+            anchors.written(&from);
+        } else {
             self.finish_rotation(from, to, false);
         }
     }
@@ -2563,7 +2589,7 @@ impl IdentityState {
         let Some(anchors) = &self.anchors else {
             return;
         };
-        if !self.keep_record(anchors, &from) {
+        if !anchors.written(&from) || !self.keep_record(anchors, &from) {
             return;
         }
         let lands = |to: &[u8; 32]| anchors.lands(&Fingerprint(*to)).0;
@@ -2602,7 +2628,7 @@ impl IdentityState {
 
     /// Keep the record `from`'s rotation holds, if it holds one: false
     /// where the store refuses it.
-    fn keep_record(&self, anchors: &Anchors, from: &Fingerprint) -> bool {
+    fn keep_record(&self, anchors: &AnchorBook, from: &Fingerprint) -> bool {
         let Some(record) = anchors.record(from) else {
             return true;
         };
@@ -2620,6 +2646,9 @@ impl IdentityState {
     /// work, so called off the reactor.
     pub fn owed_tick(&self) {
         self.core.owed_tick();
+        if let Some(anchors) = &self.anchors {
+            anchors.write_unwritten();
+        }
         self.finish_rotations(None, false);
     }
 
@@ -2743,6 +2772,154 @@ fn successor_changed(committed: Option<[u8; 32]>, card: &hl_identity::Card) -> b
     }
 }
 
+/// The successor commitments and the rotations, wherever they are kept:
+/// both answer alike, and the core file's are written with their records
+/// ([`hxd_core::accounts::rotations`]).
+enum AnchorBook {
+    File(Anchors),
+    Store(Arc<hxd_core::accounts::Accounts>, Arc<hxd_core::Core>),
+}
+
+impl AnchorBook {
+    fn get(&self, fp: &Fingerprint) -> Option<[u8; 32]> {
+        match self {
+            AnchorBook::File(a) => a.get(fp),
+            AnchorBook::Store(a, _) => a.anchor(&fp.0),
+        }
+    }
+
+    fn rotated_from(&self) -> Vec<Fingerprint> {
+        match self {
+            AnchorBook::File(a) => a.rotated_from(),
+            AnchorBook::Store(a, _) => a.rotated_from().into_iter().map(Fingerprint).collect(),
+        }
+    }
+
+    fn is_successor(&self, fp: &Fingerprint) -> bool {
+        match self {
+            AnchorBook::File(a) => a.is_successor(fp),
+            AnchorBook::Store(a, _) => a.is_successor(&fp.0),
+        }
+    }
+
+    fn rotated(&self, fp: &Fingerprint) -> Option<Fingerprint> {
+        match self {
+            AnchorBook::File(a) => a.rotated(fp),
+            AnchorBook::Store(a, _) => a.rotated_to(&fp.0).map(Fingerprint),
+        }
+    }
+
+    fn held(&self, fp: &Fingerprint) -> bool {
+        match self {
+            AnchorBook::File(a) => a.held(fp),
+            AnchorBook::Store(a, _) => a.rotation_held(&fp.0),
+        }
+    }
+
+    fn unmoved(&self, to: Option<&Fingerprint>) -> Vec<(Fingerprint, Fingerprint)> {
+        match self {
+            AnchorBook::File(a) => a.unmoved(to),
+            AnchorBook::Store(a, _) => (a.unfinished(to.map(|fp| &fp.0)).into_iter())
+                .map(|(from, to)| (Fingerprint(from), Fingerprint(to)))
+                .collect(),
+        }
+    }
+
+    fn lands(&self, to: &Fingerprint) -> Fingerprint {
+        match self {
+            AnchorBook::File(a) => a.lands(to),
+            AnchorBook::Store(a, _) => Fingerprint(a.lands(&to.0)),
+        }
+    }
+
+    fn waits(&self, to: &Fingerprint) -> bool {
+        match self {
+            AnchorBook::File(a) => a.waits(to),
+            AnchorBook::Store(a, _) => a.waits(&to.0),
+        }
+    }
+
+    fn record(&self, from: &Fingerprint) -> Option<Vec<u8>> {
+        match self {
+            AnchorBook::File(a) => a.record(from),
+            AnchorBook::Store(a, _) => a.unkept_record(&from.0),
+        }
+    }
+
+    fn unkept(&self, to: Option<&Fingerprint>) -> Vec<Fingerprint> {
+        match self {
+            AnchorBook::File(a) => a.unkept(to),
+            AnchorBook::Store(a, _) => (a.unkept_records(to.map(|fp| &fp.0)).into_iter())
+                .map(Fingerprint)
+                .collect(),
+        }
+    }
+
+    fn kept(&self, from: &Fingerprint) {
+        match self {
+            AnchorBook::File(a) => a.kept(from),
+            AnchorBook::Store(a, _) => a.record_kept(&from.0),
+        }
+    }
+
+    fn note_record(&self, from: &Fingerprint, to: &Fingerprint, record: &[u8]) {
+        match self {
+            AnchorBook::File(a) => a.note_record(from, to, record),
+            AnchorBook::Store(a, _) => a.note_record(&from.0, &to.0, record),
+        }
+    }
+
+    fn moved(&self, from: &Fingerprint) -> bool {
+        match self {
+            AnchorBook::File(a) => a.moved(from),
+            AnchorBook::Store(a, _) => a.rotation_moved(&from.0),
+        }
+    }
+
+    /// Whether `from`'s rotation is where a restart finds it, written now
+    /// if it was only decided. The file says so of every one: what it
+    /// refuses to take it never tries again.
+    fn written(&self, from: &Fingerprint) -> bool {
+        match self {
+            AnchorBook::File(_) => true,
+            AnchorBook::Store(a, core) => core.rotation_written(a, &from.0),
+        }
+    }
+
+    fn write_unwritten(&self) {
+        if let AnchorBook::Store(a, core) = self {
+            core.write_unwritten(a);
+        }
+    }
+
+    fn rotate(
+        &self,
+        from: &Fingerprint,
+        to: &Fingerprint,
+        next: Option<[u8; 32]>,
+        record: Option<&[u8]>,
+    ) -> bool {
+        match self {
+            AnchorBook::File(a) => a.rotate(from, to, next, record),
+            AnchorBook::Store(a, _) => a.accept_rotation(&from.0, &to.0, next, record),
+        }
+    }
+
+    fn hold(&self, from: &Fingerprint, to: &Fingerprint) -> bool {
+        match self {
+            AnchorBook::File(a) => a.hold(from, to),
+            AnchorBook::Store(a, _) => a.hold_rotation(&from.0, &to.0),
+        }
+    }
+
+    fn commit(&self, fp: &Fingerprint, successor: [u8; 32]) {
+        match self {
+            AnchorBook::File(a) => a.commit(fp, successor),
+            AnchorBook::Store(a, _) => a.commit_anchor(&fp.0, successor),
+        }
+    }
+}
+
 /// Successor commitments on disk (`docs/hotline-ng-identity.md` §3.4).
 ///
 /// The threat model says every server that cached a card "holds the
@@ -2775,11 +2952,6 @@ struct Anchors {
     /// forget", done durably, by a transient `EACCES`.
     writable: bool,
 }
-
-/// Ceiling on anchored identities. Standing (an account here, or an
-/// accepted attestation) is the real bound; this is the backstop that
-/// doesn't depend on the operator's policy being restrictive.
-const MAX_ANCHORS: usize = 16384;
 
 const ANCHORS_HEADER: &str = "\
 # Successor commitments (docs/hotline-ng-identity.md §3.4).
@@ -3157,7 +3329,8 @@ impl Anchors {
     /// memory — memory outranks disk in `committed_successor`, so the
     /// key holder could otherwise make their own card unusable until the
     /// next restart. Never for a rotation's successor, whose commitment
-    /// is its rotation's `next` or none (`rotate`), and never a card's.
+    /// is its rotation's `next` or none (`rotate`), and never a card's; nor
+    /// for a key rotated away, whose login may still be under way.
     fn commit(&self, fp: &Fingerprint, successor: [u8; 32]) {
         if !self.writable {
             return;
@@ -3165,7 +3338,7 @@ impl Anchors {
         {
             use std::collections::hash_map::Entry;
             let rotated = self.rotated.lock().unwrap_or_else(|e| e.into_inner());
-            if rotated.values().any(|(to, _)| to == fp) {
+            if rotated.contains_key(fp) || rotated.values().any(|(to, _)| to == fp) {
                 return;
             }
             let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
@@ -3238,7 +3411,11 @@ mod tests {
     /// Accounts over a store whose commits a test can fail or hold:
     /// `guest` (no password) and `alice` (password `pw`).
     fn store_accounts() -> (Arc<Accounts>, Arc<Failing>) {
-        let db = Arc::new(Failing::new(Arc::new(MemoryDb::new())));
+        store_accounts_on(Arc::new(MemoryDb::new()))
+    }
+
+    fn store_accounts_on(db: Arc<MemoryDb>) -> (Arc<Accounts>, Arc<Failing>) {
+        let db = Arc::new(Failing::new(db));
         let accounts = Accounts::for_test(db.clone());
         let at = std::time::SystemTime::UNIX_EPOCH;
         let hasher = password::Hasher::cheap();
@@ -3660,7 +3837,7 @@ mod tests {
 
         // A start finishes what the rotation moves, and the file says so.
         let st = state(IdentityConfig {
-            anchors: Some(path.clone()),
+            anchors: Some(AnchorsIn::File(path.clone())),
             ..Default::default()
         });
         assert!(Anchors::load(path).unmoved(None).is_empty());
@@ -3790,7 +3967,7 @@ mod tests {
         use hxd_core::relationships::RelationshipStore as _;
         let [k0, k1, k2, m, x] = [1, 2, 3, 4, 5].map(|s| IdentityKey::from_seed(&[s; 32]));
         let [f0, f1, f2, fm, fx] = [&k0, &k1, &k2, &m, &x].map(|k| k.fingerprint());
-        type Conflict<'a> = Box<dyn Fn(&Anchors) + 'a>;
+        type Conflict<'a> = Box<dyn Fn(&AnchorBook) + 'a>;
         let cases: [(&str, Conflict, bool); 5] = [
             (
                 "successor anchored elsewhere",
@@ -3832,7 +4009,7 @@ mod tests {
             let auth = accounts();
             link_to(&auth, "alice", f0.0);
             let cfg = || IdentityConfig {
-                anchors: Some(path.clone()),
+                anchors: Some(AnchorsIn::File(path.clone())),
                 unattested: Unattested::Guest,
                 ..Default::default()
             };
@@ -3910,27 +4087,113 @@ mod tests {
 
     use hxd_core::relationships::{MemoryRelationships, RelationshipStore};
 
+    proptest::proptest! {
+        /// The file and the store take, refuse and answer every act alike,
+        /// and again after a restart.
+        #[test]
+        fn the_file_and_the_store_answer_every_act_alike(
+            acts in proptest::collection::vec(
+                (0u8..6, 0u8..6, 0u8..6, proptest::option::of(0u8..6)),
+                1..16,
+            ),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("successors");
+            let db = Arc::new(MemoryDb::new());
+            let books = || {
+                let accounts = Accounts::for_test(db.clone());
+                let core = hxd_core::Core::new()
+                    .with_admin(accounts.clone())
+                    .with_relationships(db.relationships.clone());
+                [
+                    AnchorBook::File(Anchors::load(path.clone())),
+                    AnchorBook::Store(accounts, Arc::new(core)),
+                ]
+            };
+            let fp = |n: u8| Fingerprint([n; 32]);
+            let answers = |b: &AnchorBook| {
+                let each: Vec<_> = (0..6)
+                    .map(fp)
+                    .map(|k| {
+                        (
+                            (b.get(&k), b.is_successor(&k), b.rotated(&k), b.held(&k)),
+                            (b.lands(&k), b.waits(&k)),
+                            b.unmoved(Some(&k)).into_iter().collect::<HashSet<_>>(),
+                        )
+                    })
+                    .collect();
+                (each, b.rotated_from().into_iter().collect::<HashSet<_>>())
+            };
+            let live = books();
+            for (what, a, b, next) in acts {
+                let [file, store] = live.each_ref().map(|book| match what {
+                    0..3 if a != b => book.rotate(&fp(a), &fp(b), next.map(|n| [n; 32]), None),
+                    3 if a != b => book.hold(&fp(a), &fp(b)),
+                    4 => {
+                        book.commit(&fp(a), [b; 32]);
+                        true
+                    }
+                    5 => book.written(&fp(a)) && book.moved(&fp(a)),
+                    _ => true,
+                });
+                proptest::prop_assert_eq!(file, store, "{} {} {}", what, a, b);
+                proptest::prop_assert_eq!(answers(&live[0]), answers(&live[1]));
+            }
+            live[1].write_unwritten();
+            let [file, store] = books();
+            proptest::prop_assert_eq!(answers(&live[0]), answers(&file));
+            proptest::prop_assert_eq!(answers(&file), answers(&store));
+        }
+    }
+
+    /// Where a test's rotations are kept: each test of what they move is
+    /// run on both.
+    #[derive(Debug)]
+    enum At {
+        File(tempfile::TempDir),
+        Store,
+    }
+
+    impl At {
+        /// The like, with nothing in it.
+        fn again(&self) -> At {
+            match self {
+                At::File(_) => At::File(tempfile::tempdir().unwrap()),
+                At::Store => At::Store,
+            }
+        }
+    }
+
+    fn both() -> [At; 2] {
+        [At::File(tempfile::tempdir().unwrap()), At::Store]
+    }
+
     /// A state whose core keeps friendships, with alice's account linked
     /// to the first of `keys` and each rotation between them on file.
     fn rotating_state(
         keys: &[Fingerprint],
         stored: bool,
         mut cfg: IdentityConfig,
-        path: std::path::PathBuf,
+        at: &At,
     ) -> (
         IdentityState,
         Arc<Accounts>,
         Arc<Failing>,
         Arc<MemoryRelationships>,
     ) {
-        let (auth, db) = store_accounts();
+        let memory = Arc::new(MemoryDb::new());
+        let (auth, db) = store_accounts_on(memory.clone());
         link_to(&auth, "alice", keys[0].0);
-        cfg.anchors = Some(path);
+        cfg.anchors = Some(match at {
+            At::File(dir) => AnchorsIn::File(dir.path().join("successors")),
+            At::Store => AnchorsIn::Store,
+        });
         cfg.hosts.push(TEST_HOST.into());
-        let friends = Arc::new(MemoryRelationships::new());
+        let friends = memory.relationships.clone();
+        let core = hxd_core::Core::new().with_admin(auth.clone());
         let core = match stored {
-            true => hxd_core::Core::new().with_relationships(friends.clone()),
-            false => hxd_core::Core::new(),
+            true => core.with_relationships(friends.clone()),
+            false => core,
         };
         let st = IdentityState::new(
             ServerKey::from_seed(&[5u8; 32]),
@@ -3954,39 +4217,36 @@ mod tests {
 
     #[test]
     fn a_record_held_while_its_rotation_moves_is_kept_before_it_is_noted_moved() {
-        let dir = tempfile::tempdir().unwrap();
-        let (k0, k1) = (
-            IdentityKey::from_seed(&[1; 32]),
-            IdentityKey::from_seed(&[2; 32]),
-        );
-        let (f0, f1) = (k0.fingerprint(), k1.fingerprint());
-        let record = hl_identity::Rotation {
-            identity: k0.public(),
-            successor: k1.public(),
-            time: now_unix(),
-            next: None,
+        for at in both() {
+            let (k0, k1) = (
+                IdentityKey::from_seed(&[1; 32]),
+                IdentityKey::from_seed(&[2; 32]),
+            );
+            let (f0, f1) = (k0.fingerprint(), k1.fingerprint());
+            let record = hl_identity::Rotation {
+                identity: k0.public(),
+                successor: k1.public(),
+                time: now_unix(),
+                next: None,
+            }
+            .sign(&k0, &k1)
+            .unwrap();
+            let (st, auth, db, friends) =
+                rotating_state(&[f0, f1], true, IdentityConfig::default(), &at);
+            let anchors = st.anchors.as_ref().unwrap();
+            let (arrived, go) = park_link(&db);
+            std::thread::scope(|t| {
+                let finishing = t.spawn(|| st.finish_rotation(f0, f1, false));
+                arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+                // As a showing whose own keep the store refused holds it.
+                anchors.note_record(&f0, &f1, &record);
+                go.send(()).unwrap();
+                finishing.join().unwrap();
+            });
+            assert_eq!(linked(&auth), Some(f1.0), "it moved");
+            assert_eq!(friends.rotation_from(&f0.0).unwrap(), Some((f1.0, record)));
+            assert!(anchors.unmoved(None).is_empty());
         }
-        .sign(&k0, &k1)
-        .unwrap();
-        let (st, auth, db, friends) = rotating_state(
-            &[f0, f1],
-            true,
-            IdentityConfig::default(),
-            dir.path().join("successors"),
-        );
-        let anchors = st.anchors.as_ref().unwrap();
-        let (arrived, go) = park_link(&db);
-        std::thread::scope(|t| {
-            let finishing = t.spawn(|| st.finish_rotation(f0, f1, false));
-            arrived.recv_timeout(Duration::from_secs(10)).unwrap();
-            // As a showing whose own keep the store refused holds it.
-            anchors.note_record(&f0, &f1, &record);
-            go.send(()).unwrap();
-            finishing.join().unwrap();
-        });
-        assert_eq!(linked(&auth), Some(f1.0), "it moved");
-        assert_eq!(friends.rotation_from(&f0.0).unwrap(), Some((f1.0, record)));
-        assert!(anchors.unmoved(None).is_empty());
     }
 
     #[test]
@@ -4095,7 +4355,7 @@ mod tests {
         ));
         let start = || {
             let mut cfg = IdentityConfig {
-                anchors: Some(path.clone()),
+                anchors: Some(AnchorsIn::File(path.clone())),
                 ..Default::default()
             };
             cfg.hosts.push(TEST_HOST.into());
@@ -4161,7 +4421,7 @@ mod tests {
             ));
             let start = |store: Arc<dyn hxd_core::relationships::RelationshipStore>| {
                 let mut cfg = IdentityConfig {
-                    anchors: Some(path.clone()),
+                    anchors: Some(AnchorsIn::File(path.clone())),
                     ..Default::default()
                 };
                 cfg.hosts.push(TEST_HOST.into());
@@ -4246,7 +4506,7 @@ mod tests {
         ));
         let start = |store: Arc<dyn hxd_core::relationships::RelationshipStore>| {
             let mut cfg = IdentityConfig {
-                anchors: Some(path.clone()),
+                anchors: Some(AnchorsIn::File(path.clone())),
                 ..Default::default()
             };
             cfg.hosts.push(TEST_HOST.into());
@@ -4272,96 +4532,184 @@ mod tests {
 
     #[test]
     fn a_rotation_overtaken_by_its_successors_leaves_the_link_where_the_rest_went() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b, c) = (
-            Fingerprint([1; 32]),
-            Fingerprint([2; 32]),
-            Fingerprint([3; 32]),
-        );
-        let (st, auth, db, _) = rotating_state(
-            &[a, b],
-            true,
-            IdentityConfig::default(),
-            dir.path().join("successors"),
-        );
-        let (arrived, go) = park_link(&db);
-        std::thread::scope(|t| {
-            let first = t.spawn(|| st.finish_rotation(a, b, false));
-            arrived.recv_timeout(Duration::from_secs(10)).unwrap();
-            // B's rotation on, while A's link waits to move.
-            let onward = t.spawn(|| {
-                assert!(st.anchors.as_ref().unwrap().rotate(&b, &c, None, None));
-                st.finish_rotation(b, c, false)
+        for at in both() {
+            let (a, b, c) = (
+                Fingerprint([1; 32]),
+                Fingerprint([2; 32]),
+                Fingerprint([3; 32]),
+            );
+            let (st, auth, db, _) = rotating_state(&[a, b], true, IdentityConfig::default(), &at);
+            let (arrived, go) = park_link(&db);
+            std::thread::scope(|t| {
+                let first = t.spawn(|| st.finish_rotation(a, b, false));
+                arrived.recv_timeout(Duration::from_secs(10)).unwrap();
+                // B's rotation on, while A's link waits to move.
+                let onward = t.spawn(|| {
+                    assert!(st.anchors.as_ref().unwrap().rotate(&b, &c, None, None));
+                    st.finish_rotation(b, c, false)
+                });
+                let until = Instant::now() + Duration::from_millis(300);
+                while !onward.is_finished() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                go.send(()).unwrap();
+                first.join().unwrap();
+                onward.join().unwrap();
             });
-            let until = Instant::now() + Duration::from_millis(300);
-            while !onward.is_finished() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            go.send(()).unwrap();
-            first.join().unwrap();
-            onward.join().unwrap();
-        });
-        assert_eq!(linked(&auth), Some(c.0), "the link at the end of the chain");
-        assert!(st.anchors.as_ref().unwrap().unmoved(None).is_empty());
+            assert_eq!(linked(&auth), Some(c.0), "the link at the end of the chain");
+            assert!(st.anchors.as_ref().unwrap().unmoved(None).is_empty());
+        }
     }
 
     #[test]
     fn a_rotation_recorded_after_a_pass_listed_its_own_holds_it_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let [a, b, c] = [1u8, 2, 3].map(|s| Fingerprint([s; 32]));
-        let (st, auth, _, _) = rotating_state(
-            &[a, b],
-            true,
-            IdentityConfig::default(),
-            dir.path().join("s"),
-        );
-        add(&auth, row_granting("yan", AccessBits::empty()), false);
-        link_to(&auth, "yan", b.0);
-        let anchors = st.anchors.as_ref().unwrap();
-        let listed = anchors.unmoved(None);
-        assert_eq!(listed, [(a, b)]);
-        // As `accept_rotation(B, C)` records it, before its own finish.
-        assert!(anchors.rotate(&b, &c, None, None));
-        for (from, to) in listed {
-            st.finish_rotation(from, to, false);
+        for at in both() {
+            let [a, b, c] = [1u8, 2, 3].map(|s| Fingerprint([s; 32]));
+            let (st, auth, _, _) = rotating_state(&[a, b], true, IdentityConfig::default(), &at);
+            add(&auth, row_granting("yan", AccessBits::empty()), false);
+            link_to(&auth, "yan", b.0);
+            let anchors = st.anchors.as_ref().unwrap();
+            let listed = anchors.unmoved(None);
+            assert_eq!(listed, [(a, b)]);
+            // As `accept_rotation(B, C)` records it, before its own finish.
+            assert!(anchors.rotate(&b, &c, None, None));
+            for (from, to) in listed {
+                st.finish_rotation(from, to, false);
+            }
+            let of = |login| auth.lookup(login).unwrap().identity.fingerprint;
+            assert_eq!(
+                of("alice"),
+                Some(a.0),
+                "alice's does not take C ahead of yan's"
+            );
+            st.finish_rotations(None, false);
+            assert!(anchors.unmoved(None).is_empty(), "both done");
+            assert_eq!(of("yan"), Some(c.0));
+            assert_eq!(
+                of("alice"),
+                Some(a.0),
+                "the key yan's account holds is not taken"
+            );
         }
-        let of = |login| auth.lookup(login).unwrap().identity.fingerprint;
-        assert_eq!(
-            of("alice"),
-            Some(a.0),
-            "alice's does not take C ahead of yan's"
-        );
-        st.finish_rotations(None, false);
-        assert!(anchors.unmoved(None).is_empty(), "both done");
-        assert_eq!(of("yan"), Some(c.0));
-        assert_eq!(
-            of("alice"),
-            Some(a.0),
-            "the key yan's account holds is not taken"
-        );
     }
 
     #[test]
     fn a_rotation_whose_link_cannot_move_moves_nothing_and_is_finished_later() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (Fingerprint([1; 32]), Fingerprint([2; 32]));
-        let (st, auth, db, friends) = rotating_state(
-            &[a, b],
-            true,
-            IdentityConfig::default(),
-            dir.path().join("successors"),
-        );
-        fail_link(&db, true);
-        st.finish_rotation(a, b, false);
-        let anchors = st.anchors.as_ref().unwrap();
-        assert_eq!(anchors.unmoved(None), [(a, b)], "not done");
-        assert_eq!(linked(&auth), Some(a.0), "the link stays");
-        assert_eq!(friends.moved(&a.0).unwrap(), a.0, "nothing moved");
-        fail_link(&db, false);
+        for at in both() {
+            let (a, b) = (Fingerprint([1; 32]), Fingerprint([2; 32]));
+            let (st, auth, db, friends) =
+                rotating_state(&[a, b], true, IdentityConfig::default(), &at);
+            fail_link(&db, true);
+            st.finish_rotation(a, b, false);
+            let anchors = st.anchors.as_ref().unwrap();
+            assert_eq!(anchors.unmoved(None), [(a, b)], "not done");
+            assert_eq!(linked(&auth), Some(a.0), "the link stays");
+            assert_eq!(friends.moved(&a.0).unwrap(), a.0, "nothing moved");
+            fail_link(&db, false);
+            st.finish_rotations(None, false);
+            assert!(anchors.unmoved(None).is_empty(), "done");
+            assert_eq!(linked(&auth), Some(b.0), "the link moved");
+            assert_eq!(friends.moved(&a.0).unwrap(), b.0, "the rest moved");
+        }
+    }
+
+    /// A rotation the store refuses is refused to its predecessor and
+    /// moves nothing, which a restart would then have no reason for; the
+    /// tick writes it, a held one and a commitment too.
+    #[test]
+    fn a_rotation_the_store_refuses_moves_nothing_until_the_tick_writes_it() {
+        use hxd_core::account_store::AccountStore;
+        use std::sync::atomic::Ordering;
+        let [a, b, c, d, e] = [1u8, 2, 3, 4, 5].map(|s| Fingerprint([s; 32]));
+        let (st, auth, db, _) = rotating_state(&[a], true, IdentityConfig::default(), &At::Store);
+        db.fail.store(u32::MAX, Ordering::SeqCst);
+        st.accept_rotation(a, b, None, "test", None, false);
+        st.accept_rotation(c, b, None, "test", None, true);
+        st.anchors.as_ref().unwrap().commit(&d, e.0);
+        st.owed_tick();
+        assert_eq!((st.rotated_to(&a), st.rotated_to(&c)), (Some(b), Some(b)));
+        assert_eq!(st.committed_successor(&d), Some(e.0));
+        // The link alone could be written now.
+        db.fail.store(0, Ordering::SeqCst);
+        db.before_commit(|tx| tx.parts.iter().any(|p| matches!(p, TxPart::Rotation(_))));
         st.finish_rotations(None, false);
-        assert!(anchors.unmoved(None).is_empty(), "done");
-        assert_eq!(linked(&auth), Some(b.0), "the link moved");
-        assert_eq!(friends.moved(&a.0).unwrap(), b.0, "the rest moved");
+        assert_eq!(linked(&auth), Some(a.0), "nothing moved");
+        db.before_commit(|_| false);
+        st.owed_tick();
+        assert_eq!(linked(&auth), Some(b.0), "moved");
+        let kept = db.load().unwrap();
+        let states = [a, c].map(|k| kept.rotations[&k.0].state.code());
+        assert_eq!(states, [1, 2], "one moved, one held");
+        assert!(kept.anchors.contains_key(&d.0));
+    }
+
+    /// The predecessor is refused and what it left here is gone before the
+    /// store is asked to write its rotation, held or not.
+    #[test]
+    fn a_predecessor_is_put_out_before_its_rotation_is_written() {
+        let [k, to] = [1u8, 2].map(|s| IdentityKey::from_seed(&[s; 32]));
+        let (from, to) = (k.fingerprint(), to.fingerprint());
+        for held in [false, true] {
+            let (st, _, db, _) =
+                rotating_state(&[from], true, IdentityConfig::default(), &At::Store);
+            if held {
+                st.anchors.as_ref().unwrap().commit(&to, [9; 32]);
+            }
+            let (bytes, _) = objects(&k, &DeviceKey::from_seed(&[9; 32]));
+            let card = Card::parse(&bytes).unwrap();
+            remember_card(
+                &mut st.tables.lock().unwrap().cards,
+                from,
+                &card,
+                bytes,
+                Instant::now(),
+            );
+            let st = Arc::new(st);
+            let (seen, told) = std::sync::mpsc::channel();
+            let at = Arc::downgrade(&st);
+            db.before_commit(move |tx| {
+                if tx.parts.iter().any(|p| matches!(p, TxPart::Rotation(_))) {
+                    let st = at.upgrade().unwrap();
+                    let refused = st.core.refuses(&hxd_core::CertRef {
+                        identity: from.0,
+                        device: [9; 32],
+                        epoch: 0,
+                    });
+                    let _ = seen.send((refused, st.card(&from).is_none()));
+                }
+                false
+            });
+            st.accept_rotation(from, to, None, "test", None, true);
+            assert_eq!(st.anchors.as_ref().unwrap().held(&from), held);
+            assert_eq!(told.try_recv(), Ok((true, true)), "held {held}");
+        }
+    }
+
+    /// A record shown for a rotation the store has not taken is kept with
+    /// it and never before: one alone would keep the key from being held
+    /// once a restart forgot the rotation.
+    #[test]
+    fn a_record_is_never_kept_before_its_rotation() {
+        let [k0, k1] = [1u8, 2].map(|s| IdentityKey::from_seed(&[s; 32]));
+        let (f0, f1) = (k0.fingerprint(), k1.fingerprint());
+        let record = hl_identity::Rotation {
+            identity: k0.public(),
+            successor: k1.public(),
+            time: now_unix(),
+            next: None,
+        }
+        .sign(&k0, &k1)
+        .unwrap();
+        let (st, auth, db, friends) =
+            rotating_state(&[f0], true, IdentityConfig::default(), &At::Store);
+        db.before_commit(|tx| tx.parts.iter().any(|p| matches!(p, TxPart::Rotation(_))));
+        st.accept_rotation(f0, f1, None, "test", None, false);
+        st.accept_rotation(f0, f1, None, "test", Some(&record), false);
+        assert_eq!(friends.rotation_from(&f0.0).unwrap(), None);
+        db.before_commit(|_| false);
+        st.owed_tick();
+        assert_eq!(friends.rotation_from(&f0.0).unwrap(), Some((f1.0, record)));
+        assert_eq!(linked(&auth), Some(f1.0));
     }
 
     #[test]
@@ -4393,7 +4741,7 @@ mod tests {
             .install_through(core.job_outbox().unwrap())
             .unwrap();
         let cfg = IdentityConfig {
-            anchors: Some(dir.path().join("successors")),
+            anchors: Some(AnchorsIn::File(dir.path().join("successors"))),
             hosts: vec![TEST_HOST.into()],
             ..Default::default()
         };
@@ -4427,11 +4775,11 @@ mod tests {
     fn pending_behind_its_successor(
         stored: bool,
         cfg: IdentityConfig,
-        path: std::path::PathBuf,
+        at: &At,
     ) -> (IdentityState, Arc<Accounts>, Arc<Failing>, Fingerprint) {
         let keys = [1u8, 2, 3, 4].map(|s| IdentityKey::from_seed(&[s; 32]).fingerprint());
         let [z, a, b, c] = keys;
-        let (st, auth, db, _) = rotating_state(&keys, stored, cfg, path);
+        let (st, auth, db, _) = rotating_state(&keys, stored, cfg, at);
         st.finish_rotation(z, a, false);
         st.finish_rotation(a, b, false);
         st.finish_rotation(b, c, false);
@@ -4448,14 +4796,16 @@ mod tests {
 
     #[test]
     fn a_successor_further_on_waits_for_the_pending_rotations_that_land_on_it() {
-        for stored in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
+        let each = both()
+            .into_iter()
+            .flat_map(|at| [true, false].map(|s| (s, at.again())));
+        for (stored, at) in each {
             let cfg = IdentityConfig {
                 new_accounts: NewAccounts::Create,
                 unattested: Unattested::Allow,
                 ..Default::default()
             };
-            let (st, auth, db, c) = pending_behind_its_successor(stored, cfg, dir.path().join("s"));
+            let (st, auth, db, c) = pending_behind_its_successor(stored, cfg, &at);
             let (id, dev) = (
                 IdentityKey::from_seed(&[4; 32]),
                 DeviceKey::from_seed(&[9; 32]),
@@ -4490,13 +4840,12 @@ mod tests {
 
     #[test]
     fn finishing_the_rotations_to_a_key_finishes_those_that_land_on_it() {
-        for stored in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            let (st, auth, _, c) = pending_behind_its_successor(
-                stored,
-                IdentityConfig::default(),
-                dir.path().join("s"),
-            );
+        let each = both()
+            .into_iter()
+            .flat_map(|at| [true, false].map(|s| (s, at.again())));
+        for (stored, at) in each {
+            let (st, auth, _, c) =
+                pending_behind_its_successor(stored, IdentityConfig::default(), &at);
             st.finish_rotations(Some(&c), false);
             let left = st.anchors.as_ref().unwrap().unmoved(None);
             assert!(left.is_empty(), "{stored}: {left:?}");
@@ -4506,28 +4855,28 @@ mod tests {
 
     #[test]
     fn a_rotation_through_one_that_did_not_finish_waits_for_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let keys = [1u8, 2, 3].map(|s| Fingerprint([s; 32]));
-        let [a, b, c] = keys;
-        let (st, auth, db, _) =
-            rotating_state(&keys, true, IdentityConfig::default(), dir.path().join("s"));
-        add(&auth, row_granting("yan", AccessBits::empty()), false);
-        link_to(&auth, "yan", b.0);
-        let anchors = st.anchors.as_ref().unwrap();
-        let of = |login| auth.lookup(login).unwrap().identity.fingerprint;
-        db.before_commit(|tx| moves_link(tx, Some("yan")));
-        st.finish_rotations(None, false);
-        assert_eq!(of("alice"), Some(a.0), "alice's waits for yan's");
-        assert_eq!(anchors.unmoved(None).len(), 2, "neither done");
-        db.before_commit(|_| false);
-        st.finish_rotations(None, false);
-        assert!(anchors.unmoved(None).is_empty(), "both done");
-        assert_eq!(of("yan"), Some(c.0));
-        assert_eq!(
-            of("alice"),
-            Some(a.0),
-            "the key yan's account holds is not taken"
-        );
+        for at in both() {
+            let keys = [1u8, 2, 3].map(|s| Fingerprint([s; 32]));
+            let [a, b, c] = keys;
+            let (st, auth, db, _) = rotating_state(&keys, true, IdentityConfig::default(), &at);
+            add(&auth, row_granting("yan", AccessBits::empty()), false);
+            link_to(&auth, "yan", b.0);
+            let anchors = st.anchors.as_ref().unwrap();
+            let of = |login| auth.lookup(login).unwrap().identity.fingerprint;
+            db.before_commit(|tx| moves_link(tx, Some("yan")));
+            st.finish_rotations(None, false);
+            assert_eq!(of("alice"), Some(a.0), "alice's waits for yan's");
+            assert_eq!(anchors.unmoved(None).len(), 2, "neither done");
+            db.before_commit(|_| false);
+            st.finish_rotations(None, false);
+            assert!(anchors.unmoved(None).is_empty(), "both done");
+            assert_eq!(of("yan"), Some(c.0));
+            assert_eq!(
+                of("alice"),
+                Some(a.0),
+                "the key yan's account holds is not taken"
+            );
+        }
     }
 
     #[test]
@@ -4535,7 +4884,7 @@ mod tests {
         for (shown, kept) in [(6u8, false), (3, true)] {
             let dir = tempfile::tempdir().unwrap();
             let st = state(IdentityConfig {
-                anchors: Some(dir.path().join("successors")),
+                anchors: Some(AnchorsIn::File(dir.path().join("successors"))),
                 unattested: Unattested::Guest,
                 ..Default::default()
             });
@@ -4594,7 +4943,7 @@ mod tests {
         )
         .unwrap();
         let st = state(IdentityConfig {
-            anchors: Some(path.clone()),
+            anchors: Some(AnchorsIn::File(path.clone())),
             unattested: Unattested::Guest,
             ..Default::default()
         });

@@ -4,6 +4,7 @@
 //! made of a link given up since.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::account::{Account, AuthError, LinkOutcome, PreparedImport, UnlinkOutcome};
@@ -217,6 +218,11 @@ impl Core {
         if accounts.key_of(login) == Some(Some(*fp)) {
             self.rekey_reactions(&Mailbox::login(login), &Mailbox::identified(login, *fp));
         }
+    }
+
+    /// The accounts this core serves, if it serves any.
+    pub fn accounts(&self) -> Option<Arc<Accounts>> {
+        self.admin.clone()
     }
 
     fn served_accounts(&self) -> Result<&Accounts, StoreError> {

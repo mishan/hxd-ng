@@ -13,7 +13,9 @@ use std::time::SystemTime;
 use hl_identity::Fingerprint;
 use hxd_core::account::resolve::{AccountRow, Roles};
 use hxd_core::account_store::password::{self, HashError, Hasher, HopeSecrets};
-use hxd_core::account_store::{link, AnchorRow, RotationChange, StoreTx, TxPart};
+use hxd_core::account_store::{
+    link, AnchorRow, RotationChange, RotationState, Snapshot, StoreTx, TxPart,
+};
 use hxd_core::accounts::verify_running;
 use hxd_core::inbox::Mailbox;
 use hxd_core::outbox::{JobSpec, StoreName};
@@ -148,28 +150,7 @@ impl Import {
                 parts.push(link::link(&a.row.login, fp));
             }
         }
-        for (identity, a) in &self.anchors {
-            parts.push(TxPart::Anchor {
-                identity: *identity,
-                successor: a.successor,
-                via_next: a.via_next,
-            });
-        }
-        for r in &self.rotations {
-            let (from, to) = (r.from, r.to);
-            parts.push(TxPart::Rotation(match r.moves {
-                Moves::Held => RotationChange::Hold { from, to, at },
-                _ => RotationChange::Accept {
-                    from,
-                    to,
-                    at,
-                    record: r.record.clone(),
-                },
-            }));
-            if r.moves == Moves::Done {
-                parts.push(TxPart::Rotation(RotationChange::Moved(from)));
-            }
-        }
+        parts.extend(successor_parts(&self.anchors, &self.rotations, at));
         for d in &self.deletes {
             parts.push(TxPart::Purge(d.mailbox.clone()));
             let purged = std::iter::once(&d.mailbox).chain(&d.also);
@@ -183,6 +164,158 @@ impl Import {
             expect: Vec::new(),
             parts,
         })
+    }
+}
+
+fn successor_parts(
+    anchors: &[([u8; 32], AnchorRow)],
+    rotations: &[Rotation],
+    at: SystemTime,
+) -> Vec<TxPart> {
+    let mut parts: Vec<_> = (anchors.iter())
+        .map(|(identity, a)| TxPart::Anchor {
+            identity: *identity,
+            successor: a.successor,
+            via_next: a.via_next,
+        })
+        .collect();
+    for r in rotations {
+        let (from, to) = (r.from, r.to);
+        parts.push(TxPart::Rotation(match r.moves {
+            Moves::Held => RotationChange::Hold { from, to, at },
+            _ => RotationChange::Accept {
+                from,
+                to,
+                at,
+                record: r.record.clone(),
+            },
+        }));
+        if r.moves == Moves::Done {
+            parts.push(TxPart::Rotation(RotationChange::Moved(from)));
+        }
+    }
+    parts
+}
+
+/// The successors file alone, as a core file already holding the accounts
+/// takes it: the parts of the one commit, made at `at`, and what was
+/// dropped or skipped. `has` is what the core file holds.
+///
+/// It may hold commitments and rotations already, taken by a start that
+/// did not find the file: refused unless the file says each of them too,
+/// so what is on file after is what the file says.
+///
+/// The file does not say how far a pending rotation got, so it is told
+/// from the links as they are now. One whose predecessor no account links
+/// has moved its link, or had none to move, and is finished rather than
+/// planned again; one that would land on a key another account links than
+/// its own waits.
+pub fn successors_alone(
+    path: &Path,
+    core: &dyn RelationshipStore,
+    has: &Snapshot,
+    at: SystemTime,
+) -> Result<(Vec<TxPart>, Vec<Finding>), Refused> {
+    let mut f = Findings::default();
+    let (anchors, rotations) = successors(path, core, &mut f);
+    // What the reader refused it leaves out, which is not unsaid.
+    if f.refused.is_empty() {
+        unsaid(path, has, &anchors, &rotations, &mut f);
+    }
+    if !f.refused.is_empty() {
+        return Err(Refused(f.refused));
+    }
+    let links = |fp: &[u8; 32]| {
+        let mut accounts = has.accounts.values();
+        let linked = accounts.find(|a| a.fingerprint.as_ref() == Some(fp));
+        linked.map(|a| a.row.login.clone())
+    };
+    let mut parts = successor_parts(&anchors, &rotations, at);
+    let onward: HashMap<_, _> = (rotations.iter())
+        .filter(|r| r.moves != Moves::Held)
+        .map(|r| (r.from, r.to))
+        .collect();
+    for r in rotations.iter().filter(|r| r.moves == Moves::Pending) {
+        let mut lands = r.to;
+        // Where the link of one that moved it went: on the key it lands on,
+        // or on one that is still to rotate on.
+        let mut went = links(&lands);
+        // Bounded for a file whose rotations loop.
+        for _ in 0..onward.len() {
+            match onward.get(&lands) {
+                Some(on) => lands = *on,
+                None => break,
+            }
+            went = went.or_else(|| links(&lands));
+        }
+        let step = match (links(&r.from), links(&lands)) {
+            (None, _) => RotationChange::Finishing(r.from, went),
+            (Some(_), Some(_)) => RotationChange::Wait(r.from),
+            (Some(_), None) => continue,
+        };
+        parts.push(TxPart::Rotation(step));
+    }
+    parts.retain(|p| match p {
+        TxPart::Anchor { identity, .. } => !has.anchors.contains_key(identity),
+        TxPart::Rotation(change) => match (has.rotations.get(&change.from()), change) {
+            (None, _) => true,
+            (Some(_), RotationChange::Accept { .. } | RotationChange::Hold { .. }) => false,
+            (Some(r), _) => r.state == RotationState::Pending,
+        },
+        _ => true,
+    });
+    for r in rotations {
+        if let (true, Some(record)) = (has.rotations.contains_key(&r.from), r.record) {
+            let (from, to) = (r.from, r.to);
+            parts.push(TxPart::Rotation(RotationChange::Record {
+                from,
+                to,
+                record,
+            }));
+        }
+    }
+    Ok((parts, f.report))
+}
+
+/// Refuse where `has` holds what the file does not say. Within what it
+/// says, its reader has settled what may stand beside what; of anything
+/// else, such as a rotation from a key the file commits to another,
+/// nothing has.
+fn unsaid(
+    path: &Path,
+    has: &Snapshot,
+    anchors: &[([u8; 32], AnchorRow)],
+    rotations: &[Rotation],
+    f: &mut Findings,
+) {
+    let anchors: HashMap<_, _> = anchors.iter().map(|(id, a)| (id, a.successor)).collect();
+    let rotations: HashMap<_, _> = (rotations.iter())
+        .map(|r| (&r.from, (r.to, r.moves == Moves::Held)))
+        .collect();
+    let mut lines = Vec::new();
+    for (id, a) in &has.anchors {
+        if anchors.get(id) != Some(&a.successor) {
+            let next = if a.via_next { "next " } else { "" };
+            let successor = successors::b64(&a.successor);
+            lines.push(format!("{} = {next}{successor}", Fingerprint(*id)));
+        }
+    }
+    for (from, r) in &has.rotations {
+        let held = r.state == RotationState::Held;
+        if rotations.get(from) != Some(&(r.successor, held)) {
+            let (from, to) = (Fingerprint(*from), Fingerprint(r.successor));
+            lines.push(format!("{from} => {to}{}", if held { " held" } else { "" }));
+        }
+    }
+    if !lines.is_empty() {
+        let what = format!(
+            "a start that did not find this file took into the core file what it does not say, \
+             and might have refused. If every line below is right, put them all first in this \
+             file, removing none, and start again. If one is not, or this is said again, put back \
+             a copy of the core file from before that start:\n{}",
+            lines.join("\n")
+        );
+        f.refuse(path, None, what);
     }
 }
 
