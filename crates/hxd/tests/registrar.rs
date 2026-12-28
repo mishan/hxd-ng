@@ -3876,6 +3876,17 @@ fn forward(listener: tokio::net::TcpListener, to: Arc<std::sync::Mutex<SocketAdd
     });
 }
 
+/// An address where nothing answers until the returned target is set. It
+/// is held throughout: a port let go could be another test's by then.
+async fn unanswered() -> (SocketAddr, Arc<std::sync::Mutex<SocketAddr>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Port 1, where nothing listens and no test is given a port.
+    let to = Arc::new(std::sync::Mutex::new(SocketAddr::from(([127, 0, 0, 1], 1))));
+    forward(listener, to.clone());
+    (addr, to)
+}
+
 #[tokio::test]
 async fn a_session_its_registrar_freezes_resumes_as_expired_and_is_denied() {
     let dir = tempfile::tempdir().unwrap();
@@ -3926,9 +3937,7 @@ async fn a_key_admitted_while_its_registrar_was_down_is_still_swept() {
     let card = attested(&r, &alice, "alice").await;
 
     // Admitted on nothing held: the registrar does not answer.
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = closed.local_addr().unwrap();
-    drop(closed);
+    let (addr, to) = unanswered().await;
     let (v, identity) = verifier(
         &there,
         &r,
@@ -3940,10 +3949,7 @@ async fn a_key_admitted_while_its_registrar_was_down_is_still_swept() {
     let mut alice_here = session_at(v, &alice, &card).await;
 
     // It answers again, and she is revoked there.
-    forward(
-        tokio::net::TcpListener::bind(addr).await.unwrap(),
-        Arc::new(std::sync::Mutex::new(r.ng)),
-    );
+    *to.lock().unwrap() = r.ng;
     let gone = hl_identity::IdentityRevocation {
         identity: alice.public(),
         time: now(),
@@ -4000,9 +4006,7 @@ async fn a_list_held_damaged_refuses_its_identity_until_it_is_fetched_whole() {
         *list.last_mut().unwrap() ^= 1;
         db.execute("UPDATE identity_records SET list = ?1", [list])
             .unwrap();
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = closed.local_addr().unwrap();
-        drop(closed);
+        let (addr, to) = unanswered().await;
         let (restarted, identity) = verifier(
             &there,
             &r,
@@ -4019,10 +4023,7 @@ async fn a_list_held_damaged_refuses_its_identity_until_it_is_fetched_whole() {
             );
         }
 
-        forward(
-            tokio::net::TcpListener::bind(addr).await.unwrap(),
-            Arc::new(std::sync::Mutex::new(r.ng)),
-        );
+        *to.lock().unwrap() = r.ng;
         if discovery {
             identity.clock().advance(Duration::from_secs(60));
         }
