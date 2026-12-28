@@ -15,11 +15,25 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, MutexGuard};
 use std::time::SystemTime;
 
-use super::{Accounts, View};
-use crate::account_store::{Expect, RotationChange, RotationState, StoreTx, TxPart};
+use super::{link, owed, Accounts, Act, Installed, MailboxKey, View};
+use crate::account_store::{Expect, RotationChange, RotationRow, RotationState, StoreTx, TxPart};
+use crate::inbox::{Mailbox, StoreError};
 use crate::Core;
 
 type Key = [u8; 32];
+
+/// What a rotation is to do.
+pub(crate) enum Rotating {
+    /// It has moved, or never will.
+    Done,
+    /// It lands through another that has not finished.
+    Waits,
+    To(Key),
+}
+
+/// The parts that go with a rotation's moves, for the login that links the
+/// successor after them, if one does: an error refuses them.
+pub(crate) type Moving<'a> = &'a dyn Fn(Option<&str>) -> Result<Vec<TxPart>, StoreError>;
 
 /// Ceiling on anchored identities. Standing (an account here, or an
 /// accepted attestation) is the real bound; this is the backstop that
@@ -408,6 +422,134 @@ impl Accounts {
             tracing::error!(predecessor = %short(from), "a rotation's moves not noted: {e}");
         }
         true
+    }
+}
+
+impl Accounts {
+    /// Where an unfinished rotation, `row`, takes its predecessor's rows:
+    /// where it lands, but for one left half done, to the key its account
+    /// links now, on the way there. The rest of the way is that key's own
+    /// rotation's, and may never be made.
+    fn goes_to(&self, row: &RotationRow) -> Key {
+        let linked = row.state.login().and_then(|l| self.key_of(l)).flatten();
+        let keys = self.book().walk(&row.successor);
+        let on_the_way = linked.filter(|k| keys.contains(k));
+        on_the_way.unwrap_or(*keys.last().expect("the walk starts at the successor"))
+    }
+
+    /// What the rotation of `from` is to do now. An error while it is not
+    /// on file, which a restart would forget.
+    pub(crate) fn rotating(&self, from: &Key) -> Result<Rotating, StoreError> {
+        let Some(row) = self.view().rotations.get(from).cloned() else {
+            return Err(StoreError("the rotation is not on file".into()));
+        };
+        if !row.state.unfinished() {
+            return Ok(Rotating::Done);
+        }
+        let to = self.goes_to(&row);
+        // Until one it lands through is done, the key it lands on may be
+        // owed to that one's account. One an account links is not: it is
+        // waited for by both, and noted so.
+        let behind = to == self.lands(&row.successor) && self.waits(&row.successor);
+        let taken = self.view().by_fp.contains_key(&to);
+        if behind && (!taken || row.state == RotationState::Waiting) {
+            return Ok(Rotating::Waits);
+        }
+        Ok(Rotating::To(to))
+    }
+
+    /// Whether a login under `key` would be let in without what a rotation
+    /// landing on it is still to bring. Where an account links the key
+    /// already, none but one its link moved by brings it anything: the rest
+    /// wait for as long as it does, and it is let in meanwhile.
+    pub fn owed_a_rotation(&self, key: &Key) -> bool {
+        let landing = self.unfinished(Some(key));
+        let view = self.view();
+        let Some(linked) = view.by_fp.get(key) else {
+            return !landing.is_empty();
+        };
+        let its_own = |from: &Key| {
+            (view.rotations.get(from)).is_some_and(|r| r.state.login() == Some(linked))
+        };
+        landing.iter().any(|(from, _)| its_own(from))
+    }
+
+    /// Commit the moves of `from`'s rotation, on file, to `to`, where it
+    /// lands: the link of the account linking `from`, the rotation noted
+    /// moved, the jobs of the stores apart from the core file, and what
+    /// `with` answers for the login that links `to` after it. Answers that
+    /// login, `Some(None)` where nobody does; `None` where another account
+    /// links `to`, and the rotation waits, noted so once `waits` has run.
+    pub(crate) fn rotate_with(
+        &self,
+        from: &Key,
+        to: &Key,
+        with: Moving<'_>,
+        waits: &dyn Fn() -> Result<(), StoreError>,
+        installed: Installed<'_>,
+    ) -> Result<Option<Option<String>>, StoreError> {
+        let writing = self.writing()?;
+        // A purge owed either key would look for rows the rotation moved
+        // out, or take rows it moved in.
+        for key in [from, to] {
+            self.not_held(MailboxKey::Key(*key))?;
+        }
+        let view = self.view();
+        let linking = view.by_fp.get(from).and_then(|l| view.accounts.get(l));
+        let other = view.by_fp.get(to);
+        let state = view.rotations.get(from).map(|r| &r.state);
+        let (fits, login) = match state {
+            // Its link has moved already, to the login its import found.
+            Some(RotationState::Finishing(login)) => {
+                (linking.is_none() && other == login.as_ref(), login.as_ref())
+            }
+            _ => (other.is_none(), linking.map(|e| &e.stored.row.login)),
+        };
+        if !fits {
+            if state != Some(&RotationState::Waiting) {
+                tracing::warn!(
+                    predecessor = %short(from),
+                    successor = %short(to),
+                    "rotation: it lands on a key {} links; nothing moves until that changes",
+                    other.map_or("no account", String::as_str)
+                );
+                waits()?;
+                let wait = TxPart::Rotation(RotationChange::Wait(*from));
+                self.write(&writing, Vec::new(), vec![wait])?;
+            }
+            return Ok(None);
+        }
+        let mut expect = Vec::new();
+        let mut parts = with(login.map(String::as_str))?;
+        match (linking, login) {
+            (Some(entry), Some(login)) => {
+                expect.push(Expect::Generation(login.clone(), entry.stored.generation));
+                expect.push(Expect::Unlinked(*to));
+                parts.push(link::link(login, *to));
+            }
+            (_, Some(login)) => expect.push(Expect::Links(login.clone(), *to)),
+            (_, None) => expect.extend([Expect::Unlinked(*from), Expect::Unlinked(*to)]),
+        }
+        parts.push(TxPart::Rotation(RotationChange::Moved(*from)));
+        let act = Act::Rotate {
+            login: linking.and(login).map(String::as_str),
+            from: *from,
+            to: *to,
+        };
+        parts.extend(owed(act).into_iter().map(TxPart::Job));
+        self.write_then(&writing, expect, parts, installed)?;
+        Ok(Some(login.cloned()))
+    }
+
+    /// The mailboxes of the predecessors whose rotations are half done onto
+    /// the key `of` links, wherever that key goes on to: what a delete of
+    /// the account takes, and an unlink keeps the blocks of.
+    pub(crate) fn half_rotated(&self, of: &Mailbox) -> Vec<Mailbox> {
+        (self.view().rotations.iter())
+            .filter(|(_, r)| r.state.login() == Some(&of.login))
+            .filter(|(_, r)| of.fingerprint == Some(self.goes_to(r)))
+            .map(|(from, _)| Mailbox::identified(&*of.login, *from))
+            .collect()
     }
 }
 

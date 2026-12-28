@@ -604,7 +604,7 @@ impl Core {
 
     /// Drop the push budget kept for a mailbox that is going, or moving
     /// to another key — in this process; see [`Self::news_rotate`].
-    fn forget_news_budget(&self, who: &Mailbox) {
+    pub(crate) fn forget_news_budget(&self, who: &Mailbox) {
         self.news_push.lock().unwrap().remove(&budget_key(who));
     }
 }

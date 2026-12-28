@@ -22,8 +22,8 @@ use crate::account_store::password::{
     self, Hasher, HopeSecrets, PasswordHash, Verifier, VerifyError,
 };
 use crate::account_store::{
-    link, AccountStore, AnchorRow, Committed, Expect, RotationRow, Rows, Snapshot, StoreTx,
-    StoredAccount, TxPart,
+    link, AccountStore, AnchorRow, Committed, Expect, RotationChange, RotationRow, Rows, Snapshot,
+    StoreTx, StoredAccount, TxPart,
 };
 use crate::admin::EVERYONE;
 use crate::inbox::{Mailbox, StoreError};
@@ -300,6 +300,7 @@ impl Accounts {
         if let Some(other) = self.find_by_fingerprint(fingerprint)? {
             return Ok(LinkOutcome::Taken(other));
         }
+        self.linkable(fingerprint).map_err(auth_failed)?;
         (self.not_held(MailboxKey::Key(*fingerprint))).map_err(auth_failed)?;
         let login = &entry.stored.row.login;
         let mut parts = with(login)?;
@@ -307,6 +308,7 @@ impl Accounts {
         let expect = vec![
             Expect::Generation(login.clone(), entry.stored.generation),
             Expect::Unlinked(*fingerprint),
+            Expect::NoRotationFrom(*fingerprint),
         ];
         (self.write_then(&writing, expect, parts, installed))
             .and_then(|()| self.resolved(login))
@@ -356,6 +358,7 @@ impl Accounts {
         if let Some(existing) = self.find_by_fingerprint(fingerprint)? {
             return Ok((existing, false));
         }
+        self.linkable(fingerprint).map_err(auth_failed)?;
         (self.not_held(MailboxKey::Key(*fingerprint))).map_err(auth_failed)?;
         let base: String = (proposed.to_ascii_lowercase().chars())
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
@@ -391,6 +394,7 @@ impl Accounts {
         let expect = vec![
             Expect::Absent(login.clone()),
             Expect::Unlinked(*fingerprint),
+            Expect::NoRotationFrom(*fingerprint),
         ];
         let mut parts = with(&login)?;
         parts.push(TxPart::CreateAccount(row, SystemTime::now()));
@@ -447,7 +451,8 @@ impl Accounts {
                     "the identity is linked to {other} already"
                 )));
             }
-            expect.push(Expect::Unlinked(fp));
+            self.linkable(&fp).map_err(admin_failed)?;
+            expect.extend([Expect::Unlinked(fp), Expect::NoRotationFrom(fp)]);
             parts.push(link::link(&login, fp));
             parts.extend(with(&login).map_err(|e| AdminError::Backend(e.to_string()))?);
         }
@@ -646,6 +651,21 @@ impl Accounts {
                 "busy: {name:?} waits for a deleted account's purge"
             ))),
             false => Ok(()),
+        }
+    }
+
+    /// Refused where no account may come to link `key`: one that has rotated
+    /// away, and one an unfinished rotation lands on, which would then wait
+    /// for as long as the account linked it, its own account's rows with it.
+    fn linkable(&self, key: &[u8; 32]) -> Result<(), StoreError> {
+        if self.rotated_to(key).is_some() {
+            return Err(StoreError("the identity has rotated to another key".into()));
+        }
+        match self.unfinished(Some(key)).is_empty() {
+            true => Ok(()),
+            false => Err(StoreError(
+                "busy: a rotation to the identity has not finished".into(),
+            )),
         }
     }
 
@@ -1232,9 +1252,17 @@ impl AccountAdmin for Accounts {
                 .ok_or(AdminError::NoSuchAccount)?;
             let (account, login) = (&entry.account, &entry.stored.row.login);
             let of = keyed(account).0;
-            let jobs = owed(Act::Delete(&of));
+            let mut jobs = owed(Act::Delete(&of));
             let mut parts = vec![TxPart::DeleteAccount(login.clone())];
             parts.extend(purged_with(&of).into_iter().map(TxPart::Purge));
+            // Left to be finished later, a rotation half done would move its
+            // predecessor's rows under a key nobody links.
+            for of in self.half_rotated(&of) {
+                jobs.extend(owed(Act::Delete(&of)));
+                let from = of.fingerprint.expect("a rotated key");
+                parts.push(TxPart::Rotation(RotationChange::Moved(from)));
+                parts.push(TxPart::Purge(of));
+            }
             parts.extend(with(account)?);
             // Held before the commit: one that fails leaves only what the
             // next refusal reads again.

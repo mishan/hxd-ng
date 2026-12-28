@@ -1955,6 +1955,13 @@ impl Core {
             Ok(())
         })
     }
+
+    /// What the desk holds of `from`'s in memory, `to`'s, for a rotation
+    /// whose job moves the log's.
+    pub(crate) fn rekey_live_reactions(&self, from: &Mailbox, to: &Mailbox) {
+        let (from, to) = (from.clone(), to.clone());
+        self.desk(move |c, live| live.rekey(&from, &to, c.clock.now()));
+    }
 }
 
 /// Ends a drain whose hand-over never comes, as a panicking

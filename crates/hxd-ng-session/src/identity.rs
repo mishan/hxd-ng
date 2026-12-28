@@ -1622,11 +1622,7 @@ impl IdentityState {
         // and `new_accounts = create` to make it another one; it is
         // admitted once the moves land, which this admission has just
         // retried.
-        if self
-            .anchors
-            .as_ref()
-            .is_some_and(|a| !a.unmoved(Some(&fingerprint)).is_empty())
-        {
+        if self.anchors.as_ref().is_some_and(|a| a.owes(&fingerprint)) {
             tracing::warn!(fingerprint = %fingerprint.short(), "identity auth refused: its rotation's moves have not all landed");
             return Err(AuthRefused::Backend);
         }
@@ -2592,6 +2588,20 @@ impl IdentityState {
         if !anchors.written(&from) || !self.keep_record(anchors, &from) {
             return;
         }
+        if let AnchorBook::Store(accounts, core) = anchors {
+            match core.rotate_committed(accounts, &from.0, at_start) {
+                // With any record a showing noted meanwhile.
+                Ok(true) => drop(self.keep_record(anchors, &from)),
+                Ok(false) if at_start => {
+                    tracing::warn!(predecessor = %from.short(), "rotation: still waiting for the key it lands on")
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(predecessor = %from.short(), "rotation: nothing has moved: {e}")
+                }
+            }
+            return;
+        }
         let lands = |to: &[u8; 32]| anchors.lands(&Fingerprint(*to)).0;
         // Under the core's hold, so a rotation it lands through recorded
         // since the caller listed what to finish is seen too: until that
@@ -2813,6 +2823,14 @@ impl AnchorBook {
         match self {
             AnchorBook::File(a) => a.held(fp),
             AnchorBook::Store(a, _) => a.rotation_held(&fp.0),
+        }
+    }
+
+    /// Whether a rotation landing on `to` has yet to bring it something.
+    fn owes(&self, to: &Fingerprint) -> bool {
+        match self {
+            AnchorBook::File(a) => !a.unmoved(Some(to)).is_empty(),
+            AnchorBook::Store(a, _) => a.owed_a_rotation(&to.0),
         }
     }
 
@@ -3449,15 +3467,24 @@ mod tests {
         auth.put(vec![link::link(login, fp)]);
     }
 
-    /// Whether `tx` moves a link and nothing else, of `login`'s account
-    /// where one is given: a rotation's commit, and a link's or an
-    /// unlink's too, so the tests set a hook on it only around rotations.
+    /// Whether `tx` moves a link, of `login`'s account where one is given:
+    /// a rotation's commit, and a link's or an unlink's too, so the tests
+    /// set a hook on it only around rotations.
     fn moves_link(tx: &StoreTx, login: Option<&str>) -> bool {
-        !tx.parts.is_empty()
-            && tx.parts.iter().all(|p| match p {
-                TxPart::Link(l) => login.is_none_or(|x| l.login() == x),
-                _ => false,
-            })
+        tx.parts.iter().any(|p| match p {
+            TxPart::Link(l) => login.is_none_or(|x| l.login() == x),
+            _ => false,
+        })
+    }
+
+    /// What is left unfinished once `alice`'s rotation has found the key it
+    /// lands on another account's: noted done on the file, and waiting on
+    /// the store.
+    fn waiting(at: &At, rotation: (Fingerprint, Fingerprint)) -> Vec<(Fingerprint, Fingerprint)> {
+        match at {
+            At::File(_) => Vec::new(),
+            At::Store => vec![rotation],
+        }
     }
 
     /// Every rotation's commit fails while `on`.
@@ -4583,7 +4610,7 @@ mod tests {
                 "alice's does not take C ahead of yan's"
             );
             st.finish_rotations(None, false);
-            assert!(anchors.unmoved(None).is_empty(), "both done");
+            assert_eq!(anchors.unmoved(None), waiting(&at, (a, b)), "both done");
             assert_eq!(of("yan"), Some(c.0));
             assert_eq!(
                 of("alice"),
@@ -4869,13 +4896,43 @@ mod tests {
             assert_eq!(anchors.unmoved(None).len(), 2, "neither done");
             db.before_commit(|_| false);
             st.finish_rotations(None, false);
-            assert!(anchors.unmoved(None).is_empty(), "both done");
+            assert_eq!(anchors.unmoved(None), waiting(&at, (a, b)), "both done");
             assert_eq!(of("yan"), Some(c.0));
             assert_eq!(
                 of("alice"),
                 Some(a.0),
                 "the key yan's account holds is not taken"
             );
+        }
+    }
+
+    /// A rotation onto a key another account links brings that account
+    /// nothing, and keeps nobody out of it; once the key is given up, the
+    /// rotation's own account is there for it.
+    #[test]
+    fn an_account_whose_key_another_rotates_onto_still_logs_in() {
+        for at in both() {
+            let [k0, k1] = [1u8, 2].map(|s| IdentityKey::from_seed(&[s; 32]));
+            let (a, b) = (k0.fingerprint(), k1.fingerprint());
+            let (st, auth, _, _) = rotating_state(&[a, b], true, IdentityConfig::default(), &at);
+            add(&auth, row_granting("yan", AccessBits::empty()), true);
+            link_to(&auth, "yan", b.0);
+            let dev = DeviceKey::from_seed(&[9; 32]);
+            let (card, cert) = objects(&k1, &dev);
+            let login = || {
+                let proof = proof_for(&st, &dev);
+                let req = AuthRequest::default();
+                (st.auth_with_proof(&card, &cert, &proof, Some(TEST_HOST), req))
+                    .map(|(_, ident)| ident.account)
+            };
+            for _ in 0..2 {
+                assert_eq!(login(), Ok(Some("yan".into())), "{at:?}");
+                st.finish_rotations(None, false);
+            }
+            if let At::Store = at {
+                (st.core.account_unlink(&b.0, None)).unwrap();
+                assert_eq!(login(), Ok(Some("alice".into())));
+            }
         }
     }
 

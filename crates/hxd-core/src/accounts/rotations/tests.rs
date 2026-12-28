@@ -4,6 +4,8 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::account_store::{failing::Failing, AccountStore, AnchorRow, MemoryDb};
+use crate::accounts::account_parts;
+use crate::inbox::MessageStore;
 use crate::relationships::RelationshipStore;
 
 fn key(n: u8) -> Key {
@@ -371,4 +373,411 @@ fn a_key_rotated_away_takes_no_commitment() {
     assert_eq!(w.accounts.anchor(&key(1)), None);
     let restarted = on(w.db.clone()).accounts;
     assert!(restarted.accept_rotation(&key(1), &key(2), None, None));
+}
+
+/// `alice` linking `links`, on a core keeping mail, friendships and bans,
+/// with mail and a ban under key 1.
+fn moving(links: u8) -> World {
+    let db = Arc::new(MemoryDb::new());
+    let failing = Arc::new(Failing::new(db.clone()));
+    let accounts = Accounts::for_test(failing.clone());
+    accounts.put(account_parts(
+        "alice",
+        crate::AccessBits::empty(),
+        Some(key(links)),
+    ));
+    let core = Core::new()
+        .with_inbox(db.inbox.clone(), accounts.clone(), Default::default())
+        .with_relationships(db.relationships.clone())
+        .with_moderation(db.moderation.clone(), Default::default())
+        .with_admin(accounts.clone());
+    let (to, from) = (Mailbox::identified("", key(1)), Mailbox::login("root"));
+    let mail = crate::inbox::conformance::msg(&to, &from, "hello", SystemTime::now());
+    core.inbox.as_ref().unwrap().push(&mail, 10).unwrap();
+    let ban = crate::ban::NewBan {
+        target: crate::ban::BanTarget::Identity(key(1)),
+        reason: "spam".into(),
+        note: None,
+        expires_at: None,
+        source: crate::ban::BanSource::Cli,
+    };
+    core.place_ban(crate::moderation::Actor::Operator, ban)
+        .unwrap();
+    World {
+        db,
+        failing,
+        accounts,
+        core,
+    }
+}
+
+impl World {
+    /// Key 1's rotation to 2 as an import finds one the file left half
+    /// done, its link gone to `login`.
+    fn half_done(self, login: Option<&str>) -> World {
+        let accept = RotationChange::Accept {
+            from: key(1),
+            to: key(2),
+            at: SystemTime::now(),
+            record: None,
+        };
+        let finishing = RotationChange::Finishing(key(1), login.map(str::to_owned));
+        (self.accounts).put([accept, finishing].map(TxPart::Rotation).into());
+        self
+    }
+
+    fn moved(&self) -> Result<bool, StoreError> {
+        (self.core).rotate_committed(&self.accounts, &key(1), false)
+    }
+
+    fn state(&self) -> RotationState {
+        self.rows().1[&key(1)].1.clone()
+    }
+
+    /// How much mail waits under key `n`.
+    fn mail(&self, n: u8) -> usize {
+        let of = Mailbox::identified("", key(n));
+        self.db.inbox.list(&of, None, 10).unwrap().len()
+    }
+
+    fn banned(&self, n: u8) -> bool {
+        (self.core.person_banned(None, Some(&key(n)), None)).is_some()
+    }
+
+    fn links(&self) -> Option<Key> {
+        self.accounts.key_of("alice").unwrap()
+    }
+
+    /// The separate stores' jobs of `kind` owed for key 1.
+    fn jobs(&self, kind: crate::outbox::JobKind) -> usize {
+        (crate::outbox::StoreName::ALL.iter())
+            .flat_map(|s| self.db.jobs(*s, 0).unwrap())
+            .filter(|r| r.job.spec.kind() == kind && r.job.spec.fp() == Some(key(1)))
+            .count()
+    }
+}
+
+/// One commit moves the link, the mail and the bans, notes it and owes the
+/// other stores their jobs; refused, it moves nothing, and made again it
+/// moves nothing twice.
+#[test]
+fn a_rotation_moves_whole_or_not_at_all() {
+    use crate::outbox::JobKind;
+    let w = moving(1);
+    assert!(w.accept(1, 2, None));
+    w.failing.fail.store(1, Ordering::SeqCst);
+    w.moved().unwrap_err();
+    assert!(w.accounts.owed_a_rotation(&key(2)), "a login waits for it");
+    assert_eq!((w.links(), w.mail(1), w.mail(2)), (Some(key(1)), 1, 0));
+    assert_eq!((w.state(), w.banned(2)), (RotationState::Pending, false));
+    assert_eq!(w.jobs(JobKind::Rotate), 0);
+    for _ in 0..2 {
+        assert_eq!(w.moved(), Ok(true));
+        assert_eq!((w.links(), w.mail(1), w.mail(2)), (Some(key(2)), 0, 1));
+        assert_eq!((w.state(), w.banned(2)), (RotationState::Moved, true));
+        assert_eq!(w.jobs(JobKind::Rotate), 4);
+    }
+}
+
+/// A rotation not on file moves nothing: a restart would have no reason
+/// for it. Nor does one held.
+#[test]
+fn a_rotation_not_on_file_or_held_moves_nothing() {
+    let w = moving(1);
+    w.failing.fail.store(1, Ordering::SeqCst);
+    assert!(w.accept(1, 2, None));
+    w.moved().unwrap_err();
+    assert_eq!((w.links(), w.mail(1)), (Some(key(1)), 1));
+    let w = moving(1);
+    assert!(w.hold(1, 2));
+    assert_eq!(w.moved(), Ok(true), "nothing left to do");
+    assert_eq!((w.links(), w.mail(1)), (Some(key(1)), 1));
+    assert_eq!(w.state(), RotationState::Held);
+}
+
+/// One a build that kept the file left half done is finished where its link
+/// went; where the link has moved on since, or an account links what nobody
+/// did, it waits, and nothing of it is given to whoever is there now. It is
+/// then as any waiting one: the successor's, once nobody else links it.
+#[test]
+fn a_rotation_left_half_done_is_finished_where_its_link_went_or_waits() {
+    for (links, login, finished) in [
+        (2, Some("alice"), true),
+        (5, None, true),
+        (5, Some("alice"), false),
+        (2, None, false),
+        (2, Some("bob"), false),
+    ] {
+        let w = moving(links).half_done(login);
+        let what = format!("alice links {links}, imported with {login:?}");
+        assert_eq!(w.moved(), Ok(finished), "{what}");
+        assert_eq!(w.links(), Some(key(links)), "{what}: the link stays");
+        let (left, state) = match finished {
+            true => (0, RotationState::Moved),
+            false => (1, RotationState::Waiting),
+        };
+        assert_eq!((w.mail(1), w.state()), (left, state), "{what}");
+        // Whoever logs in under the successor meanwhile is let in only to
+        // an account that is there already.
+        let owed = w.accounts.owed_a_rotation(&key(2));
+        assert_eq!(owed, !finished && links != 2, "{what}");
+        let again = w.moved();
+        assert_eq!(again, Ok(finished || links != 2), "{what}, again");
+        assert_eq!(w.links(), Some(key(links)), "{what}: the link stays");
+    }
+}
+
+/// A delete of the account a half-done rotation's link went to takes what is
+/// left under the predecessor, which a later finish would move under a key
+/// nobody links; that of another leaves it be.
+#[test]
+fn a_delete_takes_what_a_half_done_rotation_left() {
+    use crate::outbox::JobKind;
+    for (links, taken) in [(2, true), (5, false)] {
+        let w = moving(links).half_done(Some("alice"));
+        let (left, bob) = (Mailbox::identified("alice", key(1)), Mailbox::login("bob"));
+        let (rel, now) = (&w.db.relationships, SystemTime::now());
+        rel.set_blocked(&left, &bob, true, now).unwrap();
+        w.core.operator_account_delete("alice").unwrap();
+        assert_eq!(w.mail(1), usize::from(!taken));
+        assert_eq!(rel.is_blocked(&left, &bob), Ok(!taken));
+        assert_eq!(w.jobs(JobKind::Purge), if taken { 4 } else { 0 });
+        assert_eq!(w.state() == RotationState::Moved, taken);
+    }
+}
+
+/// A ban moved onto the successor ends the sessions it refuses, one that
+/// logged in under the successor before it moved among them.
+#[test]
+fn a_ban_that_moves_ends_the_successors_sessions() {
+    let w = moving(5);
+    let mut guest = crate::roster::test_attach_info("guest", crate::AccessBits::empty());
+    guest.identity = Some(key(2));
+    // On a core that serves no accounts, whose guests need none.
+    let core = Core::new().with_moderation(w.db.moderation.clone(), Default::default());
+    let (_, mut rx) = core.attach(guest).unwrap();
+    assert!(w.accept(1, 2, None));
+    crate::roster::drain(&mut rx);
+    assert_eq!(core.rotate_committed(&w.accounts, &key(1), false), Ok(true));
+    let told = crate::roster::drain(&mut rx);
+    assert!(
+        told.iter().any(|e| matches!(e, crate::Event::Kicked)),
+        "{told:?}"
+    );
+}
+
+/// Who blocked an account still blocks it whatever became of its key's
+/// rotation: one that waits for another account of the same person, one
+/// that failed before its account was unlinked, and one unlinked after it
+/// moved.
+#[test]
+fn a_block_of_an_account_outlasts_its_keys_rotation() {
+    use crate::account_store::{link, password};
+    let carol = Mailbox::login("carol");
+    let world = || {
+        let w = moving(1);
+        let hasher = password::Hasher::cheap();
+        (w.accounts).put(vec![password::set("alice", "pw", &hasher, None).unwrap()]);
+        let alice = Mailbox::identified("alice", key(1));
+        let rel = &w.db.relationships;
+        rel.set_blocked(&carol, &alice, true, SystemTime::now())
+            .unwrap();
+        assert!(w.accept(1, 2, None));
+        w
+    };
+    let blocks = |w: &World| {
+        let alice = Mailbox {
+            login: "alice".into(),
+            fingerprint: w.links(),
+        };
+        w.db.relationships.is_blocked(&carol, &alice).unwrap()
+    };
+
+    let w = world();
+    (w.accounts).put(account_parts("other", crate::AccessBits::empty(), None));
+    w.accounts.put(vec![link::link("other", key(2))]);
+    assert_eq!(w.moved(), Ok(false));
+    assert_eq!((w.links(), blocks(&w)), (Some(key(1)), true), "waiting");
+
+    for unlinked_first in [true, false] {
+        let w = world();
+        w.failing.fail.store(1, Ordering::SeqCst);
+        w.moved().unwrap_err();
+        assert!(blocks(&w), "nothing moved");
+        let unlink = || drop(w.core.account_unlink(&w.links().unwrap(), None).unwrap());
+        if unlinked_first {
+            unlink();
+        }
+        assert_eq!(w.moved(), Ok(true));
+        if !unlinked_first {
+            assert!(blocks(&w), "moved with the link");
+            unlink();
+        }
+        let what = format!("unlinked first: {unlinked_first}");
+        assert_eq!((w.links(), blocks(&w)), (None, true), "{what}");
+    }
+}
+
+/// A rotation moves nothing while a deleted account's purge still names a
+/// key of it, which would take what it moved in.
+#[test]
+fn a_rotation_waits_for_a_purge_that_names_its_keys() {
+    let w = moving(1);
+    w.core.operator_account_delete("alice").unwrap();
+    assert!(w.accept(1, 2, None));
+    w.moved().unwrap_err();
+    assert_eq!(w.state(), RotationState::Pending);
+    let owed: Vec<_> = (crate::outbox::StoreName::ALL.iter())
+        .flat_map(|s| w.db.jobs(*s, 0).unwrap())
+        .map(|r| TxPart::JobDone(r.job.id))
+        .collect();
+    assert!(!owed.is_empty());
+    w.accounts.put(owed);
+    assert_eq!(w.moved(), Ok(true));
+}
+
+/// What was owed because nobody linked either key is moot once the commit
+/// links the successor, and neither key is orphaned after it.
+#[test]
+fn a_rotation_that_moves_a_link_settles_what_its_keys_owed_unlinked() {
+    use crate::relationships::{Cause, Part, Report, Work};
+    let w = moving(1);
+    let rel = &w.db.relationships;
+    let mut parts = vec![Part::Orphan(key(2), SystemTime::now())];
+    parts.extend([1, 2].map(|n| Part::Owe(Work::DropOffersNaming(key(n)), Cause::Unlinked)));
+    rel.write(&parts, &Report::none()).unwrap();
+    assert!(w.accept(1, 2, None));
+    assert_eq!(w.moved(), Ok(true));
+    let owed = rel.owed().unwrap();
+    assert!(owed.iter().all(|o| o.cause != Cause::Unlinked), "{owed:?}");
+    assert_eq!(rel.orphaned(&key(2)), Ok(None));
+}
+
+/// One left half done whose account is part of the way along a chain that
+/// goes no further, its end another account's: that account still logs in,
+/// what was left joins its own account where that is, and a delete of its
+/// account takes it, whichever comes first.
+#[test]
+fn a_rotation_left_half_done_part_way_along_a_chain_goes_where_its_account_is() {
+    let chain = || {
+        let w = moving(2);
+        (w.accounts).put(account_parts(
+            "yan",
+            crate::AccessBits::empty(),
+            Some(key(3)),
+        ));
+        let onward = RotationChange::Accept {
+            from: key(2),
+            to: key(3),
+            at: SystemTime::now(),
+            record: None,
+        };
+        w.accounts.put(vec![TxPart::Rotation(onward)]);
+        w.half_done(Some("alice"))
+    };
+    let onward = |w: &World| w.core.rotate_committed(&w.accounts, &key(2), false);
+    for onward_first in [true, false] {
+        let w = chain();
+        if onward_first {
+            assert_eq!(onward(&w), Ok(false), "yan links where it lands");
+        }
+        assert!(!w.accounts.owed_a_rotation(&key(3)), "yan is let in");
+        assert_eq!(w.moved(), Ok(true));
+        assert_eq!((w.links(), w.mail(1), w.mail(2)), (Some(key(2)), 0, 1));
+        assert_eq!(onward(&w), Ok(false));
+        assert_eq!(w.mail(3), 0, "none of it is yan's");
+    }
+    let w = chain();
+    w.core.operator_account_delete("alice").unwrap();
+    assert_eq!((w.mail(1), w.state()), (0, RotationState::Moved));
+}
+
+/// No account comes to link the key an unfinished rotation lands on, by any
+/// way of linking one, or the rotation would wait for as long as it did.
+#[test]
+fn a_key_an_unfinished_rotation_lands_on_is_linked_only_once_it_has_moved() {
+    let w = moving(5);
+    let hasher = crate::account_store::password::Hasher::cheap();
+    let password = crate::account_store::password::set("bob", "pw", &hasher, None);
+    let mut bob = account_parts("bob", crate::AccessBits::empty(), None);
+    bob.push(password.unwrap());
+    w.accounts.put(bob);
+    assert!(w.accept(1, 2, None));
+    let link = || w.core.account_link("bob", &key(2), true);
+    let create = || (w.core).account_create_linked("new", "new", &key(2), Default::default());
+    let import = || {
+        let row = crate::accounts::row_granting("carol", Default::default());
+        let prepared =
+            crate::AccountAdmin::prepare_import(&*w.accounts, row, Some("pw"), Some(key(2)));
+        w.core.operator_account_import(prepared.unwrap(), false)
+    };
+    link().unwrap_err();
+    create().unwrap_err();
+    import().unwrap_err();
+    assert_eq!(w.moved(), Ok(true));
+    assert!(matches!(link(), Ok(crate::LinkOutcome::Linked(_))));
+}
+
+/// A banned identity whose rotation waits is banned under the key it lands
+/// on all the same, and a lift of that ban stands while it waits.
+#[test]
+fn a_ban_follows_a_rotation_that_waits() {
+    let w = moving(1);
+    let other = account_parts("other", crate::AccessBits::empty(), Some(key(2)));
+    w.accounts.put(other);
+    assert!(w.accept(1, 2, None));
+    assert!(!w.banned(2));
+    assert_eq!(w.moved(), Ok(false));
+    assert!(w.banned(2));
+    let placed = (w.core.list_bans(true, None, 10).unwrap().into_iter())
+        .find(|b| b.target == crate::ban::BanTarget::Identity(key(2)));
+    let operator = crate::moderation::Actor::Operator;
+    w.core.lift_ban(operator, placed.unwrap().id).unwrap();
+    assert_eq!(w.moved(), Ok(false));
+    assert!(!w.banned(2), "lifted, and not placed again");
+}
+
+/// An account unlinked before what a half-done rotation left has joined it
+/// is still blocked by whoever blocked it under the predecessor.
+#[test]
+fn an_unlink_keeps_the_blocks_a_half_done_rotation_left() {
+    let w = moving(2).half_done(Some("alice"));
+    let hasher = crate::account_store::password::Hasher::cheap();
+    let password = crate::account_store::password::set("alice", "pw", &hasher, None);
+    w.accounts.put(vec![password.unwrap()]);
+    let (rel, carol) = (&w.db.relationships, Mailbox::login("carol"));
+    for n in [1, 2] {
+        let alice = Mailbox::identified("alice", key(n));
+        rel.set_blocked(&carol, &alice, true, SystemTime::now())
+            .unwrap();
+        if n == 1 {
+            rel.set_blocked(&Mailbox::login("dave"), &alice, true, SystemTime::now())
+                .unwrap();
+        }
+    }
+    w.core.account_unlink(&key(2), None).unwrap();
+    for owner in ["carol", "dave"] {
+        let blocked = rel.is_blocked(&Mailbox::login(owner), &Mailbox::login("alice"));
+        assert_eq!(blocked, Ok(true), "{owner}");
+    }
+}
+
+/// One that lands through a rotation that waits, waits for the same
+/// account, its ban placed where it lands: whichever is tried first.
+#[test]
+fn a_ban_follows_a_rotation_behind_one_that_waits() {
+    for onward_first in [true, false] {
+        let w = moving(1);
+        let yan = account_parts("yan", crate::AccessBits::empty(), Some(key(3)));
+        w.accounts.put(yan);
+        assert!(w.accept(1, 2, None) && w.accept(2, 3, None));
+        let onward = || w.core.rotate_committed(&w.accounts, &key(2), false);
+        if onward_first {
+            assert_eq!(onward(), Ok(false));
+        }
+        assert_eq!(w.moved(), Ok(false));
+        assert_eq!(onward(), Ok(false));
+        assert!(w.banned(3), "onward first: {onward_first}");
+        assert_eq!((w.links(), w.mail(1)), (Some(key(1)), 1), "nothing moved");
+    }
 }

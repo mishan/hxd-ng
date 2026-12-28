@@ -525,12 +525,17 @@ impl Core {
                 login: account.login.clone(),
                 fingerprint: account.identity.fingerprint,
             };
-            let (purged, audience) =
-                (self.purge_plan(&friends, &of)).map_err(|e| AdminError::Backend(e.to_string()))?;
+            let half = self.admin.as_deref().map(|a| a.half_rotated(&of));
+            let (mut parts, mut audience) = (Vec::new(), Vec::new());
+            for of in std::iter::once(of).chain(half.into_iter().flatten()) {
+                let (purged, tell) = (self.purge_plan(&friends, &of))
+                    .map_err(|e| AdminError::Backend(e.to_string()))?;
+                parts.extend(purged.into_iter().map(crate::relationships::Part::Purge));
+                audience.extend(tell);
+            }
             *told.borrow_mut() = audience;
-            let purged = purged.into_iter().map(crate::relationships::Part::Purge);
             let report = crate::relationships::Report::none();
-            Ok(vec![TxPart::Relationships(purged.collect(), report)])
+            Ok(vec![TxPart::Relationships(parts, report)])
         };
         // Before its jobs can run, as the files' delete ends them before
         // it purges: a write still in flight from one lands before the
