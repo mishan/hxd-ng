@@ -761,3 +761,23 @@ fn an_unlink_keeps_the_blocks_a_half_done_rotation_left() {
         assert_eq!(blocked, Ok(true), "{owner}");
     }
 }
+
+/// One that lands through a rotation that waits, waits for the same
+/// account, its ban placed where it lands: whichever is tried first.
+#[test]
+fn a_ban_follows_a_rotation_behind_one_that_waits() {
+    for onward_first in [true, false] {
+        let w = moving(1);
+        let yan = account_parts("yan", crate::AccessBits::empty(), Some(key(3)));
+        w.accounts.put(yan);
+        assert!(w.accept(1, 2, None) && w.accept(2, 3, None));
+        let onward = || w.core.rotate_committed(&w.accounts, &key(2), false);
+        if onward_first {
+            assert_eq!(onward(), Ok(false));
+        }
+        assert_eq!(w.moved(), Ok(false));
+        assert_eq!(onward(), Ok(false));
+        assert!(w.banned(3), "onward first: {onward_first}");
+        assert_eq!((w.links(), w.mail(1)), (Some(key(1)), 1), "nothing moved");
+    }
+}

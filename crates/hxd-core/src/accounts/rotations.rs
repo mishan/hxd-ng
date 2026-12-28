@@ -448,8 +448,11 @@ impl Accounts {
         }
         let to = self.goes_to(&row);
         // Until one it lands through is done, the key it lands on may be
-        // owed to that one's account.
-        if to == self.lands(&row.successor) && self.waits(&row.successor) {
+        // owed to that one's account. One an account links is not: it is
+        // waited for by both, and noted so.
+        let behind = to == self.lands(&row.successor) && self.waits(&row.successor);
+        let taken = self.view().by_fp.contains_key(&to);
+        if behind && (!taken || row.state == RotationState::Waiting) {
             return Ok(Rotating::Waits);
         }
         Ok(Rotating::To(to))
