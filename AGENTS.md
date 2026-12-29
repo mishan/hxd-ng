@@ -17,7 +17,8 @@ client revival. It serves two protocol populations from one shared state:
 - **Legacy Hotline** (TCP :5500) — the 1.2/1.5 wire format, byte-compatible
   with clients from the late 90s.
 - **Hotline-ng** (WebSocket :5700) — a JSON protocol designed mobile-first,
-  where sessions survive dropped connections.
+  where sessions survive dropped connections. It is this project's own,
+  inspired by Hotline: don't describe it as a Hotline protocol.
 
 **The hard requirement: never break old clients.** Hotline 1.2/1.5 clients
 (and 1.9 where behavior is known) must connect, chat, and eventually
@@ -117,7 +118,9 @@ the stored password encoded back the way the client typed it
 the ng frontend (and any future one) possible. Identity objects are
 `hl-identity`'s: `hxd-core` holds them and checks them through that
 crate's API, where the store they are checked against is, and never
-checks an object's signatures or structure by a rule of its own.
+checks an object's signatures or structure by a rule of its own. New kinds
+of identity object wait until Hexline and `hl-identity` settle, because
+each adds work to revocation and rotation; try something local first.
 
 **Presence is user-scoped, not connection-scoped.** A `UserSession` owns a
 uid, a serial, and a seq-stamped outbox; transports attach to it. Legacy
@@ -132,7 +135,9 @@ to observe the `Kicked` event.
 operation**: one transaction in the SQLite store, one lock hold in the
 memory store, with a conformance case run against both. In new and
 changed code, a domain sequence of separate writes that must all happen
-is a defect, not an ordering to get right. A friendship ends only
+is a defect, not an ordering to get right. The one exception is a write
+to a pure cache, if the real state is safe wherever a crash could fall
+between the two and the PR says so. A friendship ends only
 through `end_friendship`, `drop_presentations` or a rotation's merge
 (`rotate`).
 
@@ -1058,27 +1063,13 @@ a client trace and a server trace of the same session line up.
 The version is the `hxd` binary's, semver in 0.x: a minor release for
 anything an operator must act on — a schema migration, a config key
 added or renamed, a protocol change — and a patch release for fixes.
-The release PR bumps `crates/hxd/Cargo.toml` and adds the
-`CHANGELOG.md` entry, written for operators from the merge commits
-since the last tag. Once it merges, tag `vX.Y.Z` on main; the tag
+Each PR with a change an operator could notice adds its own entry to
+`CHANGELOG.md`'s Unreleased section, written for operators. The release PR bumps
+`crates/hxd/Cargo.toml` and turns that section into the release's
+entry. Once it merges, tag `vX.Y.Z` on main; the tag
 publishes the image as `X.Y.Z` and `X.Y`, then makes the GitHub release
 from that `CHANGELOG.md` entry.
 
 ## Where things stand, and what's next
 
-ROADMAP.md carries live status. In brief: the legacy server covers login,
-presence, chat, private chats, PMs, broadcast, and moderation; the
-Hotline-ng MVP (roster + chat + PMs with detach/resume) is complete and
-cross-tested; voice and video are implemented on both wires, sharing one
-room and one SFU; the identity registrar is built, and a server applying
-what a registrar publishes (`docs/identity-registrar.md` §7) is under
-way, staged in `docs/identity-records.md`. The large open fronts, in rough order: the ng rate-limit and
-client-quickstart polish, files/HTXF, the
-rest of news (the domain, store, search, subscriptions, markdown bodies,
-attachments, the ng wire, the legacy binding and moderation have
-landed; the importer, for mhxd's news and Mobius's, is staged in
-`docs/news.md` §16), the push gateway itself
-(`docs/push-notifications.md` P3 onward — the domain already decides who
-is notified, for private messages and for news), and eventually the
-persistence/clustering phases. The mobile app the ng
-protocol exists for has not been started.
+[ROADMAP.md](ROADMAP.md) carries live status.
