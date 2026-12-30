@@ -31,6 +31,20 @@ pub(crate) enum Rotating {
     To(Key),
 }
 
+/// An unfinished rotation, as an operator is told of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfinished {
+    pub from: Key,
+    /// The key its rows and its account go to.
+    pub to: Key,
+    /// The account it moves, if it moves one.
+    pub login: Option<String>,
+    /// The other account that links `to`, which it waits for.
+    pub taken_by: Option<String>,
+    /// It lands through a rotation that has not finished.
+    pub behind: bool,
+}
+
 /// The parts that go with a rotation's moves, for the login that links the
 /// successor after them, if one does: an error refuses them.
 pub(crate) type Moving<'a> = &'a dyn Fn(Option<&str>) -> Result<Vec<TxPart>, StoreError>;
@@ -398,31 +412,6 @@ impl Accounts {
         }
         self.write_anchor(id);
     }
-
-    /// Note that `from`'s rotation has moved all it moves. False, noting
-    /// nothing, while the store has refused its record, which
-    /// [`Self::note_record`] may have brought since its finish began. One
-    /// whose commit fails stays unfinished, and its moves are made again.
-    pub fn rotation_moved(&self, from: &Key) -> bool {
-        let _writing = self.anchor_writes.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let book = self.book();
-            if book.unwritten.records.contains_key(from) {
-                return false;
-            }
-            if !(book.rotation(from)).is_some_and(|(_, s)| s.unfinished()) {
-                return true;
-            }
-        }
-        let tx = StoreTx {
-            expect: Vec::new(),
-            parts: vec![TxPart::Rotation(RotationChange::Moved(*from))],
-        };
-        if let Err(e) = self.commit(&tx) {
-            tracing::error!(predecessor = %short(from), "a rotation's moves not noted: {e}");
-        }
-        true
-    }
 }
 
 impl Accounts {
@@ -456,6 +445,27 @@ impl Accounts {
             return Ok(Rotating::Waits);
         }
         Ok(Rotating::To(to))
+    }
+
+    /// Every unfinished rotation on file, and what it waits for.
+    pub fn unfinished_rotations(&self) -> Vec<Unfinished> {
+        let view = self.view();
+        (self.unfinished(None).iter())
+            .filter_map(|(from, successor)| {
+                let row = view.rotations.get(from)?;
+                let to = self.goes_to(row);
+                let linking = view.by_fp.get(from).map(String::as_str);
+                let login = linking.or(row.state.login());
+                let taken_by = view.by_fp.get(&to).filter(|l| Some(l.as_str()) != login);
+                Some(Unfinished {
+                    from: *from,
+                    to,
+                    login: login.map(str::to_owned),
+                    taken_by: taken_by.cloned(),
+                    behind: to == self.lands(successor) && self.waits(successor),
+                })
+            })
+            .collect()
     }
 
     /// Whether a login under `key` would be let in without what a rotation

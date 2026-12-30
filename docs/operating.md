@@ -803,7 +803,7 @@ row says otherwise; each is whatever its key names.
 |---|---|---|
 | The config file | `--config` | Every setting, and `[identity] revoked_identities` and `revoked_devices`, which `hxd identity revoke` writes there: revoked keys log in again. |
 | `rooms.toml` | `[rooms] file` | Every room, its gates and topic; their lines stay in the database with no room to read them in. |
-| The core file, with its `-wal` | `[store] path` | Every account, its password and its identity link, and the roles; private messages and relationships, the moderation trail, reports and bans, the emoji catalog, the registrars' records the server has fetched, and where each store below was placed: without it, a start places them again. Copy it, and each below, with the server stopped, or as one filesystem snapshot of them all ([below](#backups)). |
+| The core file, with its `-wal` | `[store] path` | Every account, its password and its identity link, and the roles; the successor commitments the server holds, so a stolen identity key can rotate to a thief's key here, and the rotations it accepted, so a key rotated away from logs in again; private messages and relationships, the moderation trail, reports and bans, the emoji catalog, the registrars' records the server has fetched, and where each store below was placed: without it, a start places them again. Copy it, and each below, with the server stopped, or as one filesystem snapshot of them all ([below](#backups)). |
 | The stores' SQLite files, each with its `-wal`, beside the core on a new install | `[history] db`, `[news] db`, `[avatars] db`, `[push] db` | Chat history, news, avatars and push devices, each where its section's file, or the core file, says. |
 | `news-guest.key`, beside the news database | `[news] guest_secret` | The guests' articles already kept are counted against no address. |
 | `messaging-requests.key`, beside the inbox database | `[messaging] request_secret` | Every address's count of requests sent today starts again, no guest is held by its address any more, and approving a guest no longer releases what it had waiting. |
@@ -813,7 +813,6 @@ row says otherwise; each is whatever its key names.
 | `identity-server.key` | `[identity] key` | The server key discovery publishes and every login proof is bound to; a new one is made in its place. |
 | `identity-server.handovers` | `[identity] handovers` | The handovers that carry clients from earlier server keys to this one: a client pinned at an earlier key warns, and what was signed under it is signed for elsewhere. |
 | `identity-server.next` | `[identity] next_key` | The commitment to the successor. With handovers to serve, the server refuses to start until `hxd identity successor --from <path>` writes it again from the successor's private key, which warns nobody. That key is not in it, and is kept apart from the server's files. |
-| `identity-successors` | `[identity] successors` | The successor commitments the server holds, so a stolen identity key can rotate to a thief's key here, and the rotations it accepted, so a key rotated away from logs in again. |
 | `registrar.key` | `[registrar] key` | Every attestation the registrar signed stops verifying, and every server that lists the key must be given a new one. |
 | `registrar.db` | `[registrar] store` | Every handle, attestation and published record, and the invites. |
 | `registrar-invites` | `[registrar] invites` | Codes written by hand and not yet imported; the store keeps the rest. A code is 16 characters from `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, grouped and cased as you like; a shorter or other line is skipped with a warning, and such a code already in the store is refused at registration. A wrong code counts against the address's `[registrar.rate] registrations_per_address`, which everyone behind one NAT shares. |
@@ -1302,7 +1301,9 @@ hosts = []                          # e.g. ["hl.example", "hl.example:5700"];
                                     # the names clients reach this server by;
                                     # needed unless login_proof_v1 is on
 login_proof_v1 = false              # accept the old login proof; see below
-successors = "identity-successors"  # hotline-ng-identity.md §3.4 commitments;
+successors = "identity-successors"  # hotline-ng-identity.md §3.4 commitments,
+                                    # kept in the core file: this one is where
+                                    # an earlier build kept them, imported once;
                                     # "" = memory only, the weaker mode
 trtp = true                         # serve the tunnel at /trtp; never with
                                     # [server] classic = false

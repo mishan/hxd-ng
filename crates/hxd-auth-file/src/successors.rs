@@ -1,7 +1,6 @@
 //! The identity successors file's text (`docs/hotline-ng-identity.md`
 //! §3.4, `docs/identity-records.md` §4): what its lines say once
-//! reconciled, read in one place, by the server's anchors at start and by
-//! the import (`docs/proposals/account-store.md` §11).
+//! reconciled, for the import (`docs/proposals/account-store.md` §11).
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -33,10 +32,8 @@ pub struct Successors {
     /// The record of each rotation not held that came with one, or was
     /// shown one later, until the store holds it.
     pub records: HashMap<Fingerprint, Vec<u8>>,
-    /// Lines a compaction would drop or rewrite.
-    pub compact: bool,
-    /// Bytes that are not UTF-8, which spoil their own lines.
-    pub lossy: bool,
+    /// The lines that are not UTF-8, by number.
+    pub not_text: Vec<usize>,
     /// What an operator is told, by line where it is one line's: never
     /// the line's text.
     pub warnings: Vec<(Option<usize>, String)>,
@@ -52,17 +49,12 @@ pub fn read(bytes: &[u8]) -> Successors {
     // not stand in for the record of the rotation that did.
     let mut records: HashMap<(Fingerprint, Fingerprint), Vec<u8>> = HashMap::new();
     let mut kept: HashSet<(Fingerprint, Fingerprint)> = HashSet::new();
-    // Bytes a write cut short left mid-character spoil their own line,
-    // which is skipped as malformed, and not the whole file.
-    let text = match std::str::from_utf8(bytes) {
-        Ok(text) => std::borrow::Cow::Borrowed(text),
-        Err(_) => {
-            out.lossy = true;
-            String::from_utf8_lossy(bytes)
-        }
-    };
+    out.not_text = (bytes.split(|b| *b == b'\n').enumerate())
+        .filter(|(_, line)| std::str::from_utf8(line).is_err())
+        .map(|(n, _)| n + 1)
+        .collect();
+    let text = String::from_utf8_lossy(bytes);
     let warn = |out: &mut Successors, n: usize, what: String| {
-        out.compact = true;
         out.warnings.push((Some(n + 1), what));
     };
     for (n, line) in text.lines().enumerate() {
@@ -76,9 +68,10 @@ pub fn read(bytes: &[u8]) -> Successors {
             // as the rotation without its record.
             let record = to.strip_prefix("record ").and_then(|r| r.split_once(' '));
             if let Some((to, "kept")) = record {
-                match (Fingerprint::parse(from.trim()), Fingerprint::parse(to)) {
-                    (Some(from), Some(to)) => drop(kept.insert((from, to))),
-                    _ => out.compact = true,
+                if let (Some(from), Some(to)) =
+                    (Fingerprint::parse(from.trim()), Fingerprint::parse(to))
+                {
+                    kept.insert((from, to));
                 }
                 continue;
             }
@@ -113,11 +106,10 @@ pub fn read(bytes: &[u8]) -> Successors {
                 Fingerprint::parse(from.trim()),
                 Fingerprint::parse(to.trim()),
             ) {
-                // The first rotation on file stands, as `rotate` keeps it;
+                // The first rotation on file stands, as the server kept it;
                 // a later line can only say it has moved.
                 (Some(from), Some(to)) => match out.rotated.entry(from) {
                     Entry::Occupied(mut e) => {
-                        out.compact = true;
                         if *e.get() == (to, Moves::Pending) && moves == Moves::Done {
                             e.get_mut().1 = Moves::Done;
                         }
@@ -141,15 +133,11 @@ pub fn read(bytes: &[u8]) -> Successors {
             Some((fp, s, next))
         });
         match parsed {
-            Some((fp, s, true)) => match nexts.entry(fp) {
-                Entry::Occupied(_) => out.compact = true,
-                Entry::Vacant(v) => drop(v.insert(s)),
-            },
+            Some((fp, s, true)) => drop(nexts.entry(fp).or_insert(s)),
             // The first line for an identity wins: the commitment is
             // immutable, so a later line is not a change to honor.
             Some((fp, s, false)) => match out.anchors.entry(fp) {
                 Entry::Occupied(e) => {
-                    out.compact = true;
                     if *e.get() != s {
                         let what =
                             format!("second successor for {}, keeping the first", fp.short());
@@ -174,12 +162,11 @@ pub fn read(bytes: &[u8]) -> Successors {
     successors.sort_by_key(|fp| fp.0);
     for to in successors {
         // Two rotations into one key, from an older build, leave no telling
-        // which brought the `next`; `rotate` takes no second.
+        // which brought the `next`.
         let next = nexts.get(&to).copied().filter(|_| into[&to] == 1);
         if out.anchors.get(&to).is_some_and(|a| Some(*a) != next)
             || (next.is_none() && nexts.contains_key(&to))
         {
-            out.compact = true;
             out.warnings.push((
                 None,
                 format!(

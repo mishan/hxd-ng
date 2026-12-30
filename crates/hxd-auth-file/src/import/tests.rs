@@ -250,7 +250,7 @@ fn every_row_of_section_11_2_refuses_drops_or_skips_and_says_where_and_why() {
             Then::Reported("successors", "malformed")),
         ("a successors file not UTF-8",
             vec![("successors", [anchor.as_bytes(), &[0xff, b'\n']].concat())], &[],
-            Then::Reported("successors", "UTF-8")),
+            Then::Refused("successors", "not UTF-8")),
         ("two rotations into one key",
             vec![("successors", two_into_one.clone().into())], &[],
             Then::Reported("successors", "a second rotation")),
@@ -300,6 +300,100 @@ fn every_row_of_section_11_2_refuses_drops_or_skips_and_says_where_and_why() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Every line that is not text is named, by the number an editor gives it.
+#[test]
+fn each_successors_line_that_is_not_text_is_named() {
+    let text = [
+        b"# ok\r\n\xff\n",
+        format!("{} => {}\n", fp(1), fp(2)).as_bytes(),
+        b"\xc3",
+    ]
+    .concat();
+    let read = crate::successors::read(&text);
+    assert_eq!(read.not_text, [2, 4]);
+    assert_eq!(read.order.len(), 1);
+}
+
+/// A rotation's successor is anchored by that rotation's `next` alone. An
+/// older build anchored the first card the successor key showed, which a
+/// thief of that key could have shown, and took two rotations into one key,
+/// of which neither can be told to have brought the `next`.
+#[test]
+fn a_successors_anchor_on_file_is_its_rotations_next_or_none() {
+    let [f0, f1, f2] = [1, 2, 3].map(fp);
+    let [next, thief] = [8, 9].map(|n| b64(&[n; 32]));
+    let (into, card) = (format!("{f0} => {f1} moved\n"), format!("{f1} = {thief}\n"));
+    let brought = format!("{f1} = next {next}\n");
+    for (case, text, want) in [
+        ("a card's", format!("{into}{card}"), None),
+        (
+            "a card's before its next",
+            format!("{into}{card}{brought}"),
+            Some([8; 32]),
+        ),
+        (
+            "two rotations'",
+            format!("{into}{f2} => {f1}\n{brought}"),
+            None,
+        ),
+        (
+            "a held one's",
+            format!("{f0} => {f1} held\n{card}"),
+            Some([9; 32]),
+        ),
+    ] {
+        let read = crate::successors::read(text.as_bytes());
+        let of = Fingerprint([2; 32]);
+        assert_eq!(read.anchors.get(&of).copied(), want, "{case}");
+    }
+}
+
+/// An older build wrote a rotation's record, then the rotation, in one
+/// write: cut short anywhere, it never reads as the rotation without its
+/// record, nor as a record that is not whole; and a record whose rotation
+/// never landed is not another rotation's.
+#[test]
+fn a_write_cut_short_never_reads_as_a_rotation_without_its_whole_record() {
+    use hl_identity::IdentityKey;
+    let [k0, k1, k2] = [1u8, 2, 3].map(|s| IdentityKey::from_seed(&[s; 32]));
+    let signed = |to: &IdentityKey| {
+        let r = hl_identity::Rotation {
+            identity: k0.public(),
+            successor: to.public(),
+            time: 1,
+            next: None,
+        };
+        r.sign(&k0, to).unwrap()
+    };
+    let (f0, f1, f2) = (k0.fingerprint(), k1.fingerprint(), k2.fingerprint());
+    let record = signed(&k1);
+    let whole = format!("{f0} => record {f1} {}\n{f0} => {f1}\n", b64(&record));
+    let mut rotated = 0;
+    for cut in 0..=whole.len() {
+        let read = crate::successors::read(&whole.as_bytes()[..cut]);
+        let held = read.records.get(&f0);
+        assert!(held.is_none_or(|r| *r == record), "cut at {cut}");
+        assert_eq!(
+            read.rotated.contains_key(&f0),
+            held.is_some(),
+            "cut at {cut}"
+        );
+        rotated += held.is_some() as usize;
+    }
+    assert!(rotated > 0);
+    let noted = format!("{whole}{f0} => record {f1} kept\n");
+    assert!(crate::successors::read(noted.as_bytes()).records.is_empty());
+    let (first, _) = whole.split_once('\n').unwrap();
+    for other in [
+        first.to_owned(),
+        first.replace(&f1.to_string(), &f2.to_string()),
+    ] {
+        let read = crate::successors::read(format!("{other}\n{f0} => {f2}\n").as_bytes());
+        assert_eq!(read.rotated[&f0].0, f2);
+        assert!(read.records.is_empty());
+    }
 }
 
 /// Whether the filesystem the tests write to folds case.

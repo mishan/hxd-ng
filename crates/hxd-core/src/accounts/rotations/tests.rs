@@ -120,7 +120,7 @@ fn make(w: &World, act: &Act) -> bool {
         }
         Act::Move => match w.accounts.unfinished(None).first() {
             Some((from, _)) if w.core.rotation_written(&w.accounts, from) => {
-                w.accounts.rotation_moved(from)
+                w.core.rotate_committed(&w.accounts, from, false).is_ok()
             }
             _ => false,
         },
@@ -304,18 +304,6 @@ fn a_commitment_waits_behind_no_rotation() {
     assert!(rotating.join().unwrap());
 }
 
-/// A rotation whose moves could not be noted is still to finish.
-#[test]
-fn a_move_the_store_refuses_to_note_is_made_again() {
-    let w = world();
-    assert!(w.accept(1, 2, None));
-    w.failing.fail.store(1, Ordering::SeqCst);
-    assert!(w.accounts.rotation_moved(&key(1)));
-    assert_eq!(w.accounts.unfinished(None), [(key(1), key(2))]);
-    assert!(w.accounts.rotation_moved(&key(1)));
-    assert!(w.accounts.unfinished(None).is_empty());
-}
-
 /// A rotation into a key whose own commitment the store refused waits for
 /// it: on file alone, a restart would leave the key with none, and a
 /// rotation's successor is given no other.
@@ -373,6 +361,87 @@ fn a_key_rotated_away_takes_no_commitment() {
     assert_eq!(w.accounts.anchor(&key(1)), None);
     let restarted = on(w.db.clone()).accounts;
     assert!(restarted.accept_rotation(&key(1), &key(2), None, None));
+}
+
+/// A rotation's successor is anchored by that rotation's `next` or not at
+/// all: a card's commitment for it is taken neither before a restart nor
+/// after, and a key anchored already is a successor only to the same key.
+#[test]
+fn a_successor_is_anchored_by_its_rotations_next_alone() {
+    let w = world();
+    assert!(w.accept(1, 2, Some(3)) && w.accept(7, 6, None));
+    w.accounts.commit_anchor(&key(2), key(6));
+    w.accounts.commit_anchor(&key(6), key(3));
+    w.accounts.commit_anchor(&key(8), key(6));
+    let db = w.db.clone();
+    for w in [on(db.clone()), w] {
+        let anchors = [2, 6].map(|n| w.accounts.anchor(&key(n)));
+        assert_eq!(anchors, [Some(key(3)), None]);
+        assert!(!w.accept(9, 8, None) && !w.accept(10, 8, Some(3)));
+    }
+    assert!(on(db).accept(11, 8, Some(6)));
+}
+
+/// One predecessor to a key, whatever `next` a second brings; none into a
+/// key rotated away; and one from an anchored key to its anchor alone.
+#[test]
+fn a_rotation_is_refused_for_what_its_keys_are_already() {
+    let w = world();
+    assert!(w.accept(1, 2, None) && w.accept(3, 4, Some(5)));
+    for next in [None, Some(5)] {
+        assert!(!w.accept(9, 2, next) && !w.accept(9, 4, next), "{next:?}");
+        assert!(!w.accept(9, 1, next) && !w.accept(4, 9, next), "{next:?}");
+    }
+    assert_eq!(w.accounts.rotated_to(&key(9)), None);
+    assert!(w.accept(4, 5, None), "onward to the commitment");
+}
+
+/// Commitments stop at the ceiling, rotations do not: one not saved would
+/// lock its person out under both keys at the next restart.
+#[test]
+fn a_full_table_of_commitments_still_saves_a_rotation() {
+    let w = world();
+    let full = (0..MAX_ANCHORS as u32).map(|n| {
+        let mut identity = [0xff; 32];
+        identity[..4].copy_from_slice(&n.to_be_bytes());
+        TxPart::Anchor {
+            identity,
+            successor: key(9),
+            via_next: false,
+        }
+    });
+    w.accounts.put(full.collect());
+    w.accounts.commit_anchor(&key(5), key(6));
+    assert_eq!(w.accounts.anchor(&key(5)), None, "full");
+    assert!(w.accept(1, 2, Some(3)));
+    let restarted = on(w.db).accounts;
+    assert_eq!(restarted.rotated_to(&key(1)), Some(key(2)));
+    assert_eq!(restarted.anchor(&key(2)), Some(key(3)));
+}
+
+/// What an operator is told an unfinished rotation waits for.
+#[test]
+fn an_unfinished_rotation_says_what_it_waits_for() {
+    let w = moving(1);
+    let yan = account_parts("yan", crate::AccessBits::empty(), Some(key(4)));
+    w.accounts.put(yan);
+    let told = |w: &World| -> Vec<_> {
+        (w.accounts.unfinished_rotations().into_iter())
+            .map(|r| (r.from[0], r.to[0], r.login, r.taken_by, r.behind))
+            .collect()
+    };
+    let (alice, yans) = (Some("alice".to_owned()), Some("yan".to_owned()));
+    assert!(w.accept(1, 2, None));
+    assert_eq!(told(&w), [(1, 2, alice.clone(), None, false)]);
+    assert!(w.accept(2, 3, None));
+    let behind = (1, 3, alice.clone(), None, true);
+    assert_eq!(told(&w), [(2, 3, None, None, false), behind]);
+    assert!(w.accept(3, 4, None));
+    assert_eq!(told(&w)[2], (1, 4, alice, yans, true));
+
+    let w = moving(2).half_done(Some("alice"));
+    let own = told(&w).remove(0);
+    assert_eq!(own.3, None, "its own account is not in its way");
 }
 
 /// `alice` linking `links`, on a core keeping mail, friendships and bans,

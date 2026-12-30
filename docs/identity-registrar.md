@@ -1259,8 +1259,8 @@ out permanently, so the server takes nobody's word for it.
 
 On acceptance: the account link, bans, reserved name, block-list entries,
 stored mail, news subscriptions and authorship, and an avatar keyed on
-the predecessor's fingerprint move to the successor; the predecessor's fingerprint is written to the same durable
-file as anchors (`[identity] successors`) as *rotated to X*; the
+the predecessor's fingerprint move to the successor; the predecessor's fingerprint is written where the anchors
+are durably kept as *rotated to X*; the
 predecessor's cached cards and certificates are dropped; both
 fingerprints are logged. A later `auth` by the predecessor is refused
 `rotated`. The rotation's `next`, if present, is anchored as the
@@ -1320,16 +1320,12 @@ successor, or, where the successor has itself rotated away (`B => C`
 accepted before `A => B` was held), the end of its rotations, `C`,
 since `B` is refused `rotated` too. What else the server keeps stays
 with the predecessor's key.
-hxd-ng writes a rotation's `next` in `[identity] successors` as a line
-of its own, and drops, with a warning at load, any other anchor a
-successor has there, such as one an older build took from its card, and
-any anchor of a key that is the successor of two rotations, as a file
-an older build wrote may hold. A held rotation is the line
-`<predecessor> => <successor> held`. A build from before held
-rotations reads it as malformed and drops it when it compacts the
-file, admitting the predecessor again as it would have; a build that
-holds them holds it again at the next fetch of the registrar's records
-that publish it.
+hxd-ng writes a rotation's `next` in the commit that accepts the rotation,
+and takes no other commitment for a successor. The file an earlier build
+kept these in (`[identity] successors`) is imported with a warning for any
+other anchor a successor has there, such as one taken from its card, and
+any anchor of a key that is the successor of two rotations: each is
+dropped.
 
 ### 7.5 Standing and probation
 

@@ -3460,7 +3460,9 @@ async fn a_rotation_listed_beside_a_floor_is_told_as_a_rotation() {
 
     // Lists held past their lifetime, the registrar gone, and the
     // rotation not taken here yet: still a rotation, not `denied`.
-    std::fs::remove_file(there.join("successors")).unwrap();
+    let db = rusqlite::Connection::open(there.join("server.db")).unwrap();
+    let forgotten = db.execute("DELETE FROM identity_rotation_state", []);
+    assert_eq!(forgotten, Ok(1));
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let nowhere = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
@@ -4700,15 +4702,11 @@ async fn a_registrars_rotation_into_a_key_anchored_elsewhere_refuses_the_old_key
     );
     let alice = hxd::account_at(there.join("accounts"), "alice").unwrap();
     assert_eq!(alice.identity.fingerprint, Some(old.fingerprint().0));
-    let file = std::fs::read_to_string(there.join("successors")).unwrap();
-    assert!(
-        file.contains(&format!(
-            "{} => {} held",
-            old.fingerprint(),
-            new.fingerprint()
-        )),
-        "{file}"
-    );
+    use hxd_core::account_store::{AccountStore, RotationState};
+    let store = hxd_store_sqlite::SqliteStore::open_read_only(there.join("server.db")).unwrap();
+    let kept = &store.load().unwrap().rotations[&old.fingerprint().0];
+    assert_eq!(kept.successor, new.fingerprint().0);
+    assert_eq!(kept.state, RotationState::Held);
 }
 
 #[tokio::test]

@@ -234,9 +234,8 @@ pub struct Accounts {
     /// Held from a write's read of the view through its install, so a
     /// rehash at a login does not move a generation a write decided on.
     writes: TimedMutex<()>,
-    /// Held over the commit that writes a commitment or notes a rotation
-    /// moved, so none is written twice. A rotation's own is written under
-    /// `Core::friend_writes`.
+    /// Held over the commit that writes a commitment, so none is written
+    /// twice. A rotation's own is written under `Core::friend_writes`.
     anchor_writes: TimedMutex<()>,
     unwritten: Mutex<rotations::Unwritten>,
     /// The logins whose secret did not open, said once a run each.

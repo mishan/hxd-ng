@@ -846,7 +846,7 @@ section because hxd-ng has one profile and one switch.
 | `[identity] trtp_login` | `verify` | `verify` or `trust`; see §8.3 |
 | `[identity] classic_hosts` | empty | The `host:port` names the classic ports answer as, each with its port, apart from the ng port's `hosts`: what Get Device Challenge signs for, on the listener whose port each names, a request naming that port even where it is 80 or 443 (`proposals/portable-friends.md` §3); two that differ only in 80 and 443 are refused at startup. Empty, no classic session proves a device, and capability bit 14 is not confirmed |
 | `[identity] classic_proof` | `any` | `any` or `encrypted`: `encrypted` refuses Prove Device on a session `hotline-ng-auth.md` §8 does not count encrypted, which leaves the TLS port and a HOPE cipher |
-| `[identity] successors` | `identity-successors` | Where §3.4 successor commitments are kept, for the identities §13 says get one. `""` keeps them in the card cache only, which a restart forgets — and so does enough traffic to evict the card. Making the caches forget is the attack the commitment exists to stop |
+| `[identity] successors` | `identity-successors` | The file an earlier build kept §3.4 successor commitments in, for the identities §13 says get one, imported once into the core file, which keeps them now. `""` keeps them in the card cache only, which a restart forgets — and so does enough traffic to evict the card. Making the caches forget is the attack the commitment exists to stop |
 | `[identity] revocation_max_age` | `3600` | How long a fetched record list is current: the smaller of this and the list's own `expires` (`identity-registrar.md` §7.2). Lists are kept in the moderation store's database when there is one, so a restart still has them |
 | `[identity] revocation_stale` | `cached` | `cached`, `guest`, `deny`: what §5.2 step 4 does when the registrar is unreachable and the cache is past its lifetime, or holds nothing (`identity-registrar.md` §7.2); a held list that does not verify is refused `denied` whatever this says |
 | `[identity] frozen` | `deny` | `deny`, `guest`: what a frozen identity is admitted as (`identity-registrar.md` §7.3) |
@@ -886,12 +886,10 @@ to run on a server that also serves the legacy port.
 - The successor commitment of §3.4 must outlive the process. A server that
   holds it only in memory hands an attacker "restart the server" as the
   way to move it, which is exactly the attack the commitment exists to
-  stop. hxd-ng writes `[identity] successors`, one line per identity,
-  appended and compacted at load rather than rewritten per insert; a
-  rotation it accepts is a line there too, `<predecessor> => <successor>`,
-  and its `next` a line `<successor> = next <commitment>`, the only line
-  a rotation's successor is anchored by; its record, until what it moves
-  has moved, `<predecessor> => record <successor> <record>`.
+  stop. hxd-ng keeps a row for each in its core file, and a rotation it
+  accepts in the same file, written in one commit with its record and
+  with its `next`, the only commitment a rotation's successor is anchored
+  by.
 - **Who gets anchored.** Only an identity with *standing* on this server:
   one with an account here (linked or created) or an attestation the
   server accepted. Anchoring every card that ever authenticated
