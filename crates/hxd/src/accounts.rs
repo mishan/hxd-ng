@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use hl_identity::Fingerprint;
 use hxd_auth_file::FileAuth;
 use hxd_core::access::{self, AccessBits};
 use hxd_core::account::FIELD_MAX_CHARS;
@@ -91,13 +92,18 @@ pub(crate) fn readers(config: &Config) -> Result<crate::Backends, String> {
     if !in_store(config)? {
         return Ok(crate::backends(Arc::new(backend(config)?)));
     }
+    Ok(crate::backends(stored(config)?))
+}
+
+/// The core file's accounts, opened read-only.
+fn stored(config: &Config) -> Result<Arc<Accounts>, String> {
     let core = crate::store::core_path(config);
     let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", core.display());
     let store = SqliteStore::open_read_only(&core).map_err(|e| failed(&e))?;
     let hasher = Arc::new(Hasher::new().map_err(|e| failed(&e))?);
     let reserved = config.system.as_ref().map(|s| s.login.as_str());
     let accounts = Accounts::open(Arc::new(store), hasher, 1, 0, None, reserved);
-    Ok(crate::backends(Arc::new(accounts.map_err(|e| failed(&e))?)))
+    Ok(Arc::new(accounts.map_err(|e| failed(&e))?))
 }
 
 /// The directory alone, for a reader that needs no roles: on the files,
@@ -200,6 +206,37 @@ pub fn list(config: &Config) -> Result<String, String> {
         })
         .collect::<Vec<_>>()
         .join("\n"))
+}
+
+/// `hxd identity rotations`: each rotation on file that has not moved, and
+/// why.
+pub fn rotations(config: &Config) -> Result<String, String> {
+    if crate::import::successors_file(config).is_none() {
+        return Ok("rotations are off: [identity] successors names no file".into());
+    }
+    if !in_store(config)? || crate::import::successors_due(config)? {
+        return Err(crate::import::import_due(&crate::store::core_path(config)));
+    }
+    let lines: Vec<String> = (stored(config)?.unfinished_rotations().into_iter())
+        .map(|r| {
+            let (from, to) = (Fingerprint(r.from), Fingerprint(r.to));
+            let whose = r.login.map(|l| format!(" ({l})")).unwrap_or_default();
+            let why = match r.taken_by {
+                Some(other) => {
+                    format!("waiting: {other} links {to}; it moves once {other} is unlinked")
+                }
+                None if r.behind => {
+                    "waiting: it lands through another rotation that has not moved".into()
+                }
+                None => "pending: a running server moves it within a minute".into(),
+            };
+            format!("{from}{whose} -> {to}\n  {why}")
+        })
+        .collect();
+    Ok(match lines.is_empty() {
+        true => "no rotation on file is waiting to move".into(),
+        false => lines.join("\n"),
+    })
 }
 
 /// `hxd account show <login>`: the account as it resolves, and the keys

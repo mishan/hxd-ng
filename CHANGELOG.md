@@ -36,6 +36,32 @@ as AGENTS.md's "Releasing" describes it.
   bans, reports and news in the core file as well as every account
   change.
 
+- Docker: reload with `docker exec hxd-ng sh -c 'kill -HUP 1'`, not
+  `docker kill -s HUP`, as the docs said: after that one Docker does not
+  restart the container if it crashes or the host reboots. Correct a
+  certbot hook copied from there; a container already reloaded that way
+  is mended by `docker restart hxd-ng`.
+
+- Identity successor commitments and key rotations are now kept in the
+  core file. The first start imports the file `[identity] successors`
+  names and renames it `<file>.imported`; the setting stays as where to
+  find it, and `""` still turns both off. A line in it that is not valid
+  text refuses the start and is named, the accounts not imported either: correct or
+  delete it and start again. To roll back, as above, move it back to its
+  own name too, and restore the core file from the backup before
+  upgrading again: a core file that has imported it once reads it no
+  more. Until the import, the commands that write accounts exit
+  75, as above.
+
+- A key rotation now moves whole or not at all: the account's link, mail,
+  blocks and bans in one commit, and news, avatar and reactions right
+  after. One onto a key another account links moves nothing but the
+  bans, which refuse that key at once, until that account is unlinked, where its mail and blocks used to go to the other
+  account; one an earlier release left that way is picked up again. New:
+  `hxd identity rotations` lists the rotations that have not moved and
+  what each waits for. A rotation past the 16,384 the file could hold is
+  now saved, where the next restart forgot it.
+
 - SIGHUP no longer reloads accounts or roles, and an account or roles
   file edited by hand is not read: the files are read only by the
   first start's import, and every change after it goes through `hxd

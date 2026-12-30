@@ -231,6 +231,8 @@ enum Command {
         what: hxd::RevokeWhat,
         lift: bool,
     },
+    /// `identity rotations`.
+    IdentityRotations,
     /// `identity successor (<path> | --from <path>) [--replace]`.
     IdentitySuccessor {
         path: PathBuf,
@@ -430,6 +432,7 @@ hxd [--config …] news-reindex\n  \
 hxd [--config …] news feeds\n  \
 hxd [--config …] push rekey\n  \
 hxd [--config …] identity revoke <fingerprint> [--device] [--lift]\n  \
+hxd [--config …] identity rotations\n  \
 hxd [--config …] identity successor (<path> | --from <path>) [--replace]\n  \
 hxd [--config …] identity handover <successor-key> [--next <path>]\n  \
 hxd [--config …] registrar freeze <fingerprint> [--lift]\n  \
@@ -490,6 +493,8 @@ revoked_identities in the config file, or with --device a device's to\n\
 revoked_devices; --lift takes it out again. Nothing changes in a running\n\
 server until it is sent SIGHUP (`systemctl reload`), which ends every\n\
 session the key holds.\n\n\
+`identity rotations` lists each key rotation accepted here that has not\n\
+moved its account and mail to the new key yet, and what it waits for.\n\n\
 `identity successor` makes the key the server key will be handed over\n\
 to, writes its private key to <path>, which must not be beside the\n\
 config file or the server key, and the public key to [identity]\n\
@@ -976,9 +981,12 @@ fn parse_args() -> Result<(PathBuf, Command, bool), String> {
             },
             lift,
         },
-        ["identity", "successor" | "handover", ..] if fingerprint.is_some() || dry_run => {
+        ["identity", "successor" | "handover" | "rotations", ..]
+            if fingerprint.is_some() || dry_run =>
+        {
             return Err("--fingerprint and --dry-run belong to `inbox purge`".to_string())
         }
+        ["identity", "rotations"] => Command::IdentityRotations,
         ["identity", "successor", out] if from.is_none() => Command::IdentitySuccessor {
             path: PathBuf::from(out),
             existing: false,
@@ -1281,6 +1289,10 @@ async fn main() {
                 let said =
                     hxd::handover::successor(&config, &config_path, path, *existing, *replace)?;
                 println!("{said}");
+                return Ok(());
+            }
+            Command::IdentityRotations => {
+                println!("{}", hxd::accounts::rotations(&config)?);
                 return Ok(());
             }
             Command::IdentityHandover { successor, next } => {

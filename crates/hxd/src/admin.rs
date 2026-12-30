@@ -1128,7 +1128,7 @@ fn no_core(core: &Path) -> String {
 pub const IMPORT_DUE: i32 = 75;
 
 /// How the answer that the import is due begins.
-pub const IMPORT_DUE_TEXT: &str = "the accounts are not imported yet";
+pub const IMPORT_DUE_TEXT: &str = "the files of an earlier build are not imported yet";
 
 /// `op` made on the core file with no server, holding `_lock`: checked
 /// read-only first, so a file an older server may still run on is
@@ -1154,7 +1154,7 @@ fn direct(config: &Config, op: &Op, _lock: std::fs::File) -> Result<String, Stri
     let accounts = Arc::new(crate::import::open(
         config,
         store.clone(),
-        crate::import::Stop::Never,
+        crate::import::Stop::BeforeImport,
     )?);
     let core = Core::new().with_admin(accounts.clone());
     let core = match &config.inbox {

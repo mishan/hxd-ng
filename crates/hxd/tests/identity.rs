@@ -3043,21 +3043,26 @@ async fn trtp_login_trust_uses_the_linked_account_whatever_the_client_types() {
     assert_eq!(row["admin"], true, "{row}");
 }
 
+/// Whether the server holds a successor commitment of `p`'s.
+fn anchored(ctx: &NgCtx, p: &Person) -> bool {
+    let accounts = ctx.core.accounts().unwrap();
+    accounts.anchor(&p.id.fingerprint().0).is_some()
+}
+
 #[tokio::test]
 async fn a_successor_commitment_survives_a_restart() {
     // A commitment only this process remembers hands the attacker
     // "restart the server" as the way to move it.
     let dir = tempfile::tempdir().unwrap();
-    let anchors = dir.path().join("successors");
     // `create`, so the identity has an account here and therefore the
     // standing an anchor asks for (§3.4, §13).
     let cfg = || IdentityConfig {
-        anchors: Some(hxd_ng_session::AnchorsIn::File(anchors.clone())),
+        anchors: true,
         new_accounts: hxd_ng_session::NewAccounts::Create,
         unattested: hxd_ng_session::Unattested::Allow,
         ..Default::default()
     };
-    let (_legacy, ng, _ctx) =
+    let (_legacy, ng, ctx) =
         start_server_with(dir.path(), cfg(), hxd_session::TrtpLogin::Verify).await;
     let id = IdentityKey::from_seed(&[28; 32]);
     let dev = DeviceKey::from_seed(&[128; 32]);
@@ -3078,19 +3083,16 @@ async fn a_successor_commitment_survives_a_restart() {
     let a = try_authenticate(ng, &p, json!({})).await;
     assert_eq!(a.status, 200, "{}", String::from_utf8_lossy(&a.body));
     assert_eq!(a.json()["outcome"], "created");
-    assert!(anchors.exists(), "the commitment must reach disk");
+    assert!(anchored(&ctx, &p), "the commitment is taken");
 
-    // A second server over the same directory — a restart, in effect.
+    // A second server on what the first has on disk: a restart, in effect.
     let dir2 = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir2.path()).unwrap();
-    let cfg2 = IdentityConfig {
-        anchors: Some(hxd_ng_session::AnchorsIn::File(anchors.clone())),
-        new_accounts: hxd_ng_session::NewAccounts::Create,
-        unattested: hxd_ng_session::Unattested::Allow,
-        ..Default::default()
-    };
+    let db = rusqlite::Connection::open(dir.path().join("core.db")).unwrap();
+    let copy = dir2.path().join("core.db");
+    db.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
     let (_l2, ng2, _c2) =
-        start_server_with(dir2.path(), cfg2, hxd_session::TrtpLogin::Verify).await;
+        start_server_with(dir2.path(), cfg(), hxd_session::TrtpLogin::Verify).await;
     let moved = Person {
         id: IdentityKey::from_seed(&[28; 32]),
         dev: DeviceKey::from_seed(&[128; 32]),
@@ -3100,15 +3102,6 @@ async fn a_successor_commitment_survives_a_restart() {
     let r = try_authenticate(ng2, &moved, json!({})).await;
     assert_eq!(r.status, 401, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["error"], "bad_card");
-
-    // Two lines only — the header and one anchor — and the identity
-    // that never came back added nothing.
-    let text = std::fs::read_to_string(&anchors).unwrap();
-    assert_eq!(
-        text.lines().filter(|l| !l.starts_with('#')).count(),
-        1,
-        "{text}"
-    );
 }
 
 #[tokio::test]
@@ -3119,12 +3112,11 @@ async fn an_identity_with_no_standing_here_is_not_anchored() {
     // per key, forever. An anchor protects a relationship; a key with
     // no account and no attestation here has none yet.
     let dir = tempfile::tempdir().unwrap();
-    let anchors = dir.path().join("successors");
     let cfg = IdentityConfig {
-        anchors: Some(hxd_ng_session::AnchorsIn::File(anchors.clone())),
+        anchors: true,
         ..Default::default()
     };
-    let (_legacy, ng, _ctx) =
+    let (_legacy, ng, ctx) =
         start_server_with(dir.path(), cfg, hxd_session::TrtpLogin::Verify).await;
     let id = IdentityKey::from_seed(&[31; 32]);
     let dev = DeviceKey::from_seed(&[131; 32]);
@@ -3141,7 +3133,7 @@ async fn an_identity_with_no_standing_here_is_not_anchored() {
     let auth = try_authenticate(ng, &p, json!({})).await;
     assert_eq!(auth.status, 200, "{}", String::from_utf8_lossy(&auth.body));
     assert_eq!(auth.json()["outcome"], "unattested_guest");
-    assert!(!anchors.exists(), "a guest key must not write an anchor");
+    assert!(!anchored(&ctx, &p), "a guest key must not write an anchor");
 
     // The commitment still holds for this run, from the card cache.
     let mut moved = Card::new(&p.id, "Passer-by", now() + 1);
@@ -3165,16 +3157,15 @@ async fn a_handle_too_young_for_the_policy_is_not_anchored() {
     // anchor table, after which the identities the commitment is for
     // stop being anchored.
     let dir = tempfile::tempdir().unwrap();
-    let anchors = dir.path().join("successors");
     let reg = ServerKey::from_seed(&[0x37; 32]);
     let mut cfg = IdentityConfig {
-        anchors: Some(hxd_ng_session::AnchorsIn::File(anchors.clone())),
+        anchors: true,
         min_attestation_age: 86_400,
         unattested: hxd_ng_session::Unattested::Guest,
         ..Default::default()
     };
     cfg.registrar_keys.insert("hl.example".into(), reg.public());
-    let (_legacy, ng, _ctx) =
+    let (_legacy, ng, ctx) =
         start_server_with(dir.path(), cfg, hxd_session::TrtpLogin::Verify).await;
 
     let mut p = person(37, "Registered This Morning");
@@ -3200,7 +3191,7 @@ async fn a_handle_too_young_for_the_policy_is_not_anchored() {
     assert_eq!(auth.json()["handle"], "fresh@hl.example");
     assert_eq!(auth.json()["outcome"], "unattested_guest");
     assert!(
-        !anchors.exists(),
+        !anchored(&ctx, &p),
         "a handle below the age floor is not standing"
     );
 
@@ -3224,7 +3215,7 @@ async fn a_handle_too_young_for_the_policy_is_not_anchored() {
     let auth = try_authenticate(ng, &old, json!({})).await;
     assert_eq!(auth.status, 200, "{}", String::from_utf8_lossy(&auth.body));
     assert_eq!(auth.json()["outcome"], "guest");
-    assert!(anchors.exists(), "an accepted attestation is standing");
+    assert!(anchored(&ctx, &old), "an accepted attestation is standing");
 }
 
 #[tokio::test]

@@ -335,9 +335,9 @@ CREATE TABLE identity_rotation_state (
   -- the login a finishing one's link had gone to, at its import
   login       TEXT CHECK (login IS NULL OR state = 4)
 ) WITHOUT ROWID;
--- One rotation into a key that moves, as Anchors::rotate refuses a
+-- One rotation into a key that moves, as accept_rotation refuses a
 -- second; a held one is what `hold` records when rotate refused a
--- second into a successor, and Anchors::load leaves held ones out of
+-- second into a successor, and the import leaves held ones out of
 -- the same check, so they are left out here.
 CREATE UNIQUE INDEX identity_rotation_state_into
   ON identity_rotation_state (successor) WHERE state <> 2;
@@ -387,13 +387,14 @@ A rotation is unfinished while it is pending; *waiting*, one kept from
 moving because another account links the key it lands on; or *finishing*,
 one the import found pending with nobody linking its predecessor, whose
 link had moved, or never was (`login` is the account it went to), under a
-build that kept rotations in the successors file. Any of the three can move or wait; only the import makes
+build that kept rotations in the successors file. One that build noted
+moved whose predecessor an account still links left that account behind,
+and is imported as one pending. Any of the three can move or wait; only the import makes
 one finishing. The successors file is imported apart from the accounts,
 which earlier builds imported without it, in one commit with
-`successors_imported`. That import, the anchors and rotations served
-from these rows (`hxd_core::accounts::rotations`) and §7.2's one commit
-that moves a rotation (`Core::rotate_committed`) are built and tested,
-and off (`Config::rotations_in_store`).
+`successors_imported`. The anchors and rotations are served from these
+rows (`hxd_core::accounts::rotations`), and `Core::rotate_committed` is
+§7.2's one commit that moves a rotation.
 
 The existing `identity_rotation` table (the records `keep_rotation_record`
 keeps) is unchanged; a record now goes there in the same transaction that
@@ -1268,7 +1269,7 @@ with no link is open to the empty password (the guest, a kiosk), as now.
 *linked* to one login; *orphaned* (`friend_orphaned` row: unlinked since,
 retire owed); *rotated away* (a rotation from it, pending, moved or
 held). Linked and rotated-away hold together in two cases, as today: the successor was already linked to another account, so the
-predecessor's link is left for the operator (`rotate_link`'s refusal),
+predecessor's link is left until that account gives the key up (§7.2),
 refused with its key; and when the rotation is held, which moves
 nothing, the link included. Linked and rotated-away-pending hold until the
 move (§7.2); held refuses the key for good and moves nothing.
@@ -1630,7 +1631,7 @@ server is serving from, and that server holds no lock to stop it. A
 direct-mode CLI that finds `imported` unset refuses with "start the
 server once to import the accounts", with one exception: a store file
 this very command created, with no accounts directory, roles file,
-or (from slice 7, which imports it) successors file present to import,
+or successors file present to import,
 which
 it may bootstrap and mark imported (the Docker entrypoint's fresh
 volume). The server takes the same latch only on the same terms, so a
@@ -1701,17 +1702,19 @@ mailbox is keyed as before. A differential test checks it (§14).
 | The reserved system login's file | no way in | skip, warn |
 | An `@`-login | logs in, no editor touches it | import; editors still refuse `@`-logins |
 | Not `*.toml`, not a regular file, invalid login | not an account | ignore |
-| Successors: malformed line, non-UTF-8 bytes | skipped with a warning | the same |
+| Successors: malformed line | skipped with a warning | the same |
+| Successors: a line that is not UTF-8 | skipped with a warning | refuse, naming the line: a rotation it held would be forgotten for good and its key let in |
+| Successors: a rotation moved, its predecessor still linked (another account had the key it lands on) | nothing more moves | imported *waiting*, or pending where nobody links that key now, with a warning, so it lands once that account gives the key up; left moved in a loop of rotations, where it would wait for itself |
 | Successors file unreadable (absent aside) | no anchor is loaded, and none written, for the run | refuse: imported empty, every anchor would be forgotten for good |
 | `find_or_create_linked`'s login choice | skips tombstoned logins | after slice 6, needs no skip: a login whose delete's jobs are queued may be taken, the new account queuing behind them; until then the store passes a held login over, as the files pass a tombstone's (§17, 5a-2 part 3) |
 | Successors: a record whose rotation is not on file | dropped | the same |
-| Successors: a rotation pending | finished by the next tick | imported pending, *finishing* where nobody links its predecessor any more, or *waiting* where another account links the key it lands on (§4.2) |
+| Successors: a rotation pending | finished by the next tick | imported pending, or *finishing* where nobody links its predecessor any more (§4.2) |
 | Successors: the core file holds a commitment or a rotation the file does not say, taken by a start that did not find it | - | refuse, with the lines that say it: the file might have refused it. The operator puts all those lines in the file, or, where one is wrong or the file cannot say it (a commitment a rotation's successor may not have), puts back an older core file. What the file does say is not written again |
 | Successors: a record not yet kept | kept by a later finish | written to `identity_rotation` in the import |
 | Tombstone that reads | finished by the tick | its core purge in the import's transaction, and jobs for its separate-store purges, replayed before the stores serve (§4.4) |
 | A fingerprint spelled other than canonically (Crockford's `o`, `i`, `l`) | parses, but the lookup compares text, so the identity does not reach the account, while the account's mailbox is keyed by the key | refuse, giving the canonical spelling to rewrite it as: linked, the identity would reach an account it does not; unlinked, its mail and relationships would be keyed by nobody |
 | `raw_bits` or `raw_deny` of 64 or more | ignored | dropped with a warning |
-| Successors: anchors and rotations | `Anchors::load` reconciles `next` anchors, two rotations into one key and held rotations | the same reconciliation, by the reader `Anchors::load` reads with (`hxd_auth_file::successors`) |
+| Successors: anchors and rotations | the load reconciled `next` anchors, two rotations into one key and held rotations | the same reconciliation (`hxd_auth_file::successors`) |
 | Successors: a second rotation into one key, from an older build | both kept, each predecessor refused, the key anchored by neither's `next` | the store holds one live rotation into a key: the first on file imports as it is and each later one held, still refused and moving nothing more, with a warning |
 | Successors: a rotation beside a record `identity_rotation` keeps naming another successor, or a held one beside any kept record (a degraded install) | the file's rotation stands | refuse, naming the predecessor and both successors: the store refuses the step (§17, 3a), and leaving it out would let in a predecessor refused today; the operator fixes the successors file by hand to agree with the record; a held rotation whose kept record names its own successor, which neither a hold nor a live rotation can import, is said to need support |
 
@@ -2415,7 +2418,7 @@ waits for the last.
      `own_keys` names the row's bits in bit order by their canonical
      names, then `raw_bits`, `raw_deny` and `[extra]`, not the file's
      own spelling and order. The successors file is neither read nor renamed: the
-     server reads it until slice 7, which imports it. The import hashes
+     server reads it until 6.4c-2, which imports it. The import hashes
      serially. The differential check now asks `Accounts` itself.
      `build_ctx_on_store` built a server this way for the tests;
      `build_ctx` stays on `FileAuth` until 5c.

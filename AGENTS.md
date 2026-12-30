@@ -86,7 +86,7 @@ been exercised on newer toolchains; CI runs stable.
 | `hxd-testclient` | Scripted clients for the server's own tests: the classic wire over TCP or TLS, framed with the pinned `hxproto` rather than the server's framer and read through a buffer so a timeout cannot cut a frame, with the instant messaging extension's requests built and replies read by `hxproto`'s own (`messaging.rs`), and the ng wire with every event's seq checked as it arrives. Both keep what arrives while they wait for something else. Shared by `hxd-load` and the e2e suites. |
 | `hxd-load` | The load harness (`docs/load-testing.md`): scenarios from TOML — the login storm, public chat, the slow consumer, churn — open-loop, timed from when each thing was due, with the server's invariants checked under load and a JSON report. `hxd-load accounts` writes the accounts churn logs in to. Its `tests/` run each scenario small against a real server. |
 | `hlrelay` | A relay (`docs/hotline-ng-auth.md` §10.2, `docs/relay.md`): discovery, `/trtp` and `/htxf` in front of a classic server that has never heard of Hotline-ng, each socket copied to a TCP connection of its own. Knows nothing about the bytes it carries and does not authenticate. |
-| `hxd` | The binary: config, wiring, the core file and where each store is placed beside it, the one resolver of every store's path, the start's checks of each separate store against the core file, its replay and run ids, the lock a running server holds, and `hxd store recreate` (`store.rs`), the HOPE secrets' key file and `hxd hope clear` (`hope.rs`), the ng sweeper task, the voice media pump, the news feed poller (`feeds.rs`), `HXD_DEBUG` tracing, the operator's commands (`hxd account` in `accounts.rs`, `hxd role` in `roles.rs`, both through the running server's admin socket or direct to the core file in `admin.rs`, `hxd ban` and the rest of moderation in `moderation.rs`, `hxd link` in `link.rs`, `hxd room` and the rooms file in `rooms.rs`, `hxd emoji` in `emoji.rs`, the accounts' import at a core file's first start in `import.rs`, which renames the accounts directory and the roles file `.imported` (SIGHUP reads neither), `hxd identity successor` and `handover` and the files the server key's handovers are served from in `handover.rs`), the classic wire's device proof checked by the ng port's identity state (`device.rs`), and behind the `metrics` feature the recorder `GET /metrics` renders (`metrics.rs`, `docs/metrics.md`). Its `tests/` hold the e2e suites. |
+| `hxd` | The binary: config, wiring, the core file and where each store is placed beside it, the one resolver of every store's path, the start's checks of each separate store against the core file, its replay and run ids, the lock a running server holds, and `hxd store recreate` (`store.rs`), the HOPE secrets' key file and `hxd hope clear` (`hope.rs`), the ng sweeper task, the voice media pump, the news feed poller (`feeds.rs`), `HXD_DEBUG` tracing, the operator's commands (`hxd account` in `accounts.rs`, `hxd role` in `roles.rs`, both through the running server's admin socket or direct to the core file in `admin.rs`, `hxd ban` and the rest of moderation in `moderation.rs`, `hxd link` in `link.rs`, `hxd room` and the rooms file in `rooms.rs`, `hxd emoji` in `emoji.rs`, the accounts' import at a core file's first start in `import.rs`, which renames the accounts directory, the roles file and the identity successors file `.imported` (SIGHUP reads none), `hxd identity successor` and `handover` and the files the server key's handovers are served from in `handover.rs`), the classic wire's device proof checked by the ng port's identity state (`device.rs`), and behind the `metrics` feature the recorder `GET /metrics` renders (`metrics.rs`, `docs/metrics.md`). Its `tests/` hold the e2e suites. |
 
 `tools/ng-client.mjs` is an interactive ng test client (Node 22+, or
 `npm install` in tools/ for the `ws` fallback) — `/drop` exercises
@@ -156,7 +156,7 @@ tick finishing one, an unlink, a link and a rotation from start to end
 hold it), then the rooms' writes, then `rotations`, then
 `friend_writes`, then `ban_writes`, then `flushing`, then
 `pm_reacting`, then, on the store, `Accounts`' `anchor_writes` (a
-commitment written, a rotation noted moved), then its `writes`, which a
+commitment written), then its `writes`, which a
 delete and a change of a link take under `pm_reacting`, then a room's
 serial, then the install lock, then the roster
 or a store (the publication lock read beneath it); nothing holding one of
@@ -408,9 +408,10 @@ Three layers, all `cargo test --workspace`:
   operator's write before the import refused as due and writing no file;
   cases of
   `accounts.rs`, `identity.rs` and `portable_friends.rs` that write
-  accounts run again on it, in each file's `on_store`; and the successors
-  file imported once by a config keeping rotations in the store, which no
-  operator's does yet),
+  accounts run again on it, in each file's `on_store`; and the
+  successors file imported once, a line that is no text or a failed
+  commit importing nothing, and a rotation that left its account behind
+  imported unfinished),
   `accounts.rs` (the 1.5 user editor and the ng `accounts` family: each
   act under its bit, an administrator outranked by an account it would
   touch, an edit keeping the file's comments, a change reaching the

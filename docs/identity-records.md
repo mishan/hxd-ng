@@ -29,7 +29,8 @@ It changes no wire behavior §7 does not already specify.
 - **A registrar ban** (`*@host` in the ban list) matches the one handle
   accepted from a trusted registrar.
 - **Anchors** (`[identity] successors`, identity spec §3.4) are kept and
-  enforced on cards; nothing yet acts on a rotation.
+  enforced on cards; nothing yet acted on a rotation when this was
+  planned.
 - **`hl-identity`** parses and verifies every record kind and the signed
   record list (`Record::parse`, `SignedList::parse`), given the
   registrar's keys; checking a list's entries against the fingerprint
@@ -153,7 +154,7 @@ admission; a device it revoked that must stay out goes in
 identity's own signature, not the registrar's, so it outlives
 untrusting the registrar that published it, and removing every
 registrar too. A rotation this server already took from it, kept in
-the successors file when there is one (§4), still stands: its
+the core file (§4), still stands: its
 predecessor is refused `rotated` after the restart.
 
 What refuses a stolen key at a server that never
@@ -195,22 +196,23 @@ held: the predecessor is refused and nothing moves.
 Once accepted, the predecessor is refused `rotated`, naming the
 successor, at `auth`, and by the core everywhere else a key is checked
 (attach, resume, token redemption), which ends its sessions there and
-then; it is written beside the anchors, so a restart keeps refusing it.
+then; it is written to the core file beside the anchors, so a restart
+keeps refusing it.
 A rotation is learned at the successor's admission, from its own list
 or its request, at the predecessor's, from its list, and by the sweep.
-A rotation the file cannot take (unwritable, or past its ceiling) is
-kept for the run, which refuses the predecessor as one on file does.
-With `successors = ""` there is no file: a predecessor is refused only
+A rotation the store refuses to write moves nothing, refuses the
+predecessor as one on file does, and is written by a later minute's tick.
+With `successors = ""` none is kept: a predecessor is refused only
 while its registrar's records say so, and an `auth` request's rotation
-is never taken, having no anchor to be checked against. A build from
-before rotation reads a rotation line as a malformed anchor and drops it
-when it compacts the file, so going back to one forgets every rotation.
+is never taken, having no anchor to be checked against. The file
+`[identity] successors` names is where an earlier build kept both; the
+first start imports it (`docs/proposals/account-store.md` §11).
 
 What moves to the successor, each in the store that keeps it:
 
 | What | Where |
 |---|---|
-| the account link | the account file's `[identity]`, rewritten with `toml_edit` (`AuthBackend::rotate_link`) |
+| the account link | the account's row |
 | bans | the moderation store: each standing identity ban placed again on the successor |
 | block-list entries | the inbox store |
 | stored mail | the inbox store's mailbox key |
@@ -218,27 +220,30 @@ What moves to the successor, each in the store that keeps it:
 | news authorship | the news store's articles and attachments, with the right to edit and delete them |
 | an avatar kept by fingerprint | the avatar store |
 | push devices | dropped, not moved: the successor has not vouched for them |
-| the anchor | `[identity] successors`, the predecessor written as *rotated to X* |
 
-Each move is idempotent and the whole is retried until it completes,
-since a rotation is seen at whichever of several points comes first and
-a server may stop between two stores: the account link first, then
-what the core keeps (`Core::rotate_identity`), and only when all of it
-has landed is the rotation's line written again ending in `moved`. Until
-then it is retried at each start and at every admission of the key
-it lands on, which is refused, as a server error, until they have: the
-key reached by following the successor's rotations on, whether or not
-their moves have landed, a held one aside. The moves go to that key
-too, and retries nearest it go first. One that lands through a
-rotation whose moves have not all landed, as read under the hold its
-moves are made under, waits and is tried again later, so it never
-takes a key owed to the account of the rotation it passes. Once
-the account link has moved, every session still keyed by the
-predecessor ends, a password login to the account included, so nothing
-is written under the old key afterwards. A key it lands on already
-linked to another account keeps that link, and the predecessor's
-account is left linked to the refused key for the operator, since one
-key cannot hold two accounts.
+The link, the mail, the blocks and the bans move in one commit of the
+core file (`Core::rotate_committed`), which also notes the rotation moved
+and owes each separate store (news, history, avatars, push) the job that
+moves its own part, run by that store's writer. A crash or a refused
+write leaves all of it where it was or all of it moved. Until it has
+moved it is tried again at each start, every minute, and at every
+admission of the key it lands on, which is refused, as a server error,
+until then: the key reached by following the successor's rotations on,
+whether or not they have moved, a held one aside. One that lands through
+a rotation still to move waits for it, so it never takes a key owed to
+the account of the rotation it passes. The commit ends every session
+still keyed by the predecessor, a password login to the account included,
+so nothing is written under the old key afterwards.
+
+A rotation onto a key another account links moves nothing and waits, its
+bans alone placed on that key too. That account goes on logging in with
+it, unless one of those bans now refuses it; the predecessor's account stays, linked to the refused key and
+reached by its password, until the other account is unlinked, and then
+the rotation moves. It waits the same where nobody links the predecessor
+any more, even if the account that links the new key is the same
+person's: unlink that account, which needs a password, wait a minute for
+the move, and link it again. `hxd identity rotations` lists what is unfinished and
+which account it waits for.
 
 What stays as it was is the record: chat history, the moderation
 trail and its reports, and who an image already sent may be shown to

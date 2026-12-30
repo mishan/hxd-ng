@@ -62,11 +62,6 @@ pub struct Config {
     pub limits: LimitsSection,
     #[serde(default)]
     pub paths: PathsSection,
-    /// The identity successors kept in the core file, their file imported
-    /// once ([`import`]): for the tests, until a rotation is one commit.
-    #[doc(hidden)]
-    #[serde(skip)]
-    pub rotations_in_store: bool,
     /// The core file (`store::StoreSection`).
     #[serde(default)]
     pub store: store::StoreSection,
@@ -3472,7 +3467,6 @@ fn revoke_locked(
 
 fn build_identity(
     section: &IdentitySection,
-    rotations_in_store: bool,
     auth: Arc<dyn hxd_core::AuthBackend>,
     core: Arc<Core>,
 ) -> Result<IdentityState, String> {
@@ -3609,11 +3603,7 @@ fn build_identity(
             trtp: section.trtp,
             default_access,
             max_new_accounts_per_hour: Some(section.max_new_accounts_per_hour),
-            anchors: match rotations_in_store {
-                _ if section.successors.as_os_str().is_empty() => None,
-                true => Some(hxd_ng_session::AnchorsIn::Store),
-                false => Some(hxd_ng_session::AnchorsIn::File(section.successors.clone())),
-            },
+            anchors: !section.successors.as_os_str().is_empty(),
             frozen,
             banned_registrars: section
                 .banned_registrars
@@ -4692,13 +4682,8 @@ pub fn build_ng_ctx(
             // this off the reactor.
             legacy.core.set_revocations(section.revocations()?);
             Some(Arc::new(
-                build_identity(
-                    section,
-                    config.rotations_in_store,
-                    legacy.auth.clone(),
-                    legacy.core.clone(),
-                )?
-                .with_registrar(registrar.clone()),
+                build_identity(section, legacy.auth.clone(), legacy.core.clone())?
+                    .with_registrar(registrar.clone()),
             ))
         }
         None => None,

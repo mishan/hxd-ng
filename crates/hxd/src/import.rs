@@ -2,12 +2,8 @@
 //! the first start of a core file imports the accounts directory and the
 //! roles file in one commit and renames them aside, or, with no accounts
 //! directory, makes the guest; every start serves the accounts from the
-//! core file.
-//!
-//! The identity successors file stays the server's, neither read nor
-//! renamed here, unless [`Config::rotations_in_store`] is set, which
-//! nothing but a test sets until a rotation is one commit: today's, run
-//! over the store's rows, would leave one half made unmarked.
+//! core file. The identity successors file is imported the same way, in a
+//! commit of its own: an earlier build imported the accounts without it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,6 +65,10 @@ pub(crate) fn open(
         }
         let origin = meta.get(crate::store::ORIGIN).map(Vec::as_slice);
         let created = origin == Some(crate::store::CREATED.as_bytes());
+        elsewhere(config)?;
+        // Refused now, before the accounts are hashed and their sources
+        // renamed.
+        successors_found(config, &core, stop)?;
         let tx = first(config, &core, created, stop, &hasher, hope.as_ref())?;
         record = tx.parts.iter().find_map(|p| match p {
             TxPart::Meta(MetaKey::Imported, r) => Some(r.clone()),
@@ -85,9 +85,7 @@ pub(crate) fn open(
         record.as_deref().unwrap_or_default(),
         ACCOUNTS_KEPT,
     );
-    if config.rotations_in_store {
-        successors(config, &core, stop)?;
-    }
+    successors(config, &core, stop)?;
     let reserved = config.system.as_ref().map(|s| s.login.as_str());
     let running = accounts::verify_running();
     let waiting = config.server.logins_in_flight;
@@ -100,63 +98,50 @@ pub(crate) fn open(
         .map_err(|e| failed(&e))
 }
 
+/// Whether the next start has a successors file to import.
+pub(crate) fn successors_due(config: &Config) -> Result<bool, String> {
+    let core = crate::store::core_path(config);
+    let meta = hxd_store_sqlite::peek(&core)
+        .map_err(|e| format!("{}: {e}", core.display()))?
+        .meta;
+    Ok(!meta.contains_key(MetaKey::SuccessorsImported.as_str())
+        && successors_file(config).is_some_and(|p| p.symlink_metadata().is_ok()))
+}
+
+/// `[identity] successors`, unless rotations are off.
+pub(crate) fn successors_file(config: &Config) -> Option<&Path> {
+    (config.identity.as_ref())
+        .map(|i| i.successors.as_path())
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
 /// The successors file imported, once, into a core file whose accounts
 /// are in, and renamed aside. With `[identity] successors = ""` rotations
 /// are off, and nothing is imported. With no file there, nothing is noted
-/// either: the server makes one only once it has something to keep, so
+/// either: an earlier build made one only once it had something to keep, so
 /// none may be a volume not mounted, whose file a later start imports.
 fn successors(config: &Config, core: &SqliteStore, stop: Stop) -> Result<(), String> {
-    let Some(path) = (config.identity.as_ref())
-        .map(|i| i.successors.as_path())
-        .filter(|p| !p.as_os_str().is_empty())
-    else {
+    let Some(path) = successors_file(config) else {
         return Ok(());
     };
     let failed =
         |e: &dyn std::fmt::Display| format!("{}: {e}", crate::store::core_path(config).display());
-    let snap = core.load().map_err(|e| failed(&e))?;
     let key = MetaKey::SuccessorsImported;
-    let mut record = snap.meta.get(key.as_str()).cloned();
+    let meta = core.load().map_err(|e| failed(&e))?.meta;
+    let mut record = meta.get(key.as_str()).cloned();
     if record.is_none() {
-        if stop == Stop::BeforeImport {
+        let Some((mut parts, report, found)) = successors_found(config, core, stop)? else {
+            tracing::info!("no identity successors to import: no {}", path.display());
             return Ok(());
-        }
-        // A link counts, whatever it leads to: a volume may not be mounted.
-        if aside(path).symlink_metadata().is_ok() {
-            // Taken as none to import, or as all there is, every commitment
-            // in it would be forgotten.
-            return Err(format!(
-                "{} has imported no identity successors, but {} is there: they were imported into another \
-                 core file, or into this one since it was backed up. Point [store] path at the \
-                 file that holds them, or rename that file back to {} to import it here",
-                crate::store::core_path(config).display(),
-                aside(path).display(),
-                path.display()
-            ));
-        }
-        match path.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::info!("no identity successors to import: no {}", path.display());
-                return Ok(());
-            }
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-            Ok(_) => {}
-        }
-        let not = |e: &dyn std::fmt::Display| {
-            format!("the identity successors were not imported, and their file is as it was:\n{e}")
         };
-        let source = (digest(path)?, absolute(path)?);
-        let (mut parts, report) = import::successors_alone(path, core, &snap, SystemTime::now())
-            .map_err(|refused| not(&refused))?;
         for f in &report {
             tracing::warn!("import: {f}");
         }
-        let found = recorded(&[source])?;
         tracing::info!("importing the identity successors from {}", path.display());
         parts.push(TxPart::Meta(key, found.clone()));
         let expect = Vec::new();
         core.commit(&StoreTx { expect, parts })
-            .map_err(|e| not(&failed(&e)))?;
+            .map_err(|e| successors_refused(&failed(&e)))?;
         if stop == Stop::BeforeRenames {
             return Err("stopped before the renames".into());
         }
@@ -165,6 +150,40 @@ fn successors(config: &Config, core: &SqliteStore, stop: Stop) -> Result<(), Str
     let kept = "ignored, as the identity successors are kept in the core file";
     finish(&[path], &record.unwrap_or_default(), kept);
     Ok(())
+}
+
+fn successors_refused(e: &dyn std::fmt::Display) -> String {
+    format!("the identity successors were not imported, and their file is as it was:\n{e}")
+}
+
+/// The parts that import the successors file as `core` stands, what an
+/// operator is told of it, and what is recorded of the file; `None` with
+/// no file there.
+type SuccessorsFound = Option<(Vec<TxPart>, Vec<import::Finding>, Vec<u8>)>;
+
+fn successors_found(
+    config: &Config,
+    core: &SqliteStore,
+    stop: Stop,
+) -> Result<SuccessorsFound, String> {
+    let Some(path) = successors_file(config) else {
+        return Ok(None);
+    };
+    successors_elsewhere(config, path)?;
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(_) if stop == Stop::BeforeImport => {
+            return Err(import_due(&crate::store::core_path(config)))
+        }
+        Ok(_) => {}
+    }
+    let source = (digest(path)?, absolute(path)?);
+    let snap =
+        (core.load()).map_err(|e| format!("{}: {e}", crate::store::core_path(config).display()))?;
+    let (parts, report) = import::successors_alone(path, core, &snap, SystemTime::now())
+        .map_err(|e| successors_refused(&e))?;
+    Ok(Some((parts, report, recorded(&[source])?)))
 }
 
 /// What the import records of `sources`, each still as its digest says.
@@ -195,7 +214,6 @@ fn first(
     let dir = &config.paths.accounts;
     let roles = &config.roles.file;
     let core_path = crate::store::core_path(config);
-    elsewhere(config)?;
     // Each source as found before it is read, and held to it after, so
     // what is recorded, and renamed aside, is what was imported.
     // A command's start reads no source, so it digests none either.
@@ -266,6 +284,9 @@ fn first(
 pub(crate) fn may_bootstrap(config: &Config) -> Result<(), String> {
     named(config)?;
     elsewhere(config)?;
+    if let Some(path) = successors_file(config) {
+        successors_elsewhere(config, path)?;
+    }
     if sources_present(config) {
         return Err(import_due(&crate::store::core_path(config)));
     }
@@ -321,12 +342,37 @@ fn elsewhere(config: &Config) -> Result<(), String> {
     }
 }
 
-/// Whether a source the import reads is there to read: the successors
-/// file is not one until the anchors move into the store (§17, slice 7).
+/// Refused with an imported successors file beside a core file that has
+/// imported none: taken as none to import, or as all there is, every
+/// commitment in it would be forgotten. A link counts, whatever it leads
+/// to: a volume may not be mounted.
+fn successors_elsewhere(config: &Config, path: &Path) -> Result<(), String> {
+    let aside = aside(path);
+    if aside.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let (from, to) = (aside.display(), path.display());
+    let here = match path.symlink_metadata() {
+        Err(_) => format!("rename that file back to {to} to import it here"),
+        Ok(_) => format!(
+            "to import them here, put the lines of both files in {to}, those of {from} first, \
+             and move {from} away: each holds what the other does not"
+        ),
+    };
+    Err(format!(
+        "{} has imported no identity successors, but {from} is there: they were imported into \
+         another core file, or into this one since it was backed up. Point [store] path at the \
+         file that holds them, or {here}",
+        crate::store::core_path(config).display(),
+    ))
+}
+
+/// Whether a source the import reads is there to read.
 pub(crate) fn sources_present(config: &Config) -> bool {
     [config.paths.accounts.as_path(), config.roles.file.as_path()]
         .into_iter()
         .any(|p| !p.as_os_str().is_empty() && p.exists())
+        || successors_file(config).is_some_and(|p| p.symlink_metadata().is_ok())
 }
 
 /// Where an imported source is put aside.

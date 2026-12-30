@@ -20,7 +20,7 @@ use hl_identity::{
 };
 use hxd_core::identity_records::KeptEpoch;
 use hxd_core::{Core, MessagingPolicy, Published, Revocations};
-use hxd_ng_session::{AnchorsIn, IdentityConfig, IdentityState, NgConfig, NgCtx, Registry};
+use hxd_ng_session::{IdentityConfig, IdentityState, NgConfig, NgCtx, Registry};
 use hxd_session::{ServerConfig, ServerCtx};
 use hxd_store_sqlite::{SqliteStore, Synchronous};
 use hxd_testclient::legacy::{self, push, Login};
@@ -102,15 +102,9 @@ fn accounts(dir: &Path, alice: &Person, bob: &Person) -> std::path::PathBuf {
 
 /// A server whose `alice` and `bob` link these identities and `carol`
 /// [`carol`]'s, with `erin` a password account beside them. With
-/// `anchors`, it keeps successor commitments there, and so applies rotations;
+/// `anchors`, it keeps successor commitments, and so applies rotations;
 /// `messaging` is `[messaging] enabled`.
-async fn start(
-    dir: &Path,
-    alice: &Person,
-    bob: &Person,
-    anchors: Option<AnchorsIn>,
-    messaging: bool,
-) -> Server {
+async fn start(dir: &Path, alice: &Person, bob: &Person, anchors: bool, messaging: bool) -> Server {
     let accounts = accounts(dir, alice, bob);
     let auth = hxd::accounts_on_store(dir, &accounts, None).unwrap();
     let store = Arc::new(SqliteStore::open(dir.join("core.db"), Synchronous::Normal).unwrap());
@@ -202,7 +196,7 @@ async fn restart(s: Server, dir: &Path, alice: &Person, bob: &Person) -> Server 
     .await
     .expect("the first server's tasks gone");
     drop(s);
-    start(dir, alice, bob, None, true).await
+    start(dir, alice, bob, false, true).await
 }
 
 /// [`start`]'s accounts on a server built the binary's way from a config
@@ -535,8 +529,8 @@ async fn present(c: &mut Client, withdrawals: &[&[u8]], friendships: &[&[u8]]) -
 async fn a_friendship_made_on_one_server_is_in_place_on_the_next() {
     let (alice, bob) = (person(1), person(2));
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let s1 = start(d1.path(), &alice, &bob, None, true).await;
-    let s2 = start(d2.path(), &alice, &bob, None, true).await;
+    let s1 = start(d1.path(), &alice, &bob, false, true).await;
+    let s2 = start(d2.path(), &alice, &bob, false, true).await;
     let mut erin = legacy::Client::login_at(s1.classic, &Login::account("erin", "erin", "pw"))
         .await
         .unwrap();
@@ -618,8 +612,8 @@ async fn a_friendship_made_on_one_server_is_in_place_on_the_next() {
 async fn a_withdrawal_on_one_server_ends_the_friendship_on_the_other() {
     let (alice, bob) = (person(1), person(2));
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let s1 = start(d1.path(), &alice, &bob, None, true).await;
-    let s2 = start(d2.path(), &alice, &bob, None, true).await;
+    let s1 = start(d1.path(), &alice, &bob, false, true).await;
+    let s2 = start(d2.path(), &alice, &bob, false, true).await;
     let mut alice1 = device(&s1, &alice, 0, "alice").await;
     let mut bob1 = device(&s1, &bob, 0, "bob").await;
     let f = befriend(&mut alice1, &mut bob1, &alice, &bob).await;
@@ -656,7 +650,7 @@ async fn a_withdrawal_on_one_server_ends_the_friendship_on_the_other() {
 async fn a_revoked_device_takes_its_presentations_with_it() {
     let (alice, bob) = (person(1), person(2));
     let d = tempfile::tempdir().unwrap();
-    let s = start(d.path(), &alice, &bob, None, true).await;
+    let s = start(d.path(), &alice, &bob, false, true).await;
     let mut alice1 = device(&s, &alice, 0, "alice").await;
     let mut bob1 = device(&s, &bob, 0, "bob").await;
     let f = befriend(&mut alice1, &mut bob1, &alice, &bob).await;
@@ -684,8 +678,8 @@ async fn a_revoked_device_takes_its_presentations_with_it() {
 async fn a_reset_keeps_what_was_taken_before_it_and_a_device_since_remakes_what_was_not() {
     let (mut alice, bob) = (person(1), person(2));
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let s1 = start(d1.path(), &alice, &bob, None, true).await;
-    let s2 = start(d2.path(), &alice, &bob, None, true).await;
+    let s1 = start(d1.path(), &alice, &bob, false, true).await;
+    let s2 = start(d2.path(), &alice, &bob, false, true).await;
     let mut alice1 = device(&s1, &alice, 0, "alice").await;
     let mut bob1 = device(&s1, &bob, 0, "bob").await;
     let f = befriend(&mut alice1, &mut bob1, &alice, &bob).await;
@@ -753,7 +747,7 @@ async fn a_reset_keeps_what_was_taken_before_it_and_a_device_since_remakes_what_
 async fn the_gate_refuses_what_a_proved_device_of_the_account_did_not_sign() {
     let (alice, bob) = (person(1), person(2));
     let d = tempfile::tempdir().unwrap();
-    let s = start(d.path(), &alice, &bob, None, true).await;
+    let s = start(d.path(), &alice, &bob, false, true).await;
     let mut alice0 = device(&s, &alice, 0, "alice").await;
     let (mut by_password, _) = password(&s, "alice").await;
     let t = now();
@@ -790,17 +784,8 @@ async fn the_gate_refuses_what_a_proved_device_of_the_account_did_not_sign() {
 #[tokio::test]
 async fn a_rotation_is_followed_and_its_friendships_move_to_the_successor() {
     let d = tempfile::tempdir().unwrap();
-    followed(&d, AnchorsIn::File(d.path().join("successors"))).await;
-}
-
-#[tokio::test]
-async fn a_rotation_kept_in_the_store_is_followed_and_its_friendships_move() {
-    followed(&tempfile::tempdir().unwrap(), AnchorsIn::Store).await;
-}
-
-async fn followed(d: &tempfile::TempDir, anchors: AnchorsIn) {
     let (alice, bob, successor) = (person(1), person(2), person(3));
-    let s = start(d.path(), &alice, &bob, Some(anchors), true).await;
+    let s = start(d.path(), &alice, &bob, true, true).await;
     // Alice's card commits to her successor, so this server anchors it.
     let mut committed = Card::new(&alice.id, "alice", now());
     committed.successor = Some(fp(&successor).0);
@@ -869,7 +854,7 @@ async fn followed(d: &tempfile::TempDir, anchors: AnchorsIn) {
 async fn a_request_an_unlink_leaves_unanswerable_is_told_gone_and_its_senders_session_ends() {
     let (alice, bob) = (person(1), person(2));
     let d = tempfile::tempdir().unwrap();
-    let s = start(d.path(), &alice, &bob, None, true).await;
+    let s = start(d.path(), &alice, &bob, false, true).await;
     let mut alice0 = device(&s, &alice, 0, "alice").await;
     let mut bob0 = device(&s, &bob, 0, "bob").await;
     let asked = ok(&mut alice0, "friend_add", json!({ "login": "bob" })).await;
@@ -891,7 +876,7 @@ async fn a_request_an_unlink_leaves_unanswerable_is_told_gone_and_its_senders_se
 async fn a_block_stands_whatever_becomes_of_its_withdrawal() {
     let (alice, bob) = (person(1), person(2));
     let d = tempfile::tempdir().unwrap();
-    let s = start(d.path(), &alice, &bob, None, true).await;
+    let s = start(d.path(), &alice, &bob, false, true).await;
     let mut alice0 = device(&s, &alice, 0, "alice").await;
     let mut bob0 = device(&s, &bob, 0, "bob").await;
     befriend(&mut alice0, &mut bob0, &alice, &bob).await;
@@ -930,7 +915,7 @@ async fn a_block_stands_whatever_becomes_of_its_withdrawal() {
 async fn a_login_that_does_not_ask_is_answered_as_before() {
     let (alice, bob) = (person(1), person(2));
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let off = start(d1.path(), &alice, &bob, None, false).await;
+    let off = start(d1.path(), &alice, &bob, false, false).await;
     let (_, hello) = device_login(&off, &alice, 0, &card(&alice, "alice"), json!({}))
         .await
         .unwrap();
@@ -941,7 +926,7 @@ async fn a_login_that_does_not_ask_is_answered_as_before() {
     );
     assert!(hello.get("messaging").is_none(), "{hello}");
 
-    let on = start(d2.path(), &alice, &bob, None, true).await;
+    let on = start(d2.path(), &alice, &bob, false, true).await;
     let (mut quiet, hello) = device_login_as(
         &on,
         &alice,
@@ -966,7 +951,7 @@ async fn a_login_that_does_not_ask_is_answered_as_before() {
 async fn a_reset_kept_for_an_identity_away_is_judged_when_the_server_starts() {
     let (alice, bob, carol) = (person(1), person(2), carol());
     let dir = tempfile::tempdir().unwrap();
-    let s = start(dir.path(), &alice, &bob, None, true).await;
+    let s = start(dir.path(), &alice, &bob, false, true).await;
     let mut alice_c = device(&s, &alice, 0, "alice").await;
     let mut bob_c = device(&s, &bob, 0, "bob").await;
     let mut carol_c = device(&s, &carol, 0, "carol").await;

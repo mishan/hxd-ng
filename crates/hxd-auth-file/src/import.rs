@@ -208,8 +208,11 @@ fn successor_parts(
 /// The file does not say how far a pending rotation got, so it is told
 /// from the links as they are now. One whose predecessor no account links
 /// has moved its link, or had none to move, and is finished rather than
-/// planned again; one that would land on a key another account links than
-/// its own waits.
+/// planned again. One said to have moved whose predecessor an account still
+/// links left that account behind, another linking the key it lands on: it
+/// waits, or is pending where nobody links that key now. One pending in the
+/// file stays so whoever links the key: noting it waiting is what places
+/// its bans there, which one that moved placed already.
 pub fn successors_alone(
     path: &Path,
     core: &dyn RelationshipStore,
@@ -217,7 +220,7 @@ pub fn successors_alone(
     at: SystemTime,
 ) -> Result<(Vec<TxPart>, Vec<Finding>), Refused> {
     let mut f = Findings::default();
-    let (anchors, rotations) = successors(path, core, &mut f);
+    let (anchors, mut rotations) = successors(path, core, &mut f);
     // What the reader refused it leaves out, which is not unsaid.
     if f.refused.is_empty() {
         unsaid(path, has, &anchors, &rotations, &mut f);
@@ -230,28 +233,37 @@ pub fn successors_alone(
         let linked = accounts.find(|a| a.fingerprint.as_ref() == Some(fp));
         linked.map(|a| a.row.login.clone())
     };
-    let mut parts = successor_parts(&anchors, &rotations, at);
     let onward: HashMap<_, _> = (rotations.iter())
         .filter(|r| r.moves != Moves::Held)
         .map(|r| (r.from, r.to))
         .collect();
-    for r in rotations.iter().filter(|r| r.moves == Moves::Pending) {
-        let mut lands = r.to;
-        // Where the link of one that moved it went: on the key it lands on,
-        // or on one that is still to rotate on.
-        let mut went = links(&lands);
-        // Bounded for a file whose rotations loop.
-        for _ in 0..onward.len() {
-            match onward.get(&lands) {
-                Some(on) => lands = *on,
-                None => break,
-            }
-            went = went.or_else(|| links(&lands));
+    // Bounded for a file whose rotations loop.
+    let walk = |to: [u8; 32]| {
+        std::iter::successors(Some(to), |k| onward.get(k).copied()).take(onward.len() + 1)
+    };
+    let mut left_behind = HashSet::new();
+    for r in rotations.iter_mut().filter(|r| r.moves == Moves::Done) {
+        // In a loop, it would wait for itself.
+        if let Some(login) = links(&r.from).filter(|_| walk(r.to).all(|k| k != r.from)) {
+            let (from, to) = (Fingerprint(r.from), Fingerprint(r.to));
+            let what = format!(
+                "the rotation from {from} to {to} left {login} linking the key it rotated \
+                 away; it moves to {to} once no other account links that"
+            );
+            f.report(path, None, what);
+            r.moves = Moves::Pending;
+            left_behind.insert(r.from);
         }
+    }
+    let mut parts = successor_parts(&anchors, &rotations, at);
+    for r in rotations.iter().filter(|r| r.moves == Moves::Pending) {
+        let lands = walk(r.to).last().expect("the walk starts at `to`");
         let step = match (links(&r.from), links(&lands)) {
-            (None, _) => RotationChange::Finishing(r.from, went),
-            (Some(_), Some(_)) => RotationChange::Wait(r.from),
-            (Some(_), None) => continue,
+            // Where the link of one that moved it went: on the key it lands
+            // on, or on one that is still to rotate on.
+            (None, _) => RotationChange::Finishing(r.from, walk(r.to).find_map(|k| links(&k))),
+            (Some(_), Some(_)) if left_behind.contains(&r.from) => RotationChange::Wait(r.from),
+            _ => continue,
         };
         parts.push(TxPart::Rotation(step));
     }
@@ -726,12 +738,11 @@ fn successors(
     for (line, what) in &read.warnings {
         f.report(path, *line, what.clone());
     }
-    if read.lossy {
-        f.report(
-            path,
-            None,
-            "not UTF-8 throughout; lines that are not skipped",
-        );
+    // Skipped, a commitment or a rotated key's refusal could be lost.
+    for n in &read.not_text {
+        let what = "not UTF-8, so what it says cannot be told; correct the line, or delete it if \
+                    it says nothing this server should keep, then start again";
+        f.refuse(path, Some(*n), what);
     }
     let mut anchors: Vec<_> = (read.anchors.iter())
         .map(|(id, s)| {

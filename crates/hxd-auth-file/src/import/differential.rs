@@ -199,7 +199,7 @@ fn normalized(file: &FileAuth, mut a: Account) -> Account {
     a
 }
 
-/// What the successors file says, as `Anchors::load` holds it, is what
+/// What the successors file says, as its reader reconciles it, is what
 /// the store holds, but for the rotations the import holds or leaves out
 /// and says so.
 fn successors(src: &Sources, snap: &Snapshot, import: &Import, core: &dyn RelationshipStore) {

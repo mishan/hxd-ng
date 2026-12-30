@@ -570,9 +570,9 @@ admin() {
     trap - EXIT HUP INT TERM
     case $status in
         0) echo "hxd-entrypoint: made account $login" >&2 ;;
-        # The accounts directory of a volume from before is imported by the
+        # What a volume from before keeps in files is imported by the
         # server's first start, this one; the admin waits for the next.
-        75) echo "hxd-entrypoint: $login is made at the next start, once this one has imported the accounts" >&2 ;;
+        75) echo "hxd-entrypoint: $login is made at the next start if it is not there, once this one has imported the files of an earlier build" >&2 ;;
         *) die "could not make account $login" ;;
     esac
 }

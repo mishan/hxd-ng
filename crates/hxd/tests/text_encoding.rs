@@ -320,6 +320,7 @@ async fn a_utf8_nick_is_cut_on_a_character() {
 const REQ_CHAT_CREATE: u32 = 0x70;
 const REQ_CHAT_JOIN: u32 = 0x73;
 const REQ_CHAT_SUBJECT: u32 = 0x78;
+const HDR_CHAT_SUBJECT_PUSH: u32 = 0x77;
 
 #[tokio::test]
 async fn a_private_chat_password_and_subject_cross_encodings() {
@@ -354,6 +355,10 @@ async fn a_private_chat_password_and_subject_cross_encodings() {
         ],
     )
     .await;
+
+    // The password is set after the subject, and each is told; the joiner is
+    // on another connection, and before them would find neither.
+    while chunk(&host.recv_type(HDR_CHAT_SUBJECT_PUSH).await, tag::PASSWORD).is_none() {}
 
     // Typed right, in UTF-8: let in, and handed a subject cut to the
     // wire's 255 bytes on a character.
