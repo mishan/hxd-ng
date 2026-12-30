@@ -219,7 +219,7 @@ is off (`HXD_VIDEO` without voice, say) is reported and ignored.
 | `HXD_CLASSIC` | `on` | The classic wire: 5500, 5501, the TLS ports and the `/trtp` and `/htxf` tunnels. Off, the server serves ng clients only and never offers the classic login, whose password is a plaintext equivalent; it needs `HXD_NG`, and refuses `HXD_TLS_CERT`, `HXD_TLS_KEY`, `HXD_TLS_SELF_SIGNED` and `HXD_TRACKERS` ([operating.md](operating.md#ports-and-the-network)). |
 | `HXD_COALESCE` | `off` | One person's sessions as one user on both wires: an account's sessions logged in as its linked identity or with its password, or those of an account whose file says `personal` ([operating.md](operating.md#persons)). |
 | `HXD_AGREEMENT_FILE` | `/var/lib/hxd-ng/agreement.txt` when it exists | The agreement shown at login (UTF-8). |
-| `HXD_BANNER_FILE` | | A JPEG, GIF or PNG of at most 1 MiB, mounted into the container, shown to clients as the server banner. Publish 5501 for classic clients to fetch it; ng clients fetch it over 5700. `docker kill -s HUP hxd-ng` re-reads it. |
+| `HXD_BANNER_FILE` | | A JPEG, GIF or PNG of at most 1 MiB, mounted into the container, shown to clients as the server banner. Publish 5501 for classic clients to fetch it; ng clients fetch it over 5700. `docker exec hxd-ng sh -c 'kill -HUP 1'` re-reads it. |
 | `HXD_BANNER_URL` | | With `HXD_BANNER_FILE`, where a click on the banner goes. Alone, where clients fetch the banner from. |
 | `HXD_BAN_TIME` | 1800 | Seconds a kick-with-ban holds the person, and their address unless `HXD_LIMITS_EXEMPT` holds it. Kept in the database across restarts. |
 | `HXD_LOGIN_TIMEOUT` | 10 | Seconds a connection has to log in. |
@@ -344,7 +344,7 @@ so on.
 | `HXD_FILES_MAX_FILE_SIZE` | 64 GiB | Bytes per file. |
 | `HXD_FILES_DOWNLOADS_PER_ACCOUNT`, `HXD_FILES_UPLOADS_PER_ACCOUNT` | 1, 1 | Transfers one person runs at once, an account or a guest by its address; a download past it waits its turn, an upload past it is refused. 0 for no limit. |
 | `HXD_FILES_MAX_DEPTH` | 32 | The deepest a folder may be made or moved to, from the area's root; at most 64. |
-| `HXD_TLS_CERT` | | Turns on the TLS ports: a PEM certificate chain, leaf first, mounted into the container — Let's Encrypt's `fullchain.pem` where the server has a DNS name ([below](#tls-certificates)). `docker kill -s HUP hxd-ng` re-reads a renewed certificate without dropping anyone. |
+| `HXD_TLS_CERT` | | Turns on the TLS ports: a PEM certificate chain, leaf first, mounted into the container — Let's Encrypt's `fullchain.pem` where the server has a DNS name ([below](#tls-certificates)). `docker exec hxd-ng sh -c 'kill -HUP 1'` re-reads a renewed certificate without dropping anyone. |
 | `HXD_TLS_KEY` | | Its PEM private key, readable by uid 10001. |
 | `HXD_TLS_SELF_SIGNED` | `off` | Turns on the TLS ports with a self-signed certificate made in the volume on first start and kept, for a server with no name a CA will certify. Clients ask users to trust it on first connect; the fingerprint is in the log to publish. `HXD_TLS_CERT` wins when both are set. |
 | `HXD_VOICE_ADVERTISE` | | Turns on voice: the public addresses clients send media to, comma-separated. A bare IPv4 address gets the port of `HXD_VOICE_BIND`, 5504 by default; write IPv6 as `[addr]:port`. Publish the UDP port to match. |
@@ -372,7 +372,7 @@ deploy hook, `/etc/letsencrypt/renewal-hooks/deploy/hxd-ng.sh`:
 live=/etc/letsencrypt/live/hl.example
 install -D -m 644 -o 10001 "$live/fullchain.pem" /srv/hxd-ng/tls/fullchain.pem
 install -D -m 600 -o 10001 "$live/privkey.pem" /srv/hxd-ng/tls/privkey.pem
-docker kill -s HUP hxd-ng 2>/dev/null || true
+docker exec hxd-ng sh -c 'kill -HUP 1' 2>/dev/null || true
 ```
 
 Make it executable and run it once by hand for the first copy. The
@@ -500,6 +500,15 @@ docker exec hxd-ng hxd-entrypoint registrar invites --add 5
 docker exec hxd-ng hxd-entrypoint inbox purge alice --dry-run
 ```
 
+**SIGHUP** is sent from inside the container. `docker kill -s HUP` sends
+it too, but Docker then counts the container as stopped by hand, and
+`restart: unless-stopped` does not start it again after a crash or a
+reboot:
+
+```sh
+docker exec hxd-ng sh -c 'kill -HUP 1'
+```
+
 **Server emoji** are added from an image the container can read, then
 applied on SIGHUP, once for a batch of edits:
 
@@ -507,7 +516,7 @@ applied on SIGHUP, once for a batch of edits:
 docker cp party.gif hxd-ng:/var/lib/hxd-ng/party.gif
 docker exec hxd-ng hxd-entrypoint emoji add party /var/lib/hxd-ng/party.gif
 docker exec hxd-ng rm /var/lib/hxd-ng/party.gif
-docker kill -s HUP hxd-ng
+docker exec hxd-ng sh -c 'kill -HUP 1'
 ```
 
 **Revoking a key** depends on where the config comes from. With the
@@ -520,7 +529,7 @@ applies it without a restart, ending the sessions it now refuses:
 
 ```sh
 docker exec hxd-ng hxd-entrypoint identity revoke <fingerprint>
-docker kill -s HUP hxd-ng
+docker exec hxd-ng sh -c 'kill -HUP 1'
 ```
 
 **Rotating the server key** ([operating.md](operating.md#portable-identity))
@@ -534,7 +543,7 @@ for the handover:
 docker run --rm --env-file hxd-ng.env -v hxd-ng:/var/lib/hxd-ng \
   -v /media/offline:/offline ghcr.io/mishan/hxd-ng:latest \
   identity successor /offline/successor.key
-docker kill -s HUP hxd-ng
+docker exec hxd-ng sh -c 'kill -HUP 1'
 # later, to rotate
 docker stop hxd-ng
 docker run --rm --env-file hxd-ng.env -v hxd-ng:/var/lib/hxd-ng \

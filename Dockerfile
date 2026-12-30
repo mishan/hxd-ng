@@ -72,7 +72,7 @@ ENV NO_COLOR=1
 # HTTP/WebSocket port the proxy forwards to, which is also the relay's.
 EXPOSE 5500/tcp 5501/tcp 5504/udp 5600/tcp 5601/tcp 5700/tcp
 
-# SIGTERM shuts down cleanly; SIGHUP (`docker kill -s HUP`) re-reads the
+# SIGTERM shuts down cleanly; SIGHUP (docs/docker.md) re-reads the
 # revocation lists of a mounted config, and the TLS certificate, without
 # a restart.
 STOPSIGNAL SIGTERM

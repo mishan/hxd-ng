@@ -36,6 +36,12 @@ as AGENTS.md's "Releasing" describes it.
   bans, reports and news in the core file as well as every account
   change.
 
+- Docker: reload with `docker exec hxd-ng sh -c 'kill -HUP 1'`, not
+  `docker kill -s HUP`, as the docs said: after that one Docker does not
+  restart the container if it crashes or the host reboots. Correct a
+  certbot hook copied from there; a container already reloaded that way
+  is mended by `docker restart hxd-ng`.
+
 - Identity successor commitments and key rotations are now kept in the
   core file. The first start imports the file `[identity] successors`
   names and renames it `<file>.imported`; the setting stays as where to
