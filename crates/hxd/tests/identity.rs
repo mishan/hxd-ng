@@ -533,11 +533,15 @@ async fn http(
     }
     req.push_str("\r\n");
     s.write_all(req.as_bytes()).await.unwrap();
-    s.write_all(body).await.unwrap();
+    // A server may answer and close before it has read the whole body, so
+    // the answer is read while that is sent, and either end cut short after
+    // it is no failure.
+    let (mut from, mut to) = s.split();
     let mut raw = Vec::new();
-    timeout(Duration::from_secs(5), s.read_to_end(&mut raw))
+    let sent = async { drop(to.write_all(body).await) };
+    let read = async { drop(from.read_to_end(&mut raw).await) };
+    timeout(Duration::from_secs(5), async { tokio::join!(sent, read) })
         .await
-        .unwrap()
         .unwrap();
     let split = raw
         .windows(4)
