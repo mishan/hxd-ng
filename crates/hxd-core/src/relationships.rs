@@ -784,7 +784,7 @@ pub struct Owed {
 /// itself; to `to` where its moves lead back to `from`, a rotation back to
 /// a key the rows left; else to `end`, so one into a key that has moved on
 /// moves to where that key's rows went, and one made again finds its rows
-/// there. Both stores and [`crate::Core::rotate_identity`] go by it, so
+/// there. Both stores and [`crate::Core::rotate_committed`] go by it, so
 /// the moves always say where a key's rows are, and never loop.
 pub fn destination(from: &[u8; 32], to: &[u8; 32], end: [u8; 32]) -> Option<[u8; 32]> {
     match (from == to, end == *from) {

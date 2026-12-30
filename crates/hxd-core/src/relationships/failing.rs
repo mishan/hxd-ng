@@ -252,6 +252,12 @@ impl Failing {
         self.failed.lock().unwrap().is_some()
     }
 
+    /// A write made of the store by another way than its trait, as `method`.
+    #[cfg(test)]
+    pub(crate) fn beside(&self, method: &'static str) -> Result<(), StoreError> {
+        self.call(method)
+    }
+
     fn call(&self, method: &'static str) -> Result<(), StoreError> {
         let out = self.planned(method);
         self.log.lock().unwrap().push((method, out.is_err()));

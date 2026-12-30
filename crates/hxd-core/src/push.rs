@@ -268,9 +268,9 @@ pub trait PushStore: Send + Sync + 'static {
     /// An identity rotated to a successor key: **drop** the
     /// predecessor's devices, answering with the rows that went.
     ///
-    /// `Core::rotate_identity` calls it beside
-    /// [`crate::news::NewsStore::subs_rotate`] and the mail's, but the
-    /// behavior deliberately differs. See this module's header, and
+    /// A rotation's job calls it as another's does
+    /// [`crate::news::NewsStore::subs_rotate`], but the behavior
+    /// deliberately differs. See this module's header, and
     /// push-notifications.md §5.1.
     fn devices_rotate(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Vec<Device>, StoreError>;
 
@@ -698,7 +698,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::outbox::{JobStores, Marked};
     use crate::roster::Core;
+    use crate::rotation::testing::{rotate, serving, settle};
 
     fn device(owner: Mailbox, id: &str) -> Device {
         Device {
@@ -723,9 +725,13 @@ mod tests {
     fn linking_deleting_and_rotating_reach_the_registry() {
         use crate::accounts::{account_parts, Accounts};
         let devices = Arc::new(MemoryDevices::new());
-        let accounts = Accounts::for_test(Arc::new(crate::account_store::MemoryDb::new()));
-        accounts.put(account_parts("alice", crate::AccessBits::empty(), None));
-        let core = (Core::new().with_admin(accounts)).with_devices(devices.clone());
+        let db = Arc::new(crate::account_store::MemoryDb::new());
+        Accounts::for_test(db.clone()).put(account_parts(
+            "alice",
+            crate::AccessBits::empty(),
+            None,
+        ));
+        let core = rotating(Core::new().with_devices(devices.clone()), &db, &devices);
         let fp = [7u8; 32];
         let now = SystemTime::now();
 
@@ -733,6 +739,7 @@ mod tests {
             .register(&device(Mailbox::login("alice"), "alices-phone"), 8)
             .unwrap();
         core.account_link("alice", &fp, true).unwrap();
+        settle(&core);
         assert!(devices
             .devices(&Mailbox::login("alice"), now)
             .unwrap()
@@ -746,7 +753,7 @@ mod tests {
             "linking moved the device with the mail"
         );
 
-        core.rotate_identity(&fp, &[8u8; 32]).unwrap();
+        rotate(&core, &fp, &[8u8; 32]);
         assert!(
             devices
                 .devices(&Mailbox::identified("alice", fp), now)
@@ -769,6 +776,20 @@ mod tests {
             .is_empty());
     }
 
+    /// `core` serving `db`'s accounts, its jobs applied to `devices`.
+    fn rotating(
+        core: Core,
+        db: &Arc<crate::account_store::MemoryDb>,
+        devices: &Arc<MemoryDevices>,
+    ) -> Core {
+        let push = Marked::new(devices.clone() as Arc<dyn PushStore>);
+        let stores = JobStores {
+            push: Some(Arc::new(push)),
+            ..JobStores::default()
+        };
+        serving(core, db, stores)
+    }
+
     /// A gateway that keeps a copy of the registry hears every row the
     /// obligations take, as it was, and that a claim gave rows to
     /// subscribe under the identity.
@@ -788,6 +809,7 @@ mod tests {
         let core = Core::new()
             .with_devices(devices.clone())
             .with_notifications(heard.clone());
+        let core = rotating(core, &Arc::default(), &devices);
         let fp = [7u8; 32];
         let last = || heard.0.lock().unwrap().pop();
 
@@ -796,8 +818,13 @@ mod tests {
             .unwrap();
         core.devices_claim("alice", &fp);
         assert_eq!(last(), Some((true, vec!["alices-phone".into()])));
-        core.rotate_identity(&fp, &[8u8; 32]).unwrap();
-        assert_eq!(last(), Some((false, vec!["alices-phone".into()])));
+        rotate(&core, &fp, &[8u8; 32]);
+        // The writer tells it once the job is noted done.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while heard.0.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(last(), Some((true, vec!["alices-phone".into()])));
 
         devices
             .register(&device(Mailbox::login("bob"), "bobs-phone!!"), 8)
@@ -1426,9 +1453,9 @@ mod tests {
     /// A server with no `[push]` pays nothing and says nothing.
     #[test]
     fn without_a_registry_the_obligations_are_no_ops() {
-        let core = Core::new();
+        let core = serving(Core::new(), &Arc::default(), Default::default());
         core.devices_claim("alice", &[7; 32]);
-        core.rotate_identity(&[7; 32], &[8; 32]).unwrap();
+        rotate(&core, &[7; 32], &[8; 32]);
         core.inbox_purge(&Mailbox::login("alice"));
         assert_eq!(core.sweep_devices(), 0);
     }

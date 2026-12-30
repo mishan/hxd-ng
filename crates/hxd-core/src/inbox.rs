@@ -576,8 +576,8 @@ pub trait MessageStore: Send + Sync + 'static {
     /// Returns how many rows moved.
     ///
     /// **Key rotation must call this**, or a rotated identity loses its
-    /// mailbox. `Core::rotate_identity` calls it, and the relationship
-    /// store's beside it.
+    /// mailbox: `Core::rotate_committed` does it in its commit, with the
+    /// relationship store's.
     fn rotate(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<usize, StoreError>;
 
     /// An account has linked an identity: stamp everything currently

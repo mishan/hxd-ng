@@ -2539,7 +2539,7 @@ fn a_presentation_the_lists_refuse_makes_no_friends() {
                     .keep_rotation_record(&rotation(&bob, &successor))
                     .unwrap();
                 dir.0.lock().unwrap()[1].0 = Mailbox::identified("bob", fp(&successor));
-                s.core.rotate_identity(&fp(&bob), &fp(&successor)).unwrap();
+                s.rotate(&fp(&bob), &fp(&successor)).unwrap();
                 (&successor, (&alice, 1))
             } else {
                 (&bob, (&bob, 0))
@@ -4107,16 +4107,11 @@ fn a_rotation_keeps_the_successors_withdrawal_over_one_that_no_longer_stands() {
         };
         if unreadable {
             cache.fail.store(true, Ordering::Relaxed);
-            assert!(s
-                .core
-                .rotate_identity(&fp(&alice), &fp(&successor))
-                .is_err());
+            assert!(s.rotate(&fp(&alice), &fp(&successor)).is_err());
             assert!(held().contains(&Some(theirs.clone())), "nothing merged");
             cache.fail.store(false, Ordering::Relaxed);
         }
-        s.core
-            .rotate_identity(&fp(&alice), &fp(&successor))
-            .unwrap();
+        s.rotate(&fp(&alice), &fp(&successor)).unwrap();
         assert_eq!(held(), [Some(theirs)], "unreadable {unreadable}");
     }
 }
@@ -4167,9 +4162,7 @@ fn a_presentation_a_rotation_merges_away_is_dropped_as_any_drop_is() {
         if unread {
             s.fail.fail_reads_after("rotate");
         }
-        s.core
-            .rotate_identity(&fp(&alice), &fp(&successor))
-            .unwrap();
+        s.rotate(&fp(&alice), &fp(&successor)).unwrap();
         s.fail.fail_nth(0);
         assert_eq!(
             s.fail.failed().is_some(),
@@ -4238,7 +4231,7 @@ fn a_party_a_rotation_leaves_nothing_with_is_told_so_whatever_is_read_after() {
         if unread {
             s.fail.fail_reads_after("rotate");
         }
-        s.core.rotate_identity(&fp(&bob), &fp(&successor)).unwrap();
+        s.rotate(&fp(&bob), &fp(&successor)).unwrap();
         s.fail.fail_nth(0);
         assert_eq!(s.fail.failed().is_some(), unread);
         assert_eq!(
@@ -4402,9 +4395,7 @@ fn an_offer_moved_to_a_successor_goes_with_its_predecessors_floor() {
     .sign(&alice.id, &successor.id)
     .unwrap();
     s.core.keep_rotation_record(&record).unwrap();
-    s.core
-        .rotate_identity(&fp(&alice), &fp(&successor))
-        .unwrap();
+    s.rotate(&fp(&alice), &fp(&successor)).unwrap();
     let wall = std::time::SystemTime::now();
     let moved = || {
         s.rel
@@ -4442,9 +4433,7 @@ fn a_friendship_moved_by_a_rotation_whose_record_was_not_kept_goes_with_its_pred
     let record = rotation(&alice, &successor);
     assert!(s.core.keep_rotation_record(&record).is_err());
     assert_eq!(s.fail.failed(), Some("keep_rotation"));
-    s.core
-        .rotate_identity(&fp(&alice), &fp(&successor))
-        .unwrap();
+    s.rotate(&fp(&alice), &fp(&successor)).unwrap();
     let moved = || s.rel.presentation(&fp(&successor), &fp(&bob)).unwrap();
     assert!(moved().is_some());
 
@@ -4855,7 +4844,7 @@ fn an_offer_moved_while_a_pass_judged_it_is_judged_again() {
     s.core
         .keep_rotation_record(&rotation(&bob, &successor))
         .unwrap();
-    s.core.rotate_identity(&fp(&bob), &fp(&successor)).unwrap();
+    s.rotate(&fp(&bob), &fp(&successor)).unwrap();
     parked.release();
     pass.join().unwrap();
     // A tick that does not name her.
@@ -4921,7 +4910,7 @@ fn a_pair_moved_while_a_pass_judged_it_is_judged_again() {
     s.core
         .keep_rotation_record(&rotation(&bob, &successor))
         .unwrap();
-    s.core.rotate_identity(&fp(&bob), &fp(&successor)).unwrap();
+    s.rotate(&fp(&bob), &fp(&successor)).unwrap();
     parked.release();
     pass.join().unwrap();
     // Bob, of no floor, judged with his successor's rows by the rotation.
@@ -5228,7 +5217,7 @@ fn a_rotation_drops_an_offer_to_the_key_it_retires() {
     .sign(&bob.id, &successor.id)
     .unwrap();
     s.core.keep_rotation_record(&record).unwrap();
-    s.core.rotate_identity(&fp(&bob), &fp(&successor)).unwrap();
+    s.rotate(&fp(&bob), &fp(&successor)).unwrap();
     let (b, _) = device(&s.core, "bob", &successor, 0);
     let roster = s.core.friends_roster(b).unwrap();
     let entry = roster.iter().find(|e| e.login == "alice").unwrap();
@@ -5626,9 +5615,7 @@ fn a_registrar_device_sweep_follows_the_offers_its_identity_rotated() {
                 .unwrap();
         }
         accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
-        s.core
-            .rotate_identity(&fp(&alice), &fp(&successor))
-            .unwrap();
+        s.rotate(&fp(&alice), &fp(&successor)).unwrap();
         let carried = || {
             let ms = Mailbox::identified("alice", fp(&successor));
             let mb = Mailbox::identified("bob", fp(&bob));
@@ -5653,9 +5640,7 @@ fn a_registrar_device_revocation_follows_the_presentations_its_identity_rotated(
     s.core
         .keep_rotation_record(&rotation(&alice, &successor))
         .unwrap();
-    s.core
-        .rotate_identity(&fp(&alice), &fp(&successor))
-        .unwrap();
+    s.rotate(&fp(&alice), &fp(&successor)).unwrap();
     let revoked = Fingerprint::of(&alice.devices[0].0.public()).0;
     let presented = || s.rel.presented_by(&revoked).unwrap();
     assert!(
@@ -5923,9 +5908,7 @@ fn presentations_an_unlink_could_not_drop_are_dropped_where_a_rotation_moved_the
     s.core
         .keep_rotation_record(&rotation(&alice, &successor))
         .unwrap();
-    s.core
-        .rotate_identity(&fp(&alice), &fp(&successor))
-        .unwrap();
+    s.rotate(&fp(&alice), &fp(&successor)).unwrap();
     assert!(s
         .rel
         .presentation(&fp(&successor), &fp(&bob))
@@ -5994,9 +5977,7 @@ fn an_orphan_whose_judging_was_owed_is_judged_where_a_rotation_moved_it() {
     s.core
         .keep_rotation_record(&rotation(&alice, &successor))
         .unwrap();
-    s.core
-        .rotate_identity_linking(&fp(&alice), &fp(&successor), true, |to| *to, |_| Ok(()))
-        .unwrap();
+    s.rotate_as(&fp(&alice), &fp(&successor), true).unwrap();
     let bobs = || s.rel.presentation(&fp(&bob), &fp(&successor)).unwrap();
     assert!(bobs().is_some());
     s.core.clock().advance(std::time::Duration::from_secs(61));
@@ -6058,9 +6039,7 @@ fn an_orphan_a_rotations_merge_left_is_owed_by_the_rotation_whatever_fails_after
 
     accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
     s.fail.fail_all_after("rotate");
-    s.core
-        .rotate_identity(&fp(&alice), &fp(&successor))
-        .unwrap();
+    s.rotate(&fp(&alice), &fp(&successor)).unwrap();
     s.fail.fail_nth(0);
     let successors = s.rel.presentation(&fp(&successor), &fp(&bob)).unwrap();
     assert_eq!(successors.map(|p| p.hash), Some(hash(&theirs)), "merged");
@@ -6171,16 +6150,11 @@ fn a_rotation_waits_for_work_that_could_not_be_owed() {
     assert!(s.rel.owed().unwrap().is_empty());
     accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
     s.fail.fail_next("owe");
-    assert!(s
-        .core
-        .rotate_identity(&fp(&alice), &fp(&successor))
-        .is_err());
+    assert!(s.rotate(&fp(&alice), &fp(&successor)).is_err());
     assert!(offering(&s, &alice, &bob), "nothing moved");
     assert_eq!(s.core.owed_unwritten().len(), 2);
 
-    s.core
-        .rotate_identity(&fp(&alice), &fp(&successor))
-        .unwrap();
+    s.rotate(&fp(&alice), &fp(&successor)).unwrap();
     assert!(
         offering(&s, &successor, &bob),
         "moved, once the work was written"
@@ -6275,14 +6249,13 @@ fn an_unlinks_drop_is_left_owed_while_the_link_cannot_be_read() {
 }
 
 #[test]
-fn a_rotation_moves_no_link_while_an_unlinks_drop_cannot_be_judged() {
+fn a_rotation_takes_along_what_an_unlink_owed_a_key_linked_again() {
     let (alice, bob, successor) = (person(1), person(2), person(4));
     let accounts = Switch(Arc::new(std::sync::Mutex::new(vec![
         (Mailbox::identified("alice", fp(&alice)), messaging_bits()),
         (Mailbox::identified("bob", fp(&bob)), messaging_bits()),
     ])));
-    let dir = Unreadable(accounts.clone(), Arc::new(AtomicBool::new(false)));
-    let s = server_of(dir.clone(), policy(), InboxPolicy::default(), None);
+    let s = server_of(accounts.clone(), policy(), InboxPolicy::default(), None);
     let (a, _) = device(&s.core, "alice", &alice, 0);
     s.core
         .friend_ask(a, "bob", None, Some(offer(&alice, 0, &bob, now())))
@@ -6295,24 +6268,14 @@ fn a_rotation_moves_no_link_while_an_unlinks_drop_cannot_be_judged() {
     s.core
         .keep_rotation_record(&rotation(&alice, &successor))
         .unwrap();
-    let moved = std::cell::Cell::new(false);
-    let link = |_: &[u8; 32]| {
-        moved.set(true);
-        accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
-        Ok(())
+    accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
+    let unlinked = || {
+        let owed = s.rel.owed().unwrap().into_iter();
+        owed.filter(|o| o.cause == Cause::Unlinked).count()
     };
-
-    dir.1.store(true, Ordering::SeqCst);
-    let rotated =
-        (s.core).rotate_identity_linking(&fp(&alice), &fp(&successor), false, |to| *to, link);
-    assert!(rotated.is_err(), "refused");
-    assert!(!moved.get(), "the link left where it was");
-
-    dir.1.store(false, Ordering::SeqCst);
-    (s.core)
-        .rotate_identity_linking(&fp(&alice), &fp(&successor), false, |to| *to, link)
-        .unwrap();
-    assert!(moved.get());
+    assert_ne!(unlinked(), 0);
+    s.rotate(&fp(&alice), &fp(&successor)).unwrap();
+    assert_eq!(unlinked(), 0, "settled as it moved");
     s.core.clock().advance(std::time::Duration::from_secs(3700));
     s.core.owed_tick();
     assert!(offering(&s, &successor, &bob), "her offer, moved");
@@ -6393,39 +6356,6 @@ fn a_presentation_the_directory_cannot_answer_for_is_the_servers_failure() {
 }
 
 #[test]
-fn a_rotation_whose_successor_cannot_be_read_leaves_its_settling_owed() {
-    let (alice, bob, successor) = (person(1), person(2), person(4));
-    let accounts = Switch(Arc::new(std::sync::Mutex::new(vec![
-        (Mailbox::identified("alice", fp(&alice)), messaging_bits()),
-        (Mailbox::identified("bob", fp(&bob)), messaging_bits()),
-    ])));
-    let dir = Unreadable(accounts.clone(), Arc::new(AtomicBool::new(false)));
-    let s = server_of(dir.clone(), policy(), InboxPolicy::default(), None);
-    s.core
-        .keep_rotation_record(&rotation(&alice, &successor))
-        .unwrap();
-    let link = |_: &[u8; 32]| {
-        accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
-        dir.1.store(true, Ordering::SeqCst);
-        Ok(())
-    };
-    (s.core)
-        .rotate_identity_linking(&fp(&alice), &fp(&successor), false, |to| *to, link)
-        .unwrap();
-    dir.1.store(false, Ordering::SeqCst);
-    let settles = || {
-        let owed = s.rel.owed().unwrap();
-        owed.iter()
-            .filter(|o| o.work == Work::Settle(fp(&successor)))
-            .count()
-    };
-    assert_eq!(settles(), 1, "left owed");
-    s.core.clock().advance(std::time::Duration::from_secs(3700));
-    s.core.owed_tick();
-    assert_eq!(settles(), 0, "settled once the directory answers");
-}
-
-#[test]
 fn a_request_answered_by_a_key_the_directory_cannot_read_is_the_servers_failure() {
     let (alice, bob) = (person(1), person(2));
     let accounts = Switch(Arc::new(std::sync::Mutex::new(vec![
@@ -6448,8 +6378,8 @@ fn a_link_made_again_keeps_its_presentations_while_a_rotation_moves_its_link() {
     let (alice, bob, s, accounts) = unlinked_owing();
     let successor = person(4);
     relinked(&s, &accounts, &fp(&alice));
-    // The link moves to the successor before the rows do, as a rotation's
-    // `rotate_link` does ahead of `rotate_identity`; a tick between.
+    // The link moved to the successor and the rows not yet, as an earlier
+    // build could leave a rotation; a tick before it is finished.
     accounts.0.lock().unwrap()[0].0 = Mailbox::identified("alice", fp(&successor));
     s.core.clock().advance(std::time::Duration::from_secs(61));
     s.core.owed_tick();
@@ -6718,9 +6648,7 @@ fn a_rotation_moves_the_orphans_clock_and_keeps_when() {
     let since = s.rel.orphaned(&fp(&alice)).unwrap().expect("clocked");
     s.core.clock().advance(WINDOW / 2);
     let successor = person(4);
-    s.core
-        .rotate_identity(&fp(&alice), &fp(&successor))
-        .unwrap();
+    s.rotate(&fp(&alice), &fp(&successor)).unwrap();
     assert_eq!(
         s.rel.orphaned(&fp(&successor)).unwrap(),
         Some(since),
@@ -6755,9 +6683,7 @@ fn a_retire_owed_before_a_rotation_is_done_where_its_rows_went() {
         "owed, waiting on the rotation: {owed:?}"
     );
     let successor = person(4);
-    s.core
-        .rotate_identity(&fp(&alice), &fp(&successor))
-        .unwrap();
+    s.rotate(&fp(&alice), &fp(&successor)).unwrap();
     s.core.clock().advance(std::time::Duration::from_secs(3600));
     s.core.owed_tick();
     assert!(

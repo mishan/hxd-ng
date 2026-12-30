@@ -920,7 +920,7 @@ existing FileAuth tests' expectations.
 `account_writes`, `friend_writes` and the rest in §9's order and call it.
 A change of a link (`linking.rs`) takes
 `begin_account_write` before `friend_writes` and commits
-inside, and the rotation calls `rotate_link` with `account_writes` held;
+inside, and the rotation commits with `account_writes` held;
 a trait method that took `account_writes` itself would deadlock on
 itself. So the trait methods take no core lock, from the slice that
 wires them on. They take one of `Accounts`' own, `writes`, held from a
@@ -938,7 +938,7 @@ first slices:
 | `AuthBackend::authenticate` | read file, compare plaintext | view lookup, argon2 verify of the view's hash on the blocking pool, dummy verify when absent (§6.1); HOPE: `HopeSecrets::check` |
 | `logins` | read the directory | the view's keys |
 | `lookup`, `find_by_fingerprint`, `reserved_by` | read files, scan with the index | view |
-| `link_identity`, `unlink_identity`, `rotate_link`, `find_or_create_linked` | read-decide-write under `assoc` | decide from the view under `account_writes`, commit with `Expect::Unlinked`/`Generation`, install (§7.2) |
+| `link_identity`, `unlink_identity`, `find_or_create_linked` | read-decide-write under `assoc` | decide from the view under `account_writes`, commit with `Expect::Unlinked`/`Generation`, install (§7.2) |
 | `AccountAdmin::read_account`, `list_accounts`, `own_keys`, `roles` | files | view |
 | `write_account`, `write_pronouns`, `write_role`, `delete_role` | TOML edit under `assoc`, `check` inside | core computes the row from the view, runs `check` there, commits with expectations |
 | `delete_account`, `unfinished_deletes`, `finish_delete` | tombstone and tick | `delete_committing` is one commit (§7.2), the core's parts given by a closure under the account's write; the other two stay on the trait, answering nothing from the store, until `FileAuth` goes |
@@ -1325,7 +1325,7 @@ anything. Jobs (§4.4) are written in that commit and applied after it;
 | Rotation accepted | `Expect::NoRotationFrom`, the anchor rules of §4.3 | `Rotation(accept)`, `Anchor(to, next, via_next)`, the record into `identity_rotation` | - | pending | predecessor's sessions refused and ended |
 | Rotation held | as accepted, trusted registrar, successor refused | `Rotation(hold)` | - | held | predecessor's sessions ended |
 | Rotation record shown later | the rotation stands here and is not a held one, no record kept | `Rotation(record)`, once the acceptance is on file: one only in the unwritten set is written first, and until it is the record is held beside it for the run | - | | - |
-| Rotation moved | unfinished and on file (an acceptance only in the unwritten set is written first, in its own commit, so a move never stands on an acceptance that is not durable), not waiting; under `rotations`, which alone guards pending to moved; jobs of an earlier act still queued in a store do not stop it, since its own jobs queue after them | `Link(move)` where the successor is unlinked, `RotateRows` (inbox, message reactions, `rotate_reporting`, `restamp`, bans copied, and the bans index updated before `ban_writes` is released), `Rotation(moved)` | rotate in history, news, avatars, push | moved | as `rotate_identity_linking` tells today |
+| Rotation moved | unfinished and on file (an acceptance only in the unwritten set is written first, in its own commit, so a move never stands on an acceptance that is not durable), not waiting; under `rotations`, which alone guards pending to moved; jobs of an earlier act still queued in a store do not stop it, since its own jobs queue after them | `Link(move)` where the successor is unlinked, `RotateRows` (inbox, message reactions, `rotate_reporting`, `restamp`, bans copied, and the bans index updated before `ban_writes` is released), `Rotation(moved)` | rotate in history, news, avatars, push | moved | the sessions its link or key ended; the friends of either key |
 | Anchor | a card with a successor, standing; not a rotation's successor; under the ceiling; under `anchor_writes` | `Anchor`, `Expect::AnchorIs(None)` | - | anchored | - |
 | Role create/modify | manages roles, `role_may` | `PutRole`, `Expect::RoleIs` | - | | holders reapplied from the view; `roles_changed` |
 | Role delete | not `everyone`, no gate names it | `DeleteRole` (cascade) | - | | holders reapplied; `roles_changed` |
@@ -1339,15 +1339,15 @@ linked, the mailbox its report names, whether to owe the unlinked drops
 of `to`) the core computes from the state its own commit leaves, since it
 knows the link it is writing, not from the view before it.
 
-`RotateRows` is what `rotate_identity_linking` moves after the link today,
-in the core file, in one transaction: the inbox's `rotate` and
+`RotateRows` is what a rotation moves beside the link in the core file, in
+one transaction: the inbox's `rotate` and
 `rekey_message_reactions` (under `flushing` and `pm_reacting`, as now),
 `rotate_reporting` and `restamp`, and the standing bans copied to the
 successor, so a banned predecessor's successor is banned from the
 commit on. The news subscriptions and authorship, the devices, the
 identity's avatar and the chat reactions move by jobs. What stays
-outside, each a separate write retried as today: `flush_unwritten` and
-`settle_relinked(from)` before it, `drop_dead_withdrawals`, the judging
+outside, each a separate write retried as today: `flush_unwritten`
+before it, `drop_dead_withdrawals`, the judging
 of the merged and orphaned pairs, the settle `after_merge` permits (it
 reads the roster after `rekey_friends`), the jobs, and the session endings and tellings after it. These are
 the steps today's code already makes idempotent; the commit takes the
@@ -1523,7 +1523,7 @@ the core store's connection for `JobDone`, which they batch; each holds
 its store's write connection alone, so no account lock is ever held
 across a separate store's I/O. Where today's code waits on the desk
 under `account_writes` (a delete's `forget_reactions`, a rotation's
-`rekey_all_reactions`, and `forget_waiting_reactions` among a delete's
+rekey, and `forget_waiting_reactions` among a delete's
 follow-ups), that wait is gone: the history job and the follow-up's op
 are posted to the desk without leading it, and the act does not wait
 for them. Posting a job as desk ops comes with the writers (5a-2); the
@@ -1846,7 +1846,7 @@ read-only, as §12's readers below do, beside a server or not):
 `account.add`, `.passwd`,
 `.access`, `.bot`, `.roles`, `.rm`, `.link`, `.unlink` (new commands,
 for what an operator does today by editing `[identity] fingerprint` by
-hand, as `rotate_link` and `WouldOrphan` tell them to), `.export`,
+hand, as `WouldOrphan` tells them to), `.export`,
 `.import`, `.get_toml`, `.put_toml` (for `edit`),
 `store.jobs` (list, and `--skip` with confirmation), `role.add`,
 `.access`, `.extra`, `.rm`. They run as the operator (above `beyond`), as the CLI
@@ -2093,7 +2093,7 @@ test.
 | `reserved_by` | nick checks | U; reads the view only |
 | `link_identity` | ng login link, Prove Device with card | S (Link, Relink, racing link), C (unique, expect) |
 | `unlink_identity` | ng identity unlink | S (Unlink), C |
-| `rotate_link` and the move | `finish_rotation` | S (Rotate, chain), C (`RotateRows`) |
+| the link and the move, one commit | `finish_rotation` | S (Rotate, chain), C (`RotateRows`) |
 | `find_or_create_linked` | `new_accounts = create` | S (two logins of one new key), C |
 | Rotation accept and hold | `accept_rotation` | S, C (first stands), E `registrar.rs`, `identity.rs` |
 | Anchor | card update | C (first stands); U |

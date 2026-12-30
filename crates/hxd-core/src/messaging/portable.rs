@@ -4003,34 +4003,6 @@ impl Core {
         ]
     }
 
-    /// The drops and the retire an unlink of `fingerprint` owes, where its
-    /// rows are now, settled, and the key orphaned no more, where it reads
-    /// as linked.
-    pub(crate) fn settle_relinked(&self, fingerprint: &[u8; 32]) -> Result<(), StoreError> {
-        let Some(store) = self.relationships.as_ref() else {
-            return Ok(());
-        };
-        let key = store.moved(fingerprint)?;
-        let mut parts = Vec::new();
-        for o in store.owed()? {
-            // One that cannot be judged is an error, not a row left owed
-            // quietly: a rotation must not move the link past it.
-            let unlinked = o.cause == Cause::Unlinked && key_of(&o.work) == Some(key);
-            if unlinked && !self.still_owed(&o.work, &o.cause)? {
-                parts.push(Part::Settle(o.id));
-            }
-        }
-        if let Some(dir) = self.directory.as_ref() {
-            if store.orphaned(&key)?.is_some() && dir.account_by_key(&key)?.is_some() {
-                parts.push(Part::Unorphan(key));
-            }
-        }
-        match parts.is_empty() {
-            true => Ok(()),
-            false => store.write(&parts, &Report::none()).map(drop),
-        }
-    }
-
     /// What `fingerprint` presented, dropped, each pair as one step; then
     /// the requests it has waiting, which no account can cancel and no
     /// recipient answer while no account links it, gone as a cancel takes

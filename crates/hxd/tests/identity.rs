@@ -126,13 +126,6 @@ impl hxd_core::AuthBackend for Flaky {
     ) -> Result<hxd_core::UnlinkOutcome, hxd_core::AuthError> {
         self.inner.unlink_identity(fingerprint, check)
     }
-    fn rotate_link(
-        &self,
-        from: &[u8; 32],
-        to: &[u8; 32],
-    ) -> Result<Option<hxd_core::Account>, hxd_core::AuthError> {
-        self.inner.rotate_link(from, to)
-    }
     fn find_or_create_linked(
         &self,
         proposed: &str,

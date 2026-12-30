@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::account::AuthBackend;
 use crate::account_store::{AccountStore, MemoryDb, TxPart};
 use crate::accounts::{account_parts, Accounts};
 use crate::inbox::{MemoryStore, MessageGuid, MessageKind, MessageStore, NewMessage};
@@ -61,6 +60,61 @@ pub(super) struct Server {
     pub(super) inbox: Arc<MemoryStore>,
     /// What `rel` and `inbox` are of.
     pub(super) db: Arc<MemoryDb>,
+}
+
+impl Server {
+    /// `from`'s rotation to `to` accepted, unless it was, and moved.
+    pub(super) fn rotate(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<(), StoreError> {
+        self.rotate_as(from, to, false)
+    }
+
+    /// [`Self::rotate`], `at_start` as [`Core::rotate_committed`] has it. A
+    /// core whose directory is no accounts' has the account it names under
+    /// `to` as the one whose link moves. Its commit is held at
+    /// `rotated`'s "commit" and counts as a write "rotate" of `fail`'s.
+    pub(super) fn rotate_as(
+        &self,
+        from: &[u8; 32],
+        to: &[u8; 32],
+        at_start: bool,
+    ) -> Result<(), StoreError> {
+        let accounts = (self.core.accounts()).unwrap_or_else(|| self.accounts_with(from, to));
+        self.rotate_by(&accounts, from, to, at_start)
+    }
+
+    fn rotate_by(
+        &self,
+        accounts: &Accounts,
+        from: &[u8; 32],
+        to: &[u8; 32],
+        at_start: bool,
+    ) -> Result<(), StoreError> {
+        accounts.accept_rotation(from, to, None, None);
+        assert!(self.core.rotation_written(accounts, from), "written");
+        let moved = self.core.rotate_committed(accounts, from, at_start)?;
+        assert!(moved, "it waits");
+        Ok(())
+    }
+
+    fn accounts_with(&self, from: &[u8; 32], to: &[u8; 32]) -> Arc<Accounts> {
+        let db = crate::account_store::failing::Failing::new(self.db.clone());
+        let (core, fail) = (self.core.clone(), self.fail.clone());
+        db.before_commit(move |tx| {
+            let moves = |p: &TxPart| matches!(p, TxPart::RotateRows { .. });
+            tx.parts.iter().any(moves) && {
+                core.rotated.at("commit");
+                fail.beside("rotate").is_err()
+            }
+        });
+        let accounts = Accounts::for_test(Arc::new(db));
+        let named = self.core.directory.as_ref().unwrap().account_by_key(to);
+        if let Ok(Some((m, access))) = named {
+            if accounts.key_of(&m.login).is_none() {
+                accounts.put(account_parts(&m.login, access, Some(*from)));
+            }
+        }
+        accounts
+    }
 }
 
 pub(super) fn server_with(policy: MessagingPolicy, accounts: &[(&str, AccessBits)]) -> Server {
@@ -2520,7 +2574,7 @@ fn a_rotation_tells_a_friend_with_no_row_naming_the_successor() {
         .set_blocked(&Mailbox::identified("alice", new), &bob, true, now)
         .unwrap();
     let (_b, mut rb) = messenger(&s.core, "bob");
-    s.core.rotate_identity(&old, &new).unwrap();
+    s.rotate(&old, &new).unwrap();
     assert_eq!(
         entries(&drain(&mut rb)),
         [("alice".into(), RosterState::Removed)]
@@ -2589,8 +2643,13 @@ fn a_rotation_into_a_key_rotated_on_moves_everything_where_the_rows_went() {
             10,
         )
         .unwrap();
-    s.core.rotate_identity(&middle, &last).unwrap();
-    s.core.rotate_identity(&first, &middle).unwrap();
+    let accounts = Accounts::for_test(s.db.clone());
+    for (from, to) in [(first, middle), (middle, last)] {
+        assert!(accounts.accept_rotation(&from, &to, None, None));
+        assert!(s.core.rotation_written(&accounts, &from));
+    }
+    s.rotate(&middle, &last).unwrap();
+    s.rotate(&first, &middle).unwrap();
     assert_eq!(s.rel.moved(&first).unwrap(), last);
     let at_last = Mailbox::identified("alice", last);
     assert!(s.rel.is_blocked(&at_last, &bob).unwrap(), "the block");
@@ -2630,37 +2689,28 @@ fn a_rotation_overtaken_by_its_successors_moves_everything_to_one_key() {
     use crate::relationships::{Cause, Work};
     let owed = Work::DropOffersNaming(first);
     s.rel.owe(&[(owed, Cause::Always)]).unwrap();
+    let accounts = s.accounts_with(&first, &last);
+    let rotate = |from, to| s.rotate_by(&accounts, from, to, false).unwrap();
     beside(
-        || s.core.rotate_identity(&first, &middle).unwrap(),
+        || rotate(&first, &middle),
         s.fail.park.arm("moved"),
-        || s.core.rotate_identity(&middle, &last).unwrap(),
+        || rotate(&middle, &last),
     );
     let at_last = Mailbox::identified("alice", last);
     assert_eq!(s.inbox.pending_count(&at_last).unwrap(), 1, "the mail");
     let row = s.rel.relationship(&bob, &at_last, now).unwrap();
     assert!(row.is_some_and(|r| r.friendship.is_some()), "the row");
-    let mut owed: Vec<_> = (s.rel.owed().unwrap().into_iter())
+    let owed: Vec<_> = (s.rel.owed().unwrap().into_iter())
         .map(|o| (o.work, o.cause))
         .collect();
-    owed.sort_by_key(|o| format!("{o:?}"));
-    // What the rotation onto a key no account linked yet owed went with
-    // the rest.
-    assert_eq!(
-        owed,
-        [
-            (Work::DropOffersNaming(last), Cause::Always),
-            (Work::DropOffersNaming(last), Cause::Unlinked),
-            (Work::DropPresentationsOf(last), Cause::Unlinked),
-        ],
-        "the owed work"
-    );
+    let went = (Work::DropOffersNaming(last), Cause::Always);
+    assert_eq!(owed, [went], "the owed work");
     let (shown, stored) = friend_sets(&s, &bob);
     assert_eq!(stored, HashSet::from([Key::of(&at_last)]), "stored");
     assert_eq!(shown, stored, "the roster's friend set");
 }
 
-/// A directory whose lookups can be held: by login, as an act names
-/// another, and by key, as a rotation looks up its successor.
+/// A directory whose lookups by login can be held, as an act names another.
 struct Holding(Directory, Arc<Park>);
 
 impl AccountDirectory for Holding {
@@ -2677,7 +2727,6 @@ impl AccountDirectory for Holding {
         &self,
         fp: &[u8; 32],
     ) -> Result<Option<(Mailbox, AccessBits)>, crate::inbox::StoreError> {
-        self.1.at("account_by_key");
         self.0.account_by_key(fp)
     }
 }
@@ -2750,8 +2799,8 @@ fn an_unfriend_beside_a_rotation_leaves_the_roster_as_the_store() {
     let park = Arc::new(Park::default());
     let (s, b, _rb) = rotating(old, new, &park);
     let unfriended = beside(
-        || s.core.rotate_identity(&old, &new).unwrap(),
-        s.core.rotated.arm("rotated"),
+        || s.rotate(&old, &new).unwrap(),
+        s.core.rotated.arm("committed"),
         || s.core.friend_unfriend(b, "alice", None),
     );
     assert_eq!(unfriended, Ok(()));
@@ -2926,7 +2975,7 @@ fn an_act_a_rotation_overtakes_writes_nothing_under_the_old_key() {
                 _ => s.core.msg(a, b, "hi".into(), None, None).is_ok(),
             });
             parked.arrived();
-            s.core.rotate_identity(&old, &new).unwrap();
+            s.rotate(&old, &new).unwrap();
             parked.release();
             act.join().unwrap()
         });
@@ -2980,12 +3029,12 @@ fn a_session_of_the_old_key_admitted_during_a_rotation_is_ended_too() {
     let park = Arc::new(Park::default());
     let (s, _b, _rb) = rotating(old, new, &park);
     // Attached while the rotation is under way.
-    let parked = park.arm("account_by_key");
+    let parked = s.core.rotated.arm("commit");
     let late = std::thread::scope(|t| {
-        let rotation = t.spawn(|| s.core.rotate_identity(&old, &new).unwrap());
+        let rotation = t.spawn(|| s.rotate(&old, &new).unwrap());
         parked.arrived();
         // Announced once the rotation lets go, as its presence load waits
-        // on the hold the lookup is under.
+        // on the hold the commit is under.
         let (late, _rx) = keyed_by(&s.core, old);
         parked.release();
         rotation.join().unwrap();
@@ -2997,14 +3046,14 @@ fn a_session_of_the_old_key_admitted_during_a_rotation_is_ended_too() {
 }
 
 #[test]
-fn a_login_of_the_old_key_while_a_rotation_waits_is_ended_before_anything_moves() {
+fn a_login_of_the_old_key_while_a_rotation_waits_is_ended_by_its_commit() {
     let (old, new) = ([4u8; 32], [5u8; 32]);
     let park = Arc::new(Park::default());
     let (s, _b, _rb) = rotating(old, new, &park);
-    let parked = s.fail.park.arm("rotate_reporting");
+    let parked = s.core.rotated.arm("committed");
     let writing = s.core.friend_writes();
     std::thread::scope(|t| {
-        let rotation = t.spawn(|| s.core.rotate_identity(&old, &new).unwrap());
+        let rotation = t.spawn(|| s.rotate(&old, &new).unwrap());
         // Let the rotation reach the hold.
         std::thread::sleep(Duration::from_millis(100));
         let (late, _rx) = keyed_by(&s.core, old);
@@ -3020,7 +3069,7 @@ fn a_login_of_the_old_key_while_a_rotation_waits_is_ended_before_anything_moves(
             .map(|u| u.kicked);
         parked.release();
         rotation.join().unwrap();
-        assert_eq!(kicked, Some(true), "ended before the rows moved");
+        assert_eq!(kicked, Some(true), "ended as the rows moved");
     });
 }
 
@@ -3048,7 +3097,7 @@ fn a_session_of_the_old_key_is_ended_once_and_takes_no_place_in_presence() {
         .unwrap()
         .identity = Some(old);
     drain(&mut rx);
-    s.core.rotate_identity(&old, &new).unwrap();
+    s.rotate(&old, &new).unwrap();
     s.core.announce(pending);
     let kicks = drain(&mut rx)
         .iter()
@@ -3076,8 +3125,8 @@ fn a_session_of_a_rotated_key_writes_nothing_under_it_while_the_rest_moves() {
     s.core.friends_roster(a).unwrap();
     drain(&mut ra);
     let asked = beside(
-        || s.core.rotate_identity(&old, &new).unwrap(),
-        park.arm("account_by_key"),
+        || s.rotate(&old, &new).unwrap(),
+        s.core.rotated.arm("commit"),
         || s.core.friend_add(a, "bob", None),
     );
     assert_eq!(asked, Err(MessagingError::NotEnabled));
@@ -5512,35 +5561,14 @@ fn a_session_that_gave_up_its_key_sends_nothing_live_either() {
     }
 }
 
-/// The account linking `from` moved to the key a rotation lands on, as
-/// the identity layer moves it.
-fn moving_link<'a>(
-    accounts: &'a Accounts,
-    from: &'a [u8; 32],
-) -> impl FnOnce(&[u8; 32]) -> Result<(), StoreError> + 'a {
-    move |to| match accounts.rotate_link(from, to) {
-        Ok(Some(_)) => Ok(()),
-        moved => Err(StoreError(format!("not moved: {moved:?}"))),
-    }
-}
-
-/// Bob's `[7; 32]` rotated to `[8; 32]`, the directory's link moved by
-/// the rotation as the identity layer moves it.
-fn rotate_bob(s: &Server, accounts: &Accounts) {
-    let link = moving_link(accounts, &[7; 32]);
-    (s.core)
-        .rotate_identity_linking(&[7; 32], &[8; 32], false, |to| *to, link)
-        .unwrap();
-}
-
 #[test]
 fn a_session_admitted_under_a_key_being_rotated_away_writes_nothing_under_it() {
     let old = Mailbox::identified("bob", [7; 32]);
-    let (s, accounts, _) = deleting(old.clone());
+    let (s, _, _) = deleting(old.clone());
     let (_a, _ra) = messenger(&s.core, "alice");
-    let parked = s.core.rotated.arm("moved");
+    let parked = s.core.rotated.arm("done");
     std::thread::scope(|t| {
-        let rotating = t.spawn(|| rotate_bob(&s, &accounts));
+        let rotating = t.spawn(|| s.rotate(&[7; 32], &[8; 32]).unwrap());
         parked.arrived();
         // On the roster once everything has moved.
         let (b, _rb) = attach_stale(&s.core, &old);
@@ -5558,7 +5586,7 @@ fn a_session_admitted_under_a_key_being_rotated_away_writes_nothing_under_it() {
 fn a_login_that_read_its_account_before_its_key_rotated_away_is_refused() {
     let (s, accounts, _) = deleting(Mailbox::identified("bob", [7; 32]));
     let read = accounts.stamped("bob");
-    rotate_bob(&s, &accounts);
+    s.rotate(&[7; 32], &[8; 32]).unwrap();
     let attach = |key| {
         s.core.attach(AttachInfo {
             account: Some(Box::new(read.clone())),
@@ -5703,12 +5731,15 @@ fn a_rotation_waiting_on_a_delete_finds_nothing_left_to_move() {
     std::thread::scope(|t| {
         let deleting = t.spawn(|| s.core.account_delete(root, "bob"));
         parked.arrived();
-        let rotating = t.spawn(|| s.core.rotate_identity(&old, &new));
+        let rotating = t.spawn(|| s.rotate(&old, &new));
         std::thread::sleep(Duration::from_millis(100));
         parked.release();
         deleting.join().unwrap().unwrap();
-        rotating.join().unwrap().unwrap();
+        // Refused while the delete's purge is owed, or made after it.
+        let _ = rotating.join().unwrap();
     });
+    finish_deletes(&s, &accounts);
+    s.rotate(&old, &new).unwrap();
     assert_eq!(s.rel.relationships(&alice, now).unwrap(), [], "none left");
     for key in [old, new] {
         let m = Mailbox::identified("bob", key);
@@ -5788,7 +5819,7 @@ fn a_send_that_found_its_recipient_before_a_rotation_or_a_delete_strands_nothing
     let (old, new) = ([4u8; 32], [5u8; 32]);
     for act in ["rotate", "delete"] {
         for send in ["im", "pm by uid", "pm by login"] {
-            let (s, accounts, [a, b, root], _rb) = sending_to_bob(old, send);
+            let (s, _, [a, b, root], _rb) = sending_to_bob(old, send);
             // Waiting once it has found bob's account, as the last thing
             // it asks before it writes.
             let parked = s.fail.park.arm(match send {
@@ -5798,11 +5829,8 @@ fn a_send_that_found_its_recipient_before_a_rotation_or_a_delete_strands_nothing
             let refused = std::thread::scope(|t| {
                 let sending = t.spawn(|| send_to_bob(&s, send, a, b));
                 parked.arrived();
-                let link = moving_link(&accounts, &old);
                 match act {
-                    "rotate" => (s.core)
-                        .rotate_identity_linking(&old, &new, false, |to| *to, link)
-                        .unwrap(),
+                    "rotate" => s.rotate(&old, &new).unwrap(),
                     _ => s.core.account_delete(root, "bob").unwrap(),
                 }
                 parked.release();
@@ -5993,7 +6021,7 @@ fn a_receipt_or_typing_that_found_a_friendship_before_it_ended_reaches_nobody() 
 fn a_read_that_found_its_sender_before_a_rotation_or_a_delete_keeps_nothing() {
     let (old, new) = ([4u8; 32], [5u8; 32]);
     for act in ["none", "rotate", "delete"] {
-        let (s, accounts, [a, b, root], _rb) = sending_to_bob(old, "im");
+        let (s, _, [a, b, root], _rb) = sending_to_bob(old, "im");
         let sent = s.core.im_send(b, "alice", "hi".into(), None, None).unwrap();
         // Away, so the read is kept for him.
         s.core.end_session(b);
@@ -6001,12 +6029,9 @@ fn a_read_that_found_its_sender_before_a_rotation_or_a_delete_keeps_nothing() {
         std::thread::scope(|t| {
             let acking = t.spawn(|| s.core.im_ack(a, "bob", &sent.guid, true));
             parked.arrived();
-            let link = moving_link(&accounts, &old);
             match act {
                 "none" => {}
-                "rotate" => (s.core)
-                    .rotate_identity_linking(&old, &new, false, |to| *to, link)
-                    .unwrap(),
+                "rotate" => s.rotate(&old, &new).unwrap(),
                 _ => s.core.account_delete(root, "bob").unwrap(),
             }
             parked.release();

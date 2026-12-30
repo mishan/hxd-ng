@@ -1932,28 +1932,20 @@ impl Core {
     /// A live line that lost one, held under both, is told as it now
     /// stands, and what waits for it or from it follows.
     pub(crate) fn rekey_reactions(&self, from: &Mailbox, to: &Mailbox) {
-        if let Err(e) = self.rekey_all_reactions(from, to) {
-            tracing::warn!("chat log would not move {}'s reactions: {e}", from.login);
-        }
-    }
-
-    /// The same, answering a store's error for a caller that retries.
-    pub(crate) fn rekey_all_reactions(
-        &self,
-        from: &Mailbox,
-        to: &Mailbox,
-    ) -> Result<(), StoreError> {
-        let (from, to) = (from.clone(), to.clone());
-        self.desk(move |c, live| {
+        let (old, new) = (from.clone(), to.clone());
+        let moved = self.desk(move |c, live| {
             let now = c.clock.now();
-            live.rekey(&from, &to, now);
+            live.rekey(&old, &new, now);
             if let Some(log) = c.history.as_ref() {
-                for line in log.rekey_reactions(&from, &to)? {
+                for line in log.rekey_reactions(&old, &new)? {
                     live.owe(line, Owe::Summary, now);
                 }
             }
-            Ok(())
-        })
+            Ok::<_, StoreError>(())
+        });
+        if let Err(e) = moved {
+            tracing::warn!("chat log would not move {}'s reactions: {e}", from.login);
+        }
     }
 
     /// What the desk holds of `from`'s in memory, `to`'s, for a rotation
@@ -2274,7 +2266,20 @@ mod tests {
     /// line as it now stands.
     #[test]
     fn a_rotation_that_folds_a_key_tells_the_line() {
-        let (core, log) = server(ReactionPolicy::default());
+        use crate::outbox::{JobStores, Marked};
+        let log = Arc::new(MemoryLog::default());
+        let core = Core::new()
+            .with_history(log.clone(), HistoryPolicy::default())
+            .with_reactions(ReactionPolicy::default());
+        let stores = JobStores {
+            history: Some(Arc::new(Marked::new(log.clone() as Arc<dyn ChatLog>))),
+            ..JobStores::default()
+        };
+        let core = Arc::new(crate::rotation::testing::serving(
+            core,
+            &Arc::default(),
+            stores,
+        ));
         let (alice, mut ra) = hearing(&core, "alice", ng(), false);
         let line = said(&core, alice, "one");
         for fp in [[4; 32], [5; 32]] {
@@ -2293,7 +2298,7 @@ mod tests {
             .unwrap();
         }
         drain(&mut ra);
-        core.rotate_identity(&[4; 32], &[5; 32]).unwrap();
+        crate::rotation::testing::rotate(&core, &[4; 32], &[5; 32]);
         let due = core.reactions_flush(core.clock.now()).expect("owed");
         core.reactions_flush(due);
         assert_eq!(

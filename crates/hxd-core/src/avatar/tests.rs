@@ -179,67 +179,22 @@ fn a_guest_keeps_one_only_for_the_session_unless_it_proved_an_identity() {
 
 #[test]
 fn a_rotated_identity_s_avatar_is_its_successor_s() {
+    use crate::rotation::testing::{rotate, serving};
     let core = core();
+    let kept = core.avatars.as_ref().unwrap().store.clone();
+    let stores = crate::outbox::JobStores {
+        avatars: Some(Arc::new(crate::outbox::Marked::new(kept))),
+        ..Default::default()
+    };
+    let core = serving(core, &Arc::default(), stores);
     let (old, _) = join(&core, Who::Guest(Some([4; 32])));
     let meta = core.set_avatar(old, b"keyed").unwrap();
     core.end_session(old);
-    core.rotate_identity(&[4; 32], &[5; 32]).unwrap();
+    rotate(&core, &[4; 32], &[5; 32]);
     let (new, _) = join(&core, Who::Guest(Some([5; 32])));
     assert_eq!(user(&core, new).avatar, Some(meta));
     let (gone, _) = join(&core, Who::Guest(Some([4; 32])));
     assert!(user(&core, gone).avatar.is_none());
-}
-
-#[test]
-fn a_rotation_reads_where_it_lands_and_moves_the_link_under_its_hold() {
-    let core = core();
-    let held = || core.rotations.is_held();
-    let (mut landed, mut linked) = (None, None);
-    core.rotate_identity_linking(
-        &[4; 32],
-        &[5; 32],
-        false,
-        |to| {
-            landed = Some(held());
-            [to[0] + 1; 32]
-        },
-        |dest| {
-            linked = Some((held(), *dest));
-            Ok(())
-        },
-    )
-    .unwrap();
-    assert_eq!(landed, Some(true), "where it lands, under the hold");
-    assert_eq!(
-        linked,
-        Some((true, [6; 32])),
-        "the link, there, under the hold"
-    );
-}
-
-#[test]
-fn a_rotation_overtaken_after_its_hold_moves_the_avatar_where_the_rest_went() {
-    let core =
-        core().with_relationships(Arc::new(crate::relationships::MemoryRelationships::new()));
-    let (old, _) = join(&core, Who::Guest(Some([4; 32])));
-    let meta = core.set_avatar(old, b"keyed").unwrap();
-    core.end_session(old);
-    // Parked once its hold is let go, before the avatar moves.
-    let parked = core.reconciling.arm("read");
-    std::thread::scope(|t| {
-        let first = t.spawn(|| core.rotate_identity(&[4; 32], &[5; 32]).unwrap());
-        parked.arrived();
-        let onward = t.spawn(|| core.rotate_identity(&[5; 32], &[6; 32]).unwrap());
-        let until = std::time::Instant::now() + Duration::from_millis(300);
-        while !onward.is_finished() && std::time::Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        parked.release();
-        first.join().unwrap();
-        onward.join().unwrap();
-    });
-    let (last, _) = join(&core, Who::Guest(Some([6; 32])));
-    assert_eq!(user(&core, last).avatar, Some(meta));
 }
 
 #[test]
