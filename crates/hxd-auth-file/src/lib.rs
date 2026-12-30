@@ -542,28 +542,6 @@ impl AuthBackend for FileAuth {
         Ok(LinkOutcome::Linked(self.lookup(&account.login)?))
     }
 
-    fn rotate_link(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Option<Account>, AuthError> {
-        let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
-        // Waits for an unfinished delete naming either key, whatever links
-        // the source: its purge would look for rows the rotation moved
-        // out, or take rows it moved in.
-        for key in [from, to] {
-            self.not_deleting(None, Some(key))
-                .map_err(AuthError::Backend)?;
-        }
-        let Some(login) = self.login_for(from)? else {
-            return Ok(None);
-        };
-        if let Some(other) = self.login_for(to)? {
-            tracing::warn!(
-                "{login}: its identity rotated to a key that account {other} already links; left as it was"
-            );
-            return Ok(None);
-        }
-        self.write_link(&login, Some(*to))?;
-        self.lookup(&login).map(Some)
-    }
-
     fn unlink_identity(
         &self,
         fingerprint: &[u8; 32],
@@ -1616,24 +1594,6 @@ mod tests {
         );
         let link = auth.link_identity("bob", &fp, &|| Ok(()));
         assert!(link.is_err(), "its key held: {link:?}");
-        assert!(
-            auth.rotate_link(&fp, &[8; 32]).is_err(),
-            "nor its key rotated"
-        );
-        let carol = format!(
-            "password = \"c\"\n[identity]\nfingerprint = \"{}\"\n",
-            hl_identity::Fingerprint([9; 32])
-        );
-        write(td.path(), "carol.toml", &carol);
-        assert!(
-            auth.rotate_link(&[9; 32], &fp).is_err(),
-            "nor another rotated into it"
-        );
-        let unlinked = auth.rotate_link(&[11; 32], &fp);
-        assert!(
-            unlinked.is_err(),
-            "nor a key nobody links rotated into it: {unlinked:?}"
-        );
         let made =
             auth.find_or_create_linked("alice", "Alice", &fp, AccessBits::empty(), &|| Ok(()));
         assert!(made.is_err(), "nor an account made for its key: {made:?}");
@@ -2484,7 +2444,12 @@ mod tests {
             std::fs::Permissions::from_mode(0o640),
         )
         .unwrap();
-        assert!(auth.rotate_link(&[9u8; 32], &[10u8; 32]).unwrap().is_some());
+        let edit = AccountEdit {
+            login: "alice".into(),
+            name: Some("Alicia".into()),
+            ..Default::default()
+        };
+        auth.write_account(&edit, &|_, _| Ok(())).unwrap();
         let mode = std::fs::metadata(td.path().join("alice.toml"))
             .unwrap()
             .permissions()

@@ -915,14 +915,6 @@ impl Run {
             "an identity's account",
             made.map(drop).map_err(|e| format!("{e:?}")),
         );
-        let mine = self.people.iter().map(|q| q.fp()).find(|k| *k != fp);
-        if let Some(from) = mine {
-            let rotated = self.accounts.rotate_link(&from, &fp);
-            busy(
-                "a rotation",
-                rotated.map(drop).map_err(|e| format!("{e:?}")),
-            );
-        }
     }
 
     /// What the run starts from, as its sessions see it.
@@ -1527,36 +1519,31 @@ impl Run {
             self.crowded = true;
         }
         let before = self.upgrades_of(p, &[from, to]);
-        // As the account link moves, where there is one.
-        if linked[0] {
-            // One that fails is made again with nothing failing, as the
-            // rotation itself is below.
-            let moved = match self.accounts.rotate_link(&from, &to) {
-                Err(_) => {
-                    self.db_fail.stop();
-                    self.accounts.rotate_link(&from, &to)
-                }
-                moved => moved,
-            };
-            assert!(matches!(moved, Ok(Some(_))), "the link moved: {moved:?}");
-        }
         let other = self.people[1 - p].fp();
         for (x, y) in [(to, other), (other, to)] {
             self.at_successor
                 .extend(self.store.presentation(&x, &y).unwrap());
         }
-        // Its record kept first, as a rotation is finished. One that fails
-        // is made again with nothing failing, as the successor's next login
-        // would, so that what follows has one key to judge by; what follows
-        // is that login.
-        let made = (self.core.keep_rotation_record(&record))
-            .and_then(|()| self.core.rotate_identity(&from, &to));
+        // Accepted with its record, then moved. What fails is made again with
+        // nothing failing, as the successor's next login would, so that what
+        // follows has one key to judge by; what follows is that login.
+        let taken = (self.accounts).accept_rotation(&from, &to, None, Some(&record));
+        assert!(taken, "accepted");
+        let finish = || match self.core.rotation_written(&self.accounts, &from) {
+            true => (self.core).rotate_committed(&self.accounts, &from, false),
+            false => Err(crate::inbox::StoreError("not on file".into())),
+        };
+        let made = finish();
         self.fail.fail_nth(0);
+        self.db_fail.stop();
         if made.is_err() {
-            (self.core.keep_rotation_record(&record))
-                .and_then(|()| self.core.rotate_identity(&from, &to))
-                .expect("a rotation made again");
+            assert_eq!(finish(), Ok(true), "a rotation made again");
+        } else {
+            assert_eq!(made, Ok(true));
         }
+        let links = self.accounts.read_account(LOGINS[p]).ok();
+        let links = links.and_then(|a| a.identity.fingerprint);
+        assert_eq!(links, linked[0].then_some(to), "the link moved");
         // A merge whose settling failed is owed it, done before what the
         // merge left is judged, as the next tick would do it.
         let owed = self.store.owed().unwrap();
@@ -2970,9 +2957,13 @@ impl Run {
         }
         let listed: Vec<[u8; 32]> = self.floors.keys().copied().collect();
         self.db_fail.fail_nth(0);
-        // What is undone is only the jobs of the deletes left unfinished.
+        // What is undone is only the jobs of the deletes left unfinished,
+        // and of rotations, which owe the core nothing.
         let jobs = StoreName::ALL.map(|s| self.db.jobs(s, 0).unwrap());
         for r in jobs.iter().flatten().filter(|r| !r.done) {
+            if r.job.spec.kind() == crate::outbox::JobKind::Rotate {
+                continue;
+            }
             let login = r.job.spec.login();
             let of = |q: usize| self.finishing[q].as_ref().map(|m| m.login.as_str());
             assert!(

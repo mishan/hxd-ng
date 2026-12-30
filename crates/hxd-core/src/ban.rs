@@ -1033,11 +1033,12 @@ mod tests {
 
     #[test]
     fn an_identity_ban_follows_its_rotation() {
-        use crate::moderation::{Actor, MemoryModeration, ModerationPolicy};
-        let core = crate::Core::new().with_moderation(
-            std::sync::Arc::new(MemoryModeration::default()),
-            ModerationPolicy::default(),
-        );
+        use crate::moderation::{Actor, ModerationPolicy};
+        use crate::rotation::testing::{rotate, serving};
+        let db = std::sync::Arc::new(crate::account_store::MemoryDb::new());
+        let core =
+            crate::Core::new().with_moderation(db.moderation.clone(), ModerationPolicy::default());
+        let core = serving(core, &db, Default::default());
         core.place_ban(
             Actor::Operator,
             NewBan {
@@ -1049,11 +1050,9 @@ mod tests {
             },
         )
         .unwrap();
-        core.rotate_identity(&[4; 32], &[5; 32]).unwrap();
+        rotate(&core, &[4; 32], &[5; 32]);
         let hit = core.person_banned(None, Some(&[5; 32]), None).unwrap();
         assert_eq!(hit.reason, "spam");
-        // Again, as a retry would: still the one ban.
-        core.rotate_identity(&[4; 32], &[5; 32]).unwrap();
         assert_eq!(core.list_bans(true, None, 10).unwrap().len(), 2);
     }
 

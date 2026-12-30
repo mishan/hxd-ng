@@ -468,6 +468,18 @@ mod tests {
             self.queued_as(dave(), alice, MessageKind::Message, None).0
         }
 
+        /// `[4; 32]` rotated to `[5; 32]`.
+        fn rotate(&self) {
+            let accounts = crate::accounts::Accounts::for_test(self.db.clone());
+            let from = [4; 32];
+            assert!(accounts.accept_rotation(&from, &[5; 32], None, None));
+            assert!(self.core.rotation_written(&accounts, &from));
+            assert_eq!(
+                self.core.rotate_committed(&accounts, &from, false),
+                Ok(true)
+            );
+        }
+
         /// `who` holds `emoji` on `r`, written past every window and the
         /// rate.
         fn hold(&self, r: MessageRef, who: &Mailbox, emoji: &str) {
@@ -882,11 +894,7 @@ mod tests {
     #[test]
     fn a_pm_reaction_waits_for_a_claim_or_a_rotation_and_its_rekey() {
         for rotating in [false, true] {
-            let racy = Arc::new(RacyStore::over(MemoryStore::new()));
-            let s = match rotating {
-                true => server_on(racy.clone(), ReactionPolicy::default()),
-                false => server(ReactionPolicy::default()),
-            };
+            let s = server(ReactionPolicy::default());
             let to = match rotating {
                 true => Mailbox::identified("alice", [4; 32]),
                 false => Mailbox::login("alice"),
@@ -909,8 +917,14 @@ mod tests {
                 *slot.lock().unwrap() = Some(early);
             };
             if rotating {
-                *racy.during_move.lock().unwrap() = Some(Box::new(moving));
-                s.core.rotate_identity(&[4; 32], &[5; 32]).unwrap();
+                let installed = s.core.rotated.arm("installed");
+                std::thread::scope(|t| {
+                    let rotating = t.spawn(|| s.rotate());
+                    installed.arrived();
+                    moving();
+                    installed.release();
+                    rotating.join().unwrap();
+                });
             } else {
                 let writing = s.core.friend_writes();
                 let moved = s.core.claim_by(&writing, "alice", &[5; 32], |parts| {
@@ -1127,7 +1141,7 @@ mod tests {
                     s.inbox.rotate(&[4; 32], &[5; 32]).unwrap();
                     s.hold(r, &Mailbox::identified("alice", [5; 32]), "👍");
                 }),
-                Box::new(|s, _| s.core.rotate_identity(&[4; 32], &[5; 32]).unwrap()),
+                Box::new(|s, _| s.rotate()),
             ),
             (
                 "a purge of the sender's",

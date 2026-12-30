@@ -605,7 +605,7 @@ relationship store, through the same calls:
   fingerprint, or by the Login of an account that links it.
   The blocks the account itself placed leave with the identity, as its
   friendships do.
-- **Rotation** (`Core::rotate_identity`) re-stamps the same set to the
+- **Rotation** (`Core::rotate_committed`) re-stamps the same set to the
   successor.
 - **Renaming.** hxd-ng has no rename in the server; an operator renames
   a Login-keyed account by moving its file, which is a deletion and a

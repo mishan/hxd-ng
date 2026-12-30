@@ -126,13 +126,6 @@ impl hxd_core::AuthBackend for Flaky {
     ) -> Result<hxd_core::UnlinkOutcome, hxd_core::AuthError> {
         self.inner.unlink_identity(fingerprint, check)
     }
-    fn rotate_link(
-        &self,
-        from: &[u8; 32],
-        to: &[u8; 32],
-    ) -> Result<Option<hxd_core::Account>, hxd_core::AuthError> {
-        self.inner.rotate_link(from, to)
-    }
     fn find_or_create_linked(
         &self,
         proposed: &str,
@@ -540,11 +533,15 @@ async fn http(
     }
     req.push_str("\r\n");
     s.write_all(req.as_bytes()).await.unwrap();
-    s.write_all(body).await.unwrap();
+    // A server may answer and close before it has read the whole body, so
+    // the answer is read while that is sent, and a connection reset after
+    // the whole of it is no failure.
+    let (mut from, mut to) = s.split();
     let mut raw = Vec::new();
-    timeout(Duration::from_secs(5), s.read_to_end(&mut raw))
+    let sent = async { drop(to.write_all(body).await) };
+    let read = from.read_to_end(&mut raw);
+    let (_, read) = timeout(Duration::from_secs(5), async { tokio::join!(sent, read) })
         .await
-        .unwrap()
         .unwrap();
     let split = raw
         .windows(4)
@@ -566,11 +563,16 @@ async fn http(
                 .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
         })
         .collect();
-    HttpReply {
+    let reply = HttpReply {
         status,
         headers,
         body: raw[split + 4..].to_vec(),
+    };
+    if let Err(e) = read {
+        let whole = reply.header("content-length").map(str::parse);
+        assert_eq!(whole, Some(Ok(reply.body.len())), "cut short: {e}");
     }
+    reply
 }
 
 fn b64(b: &[u8]) -> String {

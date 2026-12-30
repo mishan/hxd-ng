@@ -306,7 +306,6 @@ pub enum Write {
     DeleteRole(String),
     Link(String, [u8; 32]),
     Unlink([u8; 32]),
-    Rotate([u8; 32], [u8; 32]),
     CreateLinked(String, [u8; 32], AccessBits),
     Delete(String),
 }
@@ -383,7 +382,6 @@ pub fn twin(
             Write::Link(_, k) | Write::Unlink(k) | Write::CreateLinked(_, k, _) => {
                 keys.insert(*k);
             }
-            Write::Rotate(a, b) => keys.extend([*a, *b]),
             _ => {}
         }
         assert!(view.view_is_loaded(), "step {n}: {write:?}");
@@ -483,9 +481,6 @@ where
                 UnlinkOutcome::WouldOrphan(a) => format!("WouldOrphan {}", shown(&a)),
                 UnlinkOutcome::NotLinked => "NotLinked".into(),
             })
-            .map_err(text),
-        Write::Rotate(from, to) => (backend.rotate_link(from, to))
-            .map(|a| format!("{:?}", a.map(|a| normalized(file, a))))
             .map_err(text),
         Write::CreateLinked(proposed, fp, access) => {
             (backend.find_or_create_linked(proposed, "Made", fp, *access, &link_check))

@@ -825,7 +825,6 @@ fn write() -> impl Strategy<Value = super::differential::Write> {
             .prop_map(|(l, p)| Write::Pronouns(l.into(), p.map(String::from))),
         1 => (login(), key()).prop_map(|(l, k)| Write::Link(l.into(), k)),
         1 => key().prop_map(Write::Unlink),
-        1 => (key(), key()).prop_map(|(a, b)| Write::Rotate(a, b)),
         1 => (prop::sample::select(vec!["alice", "new", "", "-x"]), key(), bits())
             .prop_map(|(p, k, a)| Write::CreateLinked(p.into(), k, a)),
         2 => login().prop_map(|l| Write::Delete(l.into())),
@@ -897,8 +896,6 @@ fn what_is_made_or_linked_in_a_deleted_accounts_place_is_held_alike() {
         Write::Link("alice".into(), [3; 32]),
         Write::CreateLinked("bob".into(), [1; 32], none),
         Write::CreateLinked("bob".into(), [4; 32], none),
-        Write::Rotate([2; 32], [1; 32]),
-        Write::Rotate([3; 32], [4; 32]),
         made("erin"),
         Write::Delete("bob".into()),
     ];

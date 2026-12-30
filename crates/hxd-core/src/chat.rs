@@ -3791,25 +3791,13 @@ impl Core {
         Ok(())
     }
 
-    /// Messages sent on a friendship or approval a merge ended now
-    /// belong to the one that stands in its place.
-    pub(crate) fn restamp(
-        &self,
-        merged: &[(crate::RelationId, crate::RelationId)],
-    ) -> Result<usize, StoreError> {
-        match self.inbox.as_ref() {
-            Some(store) if !merged.is_empty() => store.restamp(merged),
-            _ => Ok(0),
-        }
-    }
-
     /// An account has been deleted: take its mail, its news subscriptions
     /// and its push devices with it, so a later holder of the freed login
     /// inherits none of them; its relationships go first, with its delete
     /// ([`Core::account_delete`]). Its news push budget goes too, but that is
     /// memory, and only a purge in the server's own process reaches it —
     /// `hxd inbox purge` purges the stores from a process of its own (see
-    /// `news_rotate`). Returns how much mail went.
+    /// `forget_news_budget`). Returns how much mail went.
     pub fn inbox_purge(&self, of: &Mailbox) -> usize {
         self.purge_mail(of).unwrap_or(0)
     }
@@ -7854,19 +7842,25 @@ pub(crate) mod inbox_tests {
     #[test]
     fn a_rotation_takes_the_mailbox_the_blocks_and_the_subscriptions() {
         use crate::news::{MemoryNews, NewNode, NewsPolicy, NewsStore, NodeKind, SubScope};
-        let store = Arc::new(MemoryStore::new());
-        let relationships = Arc::new(crate::relationships::MemoryRelationships::new());
+        use crate::outbox::{JobStores, Marked};
+        use crate::rotation::testing::{rotate, serving};
+        let db = Arc::new(crate::account_store::MemoryDb::new());
+        let relationships = db.relationships.clone();
         let news = Arc::new(MemoryNews::new());
-        let dir = Arc::new(Directory(vec![
-            Mailbox::identified("alice", fp(10)),
-            Mailbox::login("sender"),
-        ]));
-        let core = Arc::new(
-            Core::new()
-                .with_inbox(store.clone(), dir, InboxPolicy::default())
-                .with_relationships(relationships.clone())
-                .with_news(news.clone(), NewsPolicy::default()),
-        );
+        let stores = JobStores {
+            news: Some(Arc::new(Marked::new(news.clone() as Arc<dyn NewsStore>))),
+            ..JobStores::default()
+        };
+        let accounts = crate::accounts::Accounts::for_test(db.clone());
+        for (login, key) in [("alice", Some(fp(10))), ("sender", None)] {
+            let all = AccessBits::from_raw(u64::MAX);
+            accounts.put(crate::accounts::account_parts(login, all, key));
+        }
+        let core = Core::new()
+            .with_inbox(db.inbox.clone(), accounts, InboxPolicy::default())
+            .with_relationships(relationships.clone())
+            .with_news(news.clone(), NewsPolicy::default());
+        let core = Arc::new(serving(core, &db, stores));
         let (s, _rs) = attach(&core, "sender", true);
         core.msg_login(s, "alice", "private".into(), None, None)
             .unwrap();
@@ -7893,8 +7887,15 @@ pub(crate) mod inbox_tests {
         // has: what it would write next would stay behind, so it ends.
         let (_stale, mut stale) = attach_identified(&core, "alice", fp(10));
 
-        core.rotate_identity(&fp(10), &fp(12)).unwrap();
-        assert!(drain(&mut stale).iter().any(|e| matches!(e, Event::Kicked)));
+        let spent = (std::time::Instant::now(), 0.0);
+        let budgets = || core.news_push.lock().unwrap();
+        budgets().insert((Some(fp(10)), String::new()), spent);
+
+        rotate(&core, &fp(10), &fp(12));
+        assert!(budgets().is_empty(), "nothing is kept for the old key");
+        assert!(drain(&mut stale)
+            .iter()
+            .any(|e| matches!(e, Event::Relinked)));
         let (alice, mut ra) = attach_identified(&core, "alice", fp(12));
         assert_eq!(core.flush_inbox(alice), 1);
         assert!(matches!(
@@ -8214,9 +8215,6 @@ pub(crate) mod inbox_tests {
     pub(crate) struct RacyStore {
         inner: MemoryStore,
         pub(crate) during_push: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        /// Run as a rekey of reactions starts: after a claim or a
-        /// rotation has moved the mail, before its reactions follow.
-        pub(crate) during_move: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Run as a flush stamps what it handed over, before the stamp.
         pub(crate) during_stamp: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// The next read of stored messages' reactions fails.
@@ -8232,7 +8230,6 @@ pub(crate) mod inbox_tests {
             RacyStore {
                 inner,
                 during_push: Mutex::new(None),
-                during_move: Mutex::new(None),
                 during_stamp: Mutex::new(None),
                 fail_reactions: Mutex::new(false),
             }
@@ -8452,9 +8449,6 @@ pub(crate) mod inbox_tests {
             from: &Mailbox,
             to: &Mailbox,
         ) -> Result<Vec<crate::inbox::MessageRef>, StoreError> {
-            if let Some(f) = self.during_move.lock().unwrap().take() {
-                f();
-            }
             self.inner.rekey_message_reactions(from, to)
         }
     }

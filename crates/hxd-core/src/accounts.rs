@@ -966,34 +966,6 @@ impl AuthBackend for Accounts {
         self.unlink_with(fingerprint, None, &alone(check), &|_| {})
     }
 
-    fn rotate_link(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<Option<Account>, AuthError> {
-        let writing = self.writing().map_err(auth_failed)?;
-        // A purge owed either key would look for rows the rotation moved
-        // out, or take rows it moved in.
-        for key in [from, to] {
-            self.not_held(MailboxKey::Key(*key)).map_err(auth_failed)?;
-        }
-        let view = self.view();
-        let Some(entry) = view.by_fp.get(from).and_then(|l| view.accounts.get(l)) else {
-            return Ok(None);
-        };
-        let login = &entry.stored.row.login;
-        if let Some(other) = view.by_fp.get(to) {
-            tracing::warn!(
-                "{login}: its identity rotated to a key that account {other} already links; left as it was"
-            );
-            return Ok(None);
-        }
-        let expect = vec![
-            Expect::Generation(login.clone(), entry.stored.generation),
-            Expect::Unlinked(*to),
-        ];
-        (self.write(&writing, expect, vec![link::link(login, *to)]))
-            .and_then(|()| self.resolved(login))
-            .map(Some)
-            .map_err(auth_failed)
-    }
-
     fn find_or_create_linked(
         &self,
         proposed: &str,

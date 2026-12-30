@@ -175,7 +175,7 @@ locking discipline.
   so none is left writing under the bare login. Each login claims too
   (`Core::claim_at_login`), for a link made while the server kept no mail
   or by a version that ended no session.
-- **Rotating a key must call `rotate`** (`Core::rotate_identity`), which
+- **Rotating a key must call `rotate`** (`Core::rotate_committed`), which
   re-stamps mail in both directions and both sides of every block.
   Without it a rotated identity loses its mailbox, and — the worse half —
   its blocks quietly stop applying, which looks exactly like blocks that
@@ -201,11 +201,11 @@ locking discipline.
 
 An account's reactions on public lines (hotline-ng.md §7.3) are keyed
 by the same rule and ride the same calls: a link, a login's claim and
-`rotate_identity` move them, and `inbox_purge` and `hxd inbox purge`
+`rotate_committed` move them, and `inbox_purge` and `hxd inbox purge`
 delete them. Its reactions on stored private messages (§5) are kept by
 the same rule in the store, whose `purge` takes them with the mailbox,
 those it made on anyone's mail too, and `hxd inbox purge --dry-run`
-counts them. A claim and `rotate_identity` move them with the
+counts them. A claim and `rotate_committed` move them with the
 mail (`rekey_message_reactions`), under the lock a reaction to one is
 made under, so a reaction falls before the move and its rekey or after
 both.

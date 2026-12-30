@@ -427,10 +427,6 @@ fn acts() -> Vec<(&'static str, Act)> {
             let none = AccessBits::empty();
             (s.core.account_create_linked("x", "X", &[3; 32], none)).is_ok()
         }),
-        ("rotate", |s| {
-            let _writing = s.core.begin_account_write();
-            s.accounts.rotate_link(&[1; 32], &[4; 32]).is_ok()
-        }),
         ("delete", |s| s.core.account_delete(root(s), "bob").is_ok()),
     ]
 }
@@ -675,7 +671,7 @@ fn a_deleted_accounts_login_and_key_are_held_until_its_purges_are_done() {
         let made = a.find_or_create_linked("x", "X", &[1; 32], none, &|| Ok(()));
         assert!(busy(&made), "job {n}: an identity's account");
         assert!(
-            busy(&a.rotate_link(&[5; 32], &[1; 32])),
+            busy(&a.rotate_with(&[5; 32], &[1; 32], &|_| Ok(Vec::new()), &|| Ok(()), &|_| {})),
             "job {n}: a rotation"
         );
         let done = StoreTx {
@@ -687,10 +683,6 @@ fn a_deleted_accounts_login_and_key_are_held_until_its_purges_are_done() {
     create("linked").unwrap();
     let link = a.link_identity("alice", &[1; 32], &|| Ok(()));
     assert!(matches!(link, Ok(LinkOutcome::Linked(_))), "{link:?}");
-    assert!(
-        a.rotate_link(&[5; 32], &[1; 32]).unwrap().is_none(),
-        "alice's"
-    );
     assert!(busy(&create("carol")), "another delete's jobs undone");
     assert!(a.view_is_loaded());
 }
@@ -1112,8 +1104,9 @@ fn a_links_commit_settles_what_the_unlinks_owed() {
     }
 }
 
-/// A key rotated while no account linked it, linked again: what its unlink
-/// left to its successor stays owed there.
+/// A key whose rows a rotation moved on while no account linked it, linked
+/// again with that rotation on file no more: what its unlink left to its
+/// successor stays owed there.
 #[test]
 fn a_link_of_a_key_rotated_away_settles_nothing_of_its_successors() {
     use crate::relationships::RelationshipStore;
@@ -1121,7 +1114,7 @@ fn a_link_of_a_key_rotated_away_settles_nothing_of_its_successors() {
     const TO: [u8; 32] = [4; 32];
     let s = served();
     s.core.account_unlink(&K, None).unwrap();
-    s.core.rotate_identity(&K, &TO).unwrap();
+    s.store.relationships.rotate(&K, &TO).unwrap();
     let left = || {
         let related = &s.store.relationships;
         (related.owed().unwrap(), related.orphaned(&TO).unwrap())
