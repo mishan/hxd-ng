@@ -11,7 +11,9 @@
 //! store on [`Core`]. A change takes [`Core::avatar_serial`] first, then
 //! writes the store, then (briefly) the roster, so the store and the
 //! roster agree about the last change and two changes for one owner land
-//! in one order.
+//! in one order. Every write and keyed read of the store takes its place
+//! on its writer (`outbox::serve`) under its owner's name, among the
+//! purges and rotations that name it.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -22,6 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::inbox::StoreError;
 use crate::media::{Canonical, MediaCodec, MediaReject, MediaType};
+use crate::outbox::MailboxKey;
 use crate::roster::{Uid, UserSession};
 use crate::Core;
 
@@ -111,6 +114,15 @@ pub enum AvatarOwner {
     Account(String),
     /// A guest session that proved an identity, by fingerprint.
     Identity([u8; 32]),
+}
+
+impl From<&AvatarOwner> for MailboxKey {
+    fn from(owner: &AvatarOwner) -> Self {
+        match owner {
+            AvatarOwner::Account(login) => MailboxKey::Login(login.clone()),
+            AvatarOwner::Identity(fp) => MailboxKey::Key(*fp),
+        }
+    }
 }
 
 /// What the codec is asked to make an avatar within.
@@ -333,41 +345,41 @@ impl Core {
     /// `attach` and before `announce`, so the join carries the picture.
     /// Store I/O: call it off the reactor.
     pub fn restore_avatar(&self, uid: Uid) {
-        let Some(state) = self.avatars.as_ref() else {
+        let Some((store, owner)) = self.show_avatar(uid) else {
             return;
-        };
-        let _serial = self.avatar_serial.lock().unwrap();
-        let (owner, serial) = {
-            let r = self.roster.lock().unwrap();
-            let Some(sess) = r.users.get(&uid) else {
-                return;
-            };
-            (owner_of(sess), sess.serial)
-        };
-        let Some(owner) = owner else {
-            return;
-        };
-        let avatar = match state.store.load(&owner) {
-            Ok(avatar) => avatar,
-            Err(e) => {
-                tracing::warn!(target: "avatar", uid, "load: {e}");
-                return;
-            }
         };
         // A login is what keeps an identity's avatar from being aged out
         // (`prune_avatars`); an account's is never aged, so its logins
-        // cost no write.
-        if avatar.is_some() && matches!(owner, AvatarOwner::Identity(_)) {
-            if let Err(e) = state.store.seen(&owner, SystemTime::now()) {
-                tracing::warn!(target: "avatar", uid, "seen: {e}");
-            }
+        // cost no write. Nothing waits for it.
+        if matches!(owner, AvatarOwner::Identity(_)) {
+            let names = vec![MailboxKey::from(&owner)];
+            self.avatar_write_later(names, move || store.seen(&owner, SystemTime::now()));
         }
-        let mut r = self.roster.lock().unwrap();
-        let Some(sess) = r.users.get_mut(&uid).filter(|s| s.serial == serial) else {
-            return;
+    }
+
+    /// `uid` shown with its owner's stored avatar: whose, and the store it
+    /// is in, if it has one.
+    fn show_avatar(&self, uid: Uid) -> Option<(Arc<dyn AvatarStore>, AvatarOwner)> {
+        let state = self.avatars.as_ref()?;
+        let _serial = self.avatar_serial.lock().unwrap();
+        let (owner, serial) = {
+            let r = self.roster.lock().unwrap();
+            let sess = r.users.get(&uid)?;
+            (owner_of(sess)?, sess.serial)
         };
+        let read = self.avatar_read(&MailboxKey::from(&owner));
+        let avatar = match read.and_then(|()| state.store.load(&owner)) {
+            Ok(avatar) => avatar,
+            Err(e) => {
+                tracing::warn!(target: "avatar", uid, "load: {e}");
+                return None;
+            }
+        };
+        let has = avatar.is_some().then(|| (state.store.clone(), owner));
+        let mut r = self.roster.lock().unwrap();
+        let sess = r.users.get_mut(&uid).filter(|s| s.serial == serial)?;
         if sess.avatar == avatar {
-            return;
+            return has;
         }
         sess.info.avatar = avatar.as_ref().map(|a| a.meta.clone());
         sess.avatar = avatar;
@@ -375,6 +387,7 @@ impl Core {
             let info = sess.info.clone();
             r.tell_avatar(info);
         }
+        has
     }
 
     /// Set a session's owner's avatar from uploaded bytes. The decode is
@@ -407,15 +420,28 @@ impl Core {
     /// down, as one that lost the permission may still be wearing one.
     pub fn clear_avatar(&self, uid: Uid) -> Result<bool, MediaReject> {
         let state = self.avatars.as_ref().ok_or(MediaReject::Unsupported)?;
-        let had = self
-            .roster
-            .lock()
-            .unwrap()
-            .users
-            .get(&uid)
-            .is_some_and(|s| s.avatar.is_some());
+        let (had, owner) = {
+            let r = self.roster.lock().unwrap();
+            let sess = r.users.get(&uid);
+            (
+                sess.is_some_and(|s| s.avatar.is_some()),
+                sess.and_then(owner_of),
+            )
+        };
         if !had {
-            return Ok(false);
+            // One the store would not give at the login is still there.
+            let Some(owner) = owner else {
+                return Ok(false);
+            };
+            let read = self.avatar_read(&MailboxKey::from(&owner));
+            match read.and_then(|()| state.store.load(&owner)) {
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(false),
+                Err(e) => {
+                    tracing::warn!(target: "avatar", uid, "load: {e}");
+                    return Err(MediaReject::Busy);
+                }
+            }
         }
         let who = self.avatar_turn(uid, state.policy.set_interval)?;
         self.change_avatar(&who, None)?;
@@ -514,13 +540,17 @@ impl Core {
                 .filter(|o| matches!(o, AvatarOwner::Identity(_)))
                 .collect()
         };
-        for owner in &live {
-            if let Err(e) = state.store.seen(owner, now) {
-                tracing::warn!(target: "avatar", "seen: {e}");
+        let store = state.store.clone();
+        let prune = move || {
+            for owner in &live {
+                if let Err(e) = store.seen(owner, now) {
+                    tracing::warn!(target: "avatar", "seen: {e}");
+                }
             }
-        }
-        match state.store.prune_identities(before) {
-            Ok(gone) => gone,
+            store.prune_identities(before)
+        };
+        match self.avatar_write(Vec::new(), || true, prune) {
+            Ok(gone) => gone.unwrap_or(0),
             Err(e) => {
                 tracing::warn!(target: "avatar", "prune: {e}");
                 0
@@ -531,25 +561,30 @@ impl Core {
     /// Store the change, then show it on every live session of the owner.
     /// The session that asked must still be the one it was: a uid recycles,
     /// and a picture uploaded by one session must never land on the next
-    /// holder of its uid. `Generic` when it is gone.
+    /// holder of its uid. `Generic` when it is gone or going, or its account
+    /// is: one stored then would be the next account's of that login. `Busy`
+    /// when the store would not take it.
     fn change_avatar(&self, who: &Changer, avatar: Option<Avatar>) -> Result<(), MediaReject> {
         let state = self.avatars.as_ref().expect("checked by the caller");
         let _serial = self.avatar_serial.lock().unwrap();
-        let still_here = {
+        let still_here = || {
             let r = self.roster.lock().unwrap();
-            r.users
-                .get(&who.uid)
-                .is_some_and(|s| s.serial == who.serial)
+            let here = |s: &UserSession| s.serial == who.serial && !s.account_gone;
+            r.users.get(&who.uid).is_some_and(here) && !r.leaving(who.uid)
         };
-        if !still_here {
-            return Err(MediaReject::Generic);
-        }
-        if let Some(owner) = &who.owner {
-            state.store.save(owner, avatar.as_ref()).map_err(|e| {
-                tracing::warn!(target: "avatar", uid = who.uid, "save: {e}");
-                MediaReject::Generic
-            })?;
-        }
+        let stored = match &who.owner {
+            Some(owner) => {
+                let (store, names) = (state.store.clone(), vec![MailboxKey::from(owner)]);
+                let (owner, avatar) = (owner.clone(), avatar.clone());
+                let save = move || store.save(&owner, avatar.as_ref());
+                self.avatar_write(names, still_here, save).map_err(|e| {
+                    tracing::warn!(target: "avatar", uid = who.uid, "save: {e}");
+                    MediaReject::Busy
+                })?
+            }
+            None => still_here().then_some(()),
+        };
+        stored.ok_or(MediaReject::Generic)?;
         let mut r = self.roster.lock().unwrap();
         let meta = avatar.as_ref().map(|a| a.meta.clone());
         let mut changed = Vec::new();

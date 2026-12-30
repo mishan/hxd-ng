@@ -25,13 +25,16 @@ pub type LiveOp<S> = Box<dyn FnOnce(&S) -> Result<(), StoreError> + Send>;
 
 /// A live write's answer, sent once it is applied: an op that panicked
 /// is answered with an error. Waited on holding nothing ranked.
-pub struct Answer(Receiver<Result<(), StoreError>>);
+pub struct Answer {
+    ticket: u64,
+    done: Receiver<Result<(), StoreError>>,
+}
 
 impl Answer {
     #[track_caller]
     pub fn recv(&self) -> Result<Result<(), StoreError>, std::sync::mpsc::RecvError> {
         crate::instrument::waits("a writer's answer", crate::instrument::WRITER_WAITS);
-        self.0.recv()
+        self.done.recv()
     }
 
     #[track_caller]
@@ -40,14 +43,15 @@ impl Answer {
         within: Duration,
     ) -> Result<Result<(), StoreError>, std::sync::mpsc::RecvTimeoutError> {
         crate::instrument::waits("a writer's answer", crate::instrument::WRITER_WAITS);
-        self.0.recv_timeout(within)
+        self.done.recv_timeout(within)
     }
 }
 
 /// Why a live write or a read was not taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refused {
-    /// Past the queue's bound, or a read past its wait.
+    /// Past the queue's bound, behind a job that has failed, or past its
+    /// wait.
     Busy,
     /// The store's section is absent.
     NotConfigured,
@@ -196,12 +200,24 @@ impl<S: ?Sized> Writer<S> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn push(&self, st: &mut State<S>, work: Work<S>) {
+    fn push(&self, st: &mut State<S>, work: Work<S>) -> u64 {
         let ticket = st.next_ticket;
         st.next_ticket += 1;
         st.pushed += 1;
         st.queue.push_back(Item { ticket, work });
         self.changed.notify_all();
+        ticket
+    }
+
+    /// Whether what is queued now under `names` would wait on a job that
+    /// has failed: one it names, or one behind it, which the marker's order
+    /// holds back too. Nobody is made to wait on a store that is down.
+    fn behind_failed(st: &State<S>, names: &[MailboxKey]) -> bool {
+        let named = |of: &[MailboxKey]| of.iter().any(|n| names.contains(n));
+        st.current.as_ref().is_some_and(|c| {
+            let queued = |i: &Item<S>| matches!(i.work, Work::Job(_)) && named(&i.names());
+            c.attempts > 0 && (named(&c.names) || st.queue.iter().any(queued))
+        })
     }
 
     /// Queue a live write under `names`, the mailboxes it resolved from
@@ -216,21 +232,49 @@ impl<S: ?Sized> Writer<S> {
             return Err(Refused::NotConfigured);
         }
         let mut st = self.lock();
-        if st.live >= self.bound {
+        if st.live >= self.bound || Self::behind_failed(&st, &names) {
             return Err(Refused::Busy);
         }
         st.live += 1;
         let (tx, rx) = channel();
-        self.push(&mut st, Work::Live(names, op, tx));
-        Ok(Answer(rx))
+        let ticket = self.push(&mut st, Work::Live(names, op, tx));
+        Ok(Answer { ticket, done: rx })
+    }
+
+    /// What a live write came to. One not begun `within` that is taken off
+    /// the queue and refused, so it is never applied once its caller was
+    /// told it was not; one begun is waited out.
+    #[track_caller]
+    pub fn finish(
+        &self,
+        answer: Answer,
+        within: Duration,
+    ) -> Result<Result<(), StoreError>, Refused> {
+        if let Ok(done) = answer.recv_timeout(within) {
+            return Ok(done);
+        }
+        let mut st = self.lock();
+        if let Some(i) = st.queue.iter().position(|i| i.ticket == answer.ticket) {
+            st.queue.remove(i);
+            st.live -= 1;
+            self.changed.notify_all();
+            return Err(Refused::Busy);
+        }
+        drop(st);
+        let lost = |_| Err(StoreError("a write lost its writer".into()));
+        Ok(answer.recv().unwrap_or_else(lost))
     }
 
     /// A read under `of`'s place behind what is queued now.
-    pub fn read_after(&self, _live: &Live<'_>, of: &MailboxKey) -> ReadTicket {
-        ReadTicket {
-            of: of.clone(),
-            before: self.lock().next_ticket,
+    pub fn read_after(&self, _live: &Live<'_>, of: &MailboxKey) -> Result<ReadTicket, Refused> {
+        let st = self.lock();
+        if Self::behind_failed(&st, std::slice::from_ref(of)) {
+            return Err(Refused::Busy);
         }
+        Ok(ReadTicket {
+            of: of.clone(),
+            before: st.next_ticket,
+        })
     }
 
     fn waits(st: &State<S>, t: &ReadTicket) -> bool {

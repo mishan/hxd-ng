@@ -4,14 +4,20 @@
 //! reaction desk, as ops in order with its live ones. Each job's
 //! follow-up (§7.2) is told once its op commits: a line whose reactions
 //! it took or merged is owed its room's summary, and a device it took or
-//! moved is told to the gateway. Live writes stay on their own paths
-//! until they move onto the writers.
+//! moved is told to the gateway. The avatar store's live writes and
+//! keyed reads take their places on its writer; the other stores' are on
+//! their own paths.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use super::{Applied, Job, JobQueue, JobStore, Outbox, Running, Stepped, StoreName, Told, Writer};
+use super::{
+    Applied, Job, JobQueue, JobStore, MailboxKey, Outbox, Refused, Running, Stepped, StoreName,
+    Told, Writer,
+};
 use crate::account_store::AccountStore;
+use crate::inbox::StoreError;
 use crate::reaction::{Live, Owe, Poster};
 use crate::Core;
 
@@ -20,6 +26,8 @@ const BOUND: usize = 1024;
 /// The rows one op of a cut job takes: short enough that a desk op of
 /// it holds the desk for a moment.
 const BUDGET: usize = 1000;
+/// How long a live write, or a read's place, is waited for.
+const WAIT: Duration = Duration::from_secs(2);
 
 /// Each separate store under its job half, `None` for a section absent,
 /// whose jobs are marked done as they come.
@@ -35,6 +43,7 @@ pub(crate) struct Writers {
     core: Arc<dyn AccountStore>,
     outbox: Arc<Outbox>,
     history: Arc<AtDesk>,
+    avatars: Arc<Writer<dyn JobStore>>,
     _running: Vec<Running>,
 }
 
@@ -74,6 +83,7 @@ impl Core {
     pub fn with_job_writers(mut self, core: Arc<dyn AccountStore>, stores: JobStores) -> Self {
         let mut queues: Vec<Arc<dyn JobQueue>> = Vec::new();
         let mut running = Vec::new();
+        let mut avatars = None;
         for (name, target) in [
             (StoreName::News, stores.news),
             (StoreName::Avatars, stores.avatars),
@@ -89,6 +99,9 @@ impl Core {
                     g.devices_changed(true, &t.devices);
                 }
             }));
+            if name == StoreName::Avatars {
+                avatars = Some(writer.clone());
+            }
             queues.push(writer);
         }
         let history = Arc::new(AtDesk {
@@ -101,9 +114,77 @@ impl Core {
             outbox: Arc::new(Outbox::new(queues)),
             core,
             history,
+            avatars: avatars.expect("among the three"),
             _running: running,
         });
         self
+    }
+
+    /// `op` made on the avatar store by its writer, in its place under
+    /// `names` among the jobs that name them, if `may` still holds as it is
+    /// queued: `None` where it does not. An error is a write not made,
+    /// then or later. On a core with no writers, made at once.
+    pub(crate) fn avatar_write<T: Send + 'static>(
+        &self,
+        names: Vec<MailboxKey>,
+        may: impl FnOnce() -> bool,
+        op: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<Option<T>, StoreError> {
+        let Some(w) = &self.writers else {
+            return may().then(op).transpose();
+        };
+        let made = Arc::new(Mutex::new(None));
+        let answer = {
+            let live = w.outbox.live().map_err(busy)?;
+            if !may() {
+                return Ok(None);
+            }
+            let made = made.clone();
+            let op = move |_: &dyn JobStore| {
+                *made.lock().unwrap() = Some(op()?);
+                Ok(())
+            };
+            (w.avatars.write(&live, names, Box::new(op))).map_err(busy)?
+        };
+        w.avatars.finish(answer, WAIT).map_err(busy)??;
+        let made = made.lock().unwrap().take();
+        Ok(made)
+    }
+
+    /// [`Self::avatar_write`], waited on by nobody.
+    pub(crate) fn avatar_write_later(
+        &self,
+        names: Vec<MailboxKey>,
+        op: impl FnOnce() -> Result<(), StoreError> + Send + 'static,
+    ) {
+        let op = move || {
+            if let Err(e) = op() {
+                tracing::warn!(target: "avatar", "{e}");
+            }
+            Ok(())
+        };
+        let queued = match &self.writers {
+            None => op(),
+            Some(w) => (w.outbox.live())
+                .and_then(|live| w.avatars.write(&live, names, Box::new(move |_| op())))
+                .map(drop)
+                .map_err(busy),
+        };
+        if let Err(e) = queued {
+            tracing::warn!(target: "avatar", "{e}");
+        }
+    }
+
+    /// Wait for a read of the avatars under `of` to have its place: behind
+    /// every write and job queued there before it.
+    pub(crate) fn avatar_read(&self, of: &MailboxKey) -> Result<(), StoreError> {
+        let Some(w) = &self.writers else {
+            return Ok(());
+        };
+        let live = w.outbox.live().map_err(busy)?;
+        let ticket = w.avatars.read_after(&live, of).map_err(busy)?;
+        drop(live);
+        w.avatars.wait_read(&ticket, WAIT).map_err(busy)
     }
 
     /// The outbox an account commit's jobs are installed through, once
@@ -152,6 +233,13 @@ impl Core {
         self.desk(move |c, live| c.desk_jobs(live, upto));
         w.history.writer.settle(&*w.core, self.clock.now(), 1);
     }
+}
+
+fn busy(why: Refused) -> StoreError {
+    StoreError(match why {
+        Refused::Busy => "the store is busy".into(),
+        Refused::NotConfigured => "the store has no writer".into(),
+    })
 }
 
 fn owe(live: &mut Live, told: Told, now: std::time::Instant) {

@@ -654,7 +654,9 @@ impl World {
                 };
                 let key = key_of(&session.0, &self.view[&session.0]);
                 let i = configured(k);
-                let ticket = self.writers[i].read_after(&live, &key);
+                let Ok(ticket) = self.writers[i].read_after(&live, &key) else {
+                    return;
+                };
                 drop(live);
                 self.reads.push((i, key, ticket, session));
                 self.settle_reads();
@@ -1132,8 +1134,8 @@ pub fn run_threaded(new_core: &dyn Fn() -> Arc<dyn AccountStore>, seed: u64) -> 
                 if (n >> 4) % 4 == 1 {
                     let ticket = writers[i].read_after(&live, &key);
                     drop(live);
-                    if writers[i]
-                        .wait_read(&ticket, Duration::from_secs(5))
+                    if ticket
+                        .and_then(|t| writers[i].wait_read(&t, Duration::from_secs(5)))
                         .is_ok()
                     {
                         let found = log.check_read(&models[i], &key, &s);

@@ -506,7 +506,8 @@ re-created login's writes are queued after the old account's purge and
 kept. Nothing needs to be held: a login may be re-created, a key linked
 or a rotation's successor written to at once, and no write is answered
 busy for want of a job. That holds once slice 6 moves the live writes
-onto the writers; until then a live write goes to its store directly,
+onto the writers (the avatar store's are); until then a live write goes
+to its store directly,
 so a delete committed before it (5a-2) holds its login and its key
 from a re-create or a link while a purge job naming them is undone.
 
@@ -605,9 +606,11 @@ always enter, whatever the bound, since an act already committed cannot
 be refused.
 
 **A store down, a job that always fails.** The writer retries with
-backoff; live writes to that store queue behind it until the bound and
-are then refused busy, as every write to a failing store is today, and
-reads behind it wait and then answer busy. `hxd store jobs --skip <id>`
+backoff; a live write or a read under a mailbox that it, or a job queued
+behind it, names is refused busy at once, as every write to a failing
+store is today. Behind anything else a caller waits two seconds: a write
+not begun by then is taken off the queue and refused, so nothing refused
+is applied later, and one begun is waited out. `hxd store jobs --skip <id>`
 (through the socket, logged, asking for confirmation) marks a job done
 with `skipped` set, without applying it: the writer moves past it, and
 replay never applies it, against any copy of the store. Its rows stay,
@@ -1399,7 +1402,7 @@ still be seen is what is read without a mailbox:
 | Account deleted, devices not yet purged | nobody: a push is a mailbox-keyed read of the devices, which waits behind the purge, so a re-created login is never pushed to the old account's devices |
 | Linked, claim not yet applied in a store | a notification to a thread's subscribers that reaches a row still under the bare login asks `mailbox_access` of the bare login, which answers none, so that notification is lost, not delayed, for the milliseconds the claim is queued (for as long as the store is down); a push to the key waits behind the claim and goes to the moved devices |
 | Rotation moved, a store not yet rotated | others see the predecessor as an article's author and its reactions under the old key until it moves; the successor's own reads wait behind the move; bans and mail moved in the commit, so nothing that refuses or delivers lags but thread notifications, as for a claim |
-| A store down | its queue fills and then refuses live writes, and its mailbox-keyed reads, as busy, as a failing store's writes are today; nothing else waits on it; `hxd store jobs` and the log say which store and why |
+| A store down | live writes and mailbox-keyed reads that would wait on a job that has failed are refused busy at once, as a failing store's writes are today; nothing else waits on it; `hxd store jobs` and the log say which store and why |
 
 Writes the doomed sessions make cannot outlive the job. A live write
 resolves its mailbox, checks its session is staying and enqueues under
