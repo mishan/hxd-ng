@@ -55,8 +55,8 @@ as AGENTS.md's "Releasing" describes it.
 
 - A key rotation now moves whole or not at all: the account's link, mail,
   blocks and bans in one commit, and news, avatar and reactions right
-  after. One onto a key another account links moves nothing until that
-  account is unlinked, where its mail and blocks used to go to the other
+  after. One onto a key another account links moves nothing but the
+  bans, which refuse that key at once, until that account is unlinked, where its mail and blocks used to go to the other
   account; one an earlier release left that way is picked up again. New:
   `hxd identity rotations` lists the rotations that have not moved and
   what each waits for. A rotation past the 16,384 the file could hold is

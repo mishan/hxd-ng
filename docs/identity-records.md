@@ -237,12 +237,12 @@ so nothing is written under the old key afterwards.
 
 A rotation onto a key another account links moves nothing and waits, its
 bans alone placed on that key too. That account goes on logging in with
-it; the predecessor's account stays, linked to the refused key and
+it, unless one of those bans now refuses it; the predecessor's account stays, linked to the refused key and
 reached by its password, until the other account is unlinked, and then
 the rotation moves. It waits the same where nobody links the predecessor
 any more, even if the account that links the new key is the same
-person's: unlink that account, which needs a password, wait a minute for the move,
-and link it again. `hxd identity rotations` lists what is unfinished and
+person's: unlink that account, which needs a password, wait a minute for
+the move, and link it again. `hxd identity rotations` lists what is unfinished and
 which account it waits for.
 
 What stays as it was is the record: chat history, the moderation

@@ -1257,7 +1257,8 @@ key. With no anchor and no registrar there is nobody to say the old
 owner consented, and a rotation is the one act that locks the old key
 out permanently, so the server takes nobody's word for it.
 
-On acceptance: the account link, bans, reserved name, block-list entries,
+On acceptance (where another account already links the successor, only
+the bans until it no longer does, `identity-records.md` §4): the account link, bans, reserved name, block-list entries,
 stored mail, news subscriptions and authorship, and an avatar keyed on
 the predecessor's fingerprint move to the successor; the predecessor's fingerprint is written where the anchors
 are durably kept as *rotated to X*; the
