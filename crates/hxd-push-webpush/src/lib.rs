@@ -598,21 +598,10 @@ mod tests {
     }
 
     fn vapid() -> Arc<Vapid> {
-        // A clock alone gave two tests run at once one directory, and one
-        // of them a key file the other was still writing.
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "hxd-push-{}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::SeqCst),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         Arc::new(
-            Vapid::load_or_create(&dir.join("vapid.key"), "mailto:a@example.org", true).unwrap(),
+            Vapid::load_or_create(&dir.path().join("vapid.key"), "mailto:a@example.org", true)
+                .unwrap(),
         )
     }
 
