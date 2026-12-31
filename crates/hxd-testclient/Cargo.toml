@@ -17,4 +17,5 @@ tokio = { workspace = true }
 tokio-tungstenite = "0.24"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 serde_json = "1"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+hl-tls = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }

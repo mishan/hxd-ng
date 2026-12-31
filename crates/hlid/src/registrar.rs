@@ -50,8 +50,14 @@ impl Registrar {
     }
 }
 
+/// What every request over HTTPS starts from.
+pub(crate) fn agent_builder() -> ureq::AgentBuilder {
+    #[allow(clippy::disallowed_methods)] // Given its TLS here.
+    ureq::AgentBuilder::new().tls_config(std::sync::Arc::new(hl_tls::web_client()))
+}
+
 pub(crate) fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    agent_builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()
 }

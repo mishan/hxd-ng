@@ -561,6 +561,13 @@ as AGENTS.md's "Releasing" describes it.
 
 ### Changed
 
+- TLS agrees keys by X25519MLKEM768 with every peer that can, on the
+  classic TLS ports and in every connection the server and `hlid` make,
+  so a session recorded now stays closed if X25519 is broken later. The
+  ng port's TLS is your proxy's to set. Every build from source now
+  builds aws-lc, which wants cmake on some targets, one without voice
+  and `hlid` alone included (docs/operating.md).
+
 - The registrar reserves an account's login from the moment the account
   exists, rather than from the next start or SIGHUP.
 

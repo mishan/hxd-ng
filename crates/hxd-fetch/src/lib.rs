@@ -403,20 +403,7 @@ async fn get<N: Net>(
 
 fn tls() -> &'static TlsConnector {
     static TLS: OnceLock<TlsConnector> = OnceLock::new();
-    TLS.get_or_init(|| {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("ring supports the default protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        TlsConnector::from(Arc::new(config))
-    })
+    TLS.get_or_init(|| TlsConnector::from(Arc::new(hl_tls::web_client())))
 }
 
 /// `CONNECT` through the proxy, read up to the end of its answer and no

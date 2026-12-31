@@ -18,7 +18,6 @@ use hxhope::client::Offer;
 use hxhope::Cipher;
 use hxproto::messages::{tag, ClientHdr};
 use hxproto::messaging::CAP_DEVICE_PROOF;
-use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
@@ -214,12 +213,11 @@ impl Port {
                     Port::Tls13 => &[&tokio_rustls::rustls::version::TLS13],
                     _ => &[&tokio_rustls::rustls::version::TLS12],
                 };
-                let config =
-                    ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-                        .with_protocol_versions(versions)
-                        .unwrap()
-                        .with_root_certificates(roots)
-                        .with_no_client_auth();
+                let config = ClientConfig::builder_with_provider(hl_tls::provider())
+                    .with_protocol_versions(versions)
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
                 let (c, exporter) =
                     Client::connect_tls_exporting(s.tls, "localhost", Arc::new(config), LABEL)
                         .await

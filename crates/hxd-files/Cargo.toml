@@ -19,7 +19,8 @@ bytes = "1"
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+hl-tls = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "stream"] }
 tokio-util = { version = "0.7", features = ["io"] }
 futures-util = { version = "0.3", default-features = false }
 url = "2"

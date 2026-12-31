@@ -1,0 +1,15 @@
+disallowed-methods = [
+    { path = "rustls::crypto::ring::default_provider", reason = "has no post-quantum key exchange: hl_tls::provider()", allow-invalid = true },
+    { path = "rustls::ClientConfig::builder", reason = "takes the process default: name hl_tls::provider()", allow-invalid = true },
+    { path = "rustls::ClientConfig::builder_with_protocol_versions", reason = "takes the process default: name hl_tls::provider()", allow-invalid = true },
+    { path = "rustls::ServerConfig::builder", reason = "takes the process default: name hl_tls::provider()", allow-invalid = true },
+    { path = "rustls::ServerConfig::builder_with_protocol_versions", reason = "takes the process default: name hl_tls::provider()", allow-invalid = true },
+    { path = "ureq::AgentBuilder::new", reason = "speaks TLS by ring unless given a configuration: hl_tls::web_client()", allow-invalid = true },
+    { path = "ureq::agent", reason = "speaks TLS by ring unless given a configuration: hl_tls::web_client()", allow-invalid = true },
+    { path = "ureq::builder", reason = "speaks TLS by ring unless given a configuration: hl_tls::web_client()", allow-invalid = true },
+    { path = "ureq::get", reason = "speaks TLS by ring unless given a configuration: hl_tls::web_client()", allow-invalid = true },
+    { path = "ureq::post", reason = "speaks TLS by ring unless given a configuration: hl_tls::web_client()", allow-invalid = true },
+    { path = "ureq::put", reason = "speaks TLS by ring unless given a configuration: hl_tls::web_client()", allow-invalid = true },
+    { path = "ureq::delete", reason = "speaks TLS by ring unless given a configuration: hl_tls::web_client()", allow-invalid = true },
+    { path = "ureq::request", reason = "speaks TLS by ring unless given a configuration: hl_tls::web_client()", allow-invalid = true },
+]

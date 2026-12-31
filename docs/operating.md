@@ -16,16 +16,13 @@ A Rust toolchain. The `hxproto` wire crate is shared with
 [hx-libs](https://github.com/mishan/hx-libs) workspace. Cargo fetches the
 pinned revision automatically.
 
-Building the voice SFU needs a C/assembly toolchain and **cmake** — the
-WebRTC stack's DTLS certificate generation reaches aws-lc-sys whichever
-crypto provider is selected. On Debian/Ubuntu:
+Building needs a C/assembly toolchain for the TLS stack's aws-lc, and
+**cmake** on targets it cannot build with the compiler alone (x86-64
+Linux can). On Debian/Ubuntu:
 
 ```sh
 apt install build-essential cmake
 ```
-
-A build with `--no-default-features` leaves voice out and needs no
-cmake; the TLS stack's `ring` still wants the C compiler.
 
 ### Cargo features
 
@@ -203,6 +200,12 @@ Hotline protocol inside it — the separate-port model GtkHx, Janus and
 Mobius share. Period clients keep the plaintext port, and a session on
 the TLS port is marked encrypted, as a tunnelled one is. HOPE is refused
 there, since the same protection twice buys nothing.
+
+A client that offers X25519MLKEM768 agrees keys by it, so a session
+recorded today is not opened by whoever breaks X25519 later; any other
+agrees them as before. The server does the same for what it connects to
+over TLS: linked servers, feeds, push services, registrars and an HTTPS
+file area. The ng port's TLS is the proxy's, and so is its key exchange.
 
 **Use a certificate from Let's Encrypt when you can.** A server with a
 DNS name can have one for free, and a client checks it against the CAs

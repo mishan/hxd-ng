@@ -15,7 +15,7 @@ use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
 use tokio_rustls::rustls::crypto::{
-    ring, verify_tls12_signature, verify_tls13_signature, CryptoProvider,
+    verify_tls12_signature, verify_tls13_signature, CryptoProvider,
 };
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, ProtocolVersion, SignatureScheme};
@@ -267,11 +267,11 @@ fn check_reply(
 /// Trust any certificate: in key mode the proof authenticates the peer,
 /// bound to this TLS session, and the certificate is not asked to.
 fn any_certificate() -> Arc<ClientConfig> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = hl_tls::provider();
     Arc::new(
         ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
-            .expect("ring supports TLS 1.3")
+            .expect("the provider supports TLS 1.3")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
             .with_no_client_auth(),

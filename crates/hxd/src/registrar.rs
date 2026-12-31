@@ -616,7 +616,9 @@ pub fn inspect(target: &str) -> Result<String, String> {
     } else {
         format!("https://{target}")
     };
+    #[allow(clippy::disallowed_methods)] // Given its TLS here.
     let agent = ureq::AgentBuilder::new()
+        .tls_config(std::sync::Arc::new(hl_tls::web_client()))
         .timeout(std::time::Duration::from_secs(20))
         .build();
     let get = |path: &str| -> Result<Vec<u8>, String> {

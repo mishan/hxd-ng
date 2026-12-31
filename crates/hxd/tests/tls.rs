@@ -19,8 +19,8 @@ use hxproto::messages::tag;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
-use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+use tokio_rustls::rustls::NamedGroup;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 
@@ -146,9 +146,16 @@ async fn start(login_timeout: Duration) -> Running {
 
 /// A client that trusts exactly the server's certificate.
 fn connector(cert: &CertificateDer<'static>) -> TlsConnector {
+    agreeing(cert, |_| true)
+}
+
+/// The same, offering only the key exchanges `only` answers true for.
+fn agreeing(cert: &CertificateDer<'static>, only: impl Fn(NamedGroup) -> bool) -> TlsConnector {
+    let mut provider = (*hl_tls::provider()).clone();
+    provider.kx_groups.retain(|g| only(g.name()));
     let mut roots = RootCertStore::empty();
     roots.add(cert.clone()).unwrap();
-    let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
@@ -162,6 +169,34 @@ async fn tls_stream(server: &Running, addr: SocketAddr) -> impl Io {
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
         .expect("the TLS handshake completes")
+}
+
+/// The key exchange is the hybrid one with whoever offers it, and a client
+/// that has only the older ones is served as before.
+#[tokio::test]
+async fn keys_are_agreed_by_the_hybrid_wherever_a_client_has_it() {
+    use NamedGroup::{secp256r1, X25519, X25519MLKEM768};
+    let server = start(Duration::from_secs(5)).await;
+    let all = |_| true;
+    let hybrid = |g| g == X25519MLKEM768;
+    let x25519 = |g| g == X25519;
+    let p256 = |g| g == secp256r1;
+    let cases: [(&dyn Fn(NamedGroup) -> bool, NamedGroup); 4] = [
+        (&all, X25519MLKEM768),
+        (&hybrid, X25519MLKEM768),
+        (&x25519, X25519),
+        (&p256, secp256r1),
+    ];
+    for (offered, agreed) in cases {
+        for addr in [server.tls, server.tls_htxf] {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let name = ServerName::try_from("localhost").unwrap();
+            let stream = agreeing(&server.cert, offered).connect(name, tcp).await;
+            let stream = stream.unwrap_or_else(|e| panic!("{agreed:?}: {e}"));
+            let group = stream.get_ref().1.negotiated_key_exchange_group();
+            assert_eq!(group.map(|g| g.name()), Some(agreed));
+        }
+    }
 }
 
 struct Client {

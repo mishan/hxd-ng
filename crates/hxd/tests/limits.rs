@@ -19,7 +19,6 @@ use hxd_testclient::legacy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
@@ -101,7 +100,7 @@ async fn start_exempting(dir: &Path, exempt: &str, limits: &str) -> Server {
 async fn classic_tls(server: &Server) -> Option<()> {
     let mut roots = RootCertStore::empty();
     roots.add(server.cert.clone()).unwrap();
-    let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let config = ClientConfig::builder_with_provider(hl_tls::provider())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_root_certificates(roots)
