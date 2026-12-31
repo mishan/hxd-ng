@@ -407,7 +407,8 @@ impl Core {
         if input.len() > state.policy.limits.max_bytes {
             return Err(MediaReject::TooLarge);
         }
-        let who = self.avatar_turn(uid, state.policy.set_interval)?;
+        let (who, keys) = self.avatar_changer(uid)?;
+        self.avatar_turn(keys, state.policy.set_interval)?;
         let images = state.codec.avatar(input, &state.policy.limits)?;
         let avatar = Avatar::from_images(images);
         let meta = avatar.meta.clone();
@@ -420,21 +421,19 @@ impl Core {
     /// down, as one that lost the permission may still be wearing one.
     pub fn clear_avatar(&self, uid: Uid) -> Result<bool, MediaReject> {
         let state = self.avatars.as_ref().ok_or(MediaReject::Unsupported)?;
-        let (had, owner) = {
+        let (who, keys) = self.avatar_changer(uid)?;
+        let had = {
             let r = self.roster.lock().unwrap();
-            let sess = r.users.get(&uid);
-            (
-                sess.is_some_and(|s| s.avatar.is_some()),
-                sess.and_then(owner_of),
-            )
+            let sess = r.users.get(&uid).filter(|s| s.serial == who.serial);
+            sess.is_some_and(|s| s.avatar.is_some())
         };
         if !had {
             // One the store would not give at the login is still there.
-            let Some(owner) = owner else {
+            let Some(owner) = &who.owner else {
                 return Ok(false);
             };
-            let read = self.avatar_read(&MailboxKey::from(&owner));
-            match read.and_then(|()| state.store.load(&owner)) {
+            let read = self.avatar_read(&MailboxKey::from(owner));
+            match read.and_then(|()| state.store.load(owner)) {
                 Ok(Some(_)) => {}
                 Ok(None) => return Ok(false),
                 Err(e) => {
@@ -443,12 +442,12 @@ impl Core {
                 }
             }
         }
-        let who = self.avatar_turn(uid, state.policy.set_interval)?;
+        self.avatar_turn(keys, state.policy.set_interval)?;
         self.change_avatar(&who, None)?;
         Ok(true)
     }
 
-    /// Who is asking, and whether they may change an avatar now: one
+    /// Whether an avatar may be changed now, spending `keys`: one
     /// change per `interval` **per owner**, because a change is shown on
     /// every session of the owner and each is announced to everyone — an
     /// account open on several sessions must not get a turn for each and
@@ -456,8 +455,7 @@ impl Core {
     /// address too ([`turns_of`]), so reconnecting does not buy a turn.
     /// The turn is spent before the decode, so a refused upload costs one
     /// too.
-    fn avatar_turn(&self, uid: Uid, interval: Duration) -> Result<Changer, MediaReject> {
-        let (who, keys) = self.avatar_changer(uid)?;
+    fn avatar_turn(&self, keys: Vec<Turn>, interval: Duration) -> Result<(), MediaReject> {
         let now = Instant::now();
         let mut turns = self.avatar_turns.lock().unwrap();
         // Everything older than the interval has no say; dropping it keeps
@@ -469,7 +467,7 @@ impl Core {
         for key in keys {
             turns.insert(key, now);
         }
-        Ok(who)
+        Ok(())
     }
 
     /// Would a change this session asks for now be allowed and have its

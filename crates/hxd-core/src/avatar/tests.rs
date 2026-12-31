@@ -601,3 +601,62 @@ fn a_change_behind_a_rotation_that_cannot_land_is_refused_and_stays_unmade() {
     assert_eq!(user(&core, again).avatar, None);
     assert_eq!(core.clear_avatar(new), Ok(false));
 }
+
+/// An avatar store running what it is given at its next load.
+struct OnLoad(MemoryAvatars, Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl AvatarStore for OnLoad {
+    fn load(&self, owner: &AvatarOwner) -> Result<Option<Avatar>, StoreError> {
+        let run = self.1.lock().unwrap().take();
+        if let Some(run) = run {
+            run();
+        }
+        self.0.load(owner)
+    }
+    fn save(&self, owner: &AvatarOwner, avatar: Option<&Avatar>) -> Result<(), StoreError> {
+        self.0.save(owner, avatar)
+    }
+    fn by_id(&self, id: &AvatarId) -> Result<Option<Avatar>, StoreError> {
+        self.0.by_id(id)
+    }
+    fn seen(&self, owner: &AvatarOwner, at: SystemTime) -> Result<(), StoreError> {
+        self.0.seen(owner, at)
+    }
+    fn prune_identities(&self, before: SystemTime) -> Result<usize, StoreError> {
+        self.0.prune_identities(before)
+    }
+    fn rotate_identity(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<(), StoreError> {
+        self.0.rotate_identity(from, to)
+    }
+}
+
+#[test]
+fn a_clear_never_reaches_the_next_holder_of_its_uid() {
+    let store = Arc::new(OnLoad(MemoryAvatars::default(), Mutex::default()));
+    let codec = Arc::new(FakeCodec);
+    let policy = AvatarPolicy {
+        set_interval: Duration::ZERO,
+        ..Default::default()
+    };
+    let core = Arc::new(Core::new().with_avatars(store.clone(), codec, policy));
+    let (bob, _rx) = join(&core, Who::Account("bob"));
+    let picture = core.set_avatar(bob, b"bob's").unwrap();
+    let kept = core.avatar_of(bob);
+    let (alice, _rx) = join(&core, Who::Account("alice"));
+    let hers = AvatarOwner::Account("alice".into());
+    store.save(&hers, kept.as_ref()).unwrap();
+
+    // alice's session goes and bob logs in under its uid as the store is
+    // asked for hers.
+    let roster = core.clone();
+    *store.1.lock().unwrap() = Some(Box::new(move || {
+        let mut r = roster.roster.lock().unwrap();
+        let sess = r.users.get_mut(&alice).unwrap();
+        (sess.serial, sess.login) = (sess.serial + 1000, "bob".into());
+        (sess.info.avatar, sess.avatar) = (Some(picture), kept);
+    }));
+    assert_eq!(core.clear_avatar(alice), Err(MediaReject::Generic));
+    assert!(core.avatar_of(alice).is_some(), "the new holder's is shown");
+    let bobs = AvatarOwner::Account("bob".into());
+    assert!(store.load(&bobs).unwrap().is_some(), "and stored");
+}

@@ -201,8 +201,9 @@ fn a_write_not_begun_in_time_is_never_applied_and_one_begun_is_waited_out() {
         on_begun.recv().unwrap();
         let answered = t.spawn(|| w.finish(slow, short));
         std::thread::sleep(short * 4);
-        assert!(!answered.is_finished(), "answered before it was known");
+        let early = answered.is_finished();
         go.send(()).unwrap();
+        assert!(!early, "answered before it was known");
         assert_eq!(answered.join().unwrap(), Ok(Err(StoreError("full".into()))));
     });
     assert_eq!(*store.applied.lock().unwrap(), ["next"]);
