@@ -43,7 +43,6 @@ pub(crate) struct Writers {
     core: Arc<dyn AccountStore>,
     outbox: Arc<Outbox>,
     history: Arc<AtDesk>,
-    avatars: StoreQueue,
     _running: Vec<Running>,
 }
 
@@ -52,6 +51,10 @@ pub(crate) struct Writers {
 pub(crate) struct StoreQueue {
     outbox: Arc<Outbox>,
     writer: Arc<Writer<dyn JobStore>>,
+    /// Set where no thread runs the writer: a caller steps it until what
+    /// it waits for is done, held first at "queued".
+    #[cfg(any(test, feature = "test-support"))]
+    by_hand: Option<Arc<crate::relationships::failing::Park>>,
 }
 
 /// What a queued write answers, once it is applied.
@@ -73,6 +76,8 @@ impl StoreQueue {
         let Some((answer, made)) = self.queue(decide)? else {
             return Ok(None);
         };
+        #[cfg(any(test, feature = "test-support"))]
+        self.step_until(|| self.writer.live_waiting() == 0);
         self.writer.finish(answer, WAIT).map_err(busy)??;
         let made = made.lock().unwrap().take();
         Ok(made)
@@ -99,6 +104,24 @@ impl StoreQueue {
         Ok(Some((answer, made)))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    fn step_until(&self, done: impl Fn() -> bool) {
+        let Some(park) = &self.by_hand else {
+            return;
+        };
+        park.at("queued");
+        let mut now = std::time::Instant::now();
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            self.writer.step(now);
+            // Past the backoff of a job that failed.
+            now += Duration::from_secs(3600);
+        }
+        panic!("stepped, and what is waited for never done");
+    }
+
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         self.writer.live_waiting()
@@ -110,6 +133,8 @@ impl StoreQueue {
         let live = self.outbox.live().map_err(busy)?;
         let ticket = self.writer.read_after(&live, of).map_err(busy)?;
         drop(live);
+        #[cfg(any(test, feature = "test-support"))]
+        self.step_until(|| self.writer.read_ready(&ticket));
         self.writer.wait_read(&ticket, WAIT).map_err(busy)
     }
 }
@@ -146,7 +171,8 @@ impl Core {
     /// Start the writers of the separate stores' jobs, over the core file
     /// `core`, each store brought forward by the start's replay; after
     /// [`Core::with_notifications`], whose gateway a push job's follow-up
-    /// tells.
+    /// tells, and after the avatars and the devices, whose live writes are
+    /// queued from here on.
     pub fn with_job_writers(mut self, core: Arc<dyn AccountStore>, stores: JobStores) -> Self {
         let mut queues: Vec<Arc<dyn JobQueue>> = Vec::new();
         let mut running = Vec::new();
@@ -169,7 +195,7 @@ impl Core {
             }));
             match name {
                 StoreName::Avatars => avatars = Some(writer.clone()),
-                StoreName::Push => push = pushes.then(|| writer.clone()),
+                StoreName::Push => push = Some(writer.clone()),
                 _ => {}
             }
             queues.push(writer);
@@ -181,21 +207,53 @@ impl Core {
         });
         queues.push(history.clone());
         let outbox = Arc::new(Outbox::new(queues));
-        let queue = |writer| StoreQueue {
+        let queue = |writer: Option<Arc<Writer<dyn JobStore>>>| StoreQueue {
             outbox: outbox.clone(),
-            writer,
+            writer: writer.expect("among the three"),
+            #[cfg(any(test, feature = "test-support"))]
+            by_hand: None,
         };
-        if let (Some(devices), Some(push)) = (&self.devices, push) {
-            devices.queue_through(queue(push));
-        }
+        self.queue_live(queue(avatars), pushes.then(|| queue(push)));
         self.writers = Some(Writers {
-            avatars: queue(avatars.expect("among the three")),
             outbox,
             core,
             history,
             _running: running,
         });
         self
+    }
+
+    /// From here on the live writes and keyed reads of the stores this core
+    /// has take their places on their writers.
+    fn queue_live(&mut self, avatars: StoreQueue, push: Option<StoreQueue>) {
+        if let Some(state) = &mut self.avatars {
+            state.queue = Some(avatars);
+        }
+        if let (Some(devices), Some(push)) = (&self.devices, push) {
+            devices.queue_through(push);
+        }
+    }
+
+    /// [`Self::queue_live`] over writers no thread runs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_writers_by_hand(
+        mut self,
+        outbox: &Arc<Outbox>,
+        avatars: &Arc<Writer<dyn JobStore>>,
+        push: &Arc<Writer<dyn JobStore>>,
+        park: &Arc<crate::relationships::failing::Park>,
+    ) -> Self {
+        let queue = |writer: &Arc<Writer<dyn JobStore>>| StoreQueue {
+            outbox: outbox.clone(),
+            writer: writer.clone(),
+            by_hand: Some(park.clone()),
+        };
+        self.queue_live(queue(avatars), Some(queue(push)));
+        self
+    }
+
+    fn avatar_queue(&self) -> Option<&StoreQueue> {
+        self.avatars.as_ref()?.queue.as_ref()
     }
 
     /// `op` made on the avatar store in its place under `names`
@@ -206,8 +264,8 @@ impl Core {
         may: impl FnOnce() -> bool,
         op: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
     ) -> Result<Option<T>, StoreError> {
-        match &self.writers {
-            Some(w) => w.avatars.write(|| may().then_some((names, op))),
+        match self.avatar_queue() {
+            Some(q) => q.write(|| may().then_some((names, op))),
             None => may().then(op).transpose(),
         }
     }
@@ -224,9 +282,9 @@ impl Core {
             }
             Ok(())
         };
-        let queued = match &self.writers {
+        let queued = match self.avatar_queue() {
             None => op(),
-            Some(w) => (w.avatars.queue(|| Some((names, op)))).map(drop),
+            Some(q) => (q.queue(|| Some((names, op)))).map(drop),
         };
         if let Err(e) = queued {
             tracing::warn!(target: "avatar", "{e}");
@@ -236,7 +294,7 @@ impl Core {
     /// Wait for a read of the avatars under `of` to have its place
     /// ([`StoreQueue::read`]).
     pub(crate) fn avatar_read(&self, of: &MailboxKey) -> Result<(), StoreError> {
-        (self.writers.as_ref()).map_or(Ok(()), |w| w.avatars.read(of))
+        (self.avatar_queue()).map_or(Ok(()), |q| q.read(of))
     }
 
     /// The outbox an account commit's jobs are installed through, once

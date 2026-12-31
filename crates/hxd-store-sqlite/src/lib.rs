@@ -5271,6 +5271,17 @@ mod tests {
         sequence_dumped().0
     }
 
+    /// The separate stores, all in one file.
+    pub(crate) fn separate() -> hxd_core::outbox::conformance::Stores {
+        let s = std::sync::Arc::new(SqliteStore::in_memory().unwrap());
+        hxd_core::outbox::conformance::Stores {
+            history: (s.clone(), s.clone()),
+            news: (s.clone(), s.clone()),
+            avatars: (s.clone(), s.clone()),
+            push: (s.clone(), s),
+        }
+    }
+
     fn sequence_dumped() -> (
         hxd_core::messaging::sequence::Stores,
         hxd_core::messaging::sequence::Dump,
@@ -5310,6 +5321,16 @@ mod tests {
     #[test]
     fn keeps_every_fixed_account_scenario() {
         hxd_core::accounts::sequence::run_scenarios(&sequence_dumped);
+    }
+
+    #[test]
+    fn answers_an_account_made_again_before_its_purges_as_another() {
+        use hxd_core::accounts::sequence::{recreated, First};
+        for linked in [false, true] {
+            for first in [First::Reads, First::Writes] {
+                recreated(&sequence_dumped, &separate, linked, first);
+            }
+        }
     }
 
     /// Each fixed scenario answered and loaded alike on this store and on

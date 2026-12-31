@@ -20,18 +20,22 @@
 //! seen under the bare login, and none to one that links its key is left
 //! there (14).
 //!
+//! Every session shows the avatar its account set, and once nothing is
+//! queued, what sessions wrote to the push and avatar stores is where the
+//! commits since put it (6, `written`).
+//!
 //! And with nothing failing, ticks until quiet leave no job pending and
 //! no owed relationship work, and a second round changes and tells
 //! nothing (17).
 //!
 //! [`run_failing_each_call`] replays a sequence with each account commit,
-//! a tick's settles among them, then each relationship-store call, of
-//! each step failing in turn. The
+//! a tick's settles among them, then each relationship-store call, then
+//! each job a writer applies, of each step failing in turn. The
 //! separate stores' jobs are applied by writers the run steps itself, so
 //! every run is the same run. Each check counts its runs ([`Ran`]), so a
 //! check that never ran cannot pass for one that held.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -49,10 +53,13 @@ use crate::accounts::Accounts;
 use crate::admin::WriteMode;
 use crate::inbox::Mailbox;
 use crate::inbox::StoreError;
-use crate::outbox::{conformance, owed, JobKind, JobRow, JobStore, Outbox, StoreName, Writer};
-use crate::relationships::failing::Failing as RelationshipsFailing;
+use crate::outbox::{
+    conformance, owed, Applied, Job, JobKind, JobRow, JobStore, Outbox, StoreName, Writer,
+};
+use crate::relationships::failing::{Failing as RelationshipsFailing, Park};
 use crate::roster::{AttachInfo, Event, Uid};
 use crate::{AccessBits, Core, Events, InboxPolicy};
+use written::Written;
 
 pub use crate::messaging::sequence::{memory_dumped, Dump, Stores};
 
@@ -78,6 +85,35 @@ impl AccountStore for Counted {
     }
 }
 
+/// A separate store whose `n`-th job from now, over all of them, fails.
+struct JobsFailing {
+    inner: Arc<dyn JobStore>,
+    plan: Arc<JobPlan>,
+}
+
+#[derive(Default)]
+struct JobPlan {
+    /// Counting down to the one that fails, at 1; 0 for none.
+    nth: AtomicUsize,
+    failed: AtomicBool,
+}
+
+impl JobStore for JobsFailing {
+    fn applied_through(&self, store: StoreName) -> Result<i64, StoreError> {
+        self.inner.applied_through(store)
+    }
+
+    fn apply_job(&self, job: &Job, budget: usize) -> Result<Applied, StoreError> {
+        let nth = self.plan.nth.load(Ordering::SeqCst);
+        self.plan.nth.store(nth.saturating_sub(1), Ordering::SeqCst);
+        if nth == 1 {
+            self.plan.failed.store(true, Ordering::SeqCst);
+            return Err(StoreError("injected".into()));
+        }
+        self.inner.apply_job(job, budget)
+    }
+}
+
 /// The run's store, holding every job a commit writes to the accounts as
 /// that commit found and left them (13).
 struct JobsHeld {
@@ -85,6 +121,7 @@ struct JobsHeld {
     /// How many jobs were held to them, and each that did not fit.
     held: AtomicUsize,
     broken: Mutex<Vec<String>>,
+    written: Mutex<Written>,
 }
 
 impl AccountStore for JobsHeld {
@@ -99,12 +136,10 @@ impl AccountStore for JobsHeld {
                 _ => None,
             })
             .collect();
-        if jobs.is_empty() {
-            return self.inner.commit_then(tx, then);
-        }
         let before = self.inner.load()?;
         let committed = self.inner.commit_then(tx, then)?;
         let after = self.inner.load()?;
+        self.written.lock().unwrap().follow(&before, &after);
         for job in jobs {
             let login = job.login().unwrap_or_default();
             let (was, is) = (before.accounts.get(login), after.accounts.get(login));
@@ -189,6 +224,12 @@ pub enum Step {
     /// account's key is linked, or unlinked where it links one, and stored
     /// after.
     SendRacingLink,
+    /// A device registered by the account's newest session, or its avatar
+    /// set, with what lands while the write is queued.
+    Write {
+        avatar: bool,
+        racing: Option<Act>,
+    },
     Restart,
     Tick,
     Clock(u64),
@@ -264,6 +305,16 @@ impl Step {
             23 | 24 => Step::Act(Act::Link),
             25 | 26 => Step::Login { right: true },
             27 => Step::Act(Act::Rotate { taken: v % 4 == 3 }),
+            28 | 29 => Step::Write {
+                avatar: v % 2 == 1,
+                racing: match v / 2 % 5 {
+                    0 => None,
+                    1 => Some(Act::Link),
+                    2 => Some(Act::Unlink),
+                    3 => Some(Act::Rotate { taken: false }),
+                    _ => Some(Act::Delete),
+                },
+            },
             _ => Step::Tick,
         };
         (step, who)
@@ -308,15 +359,22 @@ pub struct Ran {
     /// Rotations moved, and those found waiting for the key they land on.
     pub rotated: usize,
     pub waited: usize,
+    /// Rows held to where the commits put them, writes a commit landed on
+    /// before they were applied, and avatars a session shows held to the
+    /// one its account set.
+    pub written: usize,
+    pub overtaken: usize,
+    pub shown: usize,
     pub told: usize,
     pub quiet: usize,
     pub injected: usize,
     /// Cases whose failure was injected past a step's first account
-    /// commit, and past its first relationship call: a failing run that
-    /// only ever fails the first proves nothing of the rest. Every act
+    /// commit, past its first relationship call, and past its first job: a
+    /// failing run that only ever fails the first proves nothing of the rest. Every act
     /// commits once, so the commits counted are a tick's settles.
     pub later_commit: usize,
     pub later_call: usize,
+    pub later_job: usize,
 }
 
 impl Ran {
@@ -337,11 +395,15 @@ impl Ran {
         self.crossed += o.crossed;
         self.rotated += o.rotated;
         self.waited += o.waited;
+        self.written += o.written;
+        self.overtaken += o.overtaken;
+        self.shown += o.shown;
         self.told += o.told;
         self.quiet += o.quiet;
         self.injected += o.injected;
         self.later_commit += o.later_commit;
         self.later_call += o.later_call;
+        self.later_job += o.later_job;
     }
 
     /// Checks 2 to 4 ran after some step, on a session of `alice` or
@@ -377,6 +439,10 @@ impl Ran {
             injected,
             later_commit,
             later_call,
+            later_job,
+            written,
+            overtaken,
+            shown,
             keys,
             refused,
             admitted,
@@ -402,6 +468,10 @@ impl Ran {
                 injected,
                 later_commit,
                 later_call,
+                later_job,
+                written,
+                overtaken,
+                shown,
                 keys,
                 refused,
                 admitted,
@@ -449,6 +519,11 @@ pub enum Ablated {
     ClaimOutsideHold,
     /// Check 14: a link's claim made after its commit, its hold gone.
     LinkClaimsAfter,
+    /// Check 6: a device stored under the mailbox its session had before
+    /// what landed while it waited.
+    WriteUnresolved,
+    /// Check 6's other half: an avatar stored and shown on no session.
+    AvatarUnshown,
 }
 
 struct Session {
@@ -485,6 +560,11 @@ pub struct Run {
     /// the wrapper forgets a failure once asked.
     call_failed: bool,
     jobs: conformance::Stores,
+    jobs_plan: Arc<JobPlan>,
+    /// Holds a live write once it is queued.
+    queued: Arc<Park>,
+    /// How many live writes were made, each its own row.
+    writes: usize,
     writers: Vec<Arc<Writer<dyn JobStore>>>,
     accounts: Arc<Accounts>,
     core: Arc<Core>,
@@ -524,6 +604,15 @@ impl Run {
     /// `root` may do anything, `alice` holds `mods`, `bob` links a key,
     /// each with a password; each logged in once.
     pub fn new(new_store: &dyn Fn() -> (Stores, Dump), ablated: Ablated) -> Run {
+        Self::over(new_store, &conformance::memory, ablated)
+    }
+
+    /// [`Self::new`], its separate stores the ones `separate` makes.
+    fn over(
+        new_store: &dyn Fn() -> (Stores, Dump),
+        separate: &dyn Fn() -> conformance::Stores,
+        ablated: Ablated,
+    ) -> Run {
         let (mut stores, dump) = new_store();
         let hasher = password::Hasher::cheap();
         let passwords = LOGINS.map(|l| format!("{l}-pw"));
@@ -559,6 +648,7 @@ impl Run {
             inner: stores.accounts.clone(),
             held: AtomicUsize::new(0),
             broken: Mutex::default(),
+            written: Mutex::default(),
         });
         let db = Arc::new(AccountsFailing::new(planned.clone()));
         let raw = Arc::new(Counted {
@@ -567,7 +657,19 @@ impl Run {
         });
         stores.accounts = raw.clone();
         let fail = Arc::new(RelationshipsFailing::new(stores.relationships.clone()));
-        let jobs = conformance::seeded(&conformance::memory);
+        let mut jobs = conformance::seeded(separate);
+        let jobs_plan = Arc::new(JobPlan::default());
+        for job in [
+            &mut jobs.history.0,
+            &mut jobs.news.0,
+            &mut jobs.avatars.0,
+            &mut jobs.push.0,
+        ] {
+            *job = Arc::new(JobsFailing {
+                inner: job.clone(),
+                plan: jobs_plan.clone(),
+            });
+        }
         let at = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let mut run = Run {
             accounts: Accounts::for_test(db.clone()),
@@ -582,6 +684,9 @@ impl Run {
             fired_in_act: false,
             call_failed: false,
             jobs,
+            jobs_plan,
+            queued: Arc::default(),
+            writes: 0,
             writers: Vec::new(),
             sessions: Vec::new(),
             passwords,
@@ -592,6 +697,7 @@ impl Run {
             ran: Ran::default(),
         };
         run.serve(crate::clock::Clock::frozen(at)).unwrap();
+        run.start_written();
         run
     }
 
@@ -616,9 +722,8 @@ impl Run {
             .map(|w| w.clone() as Arc<dyn crate::outbox::JobQueue>)
             .collect();
         self.accounts = Accounts::for_test(self.db.clone());
-        (self.accounts)
-            .install_through(Arc::new(Outbox::new(queues)))
-            .unwrap();
+        let outbox = Arc::new(Outbox::new(queues));
+        (self.accounts).install_through(outbox.clone()).unwrap();
         let mut core = Core::new()
             .with_inbox(
                 self.stores.inbox.clone(),
@@ -627,6 +732,12 @@ impl Run {
             )
             .with_relationships(self.fail.clone())
             .with_admin(self.accounts.clone());
+        core = written::attach_stores(core, &self.jobs).with_writers_by_hand(
+            &outbox,
+            &self.writers[2],
+            &self.writers[3],
+            &self.queued,
+        );
         core.roster.lock().unwrap().clock = clock.clone();
         core.clock = clock;
         self.core = Arc::new(core);
@@ -785,6 +896,30 @@ impl Run {
         }
     }
 
+    fn attach(&self, read: StampedAccount) -> Result<(Uid, Events), crate::AttachRefused> {
+        let account = read.account.clone();
+        let login = account.login.clone();
+        self.core.attach(AttachInfo {
+            account: Some(Box::new(read)),
+            identity: account.identity.fingerprint,
+            admin: account.access.has(bit::DISCONNECT_USERS),
+            can_detach: account.can_detach,
+            has_inbox: account.has_inbox,
+            attach_news: account.attach_news,
+            set_avatar: account.set_avatar,
+            moderate: account.moderate,
+            can_spam: account.can_spam,
+            manage_rooms: account.manage_rooms,
+            set_subject: account.set_subject,
+            is_person: account.is_person(),
+            transport: crate::Transport {
+                roles: true,
+                ..Default::default()
+            },
+            ..crate::roster::test_attach_info(&login, account.access)
+        })
+    }
+
     /// A login as a frontend makes one: the account read, what its key is
     /// owed claimed, the session attached, then announced; `racing` landing between the read and
     /// the attach. One refused as it attaches leaves everything as it
@@ -805,26 +940,7 @@ impl Run {
         self.drain();
         let before = self.state();
         let read = read?;
-        let account = read.account.clone();
-        let attached = self.core.attach(AttachInfo {
-            account: Some(Box::new(read)),
-            identity: account.identity.fingerprint,
-            admin: account.access.has(bit::DISCONNECT_USERS),
-            can_detach: account.can_detach,
-            has_inbox: account.has_inbox,
-            attach_news: account.attach_news,
-            set_avatar: account.set_avatar,
-            moderate: account.moderate,
-            can_spam: account.can_spam,
-            manage_rooms: account.manage_rooms,
-            set_subject: account.set_subject,
-            is_person: account.is_person(),
-            transport: crate::Transport {
-                roles: true,
-                ..Default::default()
-            },
-            ..crate::roster::test_attach_info(login, account.access)
-        });
+        let attached = self.attach(read);
         let (uid, rx) = match attached {
             Ok(attached) => attached,
             Err(refused) => {
@@ -846,6 +962,7 @@ impl Run {
             assert!(!another, "{login}: admitted to another account of its name");
             self.ran.admitted += 1;
         }
+        self.core.restore_avatar(uid);
         self.core.announce(uid);
         // What its login reply carries: a change of pronouns alone reaches
         // it there, not as an event.
@@ -1186,23 +1303,23 @@ impl Run {
         }
     }
 
-    /// The `k`-th account commit from now fails, or the `k`-th
-    /// relationship call; 0 neither.
-    fn fail_nth(&mut self, accounts: bool, k: u32) {
+    /// The `k`-th call from now on `target` fails.
+    fn fail_nth(&mut self, target: Target, k: u32) {
         self.db.stop();
         self.fail.fail_nth(0);
         self.call_failed = false;
         self.fired_in_act = false;
-        match accounts {
-            true => self.db.fail_nth(k),
-            false => self.fail.fail_nth(k as usize),
+        match target {
+            Target::Commits => self.db.fail_nth(k),
+            Target::Relationships => self.fail.fail_nth(k as usize),
+            Target::Jobs => self.jobs_plan.nth.store(k as usize, Ordering::SeqCst),
         }
     }
 
     /// Whether the failure [`Self::fail_nth`] planned was injected.
     fn injected(&mut self) -> bool {
         self.call_failed |= self.fail.failed().is_some();
-        self.db.failed() || self.call_failed
+        self.db.failed() || self.call_failed || self.jobs_plan.failed.load(Ordering::SeqCst)
     }
 
     /// `f`, held to check 1 if it answers an error: nothing it could
@@ -1237,6 +1354,7 @@ impl Run {
         self.ran.jobs = self.planned.held.load(Ordering::SeqCst);
         self.rotated_away(what);
         self.mail_follows_links(what);
+        self.shows_what_was_set(what);
         assert!(
             self.accounts.view_is_loaded(),
             "{what}: the view is not the store"
@@ -1311,6 +1429,7 @@ impl Run {
     /// and a second round changes and tells nothing.
     fn quiet(&mut self, what: &str) {
         self.db.stop();
+        self.jobs_plan.nth.store(0, Ordering::SeqCst);
         self.fail.fail_nth(0);
         // Past the backoff of a job or a drop that failed.
         let hour = Duration::from_secs(3600);
@@ -1354,6 +1473,7 @@ impl Run {
             0,
             "{what}: a second round of ticks told something"
         );
+        self.written_where_due(what);
         self.ran.quiet += 1;
         self.ran.raw_commits = self.raw.commits.load(Ordering::SeqCst);
     }
@@ -1405,6 +1525,7 @@ impl Run {
             }),
             Step::ClaimRacingUnlink => self.claim_racing_unlink(who),
             Step::SendRacingLink => self.send_racing_link(who),
+            Step::Write { avatar, racing } => self.write(who, avatar, racing),
             Step::Restart => {
                 let clock = self.core.clock.clone();
                 let started = self.serve(clock.clone());
@@ -1618,27 +1739,36 @@ pub fn run_ablated(new_store: &dyn Fn() -> (Stores, Dump), steps: &[u32], ablate
     run.ran
 }
 
+/// What [`run_failing_each_call`] fails a call of.
+#[derive(Clone, Copy)]
+enum Target {
+    Commits,
+    Relationships,
+    Jobs,
+}
+
 /// Each step of `steps` with each account commit it makes, then each
-/// relationship-store call, failing in turn, the steps before it replayed
+/// relationship-store call, then each job, failing in turn, the steps before it replayed
 /// on a fresh store: held to [`run`]'s checks, and quiet once the failure
 /// is lifted. What every case ran, together.
 pub fn run_failing_each_call(new_store: &dyn Fn() -> (Stores, Dump), steps: &[u32]) -> Ran {
     let mut ran = Ran::default();
     for i in 0..steps.len() {
-        for accounts in [true, false] {
+        for target in [Target::Commits, Target::Relationships, Target::Jobs] {
             for k in 1.. {
                 let mut run = Run::new(new_store, Ablated::None);
                 for &m in &steps[..i] {
                     let _ = run.step(m);
                 }
-                run.fail_nth(accounts, k);
+                run.fail_nth(target, k);
                 let _ = run.step(steps[i]);
                 let failed = run.injected();
                 if failed && k >= 2 {
-                    match accounts {
-                        true => run.ran.later_commit += 1,
-                        false if run.fired_in_act => run.ran.later_call += 1,
-                        false => {}
+                    match target {
+                        Target::Commits => run.ran.later_commit += 1,
+                        Target::Relationships if run.fired_in_act => run.ran.later_call += 1,
+                        Target::Relationships => {}
+                        Target::Jobs => run.ran.later_job += 1,
                     }
                 }
                 run.quiet(&format!(
@@ -1715,6 +1845,7 @@ const BLOCK: u32 = 20;
 const CLAIM_RACING: u32 = 21;
 const SEND_RACING: u32 = 22;
 const ROTATE: u32 = 27;
+const WRITE: u32 = 28;
 
 /// The fixed scenarios every store runs, by name: a login racing each
 /// act, by password and by key; a delete, its login
@@ -1932,6 +2063,34 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
         ],
     ),
     (
+        "devices and avatars written beside each act",
+        &[
+            (step(WRITE, 1, 0), OK),
+            (step(WRITE, 1, 1), OK),
+            (step(WRITE, 1, 2), OK),
+            (step(WRITE, 1, 0), Err("no session")),
+            (step(LOGIN, 1, 0), OK),
+            (step(WRITE, 1, 0), OK),
+            (step(WRITE, 1, 4), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(WRITE, 1, 0), OK),
+            (step(WRITE, 1, 3), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(WRITE, 1, 6), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(WRITE, 1, 0), OK),
+            (step(WRITE, 1, 8), OK),
+            (step(RESTART, 1, 0), OK),
+            (step(TICK, 1, 0), OK),
+            (step(EDIT, 1, 1), OK),
+            (step(PASSWORD, 1, 1), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(WRITE, 1, 0), OK),
+            (step(WRITE, 2, 9), OK),
+            (step(TICK, 1, 0), OK),
+        ],
+    ),
+    (
         "an account made again with its key",
         &[
             (step(CREATE_LINKED, 2, 0), OK),
@@ -1975,7 +2134,13 @@ pub const ABLATIONS: &[(Ablated, &[u32])] = &[
         &[step(LINK, 1, 0), step(CLAIM_RACING, 1, 0)],
     ),
     (Ablated::LinkClaimsAfter, &[step(LINK, 1, 0)]),
+    (Ablated::WriteUnresolved, &[step(WRITE, 1, 2)]),
+    (Ablated::AvatarUnshown, &[step(WRITE, 1, 3)]),
 ];
+
+mod written;
+
+pub use written::{recreated, First};
 
 #[cfg(test)]
 mod tests;
