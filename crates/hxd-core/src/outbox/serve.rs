@@ -117,8 +117,9 @@ impl StoreQueue {
                 return;
             }
             self.writer.step(now);
-            // Past the backoff of a job that failed.
-            now += Duration::from_secs(3600);
+            // Past the backoff of a job that failed, and no further: one that
+            // fails here is due again by a caller's next tick.
+            now += Duration::from_secs(60);
         }
         panic!("stepped, and what is waited for never done");
     }
