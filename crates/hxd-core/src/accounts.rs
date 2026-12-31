@@ -222,7 +222,7 @@ pub(crate) type Installed<'a> = &'a dyn Fn(&Committed);
 /// The accounts service: the three account traits, answered from the
 /// view.
 pub struct Accounts {
-    store: Arc<dyn AccountStore>,
+    pub(crate) store: Arc<dyn AccountStore>,
     /// The commit sequence, the job writers' once the server runs them.
     outbox: RwLock<Arc<Outbox>>,
     view: RwLock<Arc<View>>,
@@ -545,6 +545,19 @@ impl Accounts {
     /// such account. From the view, so it never fails.
     pub(crate) fn key_of(&self, login: &str) -> Option<Option<[u8; 32]>> {
         self.entry(login).map(|e| e.stored.fingerprint)
+    }
+
+    /// The first `most` accounts past `login`, by login, that link a key,
+    /// each with it.
+    pub(crate) fn linked_after(&self, login: &str, most: usize) -> Vec<(String, [u8; 32])> {
+        let view = self.view();
+        let mut linked: Vec<_> = (view.by_fp.iter())
+            .filter(|(_, l)| l.as_str() > login)
+            .map(|(fp, l)| (l.clone(), *fp))
+            .collect();
+        linked.sort_unstable();
+        linked.truncate(most);
+        linked
     }
 
     /// The generation of `login`'s account, which every write of it moves

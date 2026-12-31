@@ -315,33 +315,6 @@ impl Core {
         })
     }
 
-    /// What `login` subscribed to before it linked `fingerprint` brought to
-    /// the key, where it still links it.
-    ///
-    /// The push budget kept under the old key goes too. The new key starts
-    /// with a full hour's worth, which is at most one hour's extra pushes;
-    /// the other way round, a later holder of a freed login would start
-    /// out with the previous holder's spent budget.
-    pub(crate) fn news_subs_claim(&self, login: &str, fingerprint: &[u8; 32]) {
-        self.forget_news_budget(&Mailbox::login(login));
-        if self.news.is_none() {
-            return;
-        }
-        let (login, fp) = (login.to_owned(), *fingerprint);
-        let claimed = self.news_write_if(|| {
-            let linked = self.admin.as_ref().map(|a| a.key_of(&login));
-            if linked.is_some_and(|key| key != Some(Some(fp))) {
-                return None;
-            }
-            let names = vec![MailboxKey::Login(login.clone()), MailboxKey::Key(fp)];
-            let of = login.clone();
-            Some((names, move |s: &dyn NewsStore| Ok(s.subs_claim(&of, &fp)?)))
-        });
-        if let Err(e) = claimed {
-            warn!("news: claiming {login}'s subscriptions: {e:?}");
-        }
-    }
-
     /// Whether it was done.
     pub(crate) fn news_subs_purge(&self, of: &Mailbox) -> bool {
         self.forget_news_budget(of);

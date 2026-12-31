@@ -834,6 +834,7 @@ impl Core {
     pub fn owed_tick(&self) {
         self.finish_deletes();
         self.jobs_tick();
+        self.claims_tick();
         self.owe_retirements();
         self.sweep_offers(Vec::new());
         if let Some(store) = &self.relationships {

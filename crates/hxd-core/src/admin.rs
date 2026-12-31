@@ -539,8 +539,8 @@ impl Core {
         };
         // Before its jobs can run, as the files' delete ends them before
         // it purges: a write still in flight from one lands before the
-        // purge that takes it, but the news, avatar and push stores', which
-        // queue in order with it.
+        // purge that takes it, but the separate stores', which queue in
+        // order with it.
         let installed = |account: &Account| {
             self.tell_purged(&told.take());
             self.end_account(|l| l == account.login, uid);
@@ -555,7 +555,6 @@ impl Core {
             for of in [&crate::inbox::Mailbox::login(&*of.login), &of] {
                 self.forget_news_budget(of);
             }
-            self.forget_waiting_reactions_later(of);
             return Ok(());
         }
         drop((reacting, sends));

@@ -2128,6 +2128,7 @@ pub struct Core {
     /// Where every change to reaction state is made, in order
     /// (`crate::reaction::desk`).
     pub(crate) desk: crate::reaction::Desk,
+    pub(crate) claims: Mutex<crate::linking::ClaimsOwed>,
     /// The separate stores' job writers, once started
     /// (`crate::outbox::serve`).
     pub(crate) writers: Option<crate::outbox::Writers>,

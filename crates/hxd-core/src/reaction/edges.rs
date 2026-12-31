@@ -445,9 +445,9 @@ fn reactions_redactions_and_rekeys_together_finish() {
                 .unwrap();
         }),
         Box::new(|c| {
-            let (a, b) = (Mailbox::login("erin"), Mailbox::identified("erin", [3; 32]));
-            c.rekey_reactions(&a, &b);
-            c.rekey_reactions(&b, &a);
+            use crate::outbox::{JobSpec, StoreName::History};
+            c.follow_job(JobSpec::claim(History, "erin", [3; 32]));
+            c.follow_job(JobSpec::rotate(History, Some("erin"), [3; 32], [4; 32]));
         }),
         Box::new(|c| {
             c.clock.advance(Duration::from_secs(2));
@@ -638,14 +638,9 @@ fn a_reader_that_never_reads_is_cut_off_by_the_weight_of_its_batches() {
 /// so either is still the account's under its successor.
 #[test]
 fn waiting_im_reactions_follow_a_rotation_as_recipient_and_reactor() {
-    let accounts =
-        crate::accounts::Accounts::for_test(Arc::new(crate::account_store::MemoryDb::new()));
-    let rotate = |core: &Core, from: [u8; 32], to: [u8; 32]| {
-        assert!(accounts.accept_rotation(&from, &to, None, None));
-        assert!(core.rotation_written(&accounts, &from));
-        assert_eq!(core.rotate_committed(&accounts, &from, false), Ok(true));
-    };
-    let (core, _log) = server(ReactionPolicy::default());
+    use crate::rotation::testing::{rotate, serving};
+    let core = Core::new().with_reactions(ReactionPolicy::default());
+    let core = serving(core, &Arc::default(), Default::default());
     let now = core.clock.now();
     let guid = crate::inbox::MessageGuid::parse("5f5e1000-1234-4abc-89ab-000000000001").unwrap();
     {
@@ -655,8 +650,8 @@ fn waiting_im_reactions_follow_a_rotation_as_recipient_and_reactor() {
         let target = Reply::im("bob".into(), guid).unwrap();
         r.keep(to, Waiting::new(from, target, thumbs(), true, now), now);
     }
-    rotate(&core, [1; 32], [2; 32]);
-    rotate(&core, [3; 32], [4; 32]);
+    rotate(&core, &[1; 32], &[2; 32]);
+    rotate(&core, &[3; 32], &[4; 32]);
     let r = core.desk.live();
     let queue = r
         .waiting

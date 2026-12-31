@@ -449,13 +449,15 @@ the change without its jobs). What each act owes:
 |---|---|---|---|---|
 | Delete | forget the reactions of the mailbox and of the bare login | purge subscriptions | purge the account's avatar (`a:<login>`) | purge devices |
 | Link, operator link (claim) | rekey reactions login -> key | move subscriptions and staged attachments login -> key | - | move devices login -> key |
-| Import, for each account it imports linked (once, at the upgrade) | the same claim | the same | - | the same |
+| Every account linked before its link owed these (once, from the first start) | the same claim | the same | - | the same |
 | Rotation moved | rekey reactions from -> to | move subscriptions, staged attachments and authorship | move the identity's avatar where the successor has none, drop it where the successor has one | drop the predecessor's devices |
 
-The import's claims stand in for the claim at every login that the
-separate stores no longer make: an account linked under the old build
-while a session of it was up may have rows under its bare login that
-today's next login would have moved, and nothing else would.
+A claim owed once to every linked account stands in for the claim at
+every login that the separate stores no longer make: an account linked
+under the old build while a session of it was up may have rows under its
+bare login that its next login would have moved, and nothing else would.
+The owed tick writes them, 64 accounts a commit, each batch once the
+last is done, with how far it got in `store_meta`.
 
 **One writer per separate store (rule 2).** Each separate store has one
 writer that alone holds its write connection. Live writes and owed jobs
@@ -474,20 +476,18 @@ public chat's lines are committed on the log's own connection
 as today, none of which a job touches or depends on; the lines' `login`
 and `guid_from` are the §14.8 exception.
 
-The desk becomes a job's writer with three changes, since today it has
-no thread, answers a failing op and moves on, and never refuses. A job
-op that fails stays at the head as the desk's *current* job: ops under
-the mailboxes it names are parked behind it, every other op is applied
-as now. It is retried by the desk's flusher task, never by a leader
+The desk is a job's writer with one change, since it has no thread and
+answers a failing op and moves on. A job op that fails stays at the head
+as the desk's *current* job: a reaction, a moderator's forget or a read
+of one's own under a mailbox it names is refused busy, every other op
+applied as ever. It is retried by the owed tick, never by a leader
 sleeping in place, since a leader may hold a room's serial or
-`friend_writes` and chat would stop with it. And the desk's queue of
-live ops gets a bound, past which a reaction is answered busy. So a
-re-created login's or a successor's reaction is never applied before the
-forget or rekey ahead of it, and a failing history store costs only the
-mailboxes its job names and those of the jobs queued behind it, which
-wait on it for the marker's order. (Giving the history store a writer thread the
-desk posts to is the alternative, if these changes prove awkward in the
-desk; the slice decides.)
+`friend_writes` and chat would stop with it. Nothing is parked, so the
+desk's queue needs no bound of its own: its callers each wait on their
+one op. So a re-created login's or a successor's reaction is never
+applied before the forget or rekey ahead of it, and a failing history
+store costs only the mailboxes its job names and those of the jobs
+queued behind it, which wait on it for the marker's order.
 
 **Enqueued at install, in commit order.** An act's jobs enter each
 store's queue at its install (§5.3), in the same step that changes the
@@ -505,11 +505,9 @@ session is refused, a session of a linked account resolves to the key, a
 re-created login's writes are queued after the old account's purge and
 kept. Nothing needs to be held: a login may be re-created, a key linked
 or a rotation's successor written to at once, and no write is answered
-busy for want of a job. That holds once slice 6 moves the live writes
-onto the writers (all but the history store's are); until then a live write goes
-to its store directly,
-so a delete committed before it (5a-2) holds its login and its key
-from a re-create or a link while a purge job naming them is undone.
+busy for want of a job. Until slice 6 ends, a delete (5a-2) still holds
+its login and its key from a re-create or a link while a purge job
+naming them is undone.
 
 **Mailboxes resolved at write time.** That resolution is what lets the
 separate stores drop the claim at every login. Today a session writes
@@ -596,9 +594,9 @@ forget, a large device purge. Between ops the writer may take live writes
 from behind the job, except those under a mailbox the job names, which
 wait in memory until the job's last op; nothing of this survives a
 restart, since replay finishes a cut job before any live write. The
-desk's in-memory half of a forget or rekey (`live.forget`, `live.rekey`,
-`forget_waiting_reactions`) is the act's install follow-up, not the
-job's, run once whether or not the job ever runs.
+desk's in-memory half of a forget or rekey (`live.forget`,
+`live.rekey`) is posted to the desk with the job, just before it, and
+run once whether or not the job ever runs.
 
 **Backpressure.** Each queue is bounded; a live write past the bound is
 refused busy, and a write is answered once applied. An install's jobs
@@ -989,10 +987,9 @@ own.
    `end_refused` for bans placed (the bans index itself is updated in the
    act before `ban_writes` is released, so no login slips past a moved
    ban between the commit and the install, C10),
-   `sweep_held` after an unlink, `forget_news_budget`, the desk's
-   in-memory half of a forget or rekey
-   (`live.forget`, `live.rekey`, `forget_waiting_reactions`, C3),
-   `roles_changed`.
+   `sweep_held` after an unlink, `forget_news_budget`, `roles_changed`;
+   the desk's in-memory half of a forget or rekey (C3) is queued in
+   step 4, with its job.
 
 Step 3 before step 4 is what makes the attach check of §8 sufficient,
 and both under the install lock what make a live write either
@@ -1412,9 +1409,8 @@ install is queued before the job and taken by it, and one decided after
 finds its session ended. In the core file, the act holds `friend_writes`,
 `flushing` and `pm_reacting` from before its commit through the install,
 so no core write of a doomed session lands between; the install's
-follow-ups that are desk ops (`forget_waiting_reactions`) run after
-those are released, since AGENTS.md has no holder of `pm_reacting` wait
-on the desk.
+desk ops are the history job's own, posted there, since AGENTS.md has no
+holder of `pm_reacting` wait on the desk.
 
 A delete by the account's own session (`keep`, which stays for its reply)
 writes nothing more: its session is marked gone at the install. The
@@ -1527,11 +1523,9 @@ its store's write connection alone, so no account lock is ever held
 across a separate store's I/O. Where today's code waits on the desk
 under `account_writes` (a delete's `forget_reactions`, a rotation's
 rekey, and `forget_waiting_reactions` among a delete's
-follow-ups), that wait is gone: the history job and the follow-up's op
-are posted to the desk without leading it, and the act does not wait
-for them. Posting a job as desk ops comes with the writers (5a-2); the
-desk taking every live write as the history store's writer proper,
-parking and bound included, is slice 6's. A live reaction posts its op under the install lock shared
+follow-ups), that wait is gone: the history job is posted to the desk,
+what the desk holds in memory with it, and the act does not wait for
+it. A live reaction posts its op under the install lock shared
 without leading either, and only after releasing the install lock waits
 for its answer or takes the lead; so nothing leads the desk while
 holding the install lock, and the order is: a room's serial or
@@ -2121,7 +2115,7 @@ test.
 | Lock order | every act | a ranked-mutex wrapper in test builds asserting §9's order at each acquisition, run by every suite |
 | `hxd store jobs --skip` | CLI | E |
 | Install order | every commit that changes the view | S (installs released in commit order under a threaded run), and negative tests that assert they fail: a B version of the spike's `LINK_OVERTAKEN` with installs out of order, a late-enqueue variant, a no-marker variant, an unparked chunked job, and, for invariant 13, an ablation that releases `account_writes` before an act's install so that an act can be planned from a view an earlier commit has not reached; the spike's `breaks` only printed, so each is pinned as a scenario that must fail |
-| A history job that fails, then a reaction under its mailbox | the desk | S: the forget fails, a re-created login reacts, the store comes back; the reaction is parked behind the forget and kept, and other mailboxes' reactions are applied meanwhile |
+| A history job that fails, then a reaction under its mailbox | the desk | S: the forget fails and a re-created login's reaction is refused until the store comes back, while other mailboxes' reactions are applied |
 | The news thread fan-out during a queued purge | news notifications | S and E: delete, re-create the login, post in a thread the old account followed; the new account is not notified |
 | A restored store's id sequence | start | E: a history file restored from before a reported line refused, and `recreate --keep` raising it |
 | The lineage check | start, direct CLI | E: a core and a store restored from one moment accepted; a core restored from before a start that stamped the store refused; matching backups from before an account, restored and run, then the first history's store, stamped by a start after the copies, refused; a store restored from an older backup of this lineage accepted and replayed; a crash after the log and after the stores' stamps each accepted at the next start, and two interrupted starts in a row, one of them with the section disabled, then accepted; a store placed by a start that crashed before stamping it accepted; a section disabled and re-enabled with neither file restored accepted, and with the core restored from before the store's stamp refused; a store with no id refused once `stamped:<store>` is set, and accepted after `recreate --keep`; a start after `recreate` and after `split` accepting; a direct CLI refusing a mismatch and writing no id |

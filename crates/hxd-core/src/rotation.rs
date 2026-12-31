@@ -143,10 +143,6 @@ impl Core {
             self.reconcile_predecessor(*from);
         }
         self.forget_news_budget(&old);
-        // The log's follow by its job, posted at the install; what the desk
-        // holds in memory follows here, where nothing it could be waited on
-        // under is held.
-        self.rekey_live_reactions(&old, &new);
         #[cfg(test)]
         self.rotated.at("done");
         Ok(true)
@@ -262,6 +258,10 @@ pub(crate) mod testing {
     /// `core` serving the accounts of `db`, the jobs of its commits applied
     /// to `stores`.
     pub(crate) fn serving(core: Core, db: &Arc<MemoryDb>, stores: JobStores) -> Core {
+        // Nothing older than the accounts' links here.
+        let owed = TxPart::Meta(crate::account_store::MetaKey::ClaimsOwed, b"1".to_vec());
+        let accounts = Accounts::for_test(db.clone());
+        accounts.put(vec![owed]);
         let accounts = Accounts::for_test(db.clone());
         let core = (core.with_admin(accounts.clone())).with_job_writers(db.clone(), stores);
         let outbox = core.job_outbox().expect("the writers' outbox");
@@ -285,11 +285,18 @@ pub(crate) mod testing {
     pub(crate) fn settle(core: &Core) {
         let accounts = core.accounts().expect("a core serving its accounts");
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while accounts.undone_jobs(&[StoreName::News, StoreName::Avatars, StoreName::Push]) > 0 {
+        loop {
+            while accounts.undone_jobs(&[StoreName::News, StoreName::Avatars, StoreName::Push]) > 0
+            {
+                assert!(std::time::Instant::now() < until, "never applied");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            core.owed_tick();
+            // A tick may owe the next batch of claims.
+            if accounts.undone_jobs(&StoreName::ALL) == 0 {
+                return;
+            }
             assert!(std::time::Instant::now() < until, "never applied");
-            std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        core.owed_tick();
-        assert_eq!(accounts.undone_jobs(&StoreName::ALL), 0);
     }
 }

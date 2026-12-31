@@ -178,6 +178,11 @@ pub enum MetaKey {
     /// The successors file imported: written once, apart from
     /// [`MetaKey::Imported`], which older builds wrote without it.
     SuccessorsImported,
+    /// Every account that linked a key before its link owed the separate
+    /// stores its claim has been owed it since.
+    ClaimsOwed,
+    /// The last login of those owed so far.
+    ClaimsOwedThrough,
 }
 
 impl MetaKey {
@@ -186,6 +191,8 @@ impl MetaKey {
             MetaKey::Bootstrapped => "bootstrapped",
             MetaKey::Imported => "imported",
             MetaKey::SuccessorsImported => "successors_imported",
+            MetaKey::ClaimsOwed => "claims_owed",
+            MetaKey::ClaimsOwedThrough => "claims_owed_through",
         }
     }
 }

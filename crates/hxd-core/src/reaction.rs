@@ -833,6 +833,26 @@ impl Live {
         }
     }
 
+    /// What waits in memory moved or taken, as `job` does the log's rows.
+    pub(crate) fn follow(&mut self, job: &crate::outbox::JobSpec, now: Instant) {
+        use crate::outbox::JobKind;
+        let login = job.login().unwrap_or_default();
+        let bare = Mailbox::login(login);
+        match job.kind() {
+            JobKind::Claim => self.rekey(&bare, &job.mailbox(), now),
+            JobKind::Rotate => {
+                if let (Some(from), Some(to)) = (job.fp(), job.to_fp()) {
+                    let [from, to] = [from, to].map(|k| Mailbox::identified(login, k));
+                    self.rekey(&from, &to, now);
+                }
+            }
+            JobKind::Purge => {
+                self.forget(&job.mailbox());
+                self.forget(&bare);
+            }
+        }
+    }
+
     /// An account is gone: nothing waits for it or from it, and a drain
     /// under way for it or with its reactions hands none of them over.
     fn forget(&mut self, who: &Mailbox) {
@@ -1233,7 +1253,7 @@ impl Core {
         add: bool,
     ) -> Result<u32, ReactError> {
         let policy = self.reaction_policy().ok_or(ReactError::NotAvailable)?;
-        let (who, nick, target) = {
+        let (nick, target) = {
             let r = self.roster.lock().unwrap();
             let sess = r.users.get(&uid).ok_or(ReactError::NotAllowed)?;
             if !sess.is_person
@@ -1256,27 +1276,34 @@ impl Core {
             } else {
                 Ok(())
             };
-            (sess.mailbox(), sess.info.nick.clone(), target)
+            (sess.info.nick.clone(), target)
         };
         self.emoji_live(key, add)?;
         self.react_rate(uid, policy)?;
         target?;
-        let act = desk::Act {
-            channel: room,
-            line,
-            who,
-            nick,
-            key: key.clone(),
-            add,
-            at: self.clock.wall(),
-            max_keys: policy.max_keys,
-            max_per_user: policy.max_per_user,
+        let act = || {
+            let who = self.mailbox_now(uid)?;
+            if let Some(accounts) = &self.admin {
+                accounts.at("reacting");
+            }
+            Some(desk::Act {
+                channel: room,
+                line,
+                who,
+                nick,
+                key: key.clone(),
+                add,
+                at: self.clock.wall(),
+                max_keys: policy.max_keys,
+                max_per_user: policy.max_per_user,
+            })
         };
         match self.desk_react(act) {
-            Ok(Reacted::Count(n) | Reacted::Held(n)) => Ok(n),
-            Ok(Reacted::NoSuchLine) => Err(ReactError::NoSuchTarget),
-            Ok(Reacted::TooManyKeys) => Err(ReactError::TooManyKeys),
-            Ok(Reacted::TooManyOfYours) => Err(ReactError::TooManyOfYours),
+            Ok(Some(Reacted::Count(n) | Reacted::Held(n))) => Ok(n),
+            Ok(Some(Reacted::NoSuchLine)) => Err(ReactError::NoSuchTarget),
+            Ok(Some(Reacted::TooManyKeys)) => Err(ReactError::TooManyKeys),
+            Ok(Some(Reacted::TooManyOfYours)) => Err(ReactError::TooManyOfYours),
+            Ok(None) => Err(ReactError::NotAllowed),
             Err(e) => {
                 tracing::warn!("chat log would not take a reaction: {e}");
                 Err(ReactError::ServerError)
@@ -1322,14 +1349,24 @@ impl Core {
         let Some(log) = self.history.as_ref().filter(|_| self.reactions.is_some()) else {
             return Ok(HashMap::new());
         };
-        let reader = {
+        let person = {
             let r = self.roster.lock().unwrap();
-            r.users
-                .get(&uid)
-                .filter(|s| s.is_person)
-                .map(|s| s.mailbox())
+            r.users.get(&uid).is_some_and(|s| s.is_person)
         };
+        let reader = self.reactor(uid).filter(|_| person);
+        if let Some(of) = &reader {
+            self.desk_read(of)?;
+        }
         log.reactions(ids, reader.as_ref())
+    }
+
+    /// The mailbox `uid` reads its own reactions under: its account's now,
+    /// or, on its way out, the one it had.
+    fn reactor(&self, uid: Uid) -> Option<Mailbox> {
+        (self.mailbox_now(uid)).or_else(|| {
+            let r = self.roster.lock().unwrap();
+            r.users.get(&uid).map(|s| s.mailbox())
+        })
     }
 
     /// Get Reactions: those of `targets` `uid` could have read, in the
@@ -1351,7 +1388,7 @@ impl Core {
             return Ok(Vec::new());
         };
         let mut by_room: BTreeMap<u32, Vec<LineId>> = BTreeMap::new();
-        let reader = {
+        let person = {
             let r = self.roster.lock().unwrap();
             let Some(sess) = r.users.get(&uid) else {
                 return Ok(Vec::new());
@@ -1363,8 +1400,13 @@ impl Core {
                     }
                 }
             }
-            sess.is_person.then(|| sess.mailbox())
+            sess.is_person
         };
+        let reader = self.reactor(uid).filter(|_| person);
+        // A stored message's are not the log's.
+        if let Some(of) = reader.as_ref().filter(|_| !by_room.is_empty()) {
+            self.desk_read(of)?;
+        }
         let mut live = std::collections::HashSet::new();
         for (&room, ids) in &by_room {
             let lines = log.lines(room, ids)?.into_iter();
@@ -1426,7 +1468,11 @@ impl Core {
         let who = who.clone();
         self.desk(move |c, live| {
             let log = c.history.as_ref().expect("asked above");
-            match log.forget_reactions(&who, since) {
+            let forgot = match c.desk_holds_back(&who) {
+                true => Err(StoreError::new("busy")),
+                false => log.forget_reactions(&who, since),
+            };
+            match forgot {
                 Ok(lines) => {
                     let now = c.clock.now();
                     for line in lines {
@@ -1447,12 +1493,6 @@ impl Core {
     pub(crate) fn forget_waiting_reactions(&self, who: &Mailbox) {
         let who = who.clone();
         self.desk(move |_, live| live.forget(&who));
-    }
-
-    /// [`Self::forget_waiting_reactions`] posted for the desk's next
-    /// leader, for an act that does not wait on the desk (§9).
-    pub(crate) fn forget_waiting_reactions_later(&self, who: Mailbox) {
-        self.desk.poster().post(move |_, live| live.forget(&who));
     }
 
     /// Tombstone `ids` with their reactions, the live ones that had any
@@ -1928,31 +1968,10 @@ impl Core {
         }
     }
 
-    /// `from`'s reactions are `to`'s now: an account linked an identity.
-    /// A live line that lost one, held under both, is told as it now
-    /// stands, and what waits for it or from it follows.
-    pub(crate) fn rekey_reactions(&self, from: &Mailbox, to: &Mailbox) {
-        let (old, new) = (from.clone(), to.clone());
-        let moved = self.desk(move |c, live| {
-            let now = c.clock.now();
-            live.rekey(&old, &new, now);
-            if let Some(log) = c.history.as_ref() {
-                for line in log.rekey_reactions(&old, &new)? {
-                    live.owe(line, Owe::Summary, now);
-                }
-            }
-            Ok::<_, StoreError>(())
-        });
-        if let Err(e) = moved {
-            tracing::warn!("chat log would not move {}'s reactions: {e}", from.login);
-        }
-    }
-
-    /// What the desk holds of `from`'s in memory, `to`'s, for a rotation
-    /// whose job moves the log's.
-    pub(crate) fn rekey_live_reactions(&self, from: &Mailbox, to: &Mailbox) {
-        let (from, to) = (from.clone(), to.clone());
-        self.desk(move |c, live| live.rekey(&from, &to, c.clock.now()));
+    /// The in-memory half of `job`, with no log's: a core with no writers.
+    #[cfg(test)]
+    pub(crate) fn follow_job(&self, job: crate::outbox::JobSpec) {
+        self.desk(move |c, live| live.follow(&job, c.clock.now()));
     }
 }
 
@@ -2025,6 +2044,8 @@ pub(crate) use pm::pm_reader;
 
 #[cfg(test)]
 mod edges;
+#[cfg(test)]
+mod queued_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

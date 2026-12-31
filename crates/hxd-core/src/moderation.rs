@@ -931,14 +931,14 @@ impl Core {
     }
 
     /// The account a login names, as the mailbox rule keys it: the one
-    /// on the roster, else the account file whether or not it keeps
+    /// on the roster, but for a session on its way out, else the account file whether or not it keeps
     /// mail.
     fn account_of_login(&self, login: &str) -> Option<Mailbox> {
         let on_roster = {
             let r = self.roster.lock().unwrap();
             r.users
                 .values()
-                .find(|s| s.live() && s.is_person && s.login == login)
+                .find(|s| s.live() && !s.kicked && s.is_person && s.login == login)
                 .map(|s| s.mailbox())
         };
         on_roster.or_else(|| Some(self.directory.as_ref()?.account(login)?.0))
@@ -1209,7 +1209,8 @@ impl Core {
     }
 
     /// The purge [`Core::purge_check`] allowed, of what `who` sent within
-    /// `within`.
+    /// `within`. An error once it is recorded says its reactions to
+    /// others' lines are left, to be purged again.
     pub fn purge_checked(&self, check: PurgeCheck, within: Duration) -> Result<Purged, ModError> {
         let PurgeCheck {
             acting,
@@ -1237,7 +1238,7 @@ impl Core {
 
         let ids: Vec<(LineId, u32)> = lines.iter().map(|l| (l.id, l.channel)).collect();
         self.tombstone_lines(&acting, &ids)?;
-        self.forget_reactions(&mailbox, within);
+        let forgot = self.forget_reactions(&mailbox, within);
         self.forget_pm_reactions(&mailbox, within);
         for handle in &purged.media {
             if let Some(record) = self.media_record(handle) {
@@ -1278,6 +1279,10 @@ impl Core {
                 .collect();
         self.close_reports_on_any(&acting, &targets);
         self.close_reports_on(&acting, &ReportTarget::User, Some(&mailbox));
+        // The rest is taken and recorded: made again, it takes these.
+        if !forgot {
+            return Err(StoreError::new("the chat log kept the purged reactions").into());
+        }
         Ok(purged)
     }
 
