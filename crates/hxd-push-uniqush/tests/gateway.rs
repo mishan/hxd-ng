@@ -6,13 +6,16 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use hxd_core::inbox::Mailbox;
+use hxd_core::account_store::{MemoryDb, StoreTx, TxPart};
+use hxd_core::inbox::{Mailbox, StoreError};
 use hxd_core::notify::{MessageNotice, Notification, NotificationGateway};
+use hxd_core::outbox::{Applied, Job, JobSpec, JobStore, JobStores, Marked, StoreName};
 use hxd_core::push::{Device, DeviceId, MemoryDevices, PushStore, SidecarRecord};
+use hxd_core::Core;
 use hxd_push_uniqush::{subscriber, Addr, Config, Refused, UniqushGateway};
 use hxd_push_webpush::{payload, Content, Vapid};
 use serde_json::{json, Value};
@@ -461,6 +464,97 @@ async fn the_log_retires_what_it_names_and_the_store_keeps_the_cursor() {
         !uq.seen("/removed")[0].form.contains_key("since"),
         "without a cursor it starts from the oldest entry uniqush keeps"
     );
+}
+
+/// A push store whose jobs fail while it is told they do.
+struct Down(Marked<dyn PushStore>, AtomicBool);
+
+impl JobStore for Down {
+    fn applied_through(&self, store: StoreName) -> Result<i64, StoreError> {
+        self.0.applied_through(store)
+    }
+
+    fn apply_job(&self, job: &Job, budget: usize) -> Result<Applied, StoreError> {
+        match self.1.load(Ordering::SeqCst) {
+            true => Err(StoreError("down".into())),
+            false => self.0.apply_job(job, budget),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_the_store_refuses_is_read_again_and_holds_up_nobody_else() {
+    let bob = Mailbox::login("bob");
+    let sub = subscriber::of(&bob);
+    let (uq, addr) = mock(move |r| {
+        let read = r.form.get("since").is_some_and(|s| s == "9-0");
+        (r.path == "/removed" && !read).then(|| {
+            let gone = json!({"id": "9-0", "service": "hxd-test", "subscriber": sub,
+                              "deliveryPoint": "webpush:pruned"});
+            Reply::Json(
+                200,
+                json!({"code": "UNIQUSH_SUCCESS", "truncated": false, "next": "9-0",
+                       "removed": [gone]}),
+            )
+        })
+    })
+    .await;
+    // Bob's devices are behind a claim that fails.
+    let kept = Arc::new(MemoryDevices::new());
+    let phone = device(&bob, "phone-install", "https://push.example/1");
+    kept.register(&phone, 8).unwrap();
+    kept.set_delivery_point(&phone, "webpush:pruned").unwrap();
+    let down = Arc::new(Down(
+        Marked::new(kept.clone() as Arc<dyn PushStore>),
+        true.into(),
+    ));
+    let stores = JobStores {
+        push: Some(down.clone()),
+        ..Default::default()
+    };
+    let db = Arc::new(MemoryDb::new());
+    let core = Core::new()
+        .with_devices(kept.clone())
+        .with_job_writers(db.clone(), stores);
+    let claim = JobSpec::claim(StoreName::Push, "bob", [7; 32]);
+    let owed = StoreTx {
+        expect: Vec::new(),
+        parts: vec![TxPart::Job(claim)],
+    };
+    let outbox = core.job_outbox().unwrap();
+    outbox.commit(&*db, &owed).unwrap().install(|_| {});
+    let store = core.push_store().unwrap();
+    let now = SystemTime::now();
+    eventually("the claim failed", || store.devices(&bob, now).is_err()).await;
+
+    let s = UniqushGateway::new(
+        store,
+        vapid(),
+        push_config(),
+        Config {
+            addr,
+            token: Some("t0ken".into()),
+            service: "hxd-test".into(),
+        },
+    );
+    s.prepare().await.unwrap();
+    let carol = Mailbox::login("carol");
+    let hers = device(&carol, "carols-phone", "https://push.example/2");
+    kept.register(&hers, 8).unwrap();
+    s.start();
+    eventually("carol's subscribed", || {
+        (kept.devices(&carol, now).unwrap().iter()).all(|d| d.delivery_point.is_some())
+    })
+    .await;
+    assert!(!uq.seen("/removed").is_empty());
+    let cursor = || kept.sidecar().unwrap().and_then(|r| r.cursor);
+    assert_eq!(cursor(), None, "passed over");
+
+    down.1.store(false, Ordering::SeqCst);
+    let reads = core.push_store().unwrap();
+    eventually("the claim landed", || reads.devices(&bob, now).is_ok()).await;
+    s.devices_changed(true, &[]);
+    eventually("the cursor kept", || cursor() == Some("9-0".into())).await;
 }
 
 /// A log that cannot say what was removed is a reason to subscribe

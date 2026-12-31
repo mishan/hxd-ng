@@ -239,7 +239,25 @@ impl Core {
 pub(crate) mod testing {
     use super::*;
     use crate::account_store::MemoryDb;
-    use crate::outbox::{JobStores, StoreName};
+    use crate::inbox::StoreError;
+    use crate::outbox::{Applied, Job, JobStore, JobStores, StoreName};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A store whose jobs fail while it is told they do.
+    pub(crate) struct Down(pub(crate) Arc<dyn JobStore>, pub(crate) AtomicBool);
+
+    impl JobStore for Down {
+        fn applied_through(&self, store: StoreName) -> Result<i64, StoreError> {
+            self.0.applied_through(store)
+        }
+
+        fn apply_job(&self, job: &Job, budget: usize) -> Result<Applied, StoreError> {
+            match self.1.load(Ordering::SeqCst) {
+                true => Err(StoreError("down".into())),
+                false => self.0.apply_job(job, budget),
+            }
+        }
+    }
 
     /// `core` serving the accounts of `db`, the jobs of its commits applied
     /// to `stores`.

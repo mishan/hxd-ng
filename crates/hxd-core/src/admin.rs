@@ -539,7 +539,7 @@ impl Core {
         };
         // Before its jobs can run, as the files' delete ends them before
         // it purges: a write still in flight from one lands before the
-        // purge that takes it, but the avatar store's, which queue in
+        // purge that takes it, but the avatar and push stores', which queue in
         // order with it.
         let installed = |account: &Account| {
             self.tell_purged(&told.take());

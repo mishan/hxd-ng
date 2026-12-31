@@ -161,7 +161,12 @@ fn op_in(tx: &Connection, job: &JobSpec, budget: usize) -> Result<(bool, Told), 
         (StoreName::Avatars, JobKind::Rotate) => avatar::rotate_identity_in(tx, &from, &to)?,
         (StoreName::Push, kind) => {
             let devices = match kind {
-                JobKind::Purge => push::devices_purge_in(tx, &job.mailbox())?,
+                // What a session under no key registered is the account's too.
+                JobKind::Purge => {
+                    let mut gone = push::devices_purge_in(tx, &job.mailbox())?;
+                    gone.extend(push::devices_purge_in(tx, &Mailbox::login(login))?);
+                    gone
+                }
                 JobKind::Claim => push::devices_claim_in(tx, login, &from)?,
                 JobKind::Rotate => push::devices_rotate_in(tx, &from)?,
             };

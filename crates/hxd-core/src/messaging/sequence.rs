@@ -2958,10 +2958,10 @@ impl Run {
         let listed: Vec<[u8; 32]> = self.floors.keys().copied().collect();
         self.db_fail.fail_nth(0);
         // What is undone is only the jobs of the deletes left unfinished,
-        // and of rotations, which owe the core nothing.
+        // and of links and rotations, which owe the core nothing.
         let jobs = StoreName::ALL.map(|s| self.db.jobs(s, 0).unwrap());
         for r in jobs.iter().flatten().filter(|r| !r.done) {
-            if r.job.spec.kind() == crate::outbox::JobKind::Rotate {
+            if r.job.spec.kind() != crate::outbox::JobKind::Purge {
                 continue;
             }
             let login = r.job.spec.login();

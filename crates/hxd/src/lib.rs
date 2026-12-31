@@ -4280,7 +4280,7 @@ fn purge_devices(
             .map_err(|e| e.to_string());
     }
     let store = open_sqlite(&path, hxd_store_sqlite::Synchronous::Normal)?;
-    hxd_core::PushStore::devices_purge(&*store, mailbox)
+    hxd_core::PushStore::devices_purge(&*store, std::slice::from_ref(mailbox))
         .map(|d| d.len())
         .map_err(|e| e.to_string())
 }

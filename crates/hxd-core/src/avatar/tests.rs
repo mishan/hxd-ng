@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use super::*;
 use crate::access::AccessBits;
 use crate::roster::{AttachInfo, Event, Transport};
+use crate::rotation::testing::Down;
 use crate::Events;
 
 /// Accepts anything non-empty. Its canonical bytes are the input
@@ -457,29 +458,6 @@ fn the_memory_store_conforms() {
     conformance::run(&|| Box::new(MemoryAvatars::default()));
 }
 
-/// An avatar store whose purges and rotations fail while it is told to.
-struct Down(
-    crate::outbox::Marked<dyn AvatarStore>,
-    std::sync::atomic::AtomicBool,
-);
-
-impl crate::outbox::JobStore for Down {
-    fn applied_through(&self, s: crate::outbox::StoreName) -> Result<i64, StoreError> {
-        self.0.applied_through(s)
-    }
-
-    fn apply_job(
-        &self,
-        job: &crate::outbox::Job,
-        budget: usize,
-    ) -> Result<crate::outbox::Applied, StoreError> {
-        match self.1.load(std::sync::atomic::Ordering::SeqCst) {
-            true => Err(StoreError("down".into())),
-            false => self.0.apply_job(job, budget),
-        }
-    }
-}
-
 /// A core serving the account alice, its avatar store's jobs failing while
 /// told to.
 fn served() -> (Core, Arc<Down>, Arc<dyn AvatarStore>) {
@@ -498,7 +476,7 @@ fn served() -> (Core, Arc<Down>, Arc<dyn AvatarStore>) {
     db.commit(&StoreTx { expect, parts }).unwrap();
     let core = core();
     let kept = core.avatars.as_ref().unwrap().store.clone();
-    let marked = crate::outbox::Marked::new(kept.clone());
+    let marked = Arc::new(crate::outbox::Marked::new(kept.clone()));
     let down = Arc::new(Down(marked, false.into()));
     let stores = crate::outbox::JobStores {
         avatars: Some(down.clone()),

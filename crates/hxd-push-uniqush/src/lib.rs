@@ -553,6 +553,7 @@ impl Inner {
             let (store, owner) = (self.devices.clone(), row.owner.clone());
             let still = match blocking(move || store.devices(&owner, SystemTime::now())).await {
                 Some(Ok(rows)) => rows.iter().any(|d| d.same_subscription(row)),
+                // Kept at uniqush, where no push names it again.
                 _ => true,
             };
             if !still {
@@ -583,13 +584,19 @@ impl Inner {
     /// Retire `owner`'s rows that hold `dp`, and unsubscribe them: a row
     /// subscribed again before the removal was read has the name it had,
     /// and this takes back what that subscribe left.
-    async fn retire(&self, owner: Mailbox, dp: String) {
+    /// Whether the store did it.
+    async fn retire(&self, owner: Mailbox, dp: String) -> bool {
         let store = self.devices.clone();
         match blocking(move || store.retire_delivery_point(&owner, &dp)).await {
             Some(Ok(taken)) if !taken.is_empty() => self.unsubscribe(taken).await,
-            Some(Err(e)) => warn!("push: retiring a device uniqush pruned: {e}"),
-            _ => {}
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                warn!("push: retiring a device uniqush pruned: {e}");
+                return false;
+            }
+            None => return false,
         }
+        true
     }
 
     async fn clear_all(&self) {
@@ -660,8 +667,13 @@ impl Inner {
                 ) else {
                     continue;
                 };
-                if r["service"].as_str() == Some(self.service.as_str()) {
-                    self.retire(owner, dp.to_string()).await;
+                if r["service"].as_str() == Some(self.service.as_str())
+                    && !self.retire(owner, dp.to_string()).await
+                {
+                    // Read again from here by the next pass; this one goes
+                    // on to the other mailboxes' devices.
+                    self.read_log.store(true, Ordering::SeqCst);
+                    return Ok(());
                 }
             }
             if let Some(next) = answer["next"].as_str() {

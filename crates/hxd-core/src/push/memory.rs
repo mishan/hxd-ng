@@ -281,8 +281,9 @@ impl PushStore for MemoryDevices {
         Ok(ids)
     }
 
-    fn devices_purge(&self, of: &Mailbox) -> Result<Vec<Device>, StoreError> {
-        self.unregister_all(of)
+    fn devices_purge(&self, of: &[Mailbox]) -> Result<Vec<Device>, StoreError> {
+        let mut rows = self.rows.lock().unwrap();
+        Ok(take(&mut rows, |r| of.iter().any(|m| owns(m, &r.owner))))
     }
 
     fn set_delivery_point(
