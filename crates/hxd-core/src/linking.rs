@@ -44,11 +44,12 @@ impl Core {
         let with = |login: &str| {
             let settling = self.linking_parts(fp).map_err(auth_failed)?;
             let mut parts = self.claiming(login, fp, settling);
-            // The push store's alone: a claim owed a store whose live
+            // Not the history store's: a claim owed a store whose live
             // writes do not queue behind it could run after an unlink, and
             // take what the bare login wrote since.
-            let devices = JobSpec::claim(StoreName::Push, login, *fp);
-            parts.push(TxPart::Job(devices));
+            for store in [StoreName::News, StoreName::Push] {
+                parts.push(TxPart::Job(JobSpec::claim(store, login, *fp)));
+            }
             Ok(parts)
         };
         let linked = self.linking(
@@ -57,7 +58,7 @@ impl Core {
             |writing, outcome, owed, _| {
                 if let LinkOutcome::Linked(a) = outcome {
                     self.claimed(writing, &Mailbox::identified(&*a.login, *fp), owed);
-                    self.news_subs_claim(&a.login, fp);
+                    self.forget_news_budget(&Mailbox::login(&*a.login));
                 }
             },
         )?;
@@ -201,8 +202,7 @@ impl Core {
     }
 
     /// [`Self::claim_at_login`], of what the stores apart from the core
-    /// file keep, each logging its own failure. The news is claimed under the
-    /// friendships' hold, taken only where there is some.
+    /// file keep, each logging its own failure.
     fn claim_apart(&self, accounts: &Accounts, login: &str, fp: &[u8; 32]) {
         let bare = Mailbox::login(login);
         // One that cannot be read is claimed from all the same, which logs
@@ -214,10 +214,7 @@ impl Core {
             (s.devices(&bare, SystemTime::UNIX_EPOCH)).map_or(true, |rows| !rows.is_empty())
         });
         if news {
-            let _writing = self.friend_writes();
-            if accounts.key_of(login) == Some(Some(*fp)) {
-                self.news_subs_claim(login, fp);
-            }
+            self.news_subs_claim(login, fp);
         }
         if devices {
             self.devices_claim(login, fp);

@@ -3,8 +3,8 @@ use proptest::prelude::*;
 use crate::outbox::conformance;
 
 use super::{
-    memory_dumped, recreated, run, run_ablated, run_failing_each_call, run_scenarios, Ablated,
-    First, ABLATIONS,
+    memory_dumped, recreated, run, run_ablated, run_failing_each_call, run_scenarios, step,
+    Ablated, First, ABLATIONS, FOLLOW,
 };
 
 #[test]
@@ -85,6 +85,13 @@ fn check_6_catches_a_write_under_the_mailbox_its_session_had() {
 }
 
 #[test]
+#[should_panic(expected = "follows is not where the commits put it")]
+fn check_6_catches_a_follow_under_the_mailbox_its_session_had() {
+    let steps = [step(FOLLOW, 1, 2)];
+    run_ablated(&memory_dumped, &steps, Ablated::WriteUnresolved);
+}
+
+#[test]
 #[should_panic(expected = "shows an avatar its account did not set")]
 fn check_6_catches_an_avatar_stored_and_not_shown() {
     ablated(Ablated::AvatarUnshown);
@@ -124,7 +131,7 @@ proptest! {
     // - check 14, stored mail is a key's only if its account linked the key
     //   since it was sent or last seen under the bare login, and never left behind by one that links it;
     // - check 6: every session shows its account's avatar, and at every
-    //   tick and at the end each device and avatar a session stored is
+    //   tick and at the end each device, avatar and follow a session stored is
     //   where the commits since put it;
     // - check 17 at every tick and at the end: no job pending, no owed
     //   work, and a second round of ticks changes and tells nothing.

@@ -506,7 +506,7 @@ re-created login's writes are queued after the old account's purge and
 kept. Nothing needs to be held: a login may be re-created, a key linked
 or a rotation's successor written to at once, and no write is answered
 busy for want of a job. That holds once slice 6 moves the live writes
-onto the writers (the avatar and push stores' are); until then a live write goes
+onto the writers (all but the history store's are); until then a live write goes
 to its store directly,
 so a delete committed before it (5a-2) holds its login and its key
 from a re-create or a link while a purge job naming them is undone.

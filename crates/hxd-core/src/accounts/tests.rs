@@ -1141,9 +1141,8 @@ fn the_operator_links_an_account_that_may_not_link_itself() {
 
 /// What the stores apart from the core file keep under the bare login goes
 /// to the key with a link, and with a login where more was left since;
-/// none does once the key is given up. A login takes the
-/// friendships' hold for its news, as an unlink does, only where there is
-/// any.
+/// none does once the key is given up. A login with nothing to claim waits
+/// for no hold.
 #[test]
 fn a_link_and_a_login_claim_what_the_separate_stores_keep() {
     const K: [u8; 32] = [7; 32];
@@ -1158,7 +1157,13 @@ fn a_link_and_a_login_claim_what_the_separate_stores_keep() {
     ] {
         let s = served();
         match emptied {
-            Some(StoreName::News) => drop(s.stores.news.1.subs_purge(&bare).unwrap()),
+            Some(StoreName::News) => drop(
+                s.stores
+                    .news
+                    .1
+                    .subs_purge(std::slice::from_ref(&bare))
+                    .unwrap(),
+            ),
             Some(_) => drop(
                 s.stores
                     .push
@@ -1180,6 +1185,7 @@ fn a_link_and_a_login_claim_what_the_separate_stores_keep() {
             .with_news(s.stores.news.1.clone(), Default::default())
             .with_devices(s.stores.push.1.clone());
         let stores = crate::outbox::JobStores {
+            news: Some(s.stores.news.0.clone()),
             push: Some(s.stores.push.0.clone()),
             ..Default::default()
         };
@@ -1197,14 +1203,7 @@ fn a_link_and_a_login_claim_what_the_separate_stores_keep() {
             crate::rotation::testing::settle(&core);
         } else {
             s.accounts.put(vec![link::link("alice", K)]);
-            std::thread::scope(|t| {
-                let writing = core.friend_writes();
-                let claim = t.spawn(|| core.claim_at_login("alice", &K));
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                assert_eq!(held(&bare)[1], was[1], "claimed outside the hold");
-                drop(writing);
-                claim.join().unwrap().unwrap();
-            });
+            core.claim_at_login("alice", &K).unwrap();
         }
         assert_eq!(held(&bare), none, "links {links}, {emptied:?}");
         assert_eq!(held(&keyed), was, "links {links}, {emptied:?}");

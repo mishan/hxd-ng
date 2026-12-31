@@ -2280,8 +2280,11 @@ pub struct Core {
     pub(crate) news_blob_serial: Mutex<()>,
     /// Holds a post's check against the news ceilings and its write
     /// together, so two posts cannot both take the last place. Nothing
-    /// is taken under it but the news store's own lock.
-    pub(crate) news_post_serial: Mutex<()>,
+    /// is taken under it but the news store's own lock, and nobody holding
+    /// it waits on the news store's writer, which takes it.
+    pub(crate) news_post_serial: Arc<Mutex<()>>,
+    /// The news store's writer, once the writers run (`crate::outbox`).
+    pub(crate) news_queue: Option<crate::outbox::StoreQueue>,
     /// The categories configured feeds fill, each under the first
     /// feed's rule: read-only while named here (news-feeds.md §3).
     pub(crate) news_feeds: std::sync::RwLock<HashMap<crate::news::NodeId, crate::news::FeedRule>>,
@@ -3662,7 +3665,7 @@ pub(crate) fn test_attach_on(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn test_attach_info(nick: &str, access: AccessBits) -> AttachInfo {
+pub fn test_attach_info(nick: &str, access: AccessBits) -> AttachInfo {
     AttachInfo {
         account: None,
         nick: nick.to_string(),

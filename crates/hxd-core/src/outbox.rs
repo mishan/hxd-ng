@@ -387,7 +387,11 @@ impl Owes for dyn NewsStore {
     fn owe(&self, job: &JobSpec) -> Result<Told, StoreError> {
         let (from, to) = both(job);
         match job.kind {
-            JobKind::Purge => self.subs_purge(&job.mailbox()).map(drop),
+            // What a session under no key followed is the account's too.
+            JobKind::Purge => {
+                let bare = Mailbox::login(job.login().unwrap_or_default());
+                self.subs_purge(&[job.mailbox(), bare]).map(drop)
+            }
             JobKind::Claim => self
                 .subs_claim(job.login().unwrap_or_default(), &from)
                 .map(drop),

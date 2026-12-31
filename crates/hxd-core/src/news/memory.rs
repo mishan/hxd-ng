@@ -1270,10 +1270,10 @@ impl NewsStore for MemoryNews {
         Ok(moved)
     }
 
-    fn subs_purge(&self, of: &Mailbox) -> Result<usize, StoreError> {
+    fn subs_purge(&self, of: &[Mailbox]) -> Result<usize, StoreError> {
         let mut inner = self.inner.lock().unwrap();
         let before = inner.subs.len();
-        inner.subs.retain(|r| !owns(of, &r.owner));
+        (inner.subs).retain(|r| !of.iter().any(|m| owns(m, &r.owner)));
         Ok(before - inner.subs.len())
     }
 

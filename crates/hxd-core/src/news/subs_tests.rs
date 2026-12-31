@@ -39,10 +39,10 @@ impl AccountDirectory for Directory {
 /// What a gateway was asked to send: recipient, reason, collapse key and
 /// unread, in order.
 #[derive(Default)]
-struct Recorder(Mutex<Vec<(String, NotifyReason, String, usize)>>);
+pub(super) struct Recorder(Mutex<Vec<(String, NotifyReason, String, usize)>>);
 
 impl Recorder {
-    fn sent(&self) -> Vec<(String, NotifyReason, String, usize)> {
+    pub(super) fn sent(&self) -> Vec<(String, NotifyReason, String, usize)> {
         self.0.lock().unwrap().clone()
     }
 

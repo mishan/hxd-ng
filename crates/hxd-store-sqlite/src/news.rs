@@ -2254,8 +2254,8 @@ impl NewsStore for SqliteStore {
         self.with_tx(|tx| authors_rotate_in(tx, from, to))
     }
 
-    fn subs_purge(&self, of: &Mailbox) -> Result<usize, StoreError> {
-        subs_purge_in(&self.conn.lock().unwrap(), of)
+    fn subs_purge(&self, of: &[Mailbox]) -> Result<usize, StoreError> {
+        self.with_tx(|tx| of.iter().map(|m| subs_purge_in(tx, m)).sum())
     }
 
     fn feed_open(&self, name: &str, url: &str) -> Result<FeedState, StoreError> {

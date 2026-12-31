@@ -146,7 +146,9 @@ fn op_in(tx: &Connection, job: &JobSpec, budget: usize) -> Result<(bool, Told), 
             return Ok((true, lines(lost.into_iter().map(|l| l as i64))));
         }
         (StoreName::News, JobKind::Purge) => {
+            // What a session under no key followed is the account's too.
             news::subs_purge_in(tx, &job.mailbox())?;
+            news::subs_purge_in(tx, &Mailbox::login(login))?;
         }
         (StoreName::News, JobKind::Claim) => {
             news::subs_claim_in(tx, login, &from)?;
@@ -296,6 +298,126 @@ mod tests {
             Applied::Done(Told::default())
         );
         assert!(found(&keyed) && !found(&login));
+    }
+
+    /// A session that staged images, its account linking a key while it
+    /// uploads another or posts one, and spared by the link, still has each.
+    #[test]
+    fn a_link_during_an_upload_or_a_post_keeps_what_was_staged() {
+        use hxd_core::accounts::{account_parts, Accounts};
+        use hxd_core::media::{Canonical, MediaCodec, MediaReject};
+        use hxd_core::news::{BodyRenderer, BodyType, NewNode, NodeKind, PostRequest, Rendered};
+        use hxd_core::outbox::JobStores;
+        use hxd_core::roster::{test_attach_info, AttachInfo};
+        use hxd_core::{access::bit, AccessBits, AttachmentPolicy, Core, MarkdownMode, NewsPolicy};
+        use std::sync::Mutex;
+
+        /// Runs what it was given once, in the middle of the next upload or
+        /// post.
+        #[derive(Default)]
+        struct Midway(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+        impl Midway {
+            fn reached(&self) {
+                let act = self.0.lock().unwrap().take();
+                act.into_iter().for_each(|act| act());
+            }
+        }
+        impl BodyRenderer for Midway {
+            fn render(&self, source: &str, _limit: usize) -> Rendered {
+                self.reached();
+                Rendered {
+                    plain: source.into(),
+                    refs: Vec::new(),
+                }
+            }
+        }
+        impl MediaCodec for Midway {
+            fn canonicalize(&self, input: &[u8]) -> Result<Canonical, MediaReject> {
+                self.reached();
+                Ok(Canonical {
+                    mime: MediaType::Png,
+                    width: 1,
+                    height: 1,
+                    bytes: input.to_vec(),
+                })
+            }
+        }
+        for during_upload in [true, false] {
+            let s = Arc::new(SqliteStore::in_memory().unwrap());
+            let node = NewNode {
+                parent: None,
+                kind: NodeKind::Category,
+                name: "General".into(),
+                guid: [1; 16],
+                at: UNIX_EPOCH,
+            };
+            let category = s.create_node(&node, 16).unwrap().id;
+            let access = (AccessBits::empty().with(bit::READ_NEWS)).with(bit::POST_NEWS);
+            Accounts::for_test(s.clone()).put(account_parts("carol", access, None));
+            let accounts = Accounts::for_test(s.clone());
+            let dir = tempfile::tempdir().unwrap();
+            let blobs = crate::FileBlobStore::open(dir.path()).unwrap();
+            let policy = NewsPolicy {
+                attach: Some(AttachmentPolicy {
+                    max_bytes: 1000,
+                    max_count: 2,
+                    max_total_bytes: 1000,
+                    stage_ttl: Duration::from_secs(3600),
+                    per_hour: 10,
+                    legacy_derivative: false,
+                }),
+                markdown: MarkdownMode::Render,
+                ..NewsPolicy::default()
+            };
+            let stores = JobStores {
+                news: Some(s.clone()),
+                ..JobStores::default()
+            };
+            let midway = Arc::new(Midway::default());
+            let core = (Core::new())
+                .with_admin(accounts.clone())
+                .with_news(s.clone(), policy)
+                .with_news_attachments(Arc::new(blobs), midway.clone())
+                .with_body_renderer(midway.clone())
+                .with_job_writers(s.clone(), stores);
+            let core = Arc::new(core);
+            (accounts.install_through(core.job_outbox().unwrap())).unwrap();
+            let info = AttachInfo {
+                account: Some(Box::new(accounts.stamped("carol"))),
+                attach_news: true,
+                is_person: true,
+                ..test_attach_info("carol", access)
+            };
+            let (uid, _rx) = core.attach(info).unwrap();
+            let stage = |bytes: &[u8]| {
+                let staged = core.news_stage_attachment(uid, bytes, None).unwrap();
+                staged.attachment.id
+            };
+            let found = |id: &_| core.news_attachment(uid, id, false).unwrap().is_some();
+            let (posted, kept) = (stage(b"posted"), stage(b"kept"));
+            let linking = core.clone();
+            *midway.0.lock().unwrap() = Some(Box::new(move || {
+                (linking.account_link_proving("carol", &[3; 32], true, Some(uid))).unwrap();
+            }));
+            let later = during_upload.then(|| stage(b"later"));
+            let post = PostRequest {
+                category,
+                parent: None,
+                subject: "hi".into(),
+                body: "hi".into(),
+                mime: BodyType::Markdown,
+                attachments: vec![posted],
+                signed: None,
+            };
+            let id = core.news_post(uid, post).unwrap();
+            assert_eq!(
+                accounts.stamped("carol").account.identity.fingerprint,
+                Some([3; 32])
+            );
+            assert_eq!(s.article(id).unwrap().unwrap().attachments.len(), 1);
+            assert!(found(&kept));
+            assert!(later.is_none_or(|id| found(&id)));
+        }
     }
 
     /// A prolific reactor's forget is cut: each op takes at most its

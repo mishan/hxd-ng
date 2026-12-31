@@ -21,7 +21,7 @@
 //! there (14).
 //!
 //! Every session shows the avatar its account set, and once nothing is
-//! queued, what sessions wrote to the push and avatar stores is where the
+//! queued, what sessions wrote to the news, push and avatar stores is where the
 //! commits since put it (6, `written`).
 //!
 //! And with nothing failing, ticks until quiet leave no job pending and
@@ -147,7 +147,7 @@ impl AccountStore for JobsHeld {
                 JobKind::Purge => is.is_none() && was.is_some_and(|a| a.fingerprint == job.fp()),
                 // Of a store whose live writes queue behind it.
                 JobKind::Claim => {
-                    job.store() == StoreName::Push
+                    matches!(job.store(), StoreName::News | StoreName::Push)
                         && was.is_some_and(|a| a.fingerprint != job.fp())
                         && is.is_some_and(|a| a.fingerprint == job.fp())
                 }
@@ -224,15 +224,24 @@ pub enum Step {
     /// account's key is linked, or unlinked where it links one, and stored
     /// after.
     SendRacingLink,
-    /// A device registered by the account's newest session, or its avatar
-    /// set, with what lands while the write is queued.
+    /// A row stored by the account's newest session, with what lands while
+    /// the write is queued.
     Write {
-        avatar: bool,
+        row: Row,
         racing: Option<Act>,
     },
     Restart,
     Tick,
     Clock(u64),
+}
+
+/// What a session stores in a separate store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Device,
+    Avatar,
+    /// A category followed.
+    Follow,
 }
 
 /// What lands between a login's read of its account and its attach.
@@ -305,8 +314,12 @@ impl Step {
             23 | 24 => Step::Act(Act::Link),
             25 | 26 => Step::Login { right: true },
             27 => Step::Act(Act::Rotate { taken: v % 4 == 3 }),
-            28 | 29 => Step::Write {
-                avatar: v % 2 == 1,
+            k @ 28..=29 => Step::Write {
+                row: match (k, v % 2) {
+                    (29, _) => Row::Follow,
+                    (_, 1) => Row::Avatar,
+                    _ => Row::Device,
+                },
                 racing: match v / 2 % 5 {
                     0 => None,
                     1 => Some(Act::Link),
@@ -359,10 +372,13 @@ pub struct Ran {
     /// Rotations moved, and those found waiting for the key they land on.
     pub rotated: usize,
     pub waited: usize,
-    /// Rows held to where the commits put them, writes a commit landed on
-    /// before they were applied, and avatars a session shows held to the
-    /// one its account set.
+    /// Rows held to where the commits put them, follows among them, writes
+    /// a commit landed on before they were applied, and avatars a session
+    /// shows held to the one its account set.
     pub written: usize,
+    pub followed: usize,
+    /// Reads of what its own account follows, answered to a session.
+    pub reads: usize,
     pub overtaken: usize,
     pub shown: usize,
     pub told: usize,
@@ -396,6 +412,8 @@ impl Ran {
         self.rotated += o.rotated;
         self.waited += o.waited;
         self.written += o.written;
+        self.followed += o.followed;
+        self.reads += o.reads;
         self.overtaken += o.overtaken;
         self.shown += o.shown;
         self.told += o.told;
@@ -441,6 +459,8 @@ impl Ran {
             later_call,
             later_job,
             written,
+            followed,
+            reads,
             overtaken,
             shown,
             keys,
@@ -470,6 +490,8 @@ impl Ran {
                 later_call,
                 later_job,
                 written,
+                followed,
+                reads,
                 overtaken,
                 shown,
                 keys,
@@ -581,7 +603,7 @@ pub struct Run {
 
 /// What an edit by variant `v` grants.
 fn granting(v: u32) -> AccessBits {
-    let mut bits = AccessBits::empty().with(bit::SEND_CHAT);
+    let mut bits = (AccessBits::empty().with(bit::SEND_CHAT)).with(bit::READ_NEWS);
     if v & 1 == 1 {
         bits = bits.with(bit::READ_CHAT);
     }
@@ -624,6 +646,7 @@ impl Run {
         for (login, pw) in LOGINS.iter().zip(&passwords) {
             let mut row = AccountRow {
                 login: (*login).into(),
+                access: [(bit::READ_NEWS, true)].into(),
                 ..AccountRow::default()
             };
             match *login {
@@ -734,6 +757,7 @@ impl Run {
             .with_admin(self.accounts.clone());
         core = written::attach_stores(core, &self.jobs).with_writers_by_hand(
             &outbox,
+            &self.writers[1],
             &self.writers[2],
             &self.writers[3],
             &self.queued,
@@ -1525,7 +1549,7 @@ impl Run {
             }),
             Step::ClaimRacingUnlink => self.claim_racing_unlink(who),
             Step::SendRacingLink => self.send_racing_link(who),
-            Step::Write { avatar, racing } => self.write(who, avatar, racing),
+            Step::Write { row, racing } => self.write(who, row, racing),
             Step::Restart => {
                 let clock = self.core.clock.clone();
                 let started = self.serve(clock.clone());
@@ -1846,6 +1870,7 @@ const CLAIM_RACING: u32 = 21;
 const SEND_RACING: u32 = 22;
 const ROTATE: u32 = 27;
 const WRITE: u32 = 28;
+const FOLLOW: u32 = 29;
 
 /// The fixed scenarios every store runs, by name: a login racing each
 /// act, by password and by key; a delete, its login
@@ -2087,6 +2112,27 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
             (step(LOGIN, 1, 0), OK),
             (step(WRITE, 1, 0), OK),
             (step(WRITE, 2, 9), OK),
+            (step(TICK, 1, 0), OK),
+        ],
+    ),
+    (
+        "categories followed beside each act",
+        &[
+            (step(FOLLOW, 1, 0), OK),
+            (step(FOLLOW, 1, 2), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(FOLLOW, 1, 0), OK),
+            (step(FOLLOW, 1, 4), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(FOLLOW, 1, 0), OK),
+            (step(LINK, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(FOLLOW, 1, 6), OK),
+            (step(RESTART, 1, 0), OK),
+            (step(FOLLOW, 2, 6), OK),
+            (step(TICK, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(FOLLOW, 1, 8), OK),
             (step(TICK, 1, 0), OK),
         ],
     ),
