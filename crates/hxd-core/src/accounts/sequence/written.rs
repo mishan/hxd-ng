@@ -2,20 +2,23 @@
 //! to a model that knows only the accounts' commits (6). A device is under
 //! the mailbox its account had as it was queued: a link moves the bare
 //! login's to the key, an unlink leaves the key's, a rotation drops them,
-//! and a delete takes what is under the login and the key it links. An
+//! and a delete takes what is under the login and the key it links. A
+//! category followed goes the same way, but to a rotation's successor. An
 //! avatar is its login's until the account goes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{granting, Ablated, Act, Dump, Run, Stores, KEYS, LOGINS};
+use super::{granting, Ablated, Act, Dump, Row, Run, Stores, KEYS, LOGINS};
+use crate::access::bit;
 use crate::account::AuthBackend;
 use crate::account_store::{RotationState, Snapshot};
 use crate::accounts::account_parts;
 use crate::avatar::{AvatarImages, AvatarLimits, AvatarOwner, AvatarPolicy};
 use crate::inbox::Mailbox;
 use crate::media::{Canonical, MediaCodec, MediaReject, MediaType};
+use crate::news::{NewNode, NewsError, NewsPolicy, NodeKind, NotifyPolicy, SubScope, Subscription};
 use crate::outbox::{conformance, MailboxKey, StoreName};
 use crate::push::{Device, DeviceId, PushPolicy, Registration};
 use crate::roster::Uid;
@@ -26,6 +29,9 @@ use crate::Core;
 pub(super) struct Written {
     /// By the mailbox it is under: one device may be under several.
     devices: BTreeSet<(MailboxKey, String)>,
+    follows: BTreeSet<(MailboxKey, String)>,
+    /// The scopes the run made to be followed.
+    ours: BTreeSet<String>,
     /// Each login's, as the bytes it was given as.
     avatars: BTreeMap<String, Vec<u8>>,
     /// Every mailbox an account has had.
@@ -44,14 +50,16 @@ impl Written {
             match (was.fingerprint, after.accounts.get(login)) {
                 (key, None) => {
                     let key = key.map(MailboxKey::Key);
-                    (self.devices).retain(|(m, _)| *m != bare && Some(m) != key.as_ref());
+                    for rows in [&mut self.devices, &mut self.follows] {
+                        rows.retain(|(m, _)| *m != bare && Some(m) != key.as_ref());
+                    }
                     self.avatars.remove(login);
                 }
                 (None, Some(now)) => {
                     let Some(key) = now.fingerprint else { continue };
-                    let devices = std::mem::take(&mut self.devices);
-                    let to = |m| if m == bare { MailboxKey::Key(key) } else { m };
-                    self.devices = devices.into_iter().map(|(m, id)| (to(m), id)).collect();
+                    for rows in [&mut self.devices, &mut self.follows] {
+                        rekey(rows, &bare, &MailboxKey::Key(key));
+                    }
                 }
                 _ => {}
             }
@@ -62,15 +70,27 @@ impl Written {
         for (from, r) in &after.rotations {
             self.known.insert(MailboxKey::Key(r.successor));
             if moved(after, from) && !moved(before, from) {
-                (self.devices).retain(|(m, _)| *m != MailboxKey::Key(*from));
+                let old = MailboxKey::Key(*from);
+                (self.devices).retain(|(m, _)| *m != old);
+                let mut to = r.successor;
+                while moved(after, &to) {
+                    to = after.rotations[&to].successor;
+                }
+                rekey(&mut self.follows, &old, &MailboxKey::Key(to));
             }
         }
     }
+}
 
-    fn under(&self, of: &MailboxKey) -> Vec<String> {
-        let mine = self.devices.iter().filter(|(m, _)| m == of);
-        mine.map(|(_, id)| id.clone()).collect()
-    }
+fn under(rows: &BTreeSet<(MailboxKey, String)>, of: &MailboxKey) -> Vec<String> {
+    let mine = rows.iter().filter(|(m, _)| m == of);
+    mine.map(|(_, id)| id.clone()).collect()
+}
+
+fn rekey(rows: &mut BTreeSet<(MailboxKey, String)>, from: &MailboxKey, to: &MailboxKey) {
+    let now = |m| if m == *from { to.clone() } else { m };
+    let was = std::mem::take(rows);
+    rows.extend(was.into_iter().map(|(m, id)| (now(m), id)));
 }
 
 fn mailbox(of: &MailboxKey) -> Mailbox {
@@ -101,14 +121,22 @@ impl MediaCodec for AsGiven {
     }
 }
 
-/// `core` with the run's push and avatar stores, and no limit on either
-/// a run could reach.
+/// `core` with the run's news, push and avatar stores, and no limit on
+/// any a run could reach.
 pub(super) fn attach_stores(core: Core, stores: &conformance::Stores) -> Core {
     let avatars = AvatarPolicy {
         set_interval: Duration::ZERO,
         ..AvatarPolicy::default()
     };
-    core.with_avatars(stores.avatars.1.clone(), Arc::new(AsGiven), avatars)
+    let news = NewsPolicy {
+        notify: Some(NotifyPolicy {
+            max_subs: 1000,
+            ..NotifyPolicy::default()
+        }),
+        ..NewsPolicy::default()
+    };
+    core.with_news(stores.news.1.clone(), news)
+        .with_avatars(stores.avatars.1.clone(), Arc::new(AsGiven), avatars)
         .with_devices(stores.push.1.clone())
         .with_push_policy(PushPolicy {
             max_devices: 1000,
@@ -130,6 +158,23 @@ impl Run {
         sorted(store.devices(&mailbox(of), SystemTime::now()).unwrap())
     }
 
+    fn follows_under(&self, of: &MailboxKey) -> Vec<String> {
+        let rows = self.jobs.news.1.subscriptions(&mailbox(of)).unwrap();
+        scopes(rows)
+    }
+
+    /// A category nobody follows yet.
+    fn category(&self, n: usize) -> SubScope {
+        let node = NewNode {
+            parent: None,
+            kind: NodeKind::Category,
+            name: format!("run {n}"),
+            guid: std::array::from_fn(|i| n.to_le_bytes().get(i).copied().unwrap_or(0xff)),
+            at: SystemTime::now(),
+        };
+        SubScope::Category(self.jobs.news.1.create_node(&node, 16).unwrap().id)
+    }
+
     fn avatar_stored(&self, login: &str) -> Option<Vec<u8>> {
         let owner = AvatarOwner::Account(login.into());
         let stored = self.jobs.avatars.1.load(&owner).unwrap();
@@ -146,6 +191,9 @@ impl Run {
         for of in written.known.clone() {
             for id in self.devices_under(&of) {
                 written.devices.insert((of.clone(), id));
+            }
+            for id in self.follows_under(&of) {
+                written.follows.insert((of.clone(), id));
             }
         }
         for login in LOGINS {
@@ -165,22 +213,27 @@ impl Run {
     pub(super) fn write(
         &mut self,
         who: usize,
-        avatar: bool,
+        row: Row,
         racing: Option<Act>,
     ) -> Result<(), String> {
         let uid = self.uid_of(who).ok_or("no session")?;
         self.writes += 1;
         let (login, n) = (LOGINS[who], self.writes);
+        let sent = match row {
+            Row::Device => Sent::Device(n),
+            Row::Avatar => Sent::Avatar(n),
+            Row::Follow => Sent::Follow(self.category(n)),
+        };
         let answer = match racing {
             None => {
-                let made = self.checked(|run| send(&run.core, uid, avatar, n));
+                let made = self.checked(|run| send(&run.core, uid, sent));
                 if made.is_ok() {
-                    self.due(login, avatar, n);
+                    self.due(login, sent);
                 }
                 made
             }
             Some(_) if self.ablated == Ablated::AvatarUnshown => {
-                self.due(login, true, n);
+                self.due(login, sent);
                 let row = conformance::avatar(&bytes(n));
                 let owner = AvatarOwner::Account(login.into());
                 self.jobs.avatars.1.save(&owner, Some(&row)).unwrap();
@@ -188,22 +241,31 @@ impl Run {
             }
             Some(act) if self.ablated == Ablated::WriteUnresolved => {
                 let owner = mailbox(&self.mailbox_of(login).unwrap());
-                self.due(login, avatar, n);
+                self.due(login, sent);
                 self.act(act, who)?;
                 self.tick(Instant::now());
-                let row = conformance::device(&owner, device_id(n).as_str());
-                self.jobs.push.1.register(&row, 1000).map(drop).unwrap();
+                match sent {
+                    Sent::Follow(scope) => {
+                        let news = &self.jobs.news.1;
+                        let made = news.subscribe(&owner, scope, 1000, SystemTime::now());
+                        made.map(drop).unwrap();
+                    }
+                    _ => {
+                        let row = conformance::device(&owner, device_id(n).as_str());
+                        self.jobs.push.1.register(&row, 1000).map(drop).unwrap();
+                    }
+                }
                 return Ok(());
             }
             Some(act) => {
                 let core = self.core.clone();
                 let parked = self.queued.arm("queued");
                 std::thread::scope(|t| {
-                    let sending = t.spawn(|| send(&core, uid, avatar, n));
+                    let sending = t.spawn(|| send(&core, uid, sent));
                     let queued = parked.arrived_while(|| !sending.is_finished());
                     let parked = queued.then_some(parked);
                     if queued {
-                        self.due(login, avatar, n);
+                        self.due(login, sent);
                     }
                     let changed = self.checked(|run| run.act(act, who));
                     if matches!(act, Act::Rotate { .. }) {
@@ -226,22 +288,26 @@ impl Run {
         answer
     }
 
-    /// Row `n` of `login`'s taken now.
-    fn due(&self, login: &str, avatar: bool, n: usize) {
+    /// What `login` sent taken now.
+    fn due(&self, login: &str, sent: Sent) {
         let mut written = self.planned.written.lock().unwrap();
         let person = self.accounts.lookup(login).is_ok_and(|a| a.is_person());
-        match avatar {
-            true if person => drop(written.avatars.insert(login.into(), bytes(n))),
-            true => {}
-            false => {
-                let of = self.mailbox_of(login).expect("a session's account");
-                written.devices.insert((of, device_id(n).as_str().into()));
+        let of = || self.mailbox_of(login).expect("a session's account");
+        match sent {
+            Sent::Avatar(n) if person => drop(written.avatars.insert(login.into(), bytes(n))),
+            Sent::Avatar(_) => {}
+            Sent::Device(n) => {
+                (written.devices).insert((of(), device_id(n).as_str().into()));
+            }
+            Sent::Follow(scope) => {
+                written.ours.insert(scope.key());
+                written.follows.insert((of(), scope.key()));
             }
         }
     }
 
-    /// A read of `login`'s devices, whatever is queued: what the commits
-    /// left it, and no failure of a job behind it.
+    /// A read of `login`'s devices and of what it follows, whatever is
+    /// queued: what the commits left it, and no failure of a job behind it.
     fn reads_its_own(&mut self, login: &str) {
         let Some(of) = self.mailbox_of(login) else {
             return;
@@ -249,10 +315,32 @@ impl Run {
         let store = self.core.push_store().unwrap();
         match store.devices(&mailbox(&of), SystemTime::now()) {
             Ok(read) => {
-                let due = self.planned.written.lock().unwrap().under(&of);
+                let due = under(&self.planned.written.lock().unwrap().devices, &of);
                 assert_eq!(sorted(read), due, "{login}: read another's devices");
             }
             Err(e) => assert!(self.injected(), "{login}: a read refused: {e}"),
+        }
+        let who = LOGINS.iter().position(|l| *l == login).unwrap();
+        // An edit leaves out of a row what its role grants, so a role's end
+        // may take the news from it.
+        let reads = (self.accounts.lookup(login))
+            .is_ok_and(|a| a.has_inbox && a.access.has(bit::READ_NEWS));
+        let Some(uid) = self.uid_of(who).filter(|_| reads) else {
+            return;
+        };
+        match self.core.news_subs(uid) {
+            Ok(read) => {
+                let due = under(&self.planned.written.lock().unwrap().follows, &of);
+                assert_eq!(scopes(read), due, "{login}: read what another follows");
+                self.ran.reads += 1;
+            }
+            // A session of an act's that ends it, still in the run's list.
+            Err(NewsError::NoSession) => {
+                let r = self.core.roster.lock().unwrap();
+                let ends = r.leaving(uid) || r.users[&uid].account_gone;
+                assert!(ends, "{login}: a read refused to a session that stays");
+            }
+            Err(e) => assert!(self.injected(), "{login}: a read refused: {e:?}"),
         }
     }
 
@@ -260,7 +348,13 @@ impl Run {
     pub(super) fn written_where_due(&mut self, what: &str) {
         let written = self.planned.written.lock().unwrap();
         for of in &written.known {
-            let (held, due) = (self.devices_under(of), written.under(of));
+            let (held, due) = (self.follows_under(of), under(&written.follows, of));
+            self.ran.followed += held.iter().filter(|id| written.ours.contains(*id)).count();
+            assert_eq!(
+                held, due,
+                "{what}: what {of:?} follows is not where the commits put it"
+            );
+            let (held, due) = (self.devices_under(of), under(&written.devices, of));
             self.ran.written += held.iter().filter(|id| id.starts_with(DEVICE)).count();
             assert_eq!(
                 held, due,
@@ -321,12 +415,31 @@ fn registration(n: usize) -> Registration {
     }
 }
 
-/// Row `n` stored by `uid`, as a frontend asks for it.
-fn send(core: &Core, uid: Uid, avatar: bool, n: usize) -> Result<(), String> {
-    match avatar {
-        true => (core.set_avatar(uid, &bytes(n)).map(drop)).map_err(|e| format!("{e:?}")),
-        false => (core.push_register(uid, registration(n)).map(drop)).map_err(|e| format!("{e:?}")),
+/// A row on its way: which device or avatar, or what is followed.
+#[derive(Clone, Copy)]
+enum Sent {
+    Device(usize),
+    Avatar(usize),
+    Follow(SubScope),
+}
+
+/// `sent` stored by `uid`, as a frontend asks for it.
+fn send(core: &Core, uid: Uid, sent: Sent) -> Result<(), String> {
+    match sent {
+        Sent::Avatar(n) => (core.set_avatar(uid, &bytes(n)).map(drop)).map_err(said),
+        Sent::Device(n) => (core.push_register(uid, registration(n)).map(drop)).map_err(said),
+        Sent::Follow(scope) => (core.news_subscribe(uid, scope).map(drop)).map_err(said),
     }
+}
+
+fn said(e: impl std::fmt::Debug) -> String {
+    format!("{e:?}")
+}
+
+fn scopes(rows: Vec<Subscription>) -> Vec<String> {
+    let mut keys: Vec<_> = rows.iter().map(|s| s.scope.key()).collect();
+    keys.sort();
+    keys
 }
 
 /// What the account made again does first.
@@ -339,8 +452,8 @@ pub enum First {
     ReadsAhead,
 }
 
-/// Alice's account deleted with a device and an avatar stored in
-/// `separate`, and one made at once, before the purges are applied, under
+/// Alice's account deleted with a device, an avatar and a category
+/// followed stored in `separate`, and one made at once, before the purges are applied, under
 /// her login, and her key where `linked`: its session is answered, and its
 /// rows are left, as one's made under a login and a key nobody had. The
 /// hold that refuses such an account today is passed by.
@@ -357,8 +470,9 @@ pub fn recreated(
             let pw = run.passwords[1].clone();
             run.login(1, Some(&pw), None).unwrap();
         }
-        run.write(1, false, None).unwrap();
-        run.write(1, true, None).unwrap();
+        for row in [Row::Device, Row::Avatar, Row::Follow] {
+            run.write(1, row, None).unwrap();
+        }
         run.act(Act::Delete, 1).unwrap();
         run.drain();
         let parts = account_parts(login, granting(1), linked.then_some(key));
@@ -372,9 +486,13 @@ pub fn recreated(
         let (uid, _rx) = run.attach(run.accounts.stamped(login)).unwrap();
         let of = run.mailbox_of(login).unwrap();
         let purging = |run: &Run| {
-            for store in [StoreName::Push, StoreName::Avatars] {
+            for (at, store) in [
+                (1, StoreName::News),
+                (2, StoreName::Avatars),
+                (3, StoreName::Push),
+            ] {
                 assert!(run.accounts.undone_jobs(&[store]) > 0, "{store:?}");
-                let w = &run.writers[2 + usize::from(store == StoreName::Push)];
+                let w = &run.writers[at];
                 assert!(w.job_names(&MailboxKey::Login("alice".into())), "{store:?}");
             }
         };
@@ -384,7 +502,8 @@ pub fn recreated(
                 .map(|a| a.bytes.to_vec());
             let store = run.core.push_store().unwrap();
             let read = store.devices(&mailbox(&of), SystemTime::now()).unwrap();
-            (shown, sorted(read))
+            let follows = scopes(run.core.news_subs(uid).unwrap());
+            (shown, sorted(read), follows)
         };
         purging(&run);
         let before = (first != First::Writes).then(|| {
@@ -392,15 +511,21 @@ pub fn recreated(
             answered(&run)
         });
         run.core.announce(uid);
-        for avatar in [false, true] {
-            send(&run.core, uid, avatar, 100).unwrap();
+        let followed = run.category(100);
+        for sent in [Sent::Device(100), Sent::Avatar(100), Sent::Follow(followed)] {
+            send(&run.core, uid, sent).unwrap();
         }
         let then = answered(&run);
         run.tick(Instant::now());
-        let stored = (run.avatar_stored(login), run.devices_under(&of));
+        let stored = (
+            run.avatar_stored(login),
+            run.devices_under(&of),
+            run.follows_under(&of),
+        );
         assert_eq!(then, stored, "{login}: what it stored is not what is left");
         let theirs = vec![device_id(100).as_str().to_owned()];
-        assert_eq!(stored, (Some(bytes(100)), theirs), "{login}'s own");
+        let own = (Some(bytes(100)), theirs, vec![followed.key()]);
+        assert_eq!(stored, own, "{login}'s own");
         (before, then)
     };
     assert_eq!(

@@ -4,10 +4,11 @@
 //! reaction desk, as ops in order with its live ones. Each job's
 //! follow-up (§7.2) is told once its op commits: a line whose reactions
 //! it took or merged is owed its room's summary, and a device it took or
-//! moved is told to the gateway. The avatar and push stores' live
+//! moved is told to the gateway. The news, avatar and push stores' live
 //! writes and keyed reads take their places on their writers
-//! ([`StoreQueue`]); the other stores' are on their own paths.
+//! ([`StoreQueue`]); the history store's are on their own path.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -116,8 +117,9 @@ impl StoreQueue {
                 return;
             }
             self.writer.step(now);
-            // Past the backoff of a job that failed.
-            now += Duration::from_secs(3600);
+            // Past the backoff of a job that failed, and no further: one that
+            // fails here is due again by a caller's next tick.
+            now += Duration::from_secs(60);
         }
         panic!("stepped, and what is waited for never done");
     }
@@ -125,6 +127,11 @@ impl StoreQueue {
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         self.writer.live_waiting()
+    }
+
+    /// Every mailbox a job still to be applied names.
+    pub(crate) fn names_of_jobs(&self) -> BTreeSet<MailboxKey> {
+        self.writer.names_of_jobs()
     }
 
     /// Wait for a read under `of` to have its place: behind every write and
@@ -171,13 +178,13 @@ impl Core {
     /// Start the writers of the separate stores' jobs, over the core file
     /// `core`, each store brought forward by the start's replay; after
     /// [`Core::with_notifications`], whose gateway a push job's follow-up
-    /// tells, and after the avatars and the devices, whose live writes are
-    /// queued from here on.
+    /// tells, and after the news, the avatars and the devices, whose live
+    /// writes are queued from here on.
     pub fn with_job_writers(mut self, core: Arc<dyn AccountStore>, stores: JobStores) -> Self {
         let mut queues: Vec<Arc<dyn JobQueue>> = Vec::new();
         let mut running = Vec::new();
-        let (mut avatars, mut push) = (None, None);
-        let pushes = stores.push.is_some();
+        let (mut news, mut avatars, mut push) = (None, None, None);
+        let (reads_news, pushes) = (stores.news.is_some(), stores.push.is_some());
         for (name, target) in [
             (StoreName::News, stores.news),
             (StoreName::Avatars, stores.avatars),
@@ -194,6 +201,7 @@ impl Core {
                 }
             }));
             match name {
+                StoreName::News => news = Some(writer.clone()),
                 StoreName::Avatars => avatars = Some(writer.clone()),
                 StoreName::Push => push = Some(writer.clone()),
                 _ => {}
@@ -213,7 +221,11 @@ impl Core {
             #[cfg(any(test, feature = "test-support"))]
             by_hand: None,
         };
-        self.queue_live(queue(avatars), pushes.then(|| queue(push)));
+        self.queue_live(
+            reads_news.then(|| queue(news)),
+            queue(avatars),
+            pushes.then(|| queue(push)),
+        );
         self.writers = Some(Writers {
             outbox,
             core,
@@ -225,7 +237,13 @@ impl Core {
 
     /// From here on the live writes and keyed reads of the stores this core
     /// has take their places on their writers.
-    fn queue_live(&mut self, avatars: StoreQueue, push: Option<StoreQueue>) {
+    fn queue_live(
+        &mut self,
+        news: Option<StoreQueue>,
+        avatars: StoreQueue,
+        push: Option<StoreQueue>,
+    ) {
+        self.news_queue = news.filter(|_| self.news.is_some());
         if let Some(state) = &mut self.avatars {
             state.queue = Some(avatars);
         }
@@ -239,6 +257,7 @@ impl Core {
     pub(crate) fn with_writers_by_hand(
         mut self,
         outbox: &Arc<Outbox>,
+        news: &Arc<Writer<dyn JobStore>>,
         avatars: &Arc<Writer<dyn JobStore>>,
         push: &Arc<Writer<dyn JobStore>>,
         park: &Arc<crate::relationships::failing::Park>,
@@ -248,7 +267,7 @@ impl Core {
             writer: writer.clone(),
             by_hand: Some(park.clone()),
         };
-        self.queue_live(queue(avatars), Some(queue(push)));
+        self.queue_live(Some(queue(news)), queue(avatars), Some(queue(push)));
         self
     }
 

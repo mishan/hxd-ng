@@ -325,6 +325,17 @@ impl<S: ?Sized> Writer<S> {
                 .any(|i| matches!(&i.work, Work::Job(j) if j.spec.names().contains(of)))
     }
 
+    /// Every mailbox a queued or current job names ([`Self::job_names`]).
+    pub(crate) fn names_of_jobs(&self) -> BTreeSet<MailboxKey> {
+        let st = self.lock();
+        let queued = st.queue.iter().filter_map(|i| match &i.work {
+            Work::Job(j) => Some(j.spec.names()),
+            Work::Live(..) => None,
+        });
+        let current = st.current.iter().map(|c| c.names.clone());
+        queued.chain(current).flatten().collect()
+    }
+
     /// The job the next step that applies a job applies.
     pub fn next_job(&self) -> Option<i64> {
         let st = self.lock();

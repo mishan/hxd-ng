@@ -774,7 +774,8 @@ impl Core {
         };
         let links = self.admin.as_ref().and_then(|a| a.key_of(&own.login));
         match (links, own.fingerprint) {
-            (Some(key), Some(acts)) if key != Some(acts) => None,
+            // The guest's key is its transport's, which no account links.
+            (Some(key), Some(acts)) if key != Some(acts) && own.login != "guest" => None,
             (Some(Some(key)), None) => Some(Mailbox::identified(own.login, key)),
             _ => Some(own),
         }

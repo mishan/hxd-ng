@@ -4254,7 +4254,8 @@ fn purge_news_subs(
             .map_err(|e| e.to_string());
     }
     let store = open_sqlite(&path, hxd_store_sqlite::Synchronous::Normal)?;
-    hxd_core::NewsStore::subs_purge(&*store, mailbox).map_err(|e| e.to_string())
+    hxd_core::NewsStore::subs_purge(&*store, std::slice::from_ref(mailbox))
+        .map_err(|e| e.to_string())
 }
 
 /// The push half of a purge (`docs/webpush-gateway.md` §2). Devices are

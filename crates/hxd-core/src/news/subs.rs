@@ -29,19 +29,19 @@
 //! gives: a frontend that computed it would be a frontend that could skip
 //! it, and the legacy binding (W9) posts through the same `news_post`.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use tracing::warn;
 
 use super::{
-    store_failed, ArticleId, Asker, AutoFollow, AutoSubscribe, NewPost, NewsError, NewsStore,
-    NodeKind, Notified, NotifyPolicy, NotifyReason, Posted, SubScope, Subscriber, Subscription,
-    TimelinePage, TimelineQuery,
+    ArticleId, Asker, AutoFollow, AutoSubscribe, NewPost, NewsError, NewsStore, NodeKind, Notified,
+    NotifyPolicy, NotifyReason, Posted, SubScope, Subscriber, Subscription, TimelinePage,
+    TimelineQuery,
 };
 use crate::access::bit;
 use crate::inbox::Mailbox;
 use crate::notify::{NewsNotice, Notification};
+use crate::outbox::MailboxKey;
 use crate::roster::{Core, Event, SessionStatus, Uid};
 
 /// How much of a body a notification carries, in characters.
@@ -198,19 +198,14 @@ fn scope_exists(store: &dyn NewsStore, scope: SubScope) -> Result<(), NewsError>
 }
 
 impl Core {
-    /// The store, the asking session's mailbox and the policy, or why
-    /// this session cannot hold a subscription: no news, no
-    /// subscriptions on this server, no read-news, or no mailbox — a
-    /// guest, whose shared login names nobody durable (§10.2).
-    fn news_subscriber(
-        &self,
-        uid: Uid,
-    ) -> Result<(&Arc<dyn NewsStore>, Mailbox, NotifyPolicy), NewsError> {
-        let store = self.news_store()?;
+    /// The policy, or why this session cannot hold a subscription: no
+    /// news, no subscriptions on this server, no read-news, or no mailbox,
+    /// as a guest, whose shared login names nobody durable (§10.2).
+    fn news_subscriber(&self, uid: Uid) -> Result<NotifyPolicy, NewsError> {
+        self.news_store()?;
         let notify = self.news_policy.notify.ok_or(NewsError::NotifyOff)?;
         let asker = self.news_reader(uid)?;
-        let mailbox = asker.mailbox.ok_or(NewsError::NoMailbox)?;
-        Ok((store, mailbox, notify))
+        asker.mailbox.map(|_| notify).ok_or(NewsError::NoMailbox)
     }
 
     /// May this session hold subscriptions? The login reply says so, the
@@ -231,49 +226,44 @@ impl Core {
     /// is an empty badge and a line in the log, as the inbox's count is —
     /// refusing a login over a number would be worse.
     pub fn news_unread(&self, uid: Uid) -> Option<usize> {
-        let (store, mailbox, _) = self.news_subscriber(uid).ok()?;
-        Some(store.unread_total(&mailbox).unwrap_or_else(|e| {
-            warn!("news: unread for {}: {e}", mailbox.login);
-            0
-        }))
+        self.news_subscriber(uid).ok()?;
+        let unread = self.news_read(uid, |store, of| Ok(store.unread_total(of)?));
+        Some(unread.unwrap_or(0))
     }
 
     /// Follow a thread or a category, answering its unread count.
     pub fn news_subscribe(&self, uid: Uid, scope: SubScope) -> Result<usize, NewsError> {
-        let (store, mailbox, notify) = self.news_subscriber(uid)?;
-        store
-            .subscribe(&mailbox, scope, notify.max_subs, SystemTime::now())
-            .map_err(store_failed)
+        let notify = self.news_subscriber(uid)?;
+        self.news_write(uid, move |store, of| {
+            store.subscribe(of, scope, notify.max_subs, SystemTime::now())
+        })
     }
 
     /// Stop following. Idempotent: not following is the answer either way,
     /// for a scope that is there to follow ([`scope_exists`]).
     pub fn news_unsubscribe(&self, uid: Uid, scope: SubScope) -> Result<(), NewsError> {
-        let (store, mailbox, _) = self.news_subscriber(uid)?;
-        let gone = store
-            .unsubscribe(&mailbox, scope)
-            .map_err(|e| store_failed(e.into()))?;
-        if !gone {
-            scope_exists(&**store, scope).map_err(store_failed)?;
-        }
-        Ok(())
+        self.news_subscriber(uid)?;
+        self.news_write(uid, move |store, of| {
+            match store.unsubscribe(of, scope)? {
+                true => Ok(()),
+                false => scope_exists(store, scope),
+            }
+        })
     }
 
     pub fn news_mute(&self, uid: Uid, scope: SubScope, muted: bool) -> Result<(), NewsError> {
-        let (store, mailbox, notify) = self.news_subscriber(uid)?;
-        if !muted {
-            scope_exists(&**store, scope).map_err(store_failed)?;
-        }
-        store
-            .mute(&mailbox, scope, muted, notify.max_subs, SystemTime::now())
-            .map_err(store_failed)
+        let notify = self.news_subscriber(uid)?;
+        self.news_write(uid, move |store, of| {
+            if !muted {
+                scope_exists(store, scope)?;
+            }
+            store.mute(of, scope, muted, notify.max_subs, SystemTime::now())
+        })
     }
 
     pub fn news_subs(&self, uid: Uid) -> Result<Vec<Subscription>, NewsError> {
-        let (store, mailbox, _) = self.news_subscriber(uid)?;
-        store
-            .subscriptions(&mailbox)
-            .map_err(|e| store_failed(e.into()))
+        self.news_subscriber(uid)?;
+        self.news_read(uid, |store, of| Ok(store.subscriptions(of)?))
     }
 
     /// The client has shown its user `scope` up to `up_to` (§10.8).
@@ -289,23 +279,20 @@ impl Core {
         scope: SubScope,
         up_to: ArticleId,
     ) -> Result<usize, NewsError> {
-        let (store, mailbox, _) = self.news_subscriber(uid)?;
-        match store
-            .seen(&mailbox, scope, up_to)
-            .map_err(|e| store_failed(e.into()))?
-        {
-            Some(unread) => Ok(unread),
-            None => scope_exists(&**store, scope)
-                .map(|()| 0)
-                .map_err(store_failed),
-        }
+        self.news_subscriber(uid)?;
+        self.news_write(uid, move |store, of| {
+            match store.seen(of, scope, up_to)? {
+                Some(unread) => Ok(unread),
+                None => scope_exists(store, scope).map(|()| 0),
+            }
+        })
     }
 
     /// The threads started in every category this session's account
     /// follows and has not muted, newest first.
     pub fn news_timeline(&self, uid: Uid, q: TimelineQuery) -> Result<TimelinePage, NewsError> {
-        let (store, mailbox, _) = self.news_subscriber(uid)?;
-        store.timeline(&mailbox, &q).map_err(store_failed)
+        self.news_subscriber(uid)?;
+        self.news_read(uid, |store, of| store.timeline(of, &q))
     }
 
     /// The client has shown its user the timeline from `from` up to
@@ -317,19 +304,19 @@ impl Core {
         from: ArticleId,
         up_to: ArticleId,
     ) -> Result<usize, NewsError> {
-        let (store, mailbox, _) = self.news_subscriber(uid)?;
+        self.news_subscriber(uid)?;
         if from > up_to {
             return Err(NewsError::BadRequest(
                 "What was shown starts after it ends.",
             ));
         }
-        store
-            .seen_timeline(&mailbox, from, up_to)
-            .map_err(|e| store_failed(e.into()))
+        self.news_write(uid, move |store, of| {
+            Ok(store.seen_timeline(of, from, up_to)?)
+        })
     }
 
-    /// The news half of a link's claim: subscriptions are keyed the way a
-    /// mailbox is, so linking an identity owes them the same stamp.
+    /// What `login` subscribed to before it linked `fingerprint` brought to
+    /// the key, where it still links it.
     ///
     /// The push budget kept under the old key goes too. The new key starts
     /// with a full hour's worth, which is at most one hour's extra pushes;
@@ -337,22 +324,36 @@ impl Core {
     /// out with the previous holder's spent budget.
     pub(crate) fn news_subs_claim(&self, login: &str, fingerprint: &[u8; 32]) {
         self.forget_news_budget(&Mailbox::login(login));
-        if let Some(store) = self.news.as_ref() {
-            if let Err(e) = store.subs_claim(login, fingerprint) {
-                warn!("news: claiming {login}'s subscriptions: {e}");
+        if self.news.is_none() {
+            return;
+        }
+        let (login, fp) = (login.to_owned(), *fingerprint);
+        let claimed = self.news_write_if(|| {
+            let linked = self.admin.as_ref().map(|a| a.key_of(&login));
+            if linked.is_some_and(|key| key != Some(Some(fp))) {
+                return None;
             }
+            let names = vec![MailboxKey::Login(login.clone()), MailboxKey::Key(fp)];
+            let of = login.clone();
+            Some((names, move |s: &dyn NewsStore| Ok(s.subs_claim(&of, &fp)?)))
+        });
+        if let Err(e) = claimed {
+            warn!("news: claiming {login}'s subscriptions: {e:?}");
         }
     }
 
     /// Whether it was done.
     pub(crate) fn news_subs_purge(&self, of: &Mailbox) -> bool {
         self.forget_news_budget(of);
-        let Some(store) = self.news.as_ref() else {
+        if self.news.is_none() {
             return true;
-        };
-        store
-            .subs_purge(of)
-            .map_err(|e| warn!("news: purging {}'s subscriptions: {e}", of.login))
+        }
+        let purged = self.news_write_if(|| {
+            let (names, of) = (vec![MailboxKey::from(of)], [of.clone()]);
+            Some((names, move |s: &dyn NewsStore| Ok(s.subs_purge(&of)?)))
+        });
+        purged
+            .map_err(|e| warn!("news: purging {}'s subscriptions: {e:?}", of.login))
             .is_ok()
     }
 
@@ -413,12 +414,16 @@ impl Core {
                 }
             }
         }
+        // Whose rows a job is still to move or take: read on both sides, so
+        // that one queued before the read and applied during it counts too.
+        let mut moving = self.news_moving();
         let rows = store
             .subscribers(posted.root, starter.then_some(post.category), posted.id)
             .unwrap_or_else(|e| {
                 warn!("news notify: subscribers of #{}: {e}", posted.root);
                 Vec::new()
             });
+        moving.extend(self.news_moving());
         for row in rows.iter().filter(|r| !r.muted) {
             add(row.owner.clone(), NotifyReason::Subscription);
         }
@@ -428,6 +433,10 @@ impl Core {
         for (to, reason) in audience {
             // You are not news to yourself, whichever reason would apply.
             if asker.mailbox.as_ref().is_some_and(|me| same(me, &to)) {
+                continue;
+            }
+            // What the rows say of it may be a deleted account's.
+            if moving.contains(&MailboxKey::from(&to)) {
                 continue;
             }
             let row = |scope: SubScope| {

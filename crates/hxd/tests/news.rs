@@ -3718,7 +3718,7 @@ impl NewsStore for CountingNews {
         self.inner.authors_rotate(from, to)
     }
 
-    fn subs_purge(&self, of: &Mailbox) -> Result<usize, StoreError> {
+    fn subs_purge(&self, of: &[Mailbox]) -> Result<usize, StoreError> {
         self.inner.subs_purge(of)
     }
 

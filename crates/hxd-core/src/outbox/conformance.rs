@@ -77,14 +77,13 @@ fn jobs() -> Vec<JobSpec> {
     .collect()
 }
 
-/// The mailboxes a job leaves nothing under: a reaction is forgotten
-/// under the bare login too, and an account's avatar is its login's.
+/// The mailboxes a job leaves nothing under: a purge takes what is under
+/// the bare login too, and an account's avatar is its login's.
 pub fn emptied(job: &JobSpec) -> Vec<Mailbox> {
     let login = Mailbox::login(job.login().unwrap_or_default());
     match (job.kind(), job.store()) {
-        (JobKind::Purge, StoreName::History | StoreName::Push) => vec![job.mailbox(), login],
         (JobKind::Purge, StoreName::Avatars) => vec![login],
-        (JobKind::Purge, _) => vec![job.mailbox()],
+        (JobKind::Purge, _) => vec![job.mailbox(), login],
         (JobKind::Claim, _) => vec![login],
         (JobKind::Rotate, _) => vec![Mailbox::identified("", job.fp().unwrap())],
     }

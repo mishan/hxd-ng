@@ -791,7 +791,7 @@ fn linking_rotating_and_deleting_move_the_rows(s: &dyn NewsStore) {
     let rotated = Mailbox::identified("carol", second);
     assert_eq!(s.subscriptions(&rotated).unwrap().len(), 2);
 
-    assert_eq!(s.subs_purge(&rotated).unwrap(), 2);
+    assert_eq!(s.subs_purge(std::slice::from_ref(&rotated)).unwrap(), 2);
     assert!(s.subscriptions(&rotated).unwrap().is_empty());
 }
 

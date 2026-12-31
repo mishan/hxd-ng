@@ -37,6 +37,7 @@ use tracing::warn;
 
 use crate::access::{bit, AccessBits};
 use crate::inbox::{Mailbox, StoreError};
+use crate::outbox::MailboxKey;
 use crate::roster::{Core, Event, Uid, UserSession};
 
 pub mod conformance;
@@ -49,6 +50,9 @@ pub mod memory;
 #[cfg(test)]
 mod body_tests;
 pub mod query;
+mod queued;
+#[cfg(test)]
+mod queued_tests;
 #[cfg(test)]
 mod search_tests;
 mod subs;
@@ -1260,8 +1264,9 @@ pub trait NewsStore: Send + Sync + 'static {
     /// delete it.
     fn authors_rotate(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<usize, StoreError>;
 
-    /// An account went: take its rows with it.
-    fn subs_purge(&self, of: &Mailbox) -> Result<usize, StoreError>;
+    /// An account went: take its rows with it, every mailbox of `of` in
+    /// one operation.
+    fn subs_purge(&self, of: &[Mailbox]) -> Result<usize, StoreError>;
 
     /// The feed called `name`, made on first sight, its `url` kept
     /// current for the operator. The id outlives URL changes: a feed is
@@ -1882,17 +1887,21 @@ impl Core {
     /// The asking session, refused unless it may read news at all —
     /// every other news privilege is on top of that one.
     fn news_reader(&self, uid: Uid) -> Result<Asker, NewsError> {
+        // An account that linked a key since this session logged in writes
+        // under it. None is a session on its way out.
+        let now = self.mailbox_now(uid);
         let r = self.roster.lock().unwrap();
         let sess = r.users.get(&uid).ok_or(NewsError::NoSession)?;
         if !sess.access.has(bit::READ_NEWS) {
             return Err(NewsError::AccessDenied);
         }
+        let mailbox = now.unwrap_or_else(|| sess.mailbox());
         Ok(Asker {
             access: sess.access,
             author: author_of(sess),
-            owner: sess.is_person.then(|| sess.mailbox()),
-            mailbox: sess.has_inbox.then(|| sess.mailbox()),
-            blockable: (sess.has_inbox || sess.identity.is_some()).then(|| sess.mailbox()),
+            owner: sess.is_person.then(|| mailbox.clone()),
+            mailbox: sess.has_inbox.then(|| mailbox.clone()),
+            blockable: (sess.has_inbox || sess.identity.is_some()).then_some(mailbox),
             login: sess.login.clone(),
             attach_news: sess.attach_news,
             guest: guest_addr(sess).map(|a| self.news_guest_keyer.key(a)),
@@ -2039,7 +2048,7 @@ impl Core {
         }
         let mut id = [0u8; crate::media::HANDLE_LEN];
         getrandom::getrandom(&mut id).map_err(|e| NewsError::Store(StoreError::new(e)))?;
-        let staged = StagedAttachment {
+        let mut staged = StagedAttachment {
             attachment: Attachment {
                 id,
                 mime: canonical.mime,
@@ -2053,8 +2062,11 @@ impl Core {
             owner,
             staged_at: SystemTime::now(),
         };
-        store.stage_attachment(&staged)?;
-        Ok(staged)
+        self.news_write(uid, move |store, of| {
+            staged.owner = of.clone();
+            store.stage_attachment(&staged)?;
+            Ok(staged)
+        })
     }
 
     /// Fetch an attachment after store-side authorization. Every absent,
@@ -2077,7 +2089,14 @@ impl Core {
         // file, which is the same 404 as any other absent handle, and
         // holding the lock would put every image on a page in one queue
         // behind every upload's disk work.
-        let Some(found) = store.attachment(id, owner.as_ref(), cutoff)? else {
+        // An article's is every reader's, and waits for nothing.
+        let found = match store.attachment(id, None, cutoff)? {
+            None if owner.is_some() => self.news_read(uid, |store, of| {
+                Ok(store.attachment(id, Some(of), cutoff)?)
+            })?,
+            found => found,
+        };
+        let Some(found) = found else {
             return Ok(None);
         };
         let bytes = if legacy {
@@ -2378,8 +2397,7 @@ impl Core {
     /// category is stale, and tell the people it is addressed to that it
     /// is theirs (§10).
     pub fn news_post(&self, uid: Uid, req: PostRequest) -> Result<ArticleId, NewsError> {
-        let store = self.news_store()?;
-        let asker = self.news_reader(uid)?;
+        let mut asker = self.news_reader(uid)?;
         if !asker.access.has(bit::POST_NEWS) {
             return Err(NewsError::AccessDenied);
         }
@@ -2446,20 +2464,51 @@ impl Core {
                 return Err(NewsError::AttachmentsFull);
             }
         }
-        let posted = {
-            let _serial = self.news_post_serial.lock().unwrap();
-            if let Some(signed) = &req.signed {
-                if let Some(id) = news_signed_check(&**store, &post, signed)? {
-                    // It posted nothing, so it takes back the post a
-                    // signed post's frontend reserved for it.
-                    self.news_post_refund(uid);
-                    return Ok(id);
+        // A person's under the mailbox its account has as it is queued: the
+        // author, the follow, the staged images it takes, and whom it is not
+        // told to.
+        let keyed = asker.owner.is_some() || asker.mailbox.is_some();
+        let (serial, signed) = (self.news_post_serial.clone(), req.signed);
+        let made = self.news_write_if(|| {
+            self.staying(uid).ok()?;
+            let (mut post, mut names) = (post, Vec::new());
+            if keyed {
+                let by = self.mailbox_now(uid)?;
+                names.push(MailboxKey::from(&by));
+                if post.author.login.is_some() {
+                    post.author.fingerprint = by.fingerprint;
+                }
+                let owners = [
+                    post.follow.as_mut().map(|f| &mut f.owner),
+                    post.attachment_owner.as_mut(),
+                    asker.mailbox.as_mut(),
+                    asker.blockable.as_mut(),
+                ];
+                for of in owners.into_iter().flatten() {
+                    of.clone_from(&by);
                 }
             }
-            news_room(&**store, &post, policy)?;
-            store
-                .post(&post, policy.max_depth, policy.max_refs)
-                .map_err(store_failed)?
+            let op = move |store: &dyn NewsStore| {
+                let _serial = serial.lock().unwrap();
+                if let Some(signed) = &signed {
+                    if let Some(id) = news_signed_check(store, &post, signed)? {
+                        return Ok(Err(id));
+                    }
+                }
+                news_room(store, &post, policy)?;
+                let posted = store.post(&post, policy.max_depth, policy.max_refs)?;
+                Ok(Ok((post, posted)))
+            };
+            Some((names, op))
+        })?;
+        let (post, posted) = match made.ok_or(NewsError::NoSession)? {
+            Ok(made) => made,
+            Err(already) => {
+                // It posted nothing, so it takes back the post a signed
+                // post's frontend reserved for it.
+                self.news_post_refund(uid);
+                return Ok(already);
+            }
         };
         self.news_fan_out(Event::NewsPosted {
             id: posted.id,
