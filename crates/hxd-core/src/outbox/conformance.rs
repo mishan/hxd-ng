@@ -82,7 +82,7 @@ fn jobs() -> Vec<JobSpec> {
 pub fn emptied(job: &JobSpec) -> Vec<Mailbox> {
     let login = Mailbox::login(job.login().unwrap_or_default());
     match (job.kind(), job.store()) {
-        (JobKind::Purge, StoreName::History) => vec![job.mailbox(), login],
+        (JobKind::Purge, StoreName::History | StoreName::Push) => vec![job.mailbox(), login],
         (JobKind::Purge, StoreName::Avatars) => vec![login],
         (JobKind::Purge, _) => vec![job.mailbox()],
         (JobKind::Claim, _) => vec![login],

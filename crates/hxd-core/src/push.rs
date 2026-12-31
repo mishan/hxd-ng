@@ -18,8 +18,8 @@
 //! which is the same failure the inbox exists to prevent, one wire
 //! further out. The three obligations a login-keyed row owes — claim on
 //! linking, purge on deletion, and rotation — are paid at the same call
-//! sites, and [`crate::roster::Core::account_link`] and its siblings pay
-//! all three at once so that no site can pay one and forget another.
+//! sites as mail's, in the commit of the account's change or as a job it
+//! owes the store (`crate::outbox`).
 //!
 //! **Rotation drops rather than moves** ([`PushStore::devices_rotate`]).
 //! That is the one place this store deliberately differs from its two
@@ -33,10 +33,10 @@
 //! *sending* is not — that is the gateway's, it is spawned, and it never
 //! happens under a lock (`crate::notify`).
 
-use std::sync::{PoisonError, TryLockError};
 use std::time::SystemTime;
 
 use crate::inbox::{Mailbox, StoreError};
+use crate::outbox::MailboxKey;
 use crate::roster::{IdentityTag, Uid};
 
 /// How many devices a mailbox may hold when the configuration does not
@@ -46,6 +46,7 @@ pub const DEFAULT_MAX_DEVICES: usize = 20;
 pub mod conformance;
 pub mod endpoint;
 pub mod memory;
+mod queued;
 pub(crate) mod revoking;
 
 pub use memory::MemoryDevices;
@@ -465,7 +466,7 @@ impl crate::roster::Core {
     /// transport and the domain has never seen a certificate.
     pub fn push_register(&self, uid: Uid, r: Registration) -> Result<bool, PushError> {
         let store = self.devices.as_ref().ok_or(PushError::NotAvailable)?;
-        let (owner, key) = self.push_mailbox(uid)?;
+        let key = self.push_session(uid)?;
         let epoch = key.as_ref().map_or(0, |k| k.device_epoch);
         // The shape check a client can be told about. The address it
         // resolves to is the gateway's to check, before every send.
@@ -473,56 +474,57 @@ impl crate::roster::Core {
         let devid = r.devid;
         endpoint::registrable(&r.endpoint, policy.allow_private_endpoints)
             .map_err(|_| PushError::BadSubscription("That is not a push endpoint."))?;
-        let writing = match self.push_writes.try_lock() {
-            Ok(writing) => writing,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(TryLockError::WouldBlock) => {
-                #[cfg(test)]
-                if let Some(contended) = self.push_contended.lock().unwrap().take() {
-                    contended();
-                }
-                self.push_writes
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-            }
+        let device = Device {
+            owner: Mailbox::login(""),
+            devid,
+            endpoint: r.endpoint,
+            p256dh: r.p256dh,
+            auth: r.auth,
+            expires: r.expires,
+            registered_at: SystemTime::now(),
+            last_push_at: None,
+            delivery_point: None,
+            epoch,
         };
-        let registered = store
-            .register(
-                &Device {
-                    owner: owner.clone(),
-                    devid: devid.clone(),
-                    endpoint: r.endpoint,
-                    p256dh: r.p256dh,
-                    auth: r.auth,
-                    expires: r.expires,
-                    registered_at: SystemTime::now(),
-                    last_push_at: None,
-                    delivery_point: None,
-                    epoch,
-                },
-                policy.max_devices,
-            )
-            .map_err(|e| {
-                tracing::warn!("push: registering a device: {e}");
-                PushError::StoreFailed
-            })?;
-        let (registered, mut taken) = registered;
-        // Asked once the row is stored, so a revocation either finds the
-        // row to take or is found here.
-        let pending = key
-            .as_ref()
-            .map(|k| self.revoked.read().unwrap().pending_for(k))
-            .unwrap_or_default();
-        let revoked = !pending.is_empty();
-        if revoked && registered != Registered::Full {
-            match store.unregister(&owner, &devid) {
-                Ok(row) => taken.extend(row),
-                Err(e) => {
-                    tracing::warn!("push: forgetting a revoked device: {e}");
-                    drop(writing);
-                    self.take_revoked(pending);
+        let (lists, proved) = (store.revoked.clone(), key.clone());
+        let made = store.store.write_if(|| {
+            let owner = self.mailbox_now(uid)?;
+            let names = vec![MailboxKey::from(&owner)];
+            let device = Device { owner, ..device };
+            let op = move |store: &dyn PushStore| {
+                let (registered, mut taken) = store.register(&device, policy.max_devices)?;
+                // Asked once the row is stored, so a revocation either
+                // finds the row to take or is found here.
+                let mut pending = key
+                    .as_ref()
+                    .map(|k| lists.read().unwrap().pending_for(k))
+                    .unwrap_or_default();
+                let revoked = !pending.is_empty();
+                if revoked && registered != Registered::Full {
+                    match store.unregister(&device.owner, &device.devid) {
+                        Ok(row) => {
+                            taken.extend(row);
+                            pending.clear();
+                        }
+                        Err(e) => tracing::warn!("push: forgetting a revoked device: {e}"),
+                    }
                 }
-            }
+                Ok((registered, taken, revoked, pending))
+            };
+            Some((names, op))
+        });
+        let made = made.map_err(|e| {
+            tracing::warn!("push: registering a device: {e}");
+            PushError::StoreFailed
+        })?;
+        // One whose key is revoked may be on its way out already.
+        let refused = || match proved.is_some_and(|k| self.refuses(&k.cert())) {
+            true => PushError::Revoked,
+            false => PushError::NoSession,
+        };
+        let (registered, taken, revoked, pending) = made.ok_or_else(refused)?;
+        if registered != Registered::Full && !pending.is_empty() {
+            self.take_revoked(pending);
         }
         self.devices_changed(!revoked && registered != Registered::Full, &taken);
         if revoked {
@@ -543,17 +545,22 @@ impl crate::roster::Core {
     /// take.
     pub fn push_unregister(&self, uid: Uid, devid: Option<DeviceId>) -> Result<(), PushError> {
         let store = self.devices.as_ref().ok_or(PushError::NotAvailable)?;
-        let (owner, _) = self.push_mailbox(uid)?;
-        let taken = match devid {
-            Some(devid) => store
-                .unregister(&owner, &devid)
-                .map(|d| d.into_iter().collect()),
-            None => store.unregister_all(&owner),
-        }
-        .map_err(|e| {
-            tracing::warn!("push: unregistering a device of {}: {e}", owner.login);
-            PushError::StoreFailed
-        })?;
+        self.push_session(uid)?;
+        let taken = store.store.write_if(|| {
+            let owner = self.mailbox_now(uid)?;
+            let names = vec![MailboxKey::from(&owner)];
+            let op = move |store: &dyn PushStore| match devid {
+                Some(devid) => Ok(store.unregister(&owner, &devid)?.into_iter().collect()),
+                None => store.unregister_all(&owner),
+            };
+            Some((names, op))
+        });
+        let taken: Vec<Device> = taken
+            .map_err(|e| {
+                tracing::warn!("push: unregistering a device: {e}");
+                PushError::StoreFailed
+            })?
+            .ok_or(PushError::NoSession)?;
         self.devices_changed(false, &taken);
         Ok(())
     }
@@ -568,29 +575,39 @@ impl crate::roster::Core {
         }
     }
 
-    /// The mailbox a registration belongs to: a session's own, and only
-    /// where it has one. With the key its socket proved, if it did.
-    fn push_mailbox(&self, uid: Uid) -> Result<(Mailbox, Option<IdentityTag>), PushError> {
+    /// The key `uid`'s socket proved, if it did, for a session with a
+    /// mailbox to register a device in.
+    fn push_session(&self, uid: Uid) -> Result<Option<IdentityTag>, PushError> {
         let r = self.roster.lock().unwrap();
         let sess = r.users.get(&uid).ok_or(PushError::NoSession)?;
         if !sess.has_inbox {
             return Err(PushError::NoMailbox);
         }
-        Ok((sess.mailbox(), sess.info.transport.identity.clone()))
+        Ok(sess.info.transport.identity.clone())
     }
 
+    /// What `login`'s devices registered before it linked `fingerprint`
+    /// brought to the key, where it still links it.
     pub(crate) fn devices_claim(&self, login: &str, fingerprint: &[u8; 32]) {
-        if let Some(store) = self.devices.as_ref() {
-            // A row moved into the identity's mailbox is one a retry
-            // chosen before a lift must not take, as a registration is.
-            let _writing = self
-                .push_writes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match store.devices_claim(login, fingerprint) {
-                Ok(taken) => self.devices_changed(!taken.is_empty(), &taken),
-                Err(e) => tracing::warn!("push: claiming {login}'s devices: {e}"),
+        let Some(store) = self.devices.as_ref() else {
+            return;
+        };
+        let (login, fp) = (login.to_owned(), *fingerprint);
+        let claimed = store.store.write_if(|| {
+            let linked = self.admin.as_ref().map(|a| a.key_of(&login));
+            if linked.is_some_and(|key| key != Some(Some(fp))) {
+                return None;
             }
+            let names = vec![MailboxKey::Login(login.clone()), MailboxKey::Key(fp)];
+            let of = login.clone();
+            Some((names, move |s: &dyn PushStore| s.devices_claim(&of, &fp)))
+        });
+        match claimed {
+            Ok(taken) => {
+                let taken = taken.unwrap_or_default();
+                self.devices_changed(!taken.is_empty(), &taken);
+            }
+            Err(e) => tracing::warn!("push: claiming {login}'s devices: {e}"),
         }
     }
 
@@ -612,51 +629,31 @@ impl crate::roster::Core {
     /// Take the rows of `keys`, keys now revoked here, and of every key a
     /// store error left. Each is pending, its rows hidden from the
     /// gateways, until a delete succeeds or the key is lifted: a revoked
-    /// key's row must not outlive one failed delete. The lists are read
-    /// only to choose the keys, so no store call is made under them; a
-    /// registration and a claim wait on `push_writes` instead, so a key
-    /// lifted between the choice and the delete takes no row either
-    /// wrote after the lift.
+    /// key's row must not outlive one failed delete. The keys are chosen by
+    /// the lists as the store's writer comes to the delete, so one lifted
+    /// before then takes no row, and none written after the lift is chosen
+    /// for before it.
     pub(crate) fn take_revoked(&self, keys: Vec<Unrevoked>) {
-        let Some(store) = self.devices.as_ref() else {
+        let Some(devices) = self.devices.as_ref() else {
             return;
         };
-        let _writing = self
-            .push_writes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let keys = {
-            let refused = self.revoked.read().unwrap();
-            let (changes, pending) = &mut *store.pending.lock().unwrap();
+        {
+            let (changes, pending) = &mut *devices.pending.lock().unwrap();
             for key in keys {
                 *changes += 1;
                 pending.retain(|(_, k)| *k != key);
                 pending.push((*changes, key));
             }
-            let held = pending.len();
-            pending.retain(|(_, k)| !refused.lifts(k));
-            if pending.len() != held {
-                *changes += 1;
+            if pending.is_empty() {
+                return;
             }
-            pending.clone()
-        };
-        for (added, key) in keys {
-            let taken = key.take(&**store);
-            let forget = match &taken {
-                Ok(_) => true,
-                Err(e) => {
-                    tracing::warn!("push: forgetting a revoked key's devices: {e}");
-                    self.revoked.read().unwrap().lifts(&key)
-                }
-            };
-            if forget {
-                let (changes, pending) = &mut *store.pending.lock().unwrap();
-                pending.retain(|entry| *entry != (added, key));
-                *changes += 1;
-            }
-            if let Ok(taken) = taken {
-                self.devices_changed(false, &taken);
-            }
+        }
+        let of = devices.clone();
+        let take = move |store: &dyn PushStore| Ok(of.take_pending(store));
+        // Under no name: a job that cannot be applied holds back no key's.
+        match devices.store.write_if(|| Some((Vec::new(), take))) {
+            Ok(taken) => self.devices_changed(false, &taken.unwrap_or_default()),
+            Err(e) => tracing::warn!("push: forgetting revoked keys' devices: {e}"),
         }
     }
 
@@ -700,7 +697,7 @@ mod tests {
     use super::*;
     use crate::outbox::{JobStores, Marked};
     use crate::roster::Core;
-    use crate::rotation::testing::{rotate, serving, settle};
+    use crate::rotation::testing::{rotate, serving, settle, Down};
 
     fn device(owner: Mailbox, id: &str) -> Device {
         Device {
@@ -809,22 +806,31 @@ mod tests {
         let core = Core::new()
             .with_devices(devices.clone())
             .with_notifications(heard.clone());
-        let core = rotating(core, &Arc::default(), &devices);
+        let db = Arc::new(crate::account_store::MemoryDb::new());
+        crate::accounts::Accounts::for_test(db.clone()).put(crate::accounts::account_parts(
+            "alice",
+            crate::AccessBits::empty(),
+            None,
+        ));
+        let core = rotating(core, &db, &devices);
         let fp = [7u8; 32];
         let last = || heard.0.lock().unwrap().pop();
+        // The writer tells it once the job is noted done.
+        let hears = || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while heard.0.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            last()
+        };
 
         devices
             .register(&device(Mailbox::login("alice"), "alices-phone"), 8)
             .unwrap();
-        core.devices_claim("alice", &fp);
-        assert_eq!(last(), Some((true, vec!["alices-phone".into()])));
+        core.account_link("alice", &fp, true).unwrap();
+        assert_eq!(hears(), Some((true, vec!["alices-phone".into()])));
         rotate(&core, &fp, &[8u8; 32]);
-        // The writer tells it once the job is noted done.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while heard.0.lock().unwrap().is_empty() && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert_eq!(last(), Some((true, vec!["alices-phone".into()])));
+        assert_eq!(hears(), Some((true, vec!["alices-phone".into()])));
 
         devices
             .register(&device(Mailbox::login("bob"), "bobs-phone!!"), 8)
@@ -939,6 +945,110 @@ mod tests {
         }
     }
 
+    /// A core serving bob, an account linking `linked`, and its registry,
+    /// whose jobs fail while it is told they do.
+    fn serving_bob(linked: Option<[u8; 32]>) -> (Core, Arc<MemoryDevices>, Arc<Down>) {
+        let devices = Arc::new(MemoryDevices::new());
+        let db = Arc::new(crate::account_store::MemoryDb::new());
+        let bob = crate::accounts::account_parts("bob", crate::AccessBits::empty(), linked);
+        crate::accounts::Accounts::for_test(db.clone()).put(bob);
+        let marked = Marked::new(devices.clone() as Arc<dyn PushStore>);
+        let down = Arc::new(Down(Arc::new(marked), false.into()));
+        let stores = JobStores {
+            push: Some(down.clone()),
+            ..JobStores::default()
+        };
+        let core = Core::new().with_devices(devices.clone());
+        (serving(core, &db, stores), devices, down)
+    }
+
+    #[test]
+    fn a_registration_goes_where_its_account_stands_as_it_is_queued() {
+        const K: [u8; 32] = [7; 32];
+        let (bare, keyed) = (Mailbox::login("bob"), Mailbox::identified("bob", K));
+        let register = |core: &Core, uid| core.push_register(uid, registration([10; 32]));
+
+        // Logged in under no key, and spared by the link its proof makes.
+        let (core, devices, _) = serving_bob(None);
+        let rows = |of: &Mailbox| devices.devices(of, SystemTime::now()).unwrap().len();
+        let (uid, _rx) = attach(&core, None);
+        let linked = core.account_link_proving("bob", &K, true, Some(uid));
+        assert!(matches!(linked, Ok(crate::LinkOutcome::Linked(_))));
+        register(&core, uid).unwrap();
+        assert_eq!((rows(&bare), rows(&keyed)), (0, 1));
+
+        core.operator_account_delete("bob").unwrap();
+        settle(&core);
+        assert_eq!(register(&core, uid), Err(PushError::NoSession));
+        assert_eq!(core.push_unregister(uid, None), Err(PushError::NoSession));
+        assert_eq!((rows(&bare), rows(&keyed)), (0, 0));
+
+        // Under a key its account does not link.
+        let (core, devices, _) = serving_bob(None);
+        let (uid, _rx) = attach(&core, Some(tag([10; 32])));
+        assert_eq!(register(&core, uid), Err(PushError::NoSession));
+        assert!(devices.device_identities().unwrap().is_empty());
+        devices
+            .register(&device(bare.clone(), "bobs-phone!!"), 8)
+            .unwrap();
+        core.devices_claim("bob", &K);
+        assert_eq!(devices.devices(&bare, SystemTime::now()).unwrap().len(), 1);
+    }
+
+    /// Whoever writes or reads, a gateway too: but a revoked key's rows are
+    /// taken all the same.
+    #[test]
+    fn what_a_failed_claim_names_is_refused_until_it_lands() {
+        use std::sync::atomic::Ordering::SeqCst;
+        const K: [u8; 32] = [7; 32];
+        let (core, devices, down) = serving_bob(None);
+        let (bare, keyed) = (Mailbox::login("bob"), Mailbox::identified("bob", K));
+        let now = SystemTime::now();
+        devices
+            .register(&device(bare.clone(), "bobs-phone!!"), 8)
+            .unwrap();
+        let tablet = DeviceId::of_device(&[10; 32]);
+        devices
+            .register(&device(keyed.clone(), tablet.as_str()), 8)
+            .unwrap();
+        let carol = Mailbox::login("carol");
+        devices
+            .register(&device(carol.clone(), "carols-phone"), 8)
+            .unwrap();
+
+        down.1.store(true, SeqCst);
+        core.account_link("bob", &K, true).unwrap();
+        let gateway = core.push_store().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while gateway.devices(&keyed, now).is_ok() {
+            assert!(std::time::Instant::now() < until, "the job never failed");
+        }
+        assert!(gateway.devices(&bare, now).is_err());
+        let phone = DeviceId::parse("bobs-phone!!").unwrap();
+        assert!(gateway
+            .retire(&bare, &phone, "https://push.example/1")
+            .is_err());
+        let (uid, _rx) = attach(&core, Some(tag([12; 32])));
+        let refused = core.push_register(uid, registration([12; 32]));
+        assert_eq!(refused, Err(PushError::StoreFailed));
+        gateway
+            .touch(&bare, &phone, now)
+            .expect("a stamp waits on no job");
+        assert_eq!(gateway.devices(&carol, now).unwrap().len(), 1);
+        core.set_revocations(crate::Revocations {
+            devices: [[10; 32]].into(),
+            ..Default::default()
+        });
+        assert!(devices.devices(&keyed, now).unwrap().is_empty(), "taken");
+
+        down.1.store(false, SeqCst);
+        settle(&core);
+        let left: Vec<_> = (gateway.devices(&keyed, now).unwrap().into_iter())
+            .map(|d| d.devid)
+            .collect();
+        assert_eq!(left, [phone], "moved, and nothing refused was kept");
+    }
+
     fn registration(device: [u8; 32]) -> Registration {
         Registration {
             devid: DeviceId::of_device(&device),
@@ -963,6 +1073,14 @@ mod tests {
             .devices(&Mailbox::identified("bob", [7; 32]), SystemTime::now())
             .unwrap()
             .is_empty());
+        // And once it is.
+        core.set_revocations(crate::Revocations {
+            devices: [[10; 32]].into(),
+            ..Default::default()
+        });
+        assert!(core.roster.lock().unwrap().leaving(uid));
+        let registered = core.push_register(uid, registration([10; 32]));
+        assert_eq!(registered, Err(PushError::Revoked));
     }
 
     /// A delete that fails does not leave a revoked key's row for good:
@@ -1180,9 +1298,9 @@ mod tests {
         use std::sync::mpsc::channel;
         use std::time::{Duration, Instant};
         let devices = Arc::new(MemoryDevices::new());
-        let core = Arc::new(Core::new().with_devices(devices.clone()));
+        let core = Core::new().with_devices(devices.clone());
+        let core = Arc::new(rotating(core, &Arc::default(), &devices));
         let bob = Mailbox::identified("bob", [7; 32]);
-        let (uid, _events) = attach(&core, Some(tag([14; 32])));
         let (_, mut other) = attach(&core, Some(tag([15; 32])));
         devices
             .register(
@@ -1228,15 +1346,16 @@ mod tests {
             assert!(Instant::now() < until, "the revoked device was not ended");
             std::thread::yield_now();
         }
-        let contended = channel();
-        *core.push_contended.lock().unwrap() = Some(Box::new(move || {
-            contended.0.send(()).unwrap();
-        }));
+        let (uid, _again) = attach(&core, Some(tag([14; 32])));
         let again = std::thread::spawn({
             let core = core.clone();
             move || core.push_register(uid, registration([14; 32]))
         });
-        let waited = contended.1.recv_timeout(Duration::from_secs(5)).is_ok();
+        let queued = || core.devices.as_ref().unwrap().waiting() > 0;
+        while !queued() && !again.is_finished() && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        let waited = queued();
         resume.0.send(()).unwrap();
         retry.join().unwrap();
         lift.join().unwrap();
@@ -1305,6 +1424,15 @@ mod tests {
         let bob = Mailbox::login("bob");
         let row = device(bob.clone(), DeviceId::of_device(&[12; 32]).as_str());
         devices.register(&row, 8).unwrap();
+        // A lift with the store well again takes nothing itself.
+        devices.failing_deletes.store(1, SeqCst);
+        core.set_revocations(crate::Revocations {
+            devices: [[12; 32]].into(),
+            ..Default::default()
+        });
+        core.set_revocations(crate::Revocations::default());
+        assert_eq!(devices.devices(&bob, SystemTime::now()).unwrap().len(), 1);
+
         // The revocation's delete, and any retry before the sweep.
         devices.failing_deletes.store(2, SeqCst);
         core.set_revocations(crate::Revocations {

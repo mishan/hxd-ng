@@ -26,7 +26,7 @@ mod writer;
 
 pub use install::{Live, Outbox, Pending};
 pub use serve::JobStores;
-pub(crate) use serve::Writers;
+pub(crate) use serve::{StoreQueue, Writers};
 #[cfg(any(test, feature = "test-support"))]
 pub use writer::Ablated;
 pub use writer::{Answer, JobQueue, LiveOp, ReadTicket, Refused, Running, Stepped, Writer};
@@ -421,7 +421,13 @@ impl Owes for dyn PushStore {
     fn owe(&self, job: &JobSpec) -> Result<Told, StoreError> {
         let (from, to) = both(job);
         let devices = match job.kind {
-            JobKind::Purge => self.devices_purge(&job.mailbox())?,
+            // What a session under no key registered is the account's too.
+            JobKind::Purge => {
+                let mut gone = self.devices_purge(&job.mailbox())?;
+                let bare = Mailbox::login(job.login().unwrap_or_default());
+                gone.extend(self.devices_purge(&bare)?);
+                gone
+            }
             JobKind::Claim => self.devices_claim(job.login().unwrap_or_default(), &from)?,
             JobKind::Rotate => self.devices_rotate(&from, &to)?,
         };

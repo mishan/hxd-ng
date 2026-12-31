@@ -506,15 +506,15 @@ re-created login's writes are queued after the old account's purge and
 kept. Nothing needs to be held: a login may be re-created, a key linked
 or a rotation's successor written to at once, and no write is answered
 busy for want of a job. That holds once slice 6 moves the live writes
-onto the writers (the avatar store's are); until then a live write goes
+onto the writers (the avatar and push stores' are); until then a live write goes
 to its store directly,
 so a delete committed before it (5a-2) holds its login and its key
 from a re-create or a link while a purge job naming them is undone.
 
 **Mailboxes resolved at write time.** That resolution is what lets the
 separate stores drop the claim at every login. Today a session writes
-under the mailbox it logged in with (`sess.mailbox()`, as `push_mailbox`
-reads it), so a session that logged in before its account linked a key
+under the mailbox it logged in with (`sess.mailbox()`; a push
+registration resolves its own, `Core::mailbox_now`), so a session that logged in before its account linked a key
 writes under the bare login, and the claim at every login exists to move
 those rows (the comment in `session.rs` names two windows: a login that
 read the directory before the link was written, and an account linked
@@ -531,7 +531,7 @@ links (#511's `IdentityGivenUp` case) is refused, as #511 refuses its
 core acts, rather than resolved to a key it never proved. The in-memory
 readers resolve the same way, or a session's own rows read as someone
 else's: the reaction desk's "mine" (`reactor_key(&s.mailbox())` in its
-line summaries, `line_reactions` and `reactions_asked`), `push_mailbox`,
+line summaries, `line_reactions` and `reactions_asked`)
 and the news subscription and timeline reads; the slice lists every
 caller of `UserSession::mailbox` that reaches a separate store and moves
 each. The core's claim at every login (inbox, relationships) stays as

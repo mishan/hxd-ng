@@ -110,8 +110,12 @@ impl AccountStore for JobsHeld {
             let (was, is) = (before.accounts.get(login), after.accounts.get(login));
             let fits = match job.kind() {
                 JobKind::Purge => is.is_none() && was.is_some_and(|a| a.fingerprint == job.fp()),
-                // No act writes one yet.
-                JobKind::Claim => false,
+                // Of a store whose live writes queue behind it.
+                JobKind::Claim => {
+                    job.store() == StoreName::Push
+                        && was.is_some_and(|a| a.fingerprint != job.fp())
+                        && is.is_some_and(|a| a.fingerprint == job.fp())
+                }
                 // The link and the row moved in the commit that owes it.
                 JobKind::Rotate => {
                     let from = job.fp().unwrap();

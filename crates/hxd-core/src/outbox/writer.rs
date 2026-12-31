@@ -360,6 +360,11 @@ impl<S: ?Sized> Writer<S> {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn live_waiting(&self) -> usize {
+        self.lock().live
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn ablate(&self, ablated: Ablated) {
         self.lock().ablated = ablated;

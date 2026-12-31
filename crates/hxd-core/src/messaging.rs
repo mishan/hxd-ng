@@ -761,6 +761,25 @@ impl Core {
         }
     }
 
+    /// The mailbox a session's write to a store apart from the core file
+    /// goes under, asked as it is queued (`crate::outbox::StoreQueue`):
+    /// the key its account links now, else its login. None for a session
+    /// that is refused by [`Self::staying`], or that acts under a key its
+    /// account links no more.
+    pub(crate) fn mailbox_now(&self, uid: Uid) -> Option<Mailbox> {
+        self.staying(uid).ok()?;
+        let own = {
+            let r = self.roster.lock().unwrap();
+            r.users.get(&uid)?.mailbox()
+        };
+        let links = self.admin.as_ref().and_then(|a| a.key_of(&own.login));
+        match (links, own.fingerprint) {
+            (Some(key), Some(acts)) if key != Some(acts) => None,
+            (Some(Some(key)), None) => Some(Mailbox::identified(own.login, key)),
+            _ => Some(own),
+        }
+    }
+
     /// The caller, if it takes part, marked a messenger session only when
     /// `messenger`.
     fn caller(&self, uid: Uid, messenger: bool) -> Result<Me, MessagingError> {
