@@ -347,6 +347,16 @@ fn an_identitys_avatar_ages_out_once_it_stops_coming_back() {
     let (alice, _) = join(&core, Who::Account("alice"));
     assert!(user(&core, alice).avatar.is_some(), "the account's stays");
 
+    // Coming back is enough to keep it.
+    let store = core.avatars.as_ref().unwrap().store.clone();
+    let owner = AvatarOwner::Identity([6; 32]);
+    let kept = core.avatar_of(alice);
+    store.save(&owner, kept.as_ref()).unwrap();
+    store.seen(&owner, SystemTime::UNIX_EPOCH).unwrap();
+    let (back, _) = join(&core, Who::Guest(Some([6; 32])));
+    core.end_session(back);
+    assert_eq!(core.prune_avatars(SystemTime::now()), 0);
+
     // Zero keeps an identity's for good.
     let forever = Core::new().with_avatars(
         Arc::new(MemoryAvatars::default()),
@@ -445,4 +455,208 @@ fn ids_are_lowercase_hex_both_ways() {
 #[test]
 fn the_memory_store_conforms() {
     conformance::run(&|| Box::new(MemoryAvatars::default()));
+}
+
+/// An avatar store whose purges and rotations fail while it is told to.
+struct Down(
+    crate::outbox::Marked<dyn AvatarStore>,
+    std::sync::atomic::AtomicBool,
+);
+
+impl crate::outbox::JobStore for Down {
+    fn applied_through(&self, s: crate::outbox::StoreName) -> Result<i64, StoreError> {
+        self.0.applied_through(s)
+    }
+
+    fn apply_job(
+        &self,
+        job: &crate::outbox::Job,
+        budget: usize,
+    ) -> Result<crate::outbox::Applied, StoreError> {
+        match self.1.load(std::sync::atomic::Ordering::SeqCst) {
+            true => Err(StoreError("down".into())),
+            false => self.0.apply_job(job, budget),
+        }
+    }
+}
+
+/// A core serving the account alice, its avatar store's jobs failing while
+/// told to.
+fn served() -> (Core, Arc<Down>, Arc<dyn AvatarStore>) {
+    use crate::account::resolve::AccountRow;
+    use crate::account_store::{password, AccountStore, MemoryDb, StoreTx, TxPart};
+    let db = Arc::new(MemoryDb::default());
+    let row = AccountRow {
+        login: "alice".into(),
+        ..Default::default()
+    };
+    let parts = vec![
+        TxPart::CreateAccount(row, SystemTime::UNIX_EPOCH),
+        password::set_for_test("alice", "$argon2id$unused", None),
+    ];
+    let expect = Vec::new();
+    db.commit(&StoreTx { expect, parts }).unwrap();
+    let core = core();
+    let kept = core.avatars.as_ref().unwrap().store.clone();
+    let marked = crate::outbox::Marked::new(kept.clone());
+    let down = Arc::new(Down(marked, false.into()));
+    let stores = crate::outbox::JobStores {
+        avatars: Some(down.clone()),
+        ..Default::default()
+    };
+    let core = crate::rotation::testing::serving(core, &db, stores);
+    (core, down, kept)
+}
+
+#[test]
+fn a_change_after_its_account_is_deleted_is_not_left_for_the_next_of_that_login() {
+    let (core, _, kept) = served();
+    let (alice, _rx) = join(&core, Who::Account("alice"));
+    let owner = AvatarOwner::Account("alice".into());
+    core.set_avatar(alice, b"hers").unwrap();
+    assert!(kept.load(&owner).unwrap().is_some());
+
+    core.operator_account_delete("alice").unwrap();
+    assert!(
+        core.roster.lock().unwrap().users.contains_key(&alice),
+        "ended, and not yet gone"
+    );
+    crate::rotation::testing::settle(&core);
+    assert_eq!(core.set_avatar(alice, b"late"), Err(MediaReject::Generic));
+    assert_eq!(kept.load(&owner), Ok(None));
+}
+
+/// The one who deletes their own account stays on without it.
+#[test]
+fn a_session_kept_past_its_account_stores_no_avatar() {
+    let (core, _, kept) = served();
+    let (alice, _rx) = join(&core, Who::Account("alice"));
+    core.roster.lock().unwrap().account_gone(alice);
+    assert_eq!(core.set_avatar(alice, b"late"), Err(MediaReject::Generic));
+    assert_eq!(kept.load(&AvatarOwner::Account("alice".into())), Ok(None));
+}
+
+#[test]
+fn a_delete_cannot_land_between_a_change_being_allowed_and_queued() {
+    let (core, _, kept) = served();
+    let owner = AvatarOwner::Account("alice".into());
+    let avatar = Avatar::from_images(
+        FakeCodec
+            .avatar(b"x", &core.avatar_policy().unwrap().limits)
+            .unwrap(),
+    );
+    std::thread::scope(|t| {
+        let mut deleting = None;
+        let may = || {
+            let deleted = t.spawn(|| core.operator_account_delete("alice").unwrap());
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!deleted.is_finished(), "deleted while a change is decided");
+            deleting = Some(deleted);
+            true
+        };
+        let (store, of) = (kept.clone(), owner.clone());
+        let save = move || store.save(&of, Some(&avatar));
+        let saved = core.avatar_write(vec![MailboxKey::from(&owner)], may, save);
+        assert_eq!(saved, Ok(Some(())));
+        deleting.unwrap().join().unwrap();
+    });
+    crate::rotation::testing::settle(&core);
+    assert_eq!(kept.load(&owner), Ok(None));
+}
+
+#[test]
+fn a_change_behind_a_rotation_that_cannot_land_is_refused_and_stays_unmade() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (core, down, _) = served();
+    let (from, to) = ([4; 32], [5; 32]);
+    let (old, _rx) = join(&core, Who::Guest(Some(from)));
+    let meta = core.set_avatar(old, b"keyed").unwrap();
+    core.end_session(old);
+
+    down.1.store(true, SeqCst);
+    let accounts = core.accounts().unwrap();
+    assert!(accounts.accept_rotation(&from, &to, None, None));
+    assert!(core.rotation_written(&accounts, &from));
+    assert_eq!(core.rotate_committed(&accounts, &from, false), Ok(true));
+    let until = Instant::now() + Duration::from_secs(5);
+    while core.avatar_read(&MailboxKey::Key(to)).is_ok() {
+        assert!(Instant::now() < until, "the job never failed");
+    }
+    let (new, _rx) = join(&core, Who::Guest(Some(to)));
+    assert_eq!(user(&core, new).avatar, None, "not known to be none");
+    assert_eq!(core.set_avatar(new, b"refused"), Err(MediaReject::Busy));
+    assert_eq!(user(&core, new).avatar, None);
+    assert_eq!(core.clear_avatar(new), Err(MediaReject::Busy));
+    let (stale, _rx) = join(&core, Who::Guest(Some(from)));
+    assert_eq!(user(&core, stale).avatar, None, "on its way to another");
+    let (bob, _rx) = join(&core, Who::Account("bob"));
+    core.set_avatar(bob, b"another's").unwrap();
+
+    down.1.store(false, SeqCst);
+    crate::rotation::testing::settle(&core);
+    let (again, _rx) = join(&core, Who::Guest(Some(to)));
+    assert_eq!(user(&core, again).avatar, Some(meta));
+    assert_eq!(user(&core, new).avatar, None, "still not shown it");
+    assert_eq!(core.clear_avatar(new), Ok(true));
+    assert_eq!(user(&core, again).avatar, None);
+    assert_eq!(core.clear_avatar(new), Ok(false));
+}
+
+/// An avatar store running what it is given at its next load.
+struct OnLoad(MemoryAvatars, Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl AvatarStore for OnLoad {
+    fn load(&self, owner: &AvatarOwner) -> Result<Option<Avatar>, StoreError> {
+        let run = self.1.lock().unwrap().take();
+        if let Some(run) = run {
+            run();
+        }
+        self.0.load(owner)
+    }
+    fn save(&self, owner: &AvatarOwner, avatar: Option<&Avatar>) -> Result<(), StoreError> {
+        self.0.save(owner, avatar)
+    }
+    fn by_id(&self, id: &AvatarId) -> Result<Option<Avatar>, StoreError> {
+        self.0.by_id(id)
+    }
+    fn seen(&self, owner: &AvatarOwner, at: SystemTime) -> Result<(), StoreError> {
+        self.0.seen(owner, at)
+    }
+    fn prune_identities(&self, before: SystemTime) -> Result<usize, StoreError> {
+        self.0.prune_identities(before)
+    }
+    fn rotate_identity(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<(), StoreError> {
+        self.0.rotate_identity(from, to)
+    }
+}
+
+#[test]
+fn a_clear_never_reaches_the_next_holder_of_its_uid() {
+    let store = Arc::new(OnLoad(MemoryAvatars::default(), Mutex::default()));
+    let codec = Arc::new(FakeCodec);
+    let policy = AvatarPolicy {
+        set_interval: Duration::ZERO,
+        ..Default::default()
+    };
+    let core = Arc::new(Core::new().with_avatars(store.clone(), codec, policy));
+    let (bob, _rx) = join(&core, Who::Account("bob"));
+    let picture = core.set_avatar(bob, b"bob's").unwrap();
+    let kept = core.avatar_of(bob);
+    let (alice, _rx) = join(&core, Who::Account("alice"));
+    let hers = AvatarOwner::Account("alice".into());
+    store.save(&hers, kept.as_ref()).unwrap();
+
+    // alice's session goes and bob logs in under its uid as the store is
+    // asked for hers.
+    let roster = core.clone();
+    *store.1.lock().unwrap() = Some(Box::new(move || {
+        let mut r = roster.roster.lock().unwrap();
+        let sess = r.users.get_mut(&alice).unwrap();
+        (sess.serial, sess.login) = (sess.serial + 1000, "bob".into());
+        (sess.info.avatar, sess.avatar) = (Some(picture), kept);
+    }));
+    assert_eq!(core.clear_avatar(alice), Err(MediaReject::Generic));
+    assert!(core.avatar_of(alice).is_some(), "the new holder's is shown");
+    let bobs = AvatarOwner::Account("bob".into());
+    assert!(store.load(&bobs).unwrap().is_some(), "and stored");
 }

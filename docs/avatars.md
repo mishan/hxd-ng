@@ -260,4 +260,3 @@ the `media` Cargo feature, which carries the image pipeline.
 - **Moderation.** A moderator cannot yet clear someone else's avatar,
   and an avatar cannot be reported. Both belong with the acts of
   `docs/moderation.md`, audited like the rest.
-- **Account removal** does not yet delete the stored avatar.

@@ -37,11 +37,13 @@ fn keeps_every_outbox_invariant_with_installs_racing() {
     }
 }
 
-/// A store that records what it applied, failing when told to.
+/// A store that records what it applied, failing or cutting its jobs when
+/// told to.
 #[derive(Default)]
 struct Recorder {
     applied: Mutex<Vec<String>>,
     fail: Mutex<u32>,
+    cut: Mutex<u32>,
     marker: Mutex<i64>,
 }
 
@@ -55,6 +57,11 @@ impl JobStore for Recorder {
         if *fail > 0 {
             *fail -= 1;
             return Err(StoreError("down".into()));
+        }
+        let mut cut = self.cut.lock().unwrap();
+        if *cut > 0 {
+            *cut -= 1;
+            return Ok(Applied::More(Told::default()));
         }
         let mut marker = self.marker.lock().unwrap();
         if job.id <= *marker {
@@ -128,6 +135,81 @@ fn a_failing_job_parks_its_own_mailboxes_and_lets_the_rest_through() {
 }
 
 #[test]
+fn what_would_wait_on_a_job_that_failed_is_refused_at_once() {
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(store.clone());
+    w.push_job(purge(1, "a"));
+    w.push_job(purge(2, "c"));
+    let t0 = Instant::now();
+    *store.cut.lock().unwrap() = 1;
+    let cut = Stepped::Job(1, Applied::More(Told::default()));
+    assert_eq!(w.step(t0), cut);
+    let live = outbox.live().unwrap();
+    assert!(w.read_after(&live, &login("a")).is_ok(), "under way");
+    *store.fail.lock().unwrap() = 1;
+    assert_eq!(w.step(t0), Stepped::Failed(1));
+    for held in ["a", "c"] {
+        let refused = w.write(&live, vec![login("b"), login(held)], wrote(held));
+        assert_eq!(refused.err(), Some(Refused::Busy), "{held}");
+        let refused = w.read_after(&live, &login(held));
+        assert_eq!(refused.err(), Some(Refused::Busy), "{held}");
+    }
+    assert!(w.read_after(&live, &login("b")).is_ok());
+    let b = w.write(&live, vec![login("b")], wrote("b")).unwrap();
+    drop(live);
+    assert_eq!(w.step(t0), Stepped::Live);
+    assert_eq!(w.finish(b, Duration::ZERO), Ok(Ok(())));
+    let later = t0 + Duration::from_secs(5);
+    while w.step(later) != Stepped::Idle(None) {}
+    assert_eq!(*store.applied.lock().unwrap(), ["b", "job 1", "job 2"]);
+    let live = outbox.live().unwrap();
+    assert!(w.write(&live, vec![login("a")], wrote("a")).is_ok());
+}
+
+#[test]
+fn a_write_not_begun_in_time_is_never_applied_and_one_begun_is_waited_out() {
+    let store = Arc::new(Recorder::default());
+    let (outbox, w) = outbox(store.clone());
+    let live = outbox.live().unwrap();
+    let late = w.write(&live, vec![login("a")], wrote("late")).unwrap();
+    let behind = w.read_after(&live, &login("a")).unwrap();
+    assert!(!w.read_ready(&behind));
+    // A wait is made holding nothing ranked.
+    drop(live);
+    let short = Duration::from_millis(5);
+    assert_eq!(w.finish(late, short), Err(Refused::Busy));
+    assert!(
+        w.read_ready(&behind),
+        "nothing is left for a read to wait on"
+    );
+    assert_eq!(w.step(Instant::now()), Stepped::Idle(None));
+
+    let (begun, on_begun) = std::sync::mpsc::channel();
+    let (go, on_go) = std::sync::mpsc::channel::<()>();
+    let slow: LiveOp<Recorder> = Box::new(move |_| {
+        begun.send(()).unwrap();
+        on_go.recv().unwrap();
+        Err(StoreError("full".into()))
+    });
+    // The queue's bound is two: the one taken off left its place.
+    let live = outbox.live().unwrap();
+    let slow = w.write(&live, vec![login("a")], slow).unwrap();
+    w.write(&live, vec![login("a")], wrote("next")).unwrap();
+    drop(live);
+    std::thread::scope(|t| {
+        t.spawn(|| while w.step(Instant::now()) != Stepped::Idle(None) {});
+        on_begun.recv().unwrap();
+        let answered = t.spawn(|| w.finish(slow, short));
+        std::thread::sleep(short * 4);
+        let early = answered.is_finished();
+        go.send(()).unwrap();
+        assert!(!early, "answered before it was known");
+        assert_eq!(answered.join().unwrap(), Ok(Err(StoreError("full".into()))));
+    });
+    assert_eq!(*store.applied.lock().unwrap(), ["next"]);
+}
+
+#[test]
 fn live_writes_past_the_bound_are_busy_and_jobs_always_enter() {
     let core = core();
     let store = Arc::new(Recorder::default());
@@ -178,8 +260,8 @@ fn a_read_waits_for_what_is_queued_under_its_mailbox_alone() {
     w.push_job(purge(1, "a"));
     let live = outbox.live().unwrap();
     let (a, b) = (
-        w.read_after(&live, &login("a")),
-        w.read_after(&live, &login("b")),
+        w.read_after(&live, &login("a")).unwrap(),
+        w.read_after(&live, &login("b")).unwrap(),
     );
     drop(live);
     assert!(w.job_names(&login("a")) && !w.job_names(&login("b")));
