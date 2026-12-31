@@ -236,6 +236,7 @@ impl HttpManifestSource {
         }
 
         let client = reqwest::Client::builder()
+            .use_preconfigured_tls(hl_tls::web_client())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(limits.request_timeout)
             .build()

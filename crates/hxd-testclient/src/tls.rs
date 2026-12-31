@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
-use tokio_rustls::rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature};
+use tokio_rustls::rustls::crypto::{verify_tls12_signature, verify_tls13_signature};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 
@@ -16,9 +16,9 @@ pub fn trusting(cert: CertificateDer<'static>) -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(cert).expect("a certificate the store accepts");
     Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        ClientConfig::builder_with_provider(hl_tls::provider())
             .with_safe_default_protocol_versions()
-            .expect("ring supports the default versions")
+            .expect("the provider supports the default versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
@@ -27,11 +27,11 @@ pub fn trusting(cert: CertificateDer<'static>) -> Arc<ClientConfig> {
 /// Trust any certificate at all. For load runs only: the handshake's
 /// cost is what is being measured, not its authentication.
 pub fn any() -> Arc<ClientConfig> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = hl_tls::provider();
     Arc::new(
         ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
-            .expect("ring supports the default versions")
+            .expect("the provider supports the default versions")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
             .with_no_client_auth(),

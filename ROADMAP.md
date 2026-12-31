@@ -385,7 +385,7 @@ fetch a derivative by, and the mhxd importer.
 ## Phase 5 — Hardening and parity extras
 
 - **TLS on the legacy wire — implemented 2026-09.** A dedicated control
-  port (rustls, ring) with the unchanged protocol inside, the same
+  port (rustls) with the unchanged protocol inside, the same
   TLS-from-byte-zero model GtkHx speaks, and a TLS HTXF port one above
   it; sessions on it are marked encrypted. A CA's certificate
   (Let's Encrypt, documented) or, opt-in, a self-signed one made on

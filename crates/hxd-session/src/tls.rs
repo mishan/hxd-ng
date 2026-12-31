@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use sha2::{Digest, Sha256};
-use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::ServerConfig;
@@ -86,10 +85,7 @@ fn load(cert_path: &Path, key_path: &Path) -> Result<Loaded, String> {
     let pem = std::fs::read(key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
     let key = PrivateKeyDer::from_pem_slice(&pem)
         .map_err(|e| format!("{}: no usable PEM private key: {e}", key_path.display()))?;
-    // The provider is named rather than taken from the process default:
-    // more than one is linked into this binary, and rustls refuses to
-    // guess between them.
-    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let config = ServerConfig::builder_with_provider(hl_tls::provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS: {e}"))?
         .with_no_client_auth()

@@ -72,19 +72,8 @@ impl HttpsTransport {
     /// obeys, because a redirect is a way to send our POST somewhere the
     /// destination check already refused.
     pub fn new(timeout: Duration, allow_private: bool) -> Result<Self, String> {
-        let roots = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(HttpsTransport {
-            tls: TlsConnector::from(Arc::new(config)),
+            tls: TlsConnector::from(Arc::new(hl_tls::web_client())),
             timeout,
             allow_private,
         })

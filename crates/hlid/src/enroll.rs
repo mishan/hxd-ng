@@ -214,7 +214,7 @@ fn renewal_is_sane(
 }
 
 fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(timeout).build()
+    crate::registrar::agent_builder().timeout(timeout).build()
 }
 
 /// What discovery says about enrolling here.

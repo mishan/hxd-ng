@@ -19,7 +19,7 @@ ARG DEBIAN_RELEASE=trixie
 
 FROM rust:${RUST_VERSION}-${DEBIAN_RELEASE} AS build
 
-# The voice SFU's DTLS stack reaches aws-lc-sys, which needs cmake.
+# The TLS stack's aws-lc-sys needs cmake on some targets.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake \
     && rm -rf /var/lib/apt/lists/*

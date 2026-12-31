@@ -1,0 +1,19 @@
+[package]
+name = "hl-tls"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "The TLS provider and web client configuration every TLS endpoint here shares"
+publish = false
+
+[dependencies]
+# `prefer-post-quantum` puts X25519MLKEM768 first, so a client sends its
+# key share for it at once rather than after a retry.
+rustls = { version = "0.23", default-features = false, features = [
+    "aws_lc_rs",
+    "prefer-post-quantum",
+    "std",
+    "tls12",
+] }
+webpki-roots = "1"

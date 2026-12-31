@@ -8,6 +8,7 @@
 resolver = "2"
 members = [
     "crates/hl-private-file",
+    "crates/hl-tls",
     "crates/hl-tunnel",
     "crates/hxd-core",
     "crates/hxd-files",
@@ -48,6 +49,7 @@ hl-identity = { git = "https://github.com/mishan/hx-libs.git", rev = "348a7688d9
 
 # Internal.
 hl-private-file = { path = "crates/hl-private-file" }
+hl-tls = { path = "crates/hl-tls" }
 hl-tunnel = { path = "crates/hl-tunnel" }
 hlrelay = { path = "crates/hlrelay" }
 hxd-core = { path = "crates/hxd-core" }

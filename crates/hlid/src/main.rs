@@ -1034,7 +1034,7 @@ fn authenticate_with(
     classic: Option<(&str, &str)>,
     create: bool,
 ) -> R<Value> {
-    let agent = ureq::AgentBuilder::new()
+    let agent = registrar::agent_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build();
     let req = agent.post(&format!("{base}/identity/challenge"));
@@ -1128,7 +1128,7 @@ fn auth_cmd(args: &[String]) -> R<()> {
 fn post_with_token(base: &str, c: &Credentials, path: &str, body: Value) -> R<Value> {
     let token = authenticate(base, c)?;
     let token = token["token"].as_str().ok_or("auth reply had no token")?;
-    let agent = ureq::AgentBuilder::new()
+    let agent = registrar::agent_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build();
     let req = agent
@@ -1158,7 +1158,7 @@ pub(crate) fn put_card(base: &str, a: &Args, card: &[u8]) -> R<()> {
     c.card = card.to_vec();
     let token = authenticate(base, &c)?;
     let token = token["token"].as_str().ok_or("auth reply had no token")?;
-    match ureq::AgentBuilder::new()
+    match registrar::agent_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .put(&format!("{base}/identity/card"))
@@ -1300,7 +1300,7 @@ fn transfer_addr(listener: &tokio::net::TcpListener) -> Option<std::net::SocketA
 
 /// Whether the server's discovery document offers `/htxf`.
 fn discovered_htxf(base: &str) -> bool {
-    ureq::AgentBuilder::new()
+    registrar::agent_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .get(&format!("{base}/.well-known/hotline"))
@@ -1335,7 +1335,8 @@ async fn tunnel_one(
         .map_err(|e| e.to_string())?;
     req.headers_mut()
         .insert("Authorization", format!("Bearer {token}").parse().unwrap());
-    let (ws, _) = tokio_tungstenite::connect_async(req)
+    let tls = tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(hl_tls::web_client()));
+    let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(tls))
         .await
         .map_err(|e| format!("upstream: {e}"))?;
     let (mut ws_tx, mut ws_rx) = ws.split();
