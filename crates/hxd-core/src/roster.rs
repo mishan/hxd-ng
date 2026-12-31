@@ -1365,9 +1365,6 @@ pub(crate) struct UserSession {
     pub(crate) messaging: Option<crate::messaging::SessionState>,
     /// For a guest, who it asked and who let it in.
     pub(crate) guest: crate::messaging::GuestRequests,
-    /// Its account was deleted under it: it writes no relationship again
-    /// ([`Core::staying`]).
-    pub(crate) account_gone: bool,
     /// What a device entry calls it: random, so it says nothing of how
     /// many logins came before it, unique among live sessions, and kept
     /// by a resume or a takeover, which reattach this session.
@@ -2965,7 +2962,6 @@ impl Core {
                 system: info.system,
                 identity: info.identity,
                 proved_late: false,
-                account_gone: false,
                 history_refill: Instant::now(),
                 history_tokens: 10.0,
                 search_refill: Instant::now(),

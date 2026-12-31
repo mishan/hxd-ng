@@ -504,16 +504,6 @@ fn a_change_after_its_account_is_deleted_is_not_left_for_the_next_of_that_login(
     assert_eq!(kept.load(&owner), Ok(None));
 }
 
-/// The one who deletes their own account stays on without it.
-#[test]
-fn a_session_kept_past_its_account_stores_no_avatar() {
-    let (core, _, kept) = served();
-    let (alice, _rx) = join(&core, Who::Account("alice"));
-    core.roster.lock().unwrap().account_gone(alice);
-    assert_eq!(core.set_avatar(alice, b"late"), Err(MediaReject::Generic));
-    assert_eq!(kept.load(&AvatarOwner::Account("alice".into())), Ok(None));
-}
-
 #[test]
 fn a_delete_cannot_land_between_a_change_being_allowed_and_queued() {
     let (core, _, kept) = served();

@@ -536,25 +536,23 @@ impl RosterInner {
         }
     }
 
-    /// `uid`'s account was deleted while it stays for its reply: it takes
-    /// part no more, and writes no relationship again.
-    pub(crate) fn account_gone(&mut self, uid: Uid) {
-        let Some(sess) = self.users.get_mut(&uid) else {
-            return;
-        };
-        sess.account_gone = true;
-        if sess.messaging.take().is_some() {
-            let mailbox = sess.mailbox();
-            self.presence_leave(uid, &mailbox);
-        }
-    }
-
     /// A session taking part has left the roster, or is about to.
     pub(crate) fn presence_leave(&mut self, uid: Uid, of: &Mailbox) {
         let key = Key::of(of);
         if let Some(e) = self.presences.by.get_mut(&key) {
             e.uids.retain(|u| *u != uid);
             self.presence_soon(&key);
+        }
+    }
+
+    /// `uid` takes part no more, though it has yet to leave.
+    pub(crate) fn presence_end(&mut self, uid: Uid) {
+        let Some(sess) = self.users.get_mut(&uid) else {
+            return;
+        };
+        if sess.messaging.take().is_some() {
+            let mailbox = sess.mailbox();
+            self.presence_leave(uid, &mailbox);
         }
     }
 
@@ -750,12 +748,11 @@ impl Core {
         Ok(me)
     }
 
-    /// Refused for a session on its way out, or whose account was deleted
-    /// under it, which acts no more: what it wrote now could land under a
-    /// key its account no longer has.
+    /// Refused for a session on its way out, which acts no more: what it
+    /// wrote now could land under a key its account no longer has.
     pub(crate) fn staying(&self, uid: Uid) -> Result<(), MessagingError> {
         let r = self.roster.lock().unwrap();
-        match r.leaving(uid) || r.users.get(&uid).is_some_and(|s| s.account_gone) {
+        match r.leaving(uid) {
             false => Ok(()),
             true => Err(MessagingError::NotEnabled),
         }
@@ -2338,6 +2335,13 @@ impl RosterInner {
             load.shown = Some(status_text.clone());
         }
         let e = match self.presences.by.entry(key.clone()) {
+            // One whose last session's leaving is yet to be told keeps
+            // only what was told, which the join is told against.
+            std::collections::hash_map::Entry::Occupied(o) if o.get().uids.is_empty() => {
+                let e = o.into_mut();
+                (e.friends, e.told_text, e.status_text) = (friends, shown_text, status_text);
+                e
+            }
             std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => v.insert(Entry {
                 mailbox: load.mailbox.clone(),

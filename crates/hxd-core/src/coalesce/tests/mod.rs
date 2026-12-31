@@ -1347,3 +1347,35 @@ fn each_of_a_persons_devices_is_told_its_own_view_of_the_row_once() {
     );
     assert_eq!(changed(&mut rx1), [(a1, true)], "its own link, once");
 }
+
+/// A person whose account is deleted takes no session of the next one
+/// under its login, though none of its own has gone yet.
+#[test]
+fn a_person_ended_by_a_delete_takes_no_session_of_the_next() {
+    use crate::account_store::{MemoryDb, TxPart};
+    use crate::accounts::{account_parts, row_granting, Accounts};
+    let accounts = Accounts::for_test(std::sync::Arc::new(MemoryDb::new()));
+    let make = || {
+        let mut row = row_granting("carol", chatting());
+        row.extra.insert("personal".into(), true);
+        accounts.put(account_parts("carol", chatting(), None));
+        accounts.put(vec![TxPart::UpdateAccount(row)]);
+    };
+    make();
+    let core = Core::new().with_admin(accounts.clone()).with_coalesce(true);
+    let join = |nick: &str| {
+        let info = AttachInfo {
+            nick: nick.into(),
+            ..login_of(&accounts, "carol")
+        };
+        let (uid, rx) = core.attach(info).unwrap();
+        core.announce(uid);
+        (uid, rx)
+    };
+    let ((old, _a), (second, _b)) = (join("old"), join("old"));
+    assert_eq!(core.roster.lock().unwrap().row_uid(second), old, "a person");
+    core.operator_account_delete("carol").unwrap();
+    make();
+    let (new, _c) = join("new");
+    assert_eq!(core.roster.lock().unwrap().row_uid(new), new);
+}

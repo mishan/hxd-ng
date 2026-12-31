@@ -1412,13 +1412,13 @@ so no core write of a doomed session lands between; the install's
 desk ops are the history job's own, posted there, since AGENTS.md has no
 holder of `pm_reacting` wait on the desk.
 
-A delete by the account's own session (`keep`, which stays for its reply)
-writes nothing more: its session is marked gone at the install. The
-sequence harness's DoomedWrite step registers a device, subscribes,
-posts and sets an avatar from a session of the doomed account, and logs
-in a new one under the same login, at every point of a delete and of a
-rotation, then runs the writers and checks nothing of the old account is
-left and nothing of the new one lost.
+A delete by the account's own session writes nothing more: the install
+ends it with the others, and its connection closes once it has its
+reply. The sequence harness's DoomedWrite step registers a device,
+subscribes, posts and sets an avatar from a session of the doomed
+account, and logs in a new one under the same login, at every point of a
+delete and of a rotation, then runs the writers and checks nothing of
+the old account is left and nothing of the new one lost.
 
 ---
 

@@ -12,7 +12,8 @@
 //! A change reaches the account's sessions at once: what they may do,
 //! their administrator color, and the name of one that may not choose
 //! its own. A deleted account's sessions are disconnected — mhxd's
-//! `kick_transients`, on by default there — all but the deleter's own.
+//! `kick_transients`, on by default there — and, unlike there, so is the
+//! deleter's own, once answered: the login may be another person's next.
 //! An edit made beside the server reaches them on SIGHUP.
 
 use crate::access::bit;
@@ -111,15 +112,6 @@ fn actor(admin: &dyn AccountAdmin, login: &str, need: u8) -> Result<Account, Adm
 enum Editor {
     Session(Uid),
     Operator,
-}
-
-impl Editor {
-    fn session(self) -> Option<Uid> {
-        match self {
-            Editor::Session(uid) => Some(uid),
-            Editor::Operator => None,
-        }
-    }
 }
 
 impl Core {
@@ -475,7 +467,7 @@ impl Core {
     }
 
     /// Delete the account `login` names for session `uid`, and
-    /// disconnect every other session logged in as it.
+    /// disconnect every session logged in as it.
     pub fn account_delete(&self, uid: Uid, login: &str) -> Result<(), AdminError> {
         self.account_delete_by(Editor::Session(uid), login)
     }
@@ -501,7 +493,6 @@ impl Core {
 
     fn account_delete_by(&self, by: Editor, login: &str) -> Result<(), AdminError> {
         let (admin, actor_login) = self.account_editor(by, bit::DELETE_USERS)?;
-        let uid = by.session();
         let _writing = self.begin_account_write();
         let gated = self.gated_roles();
         // One hold from before the account goes until what goes with it
@@ -543,7 +534,7 @@ impl Core {
         // order with it.
         let installed = |account: &Account| {
             self.tell_purged(&told.take());
-            self.end_account(|l| l == account.login, uid);
+            self.end_account(|l| l == account.login);
         };
         if let Some(deleted) = admin.delete_committing(login, &with, &installed) {
             drop((reacting, sends, friends));
@@ -572,7 +563,7 @@ impl Core {
         // whoever is given them next inherits none of it
         // (`docs/private-messages.md` §4).
         if let Some(mailbox) = deleted.take() {
-            self.finish_delete_of(admin, friends, &mailbox, uid);
+            self.finish_delete_of(admin, friends, &mailbox);
         }
         Ok(())
     }
@@ -594,22 +585,21 @@ impl Core {
                 login: account.login.clone(),
                 fingerprint: account.identity.fingerprint,
             };
-            self.finish_delete_of(admin, self.friend_writes(), &mailbox, None);
+            self.finish_delete_of(admin, self.friend_writes(), &mailbox);
         }
     }
 
     /// What goes with the deleted account `of` taken, in order: its
-    /// relationships, its sessions but `keep`, its mail, and last its
+    /// relationships, its sessions, its mail, and last its
     /// listing as unfinished, which stays while any of it fails.
     fn finish_delete_of(
         &self,
         admin: &dyn AccountAdmin,
         friends: crate::messaging::FriendWrites<'_>,
         of: &crate::inbox::Mailbox,
-        keep: Option<Uid>,
     ) {
         let purged = self.purge_relationships(&friends, of);
-        self.end_account(|l| l == of.login, keep);
+        self.end_account(|l| l == of.login);
         drop(friends);
         if let Err(e) = purged {
             tracing::warn!(login = %of.login, "a delete finishes later: {e}");
@@ -723,25 +713,26 @@ impl Core {
         }
         // Each step once for every session together, not once an
         // account: each walks the roster or the rooms.
-        let ended = self.end_account(|l| gone.contains(l), None);
+        let ended = self.end_account(|l| gone.contains(l));
         (self.apply_accounts(|l| accounts.get(l)), ended)
     }
 
-    /// Disconnect every session logged in as a login `gone` names but
-    /// `keep`, which stays connected for its reply, its relationships ended
-    /// with its account.
-    fn end_account(&self, gone: impl Fn(&str) -> bool, keep: Option<Uid>) -> usize {
+    /// Disconnect every session logged in as a login `gone` names. One
+    /// that asked for it is answered first, a connection handling its
+    /// request before its next event. The next account under the login
+    /// may be on before they have closed, and takes nothing of theirs:
+    /// neither their person's row nor their presence.
+    fn end_account(&self, gone: impl Fn(&str) -> bool) -> usize {
         let mut r = self.roster.lock().unwrap();
-        if let Some(keep) = keep.filter(|u| r.users.get(u).is_some_and(|s| gone(&s.login))) {
-            r.account_gone(keep);
-        }
         let ended: Vec<Uid> = r
             .users
             .iter()
-            .filter(|(u, s)| Some(**u) != keep && !s.system && gone(&s.login))
+            .filter(|(_, s)| !s.system && gone(&s.login))
             .map(|(u, _)| *u)
             .collect();
         for target in &ended {
+            r.person_ending(*target);
+            r.presence_end(*target);
             let _ = crate::chat::kick_in(&mut r, *target);
         }
         ended.len()
