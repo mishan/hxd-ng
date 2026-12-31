@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 
 use crate::inbox::StoreError;
 use crate::media::{Canonical, MediaCodec, MediaReject, MediaType};
-use crate::outbox::MailboxKey;
+use crate::outbox::{MailboxKey, StoreQueue};
 use crate::roster::{Uid, UserSession};
 use crate::Core;
 
@@ -257,6 +257,8 @@ pub(crate) struct AvatarState {
     pub(crate) store: Arc<dyn AvatarStore>,
     pub(crate) codec: Arc<dyn MediaCodec>,
     pub(crate) policy: AvatarPolicy,
+    /// Where its writes and reads take their place, once a writer runs.
+    pub(crate) queue: Option<StoreQueue>,
 }
 
 /// Whether `owner` is the owner of `sess`'s avatar: [`owner_of`] without
@@ -332,6 +334,7 @@ impl Core {
             store,
             codec,
             policy,
+            queue: None,
         });
         self
     }

@@ -206,20 +206,20 @@ fn owe_by_methods(s: &Stores, job: &JobSpec) -> Told {
     .unwrap()
 }
 
-fn avatar(n: u8) -> Avatar {
+pub(crate) fn avatar(bytes: &[u8]) -> Avatar {
     Avatar {
         meta: AvatarRef {
-            id: AvatarId([n; 32]),
+            id: AvatarId::of(bytes),
             mime: MediaType::Png,
             width: 1,
             height: 1,
         },
-        bytes: vec![n].into(),
+        bytes: bytes.into(),
         legacy_gif: None,
     }
 }
 
-fn device(owner: &Mailbox, id: &str) -> Device {
+pub(crate) fn device(owner: &Mailbox, id: &str) -> Device {
     Device {
         owner: owner.clone(),
         devid: DeviceId::parse(id).unwrap(),
@@ -295,7 +295,7 @@ pub fn seeded(new: &dyn Fn() -> Stores) -> Stores {
         AvatarOwner::Identity(C),
     ];
     for (n, owner) in owners.into_iter().enumerate() {
-        s.avatars.1.save(&owner, Some(&avatar(n as u8))).unwrap();
+        s.avatars.1.save(&owner, Some(&avatar(&[n as u8]))).unwrap();
     }
     for m in mailboxes() {
         for id in ["phone-install", "tablet-install"] {

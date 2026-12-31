@@ -234,15 +234,7 @@ mod tests {
 
     #[test]
     fn passes_the_job_conformance_suite() {
-        conformance::run(&|| {
-            let s = Arc::new(SqliteStore::in_memory().unwrap());
-            conformance::Stores {
-                history: (s.clone(), s.clone()),
-                news: (s.clone(), s.clone()),
-                avatars: (s.clone(), s.clone()),
-                push: (s.clone(), s),
-            }
-        });
+        conformance::run(&crate::tests::separate);
     }
 
     #[test]

@@ -1,7 +1,10 @@
 use proptest::prelude::*;
 
+use crate::outbox::conformance;
+
 use super::{
-    memory_dumped, run, run_ablated, run_failing_each_call, run_scenarios, Ablated, ABLATIONS,
+    memory_dumped, recreated, run, run_ablated, run_failing_each_call, run_scenarios, Ablated,
+    First, ABLATIONS,
 };
 
 #[test]
@@ -75,6 +78,39 @@ fn check_14_catches_a_links_claim_made_after_its_commit() {
     ablated(Ablated::LinkClaimsAfter);
 }
 
+#[test]
+#[should_panic(expected = "not where the commits put it")]
+fn check_6_catches_a_write_under_the_mailbox_its_session_had() {
+    ablated(Ablated::WriteUnresolved);
+}
+
+#[test]
+#[should_panic(expected = "shows an avatar its account did not set")]
+fn check_6_catches_an_avatar_stored_and_not_shown() {
+    ablated(Ablated::AvatarUnshown);
+}
+
+#[test]
+fn an_account_made_again_before_its_purges_answers_as_another() {
+    for (linked, first) in [false, true]
+        .into_iter()
+        .flat_map(|linked| [(linked, First::Reads), (linked, First::Writes)])
+    {
+        recreated(&memory_dumped, &conformance::memory, linked, first);
+    }
+}
+
+#[test]
+#[should_panic(expected = "answered by what was there before")]
+fn an_account_made_again_catches_a_read_ahead_of_a_purge() {
+    recreated(
+        &memory_dumped,
+        &conformance::memory,
+        false,
+        First::ReadsAhead,
+    );
+}
+
 proptest! {
     // Held after every drawn step, with nothing failing:
     // - check 2, the view is what a fresh load builds;
@@ -87,6 +123,9 @@ proptest! {
     // - check 13, every purge names the account its commit found;
     // - check 14, stored mail is a key's only if its account linked the key
     //   since it was sent or last seen under the bare login, and never left behind by one that links it;
+    // - check 6: every session shows its account's avatar, and at every
+    //   tick and at the end each device and avatar a session stored is
+    //   where the commits since put it;
     // - check 17 at every tick and at the end: no job pending, no owed
     //   work, and a second round of ticks changes and tells nothing.
     // Loosened: none.
