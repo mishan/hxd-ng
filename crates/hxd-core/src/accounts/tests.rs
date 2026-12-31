@@ -1203,22 +1203,26 @@ fn what_linked_accounts_left_under_their_logins_is_claimed_once() {
 
     let news = Arc::new(Down(s.stores.news.0.clone(), true.into()));
     let core = started(&s, &news);
-    let accounts = core.accounts().unwrap();
-    for _ in 0..3 {
-        core.owed_tick();
-    }
     let owed = |store| s.store.jobs(store, 0).unwrap().len();
-    assert_eq!(owed(StoreName::News), CLAIMS, "one batch, while it fails");
-    assert_eq!(held(&carol), left);
-
-    // Between the batches, and before a restart: zed's key given up.
+    let one_batch = |core: &crate::Core| {
+        for _ in 0..3 {
+            core.owed_tick();
+        }
+        assert_eq!(owed(StoreName::News), CLAIMS, "one batch, while it fails");
+        assert_eq!(held(&carol), left);
+    };
+    one_batch(&core);
+    // Between the batches: zed's key given up, and a restart.
     core.account_unlink(&key(901), None).unwrap();
-    news.1.store(false, SeqCst);
-    settle(&core);
     drop(core);
     let core = started(&s, &news);
+    one_batch(&core);
+    news.1.store(false, SeqCst);
+    settle(&core);
     core.owed_tick();
     settle(&core);
+    // The last of the many, bob and carol.
+    assert_eq!(owed(StoreName::News), CLAIMS + 3, "each once");
     assert_eq!(held(&alice), none);
     assert_eq!(held(&Mailbox::identified("alice", key(902))), was);
     assert_eq!(held(&carol), none);
@@ -1226,7 +1230,7 @@ fn what_linked_accounts_left_under_their_logins_is_claimed_once() {
     assert!(held(&carols).iter().all(|h| !h.is_empty()));
     assert!(!held(&zed)[1].is_empty(), "the login's own");
     let made = of.map(owed);
-    drop((core, accounts));
+    drop(core);
     let core = started(&s, &news);
     for _ in 0..3 {
         core.owed_tick();

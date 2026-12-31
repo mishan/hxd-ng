@@ -252,16 +252,14 @@ fn a_link_waits_for_a_reaction_being_queued() {
     assert!(s.holds(&Mailbox::identified("alice", K), line));
 }
 
-/// A purge by login names the account's mailbox now, though sessions its
-/// link ended are still closing.
+/// A purge by login names the account's mailbox now, though a session its
+/// link ended is still closing.
 #[test]
 fn a_purge_by_login_takes_what_a_link_moved() {
     let s = server();
     let line = said(&s.core, s.login("bob"), "one");
-    let ended: Vec<Uid> = (0..8).map(|_| s.login("alice")).collect();
-    (s.core.react(ended[0], 0, line, &thumbs(), true)).unwrap();
+    (s.core.react(s.login("alice"), 0, line, &thumbs(), true)).unwrap();
     s.link("alice", K);
-    s.login("alice");
     let who = PersonRef::Login("alice".into());
     (s.core
         .purge_sender(Actor::Operator, &who, Duration::MAX, "spam"))

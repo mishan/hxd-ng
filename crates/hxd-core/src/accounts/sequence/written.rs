@@ -315,6 +315,7 @@ impl Run {
             Some(act) => {
                 let core = self.core.clone();
                 let storing = sent;
+                let of = core.mailbox_now(uid).expect("a session of the login");
                 let parked = self.queued.arm("queued");
                 std::thread::scope(|t| {
                     let sending = t.spawn(|| send(&core, uid, sent));
@@ -333,8 +334,8 @@ impl Run {
                     let sent = sending.join().expect("the write");
                     // A reaction's place is at the desk, where a job ahead of
                     // it may fail yet.
-                    if let (true, Err(_), Sent::Reaction(line)) = (self.injected(), &sent, storing)
-                    {
+                    let held_back = self.injected() && self.core.desk_holds_back(&of);
+                    if let (true, Err(_), Sent::Reaction(line)) = (held_back, &sent, storing) {
                         let mut written = self.planned.written.lock().unwrap();
                         (written.reactions).retain(|(_, l)| *l != line.to_string());
                         return Err(format!("{sent:?}"));
