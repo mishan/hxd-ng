@@ -263,9 +263,9 @@ impl PushStore for Revoking {
         self.store.store.device_identities()
     }
 
-    fn devices_purge(&self, of: &Mailbox) -> Result<Vec<Device>, StoreError> {
-        let names = vec![of.into()];
-        let of = of.clone();
+    fn devices_purge(&self, of: &[Mailbox]) -> Result<Vec<Device>, StoreError> {
+        let names = of.iter().map(MailboxKey::from).collect();
+        let of = of.to_vec();
         self.store.write(names, move |s| s.devices_purge(&of))
     }
 

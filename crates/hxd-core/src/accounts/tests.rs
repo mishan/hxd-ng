@@ -1159,7 +1159,13 @@ fn a_link_and_a_login_claim_what_the_separate_stores_keep() {
         let s = served();
         match emptied {
             Some(StoreName::News) => drop(s.stores.news.1.subs_purge(&bare).unwrap()),
-            Some(_) => drop(s.stores.push.1.devices_purge(&bare).unwrap()),
+            Some(_) => drop(
+                s.stores
+                    .push
+                    .1
+                    .devices_purge(std::slice::from_ref(&bare))
+                    .unwrap(),
+            ),
             None => {}
         }
         let core = crate::Core::new()

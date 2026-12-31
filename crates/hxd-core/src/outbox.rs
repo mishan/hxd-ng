@@ -423,10 +423,8 @@ impl Owes for dyn PushStore {
         let devices = match job.kind {
             // What a session under no key registered is the account's too.
             JobKind::Purge => {
-                let mut gone = self.devices_purge(&job.mailbox())?;
                 let bare = Mailbox::login(job.login().unwrap_or_default());
-                gone.extend(self.devices_purge(&bare)?);
-                gone
+                self.devices_purge(&[job.mailbox(), bare])?
             }
             JobKind::Claim => self.devices_claim(job.login().unwrap_or_default(), &from)?,
             JobKind::Rotate => self.devices_rotate(&from, &to)?,

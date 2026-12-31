@@ -291,7 +291,7 @@ fn linking_claims_and_deleting_purges(s: &dyn PushStore) {
     );
 
     assert_eq!(
-        s.devices_purge(&Mailbox::identified("bob", fp()))
+        s.devices_purge(&[Mailbox::identified("bob", fp())])
             .unwrap()
             .len(),
         2
@@ -643,12 +643,21 @@ fn taking_all_of_one_kind_leaves_the_other(s: &dyn PushStore) {
         CAP,
     )
     .unwrap();
-    assert_eq!(s.devices_purge(&by_fp).unwrap().len(), 1);
+    assert_eq!(
+        s.devices_purge(std::slice::from_ref(&by_fp)).unwrap().len(),
+        1
+    );
     assert_eq!(
         s.devices(&bob(), t(104)).unwrap().len(),
         1,
         "nor is the identity's purge the login's"
     );
+    let theirs = device(by_fp.clone(), "phone-install", "https://a.example/1", 105);
+    s.register(&theirs, CAP).unwrap();
+    assert_eq!(s.devices_purge(&[by_fp.clone(), bob()]).unwrap().len(), 2);
+    for of in [&by_fp, &bob()] {
+        assert!(s.devices(of, t(106)).unwrap().is_empty());
+    }
 }
 
 fn claiming_touches_only_that_login(s: &dyn PushStore) {

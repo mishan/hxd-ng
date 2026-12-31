@@ -340,8 +340,11 @@ impl PushStore for SqliteStore {
             .collect())
     }
 
-    fn devices_purge(&self, of: &Mailbox) -> Result<Vec<Device>, StoreError> {
-        self.unregister_all(of)
+    fn devices_purge(&self, of: &[Mailbox]) -> Result<Vec<Device>, StoreError> {
+        self.with_tx(|tx| {
+            let gone: Result<Vec<_>, _> = of.iter().map(|m| devices_purge_in(tx, m)).collect();
+            Ok(gone?.concat())
+        })
     }
 
     fn set_delivery_point(

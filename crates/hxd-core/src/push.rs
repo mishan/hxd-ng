@@ -305,8 +305,9 @@ pub trait PushStore: Send + Sync + 'static {
     fn device_identities(&self) -> Result<Vec<[u8; 32]>, StoreError>;
 
     /// An account went: take its devices with it, so a later holder of
-    /// the freed login inherits nobody's phone.
-    fn devices_purge(&self, of: &Mailbox) -> Result<Vec<Device>, StoreError>;
+    /// the freed login inherits nobody's phone. Every mailbox of `of` in
+    /// one operation.
+    fn devices_purge(&self, of: &[Mailbox]) -> Result<Vec<Device>, StoreError>;
 
     /// Record the delivery point a sidecar named this row's subscription
     /// by, **only while the row still holds that subscription**, and
@@ -616,7 +617,7 @@ impl crate::roster::Core {
         let Some(store) = self.devices.as_ref() else {
             return true;
         };
-        match store.devices_purge(of) {
+        match store.devices_purge(std::slice::from_ref(of)) {
             Ok(taken) => self.devices_changed(false, &taken),
             Err(e) => {
                 tracing::warn!("push: purging {}'s devices: {e}", of.login);
@@ -1351,7 +1352,8 @@ mod tests {
             let core = core.clone();
             move || core.push_register(uid, registration([14; 32]))
         });
-        let queued = || core.devices.as_ref().unwrap().waiting() > 0;
+        // Behind the lift's own retry.
+        let queued = || core.devices.as_ref().unwrap().waiting() == 2;
         while !queued() && !again.is_finished() && Instant::now() < until {
             std::thread::yield_now();
         }
