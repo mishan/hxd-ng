@@ -6,6 +6,7 @@ use super::*;
 use crate::account_store::{failing::Failing, AccountStore, AnchorRow, MemoryDb};
 use crate::accounts::account_parts;
 use crate::inbox::MessageStore;
+use crate::outbox::{JobKind, StoreName};
 use crate::relationships::RelationshipStore;
 
 fn key(n: u8) -> Key {
@@ -687,22 +688,19 @@ fn a_block_of_an_account_outlasts_its_keys_rotation() {
     }
 }
 
-/// A rotation moves nothing while a deleted account's purge still names a
-/// key of it, which would take what it moved in.
+/// A rotation of a deleted account's key moves at once, its jobs behind
+/// the purges that name the key.
 #[test]
-fn a_rotation_waits_for_a_purge_that_names_its_keys() {
+fn a_rotation_waits_for_no_purge_and_queues_behind_it() {
     let w = moving(1);
     w.core.operator_account_delete("alice").unwrap();
     assert!(w.accept(1, 2, None));
-    w.moved().unwrap_err();
-    assert_eq!(w.state(), RotationState::Pending);
-    let owed: Vec<_> = (crate::outbox::StoreName::ALL.iter())
-        .flat_map(|s| w.db.jobs(*s, 0).unwrap())
-        .map(|r| TxPart::JobDone(r.job.id))
-        .collect();
-    assert!(!owed.is_empty());
-    w.accounts.put(owed);
     assert_eq!(w.moved(), Ok(true));
+    for s in StoreName::ALL {
+        let jobs = w.db.jobs(s, 0).unwrap();
+        let kinds: Vec<_> = jobs.iter().map(|r| (r.job.spec.kind(), r.done)).collect();
+        assert_eq!(kinds, [(JobKind::Purge, false), (JobKind::Rotate, false)]);
+    }
 }
 
 /// What was owed because nobody linked either key is moot once the commit

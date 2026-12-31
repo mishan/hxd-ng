@@ -271,7 +271,6 @@ enum Step {
     Restart,
     /// The separate stores' writers record every job undone done, as
     /// they do for a store a server does not keep: the run keeps none.
-    /// Until then a deleted account's login and key are held.
     Tick,
     RemoveByKey,
     /// The messaging bit lost, or given back.
@@ -543,8 +542,6 @@ struct Run {
     /// again after a delete.
     deleted: [bool; 2],
     recreated: [bool; 2],
-    /// The mailbox of each party whose delete's jobs are not yet done.
-    finishing: [Option<Mailbox>; 2],
     /// Whether the step deleted an account that linked its identity,
     /// purging the pair's rows in its commit.
     purged_linked: bool,
@@ -818,7 +815,6 @@ impl Run {
             root,
             deleted: [false; 2],
             recreated: [false; 2],
-            finishing: [None, None],
             purged_linked: false,
             fills: crowd != 0,
             filled_with: CROWDED,
@@ -883,38 +879,6 @@ impl Run {
             parts: vec![TxPart::Settle(ids.clone())],
         };
         !ids.is_empty() && self.accounts.commit(&tx).is_ok()
-    }
-
-    /// While the delete of the account whose mailbox was `m` has jobs
-    /// undone, its login is refused to a new account and its key to a
-    /// link, a new identity's account and a rotation, each as busy.
-    fn held_from_reuse(&self, m: &Mailbox) {
-        let busy = |what: &str, r: Result<(), String>| {
-            assert!(
-                r.as_ref().is_err_and(|e| e.contains("busy")),
-                "{what} of {m:?} while its delete is unfinished: {r:?}"
-            );
-        };
-        let edit = crate::AccountEdit {
-            login: m.login.clone(),
-            ..crate::AccountEdit::default()
-        };
-        let made = self.accounts.write_account(&edit, &|_, _| Ok(()));
-        busy(
-            "a new account",
-            made.map(drop).map_err(|e| format!("{e:?}")),
-        );
-        let Some(fp) = m.fingerprint else {
-            return;
-        };
-        let linked = self.accounts.link_identity("root", &fp, &|| Ok(()));
-        busy("a link", linked.map(drop).map_err(|e| format!("{e:?}")));
-        let none = AccessBits::empty();
-        let made = (self.accounts).find_or_create_linked("x", "X", &fp, none, &|| Ok(()));
-        busy(
-            "an identity's account",
-            made.map(drop).map_err(|e| format!("{e:?}")),
-        );
     }
 
     /// What the run starts from, as its sessions see it.
@@ -1339,14 +1303,7 @@ impl Run {
                 self.sign_in_again(p);
                 true
             }
-            // Its login is held until its delete is finished.
-            Step::Relink if self.deleted[p] => {
-                if let Some(m) = self.finishing[p].clone() {
-                    self.held_from_reuse(&m);
-                    return false;
-                }
-                self.recreate(p)
-            }
+            Step::Relink if self.deleted[p] => self.recreate(p),
             Step::Delete { own } => {
                 let by = if own { uid } else { self.root };
                 self.delete(p, by)
@@ -1997,15 +1954,11 @@ impl Run {
         self.deleted[p] = true;
         self.recreated[p] = false;
         self.offers[p] = None;
-        // Its rows go in its commit; its login and key are held until its
-        // jobs are done.
         self.purged(p, &m);
         if m.fingerprint.is_some() {
             self.holds = [false; 2];
             self.purged_linked = true;
         }
-        self.finishing[p] = Some(m);
-        self.finished();
         // Its sessions' connections close, the deleter's after its reply.
         self.fail.fail_nth(0);
         for slot in 0..3 {
@@ -2102,27 +2055,6 @@ impl Run {
         })
     }
 
-    /// Each delete finished since last asked held to the two-party check,
-    /// its holds gone with it but an unlinked identity's, which are the
-    /// identity's.
-    fn finished(&mut self) {
-        for (q, login) in LOGINS.iter().enumerate() {
-            let Some(m) = self.finishing[q].clone() else {
-                continue;
-            };
-            let jobs = StoreName::ALL.map(|s| self.db.jobs(s, 0).unwrap());
-            let undone = jobs.iter().flatten().filter(|r| !r.done);
-            if undone
-                .into_iter()
-                .any(|r| r.job.spec.login() == Some(*login))
-            {
-                continue;
-            }
-            self.purged(q, &m);
-            self.finishing[q] = None;
-        }
-    }
-
     /// `p`'s account made again under its login after a delete, linking
     /// the same identity, as an operator would and its owner then.
     /// Whether it was made.
@@ -2138,7 +2070,7 @@ impl Run {
         if made.is_err() && self.db_fail.failed() {
             return false;
         }
-        made.expect("its login given again once its delete is finished");
+        made.expect("its login given again");
         self.deleted[p] = false;
         self.recreated[p] = true;
         if self.relink(p, &fp) {
@@ -2149,17 +2081,14 @@ impl Run {
     }
 
     /// What a party whose account was made again holds that no tick may
-    /// take: its own record, and its blocks either way unless the other
-    /// party's delete of a linked account is unfinished, since that takes
-    /// them with the rows naming it.
+    /// take: its own record, and its blocks either way.
     fn reused(&self) -> Vec<String> {
         (0..2)
             .filter(|q| self.recreated[*q])
             .map(|q| {
                 let (me, them) = (self.mailbox(q), self.mailbox(1 - q));
-                let blocks = (!self.purging(1 - q)).then(|| {
-                    [(&me, &them), (&them, &me)].map(|(x, y)| self.store.is_blocked(x, y).unwrap())
-                });
+                let blocks =
+                    [(&me, &them), (&them, &me)].map(|(x, y)| self.store.is_blocked(x, y).unwrap());
                 format!("{blocks:?} {:?}", self.store.account(&me).unwrap())
             })
             .collect()
@@ -2373,7 +2302,6 @@ impl Run {
         self.retired(orphaned);
         let retiring =
             (orphaned.iter().flatten()).any(|t| secs(*t) + RETENTION <= self.core.clock.unix());
-        self.finished();
         // An account that linked nothing leaves the identity's rows, so
         // its purge ends nothing of the pair.
         let purging = self.purged_linked;
@@ -2645,7 +2573,6 @@ impl Run {
         }
         self.withdrawn = withdrawn;
         self.quiescent(&what);
-        self.finished();
         self.ended_owed(&what, &owed);
         self.legal(&what);
         // A blocker's own client knows what its block ended, and a request
@@ -2957,21 +2884,6 @@ impl Run {
         }
         let listed: Vec<[u8; 32]> = self.floors.keys().copied().collect();
         self.db_fail.fail_nth(0);
-        // What is undone is only the jobs of the deletes left unfinished,
-        // and of links and rotations, which owe the core nothing.
-        let jobs = StoreName::ALL.map(|s| self.db.jobs(s, 0).unwrap());
-        for r in jobs.iter().flatten().filter(|r| !r.done) {
-            if r.job.spec.kind() != crate::outbox::JobKind::Purge {
-                continue;
-            }
-            let login = r.job.spec.login();
-            let of = |q: usize| self.finishing[q].as_ref().map(|m| m.login.as_str());
-            assert!(
-                (0..2).any(|q| of(q).is_some() && of(q) == login),
-                "converging with {:?} undone and no delete unfinished",
-                r.job
-            );
-        }
         self.settle_jobs();
         for _ in 0..8 {
             let reused = self.reused();
@@ -2980,12 +2892,6 @@ impl Run {
             self.core.reconcile_due(listed.iter().copied());
             assert_eq!(self.reused(), reused, "converging took a new account's");
         }
-        self.finished();
-        assert_eq!(
-            self.finishing,
-            [None, None],
-            "converged with a delete unfinished"
-        );
         let (owed, unwritten) = (self.store.owed().unwrap(), self.core.owed_unwritten());
         assert!(
             owed.is_empty() && unwritten.is_empty(),
@@ -3103,27 +3009,16 @@ impl Run {
         }
     }
 
-    /// Each party's blocks, and a linked party's own record, but a party
-    /// whose delete a tick may finish, and the blocks of the other, which
-    /// that delete takes with the rows naming it if it linked its identity.
+    /// Each party's blocks, and a linked party's own record.
     fn kept(&self) -> Vec<String> {
         (0..2)
-            .filter(|q| self.finishing[*q].is_none())
             .map(|q| {
                 let m = self.mailbox(q);
                 let record = self.linked(q).then(|| self.store.account(&m).unwrap());
-                let blocks = (!self.purging(1 - q)).then(|| self.store.blocked(&m).unwrap());
+                let blocks = self.store.blocked(&m).unwrap();
                 format!("{blocks:?} {record:?}")
             })
             .collect()
-    }
-
-    /// Whether `q` has a delete under way that takes its identity's rows:
-    /// one that linked nothing leaves them.
-    fn purging(&self, q: usize) -> bool {
-        self.finishing[q]
-            .as_ref()
-            .is_some_and(|m| m.fingerprint.is_some())
     }
 
     /// Every presentation between any key of either party and any of the

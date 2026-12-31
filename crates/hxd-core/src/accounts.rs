@@ -9,10 +9,9 @@
 //! was decided on as expectations, in the outbox's commit sequence, and
 //! installed (§5.3): the view swapped for one with what the commit read
 //! back. Telling the sessions stays the caller's, as it is for every
-//! backend. A delete is one commit with its jobs, and its login and key
-//! are held from a new account or link until those jobs are done (§4.4).
+//! backend. A delete is one commit with its jobs (§4.4).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -28,7 +27,7 @@ use crate::account_store::{
 use crate::admin::EVERYONE;
 use crate::inbox::{Mailbox, StoreError};
 use crate::instrument::{TimedGuard, TimedMutex};
-use crate::outbox::{owed, Act, Job, JobKind, JobQueue, MailboxKey, Outbox, StoreName};
+use crate::outbox::{owed, Act, Job, JobQueue, Outbox, StoreName};
 use crate::relationships::{Part, Report};
 use crate::roster::AttachRefused;
 use crate::{
@@ -240,10 +239,6 @@ pub struct Accounts {
     unwritten: Mutex<rotations::Unwritten>,
     /// The logins whose secret did not open, said once a run each.
     unopened: Mutex<HashSet<String>>,
-    /// Every login and key a purge job not yet done names, and perhaps
-    /// some whose jobs are done since: read again from the store before
-    /// one is refused.
-    held: Mutex<BTreeSet<MailboxKey>>,
     /// Where a test holds a delete, a read of an account or the roles, or
     /// a lookup by login, for what lands beside it.
     #[cfg(any(test, feature = "test-support"))]
@@ -256,17 +251,6 @@ pub struct Accounts {
 pub fn purged_with(of: &Mailbox) -> Vec<Mailbox> {
     let bare = of.fingerprint.map(|_| Mailbox::login(of.login.clone()));
     std::iter::once(of.clone()).chain(bare).collect()
-}
-
-/// What the purge jobs `store` holds undone name.
-fn purges_owed(store: &dyn AccountStore) -> Result<BTreeSet<MailboxKey>, StoreError> {
-    let mut names = BTreeSet::new();
-    for s in StoreName::ALL {
-        let owed = (store.jobs(s, 0)?.into_iter())
-            .filter(|r| !r.done && r.job.spec.kind() == JobKind::Purge);
-        names.extend(owed.flat_map(|r| r.job.spec.names()));
-    }
-    Ok(names)
 }
 
 impl Accounts {
@@ -300,7 +284,6 @@ impl Accounts {
             return Ok(LinkOutcome::Taken(other));
         }
         self.linkable(fingerprint).map_err(auth_failed)?;
-        (self.not_held(MailboxKey::Key(*fingerprint))).map_err(auth_failed)?;
         let login = &entry.stored.row.login;
         let mut parts = with(login)?;
         parts.push(link::link(login, *fingerprint));
@@ -358,7 +341,6 @@ impl Accounts {
             return Ok((existing, false));
         }
         self.linkable(fingerprint).map_err(auth_failed)?;
-        (self.not_held(MailboxKey::Key(*fingerprint))).map_err(auth_failed)?;
         let base: String = (proposed.to_ascii_lowercase().chars())
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
             .take(24)
@@ -377,7 +359,6 @@ impl Accounts {
                 && !resolve::is_reserved_login(&l)
                 && self.reserved.as_ref() != Some(&l)
                 && !view.accounts.contains_key(&l)
-                && !(self.holds(MailboxKey::Login(l.clone()))).map_err(auth_failed)?
             {
                 free = Some(l);
                 break;
@@ -437,10 +418,6 @@ impl Accounts {
         // A role deleted while the password hashed is dropped, as one
         // missing when the file was read is; the caller reports either.
         row.roles.retain(|r| view.stored_roles.contains_key(r));
-        let keys = fingerprint.map(MailboxKey::Key);
-        for name in std::iter::once(MailboxKey::Login(login.clone())).chain(keys) {
-            self.not_held(name).map_err(admin_failed)?;
-        }
         let mut expect = vec![Expect::Absent(login.clone())];
         let mut parts = vec![TxPart::CreateAccount(row, SystemTime::now())];
         parts.extend(password);
@@ -486,7 +463,6 @@ impl Accounts {
         }
         let queues = StoreName::ALL.map(|s| Arc::new(NoJobs(s)) as Arc<dyn JobQueue>);
         Ok(Accounts {
-            held: Mutex::new(purges_owed(&*store)?),
             store,
             outbox: RwLock::new(Arc::new(Outbox::new(queues.into()))),
             view: RwLock::new(Arc::new(view)),
@@ -639,31 +615,6 @@ impl Accounts {
             then(c);
         });
         Ok(committed)
-    }
-
-    /// Whether a purge job not yet done names `name`, under a write's
-    /// hold: a delete adds to what is held under it, and only a job's
-    /// `JobDone` takes away.
-    fn holds(&self, name: MailboxKey) -> Result<bool, StoreError> {
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if !held.contains(&name) {
-            return Ok(false);
-        }
-        *held = purges_owed(&*self.store)?;
-        Ok(held.contains(&name))
-    }
-
-    /// Refused as busy while a purge job naming `name` is undone: until
-    /// the separate stores' writes queue behind their jobs (slice 6), an
-    /// account made or linked under it would be given what the purge has
-    /// not yet taken, or lose what it writes before the purge runs.
-    fn not_held(&self, name: MailboxKey) -> Result<(), StoreError> {
-        match self.holds(name.clone())? {
-            true => Err(StoreError(format!(
-                "busy: {name:?} waits for a deleted account's purge"
-            ))),
-            false => Ok(()),
-        }
     }
 
     /// Refused where no account may come to link `key`: one that has rotated
@@ -1057,9 +1008,6 @@ impl AccountAdmin for Accounts {
         let view = self.view();
         let stored = view.accounts.get(&login).map(|e| &e.stored);
         let existing = view.accounts.get(&login).map(|e| &e.account);
-        if stored.is_none() {
-            (self.not_held(MailboxKey::Login(login.clone()))).map_err(admin_failed)?;
-        }
         let mut row = stored.map_or_else(
             || AccountRow {
                 login: login.clone(),
@@ -1248,11 +1196,6 @@ impl AccountAdmin for Accounts {
                 parts.push(TxPart::Purge(of));
             }
             parts.extend(with(account)?);
-            // Held before the commit: one that fails leaves only what the
-            // next refusal reads again.
-            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            held.extend(jobs.iter().flat_map(|j| j.names()));
-            drop(held);
             parts.extend(jobs.into_iter().map(TxPart::Job));
             let expect = vec![Expect::Generation(login.clone(), entry.stored.generation)];
             let tx = StoreTx { expect, parts };

@@ -2601,9 +2601,8 @@ impl IdentityState {
     }
 
     /// The core's owed work ([`hxd_core::Core::owed_tick`]), then every
-    /// rotation whose moves have not all landed, so that one an
-    /// unfinished delete held up lands once the delete is finished. Store
-    /// work, so called off the reactor.
+    /// rotation whose moves have not all landed. Store work, so called
+    /// off the reactor.
     pub fn owed_tick(&self) {
         self.core.owed_tick();
         if let Some(anchors) = &self.anchors {
@@ -3601,7 +3600,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rotation_an_unfinished_delete_held_up_is_finished_by_the_owed_tick() {
+    fn a_rotation_onto_a_deleted_accounts_key_waits_for_no_purge() {
         use hxd_core::account_store::AccountStore;
         let (a, b) = (Fingerprint([1; 32]), Fingerprint([2; 32]));
         let db = Arc::new(MemoryDb::new());
@@ -3645,17 +3644,16 @@ mod tests {
             .accept_rotation(&a.0, &b.0, None, None));
         st.finish_rotations(None, false);
         let linking = || accounts.find_by_fingerprint(&b.0).unwrap().map(|x| x.login);
-        assert_eq!(linking(), None, "held by the delete");
+        assert_eq!(linking().as_deref(), Some("alice"));
         let purges = || accounts.undone_jobs(&hxd_core::outbox::StoreName::ALL);
         assert!(purges() > 0, "its purges owed");
-        // Ticked until it lands: the writers finish the jobs a tick
-        // hands them on threads of their own.
+        // The writers finish the jobs a tick hands them on threads of
+        // their own.
         let until = Instant::now() + Duration::from_secs(10);
-        while (linking().is_none() || purges() > 0) && Instant::now() < until {
+        while purges() > 0 && Instant::now() < until {
             st.owed_tick();
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(linking().as_deref(), Some("alice"), "landed by the tick");
         assert_eq!(purges(), 0, "its purges done, and the rotation's jobs");
     }
 

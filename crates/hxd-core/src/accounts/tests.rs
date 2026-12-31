@@ -626,65 +626,42 @@ fn a_delete_refused_or_failed_at_any_store_call_writes_nothing_and_tells_nobody(
     }
 }
 
-fn busy<E: std::fmt::Debug>(r: &Result<impl std::fmt::Debug, E>) -> bool {
-    matches!(r, Err(e) if format!("{e:?}").contains("busy"))
-}
-
-/// A deleted account's login and key are held from a new account, a
-/// link, an identity's new account and a rotation into it while a purge job
-/// naming them is undone, and given back as the last of them is done,
-/// another delete's held still.
+/// A deleted account's login and key are free as its delete is answered.
 #[test]
-fn a_deleted_accounts_login_and_key_are_held_until_its_purges_are_done() {
-    let (store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
-    let ok = |_: &Account| Ok(());
-    a.delete_account("linked", &ok).unwrap();
-    a.delete_account("carol", &ok).unwrap();
-    let pending = |login: &str| -> Vec<i64> {
-        (StoreName::ALL.iter())
-            .flat_map(|n| store.jobs(*n, 0).unwrap())
-            .filter(|r| !r.done && r.job.spec.login() == Some(login))
-            .map(|r| r.job.id)
-            .collect()
-    };
-    let create = |login: &str| {
-        let edit = crate::AccountEdit {
-            login: login.into(),
-            password: Some(PW.into()),
-            ..crate::AccountEdit::default()
-        };
-        a.write_account(&edit, &|_, _| Ok(()))
-    };
+fn a_deleted_accounts_login_and_key_are_free_before_its_purges_are_done() {
     let none = AccessBits::empty();
-    let made = a.find_or_create_linked("linked", "L", &[5; 32], none, &|| Ok(()));
-    assert_eq!(
-        made.unwrap().0.login,
-        "linked-2",
-        "a held login is passed over"
-    );
-    let jobs = pending("linked");
-    assert_eq!(jobs.len(), StoreName::ALL.len());
-    for (n, id) in jobs.iter().enumerate() {
-        assert!(busy(&create("linked")), "job {n}: a new account");
-        let link = a.link_identity("alice", &[1; 32], &|| Ok(()));
-        assert!(busy(&link), "job {n}: a link");
-        let made = a.find_or_create_linked("x", "X", &[1; 32], none, &|| Ok(()));
-        assert!(busy(&made), "job {n}: an identity's account");
-        assert!(
-            busy(&a.rotate_with(&[5; 32], &[1; 32], &|_| Ok(Vec::new()), &|| Ok(()), &|_| {})),
-            "job {n}: a rotation"
-        );
-        let done = StoreTx {
-            expect: Vec::new(),
-            parts: vec![TxPart::JobDone(*id)],
-        };
-        store.commit(&done).unwrap();
+    type Act<'a> = (&'a str, &'a dyn Fn(&Accounts));
+    let acts: [Act; 4] = [
+        ("a new account", &|a| {
+            let edit = crate::AccountEdit {
+                login: "linked".into(),
+                password: Some(PW.into()),
+                ..crate::AccountEdit::default()
+            };
+            a.write_account(&edit, &|_, _| Ok(())).unwrap();
+        }),
+        ("a link", &|a| {
+            let link = a.link_identity("alice", &[1; 32], &|| Ok(()));
+            assert!(matches!(link, Ok(LinkOutcome::Linked(_))), "{link:?}");
+        }),
+        ("an identity's account", &|a| {
+            let made = a.find_or_create_linked("linked", "L", &[1; 32], none, &|| Ok(()));
+            assert_eq!(made.unwrap().0.login, "linked");
+        }),
+        ("an import", &|a| {
+            let row = row_granting("linked", none);
+            let prepared = a.prepare_import(row, Some(PW), Some([1; 32])).unwrap();
+            let made = a.import_with(prepared, false, &|_| Ok(Vec::new()), &|_| {});
+            assert_eq!(made.unwrap().unwrap().login, "linked");
+        }),
+    ];
+    for (what, act) in acts {
+        let (_store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
+        a.delete_account("linked", &|_| Ok(())).unwrap();
+        assert_eq!(a.undone_jobs(&StoreName::ALL), 4, "{what}");
+        act(&a);
+        assert!(a.view_is_loaded(), "{what}");
     }
-    create("linked").unwrap();
-    let link = a.link_identity("alice", &[1; 32], &|| Ok(()));
-    assert!(matches!(link, Ok(LinkOutcome::Linked(_))), "{link:?}");
-    assert!(busy(&create("carol")), "another delete's jobs undone");
-    assert!(a.view_is_loaded());
 }
 
 /// A store whose commit of a delete lands and whose process then dies

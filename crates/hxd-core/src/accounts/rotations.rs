@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, MutexGuard};
 use std::time::SystemTime;
 
-use super::{link, owed, Accounts, Act, Installed, MailboxKey, View};
+use super::{link, owed, Accounts, Act, Installed, View};
 use crate::account_store::{Expect, RotationChange, RotationRow, RotationState, StoreTx, TxPart};
 use crate::inbox::{Mailbox, StoreError};
 use crate::Core;
@@ -499,11 +499,6 @@ impl Accounts {
         installed: Installed<'_>,
     ) -> Result<Option<Option<String>>, StoreError> {
         let writing = self.writing()?;
-        // A purge owed either key would look for rows the rotation moved
-        // out, or take rows it moved in.
-        for key in [from, to] {
-            self.not_held(MailboxKey::Key(*key))?;
-        }
         let view = self.view();
         let linking = view.by_fp.get(from).and_then(|l| view.accounts.get(l));
         let other = view.by_fp.get(to);

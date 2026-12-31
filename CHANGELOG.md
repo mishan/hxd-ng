@@ -727,28 +727,17 @@ as AGENTS.md's "Releasing" describes it.
   is now read in step with those changes and held until the message or
   reaction is told, so it arrives before the friendship ends or not at
   all.
-- Deleting an account (the classic user editor, ng `account_delete`)
-  now moves its file aside to `<login>.toml.deleting`, then removes its
-  friendships, requests, blocks and holds, ends its sessions and takes
-  its mail, and only then removes the file aside. A delete is refused,
-  with nothing changed, only before the move: where the actor may not
-  delete it or the accounts directory does not let the file be moved.
-  Once moved, the delete is made and answered done on both wires: the
-  account is gone and cannot log in, and what a failing store left of
-  it is finished at the next start or by the minute's owed-work tick.
-  Until then no account can be made under its login, none linked to the
-  identity it named, and no rotation of that identity moves. A delete
-  used to remove the file first and owe the purge to a later tick, which
-  a new account given the same login could meet and lose its own rows
-  to. An act by another user that found the account just before it
-  went no longer writes a row naming it.
-
-- A delete whose reactions the chat log fails to forget stays
-  unfinished for the owed-work tick, as it does when its mail or
-  relationships fail; its file aside used to go while its reactions
-  stayed. And a rotation an unfinished delete held back is finished by
-  the tick once the delete is, where it used to wait for a restart or
-  the successor's next login.
+- Deleting an account now takes it with its mail, friendships, requests,
+  blocks and holds in one commit: refused or failed, nothing changed;
+  answered done, all of it is gone. Its news subscriptions, avatar, push
+  devices and chat reactions go right after, tried again until they do
+  where their store fails. The login can be given to a new account, and
+  its identity linked or rotated, at once: what the new account does is
+  kept, and it is given none of the old one's subscriptions, devices,
+  avatar or reactions. A delete used to remove the account first and owe
+  the purge to a later tick, which a new account given the same login
+  could meet and lose its own rows to. An act by another user that found
+  the account just before it went no longer writes a row naming it.
 
 - Deleting the account you are logged in as now disconnects you once it
   is answered. That session used to stay connected, and where the login

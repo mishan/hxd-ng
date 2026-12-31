@@ -373,9 +373,11 @@ impl Core {
         let read = self.avatar_read(&MailboxKey::from(&owner));
         let avatar = match read.and_then(|()| state.store.load(&owner)) {
             Ok(avatar) => avatar,
+            // Shown none: what it has may be a change made for the account
+            // that had the login before.
             Err(e) => {
                 tracing::warn!(target: "avatar", uid, "load: {e}");
-                return None;
+                None
             }
         };
         let has = avatar.is_some().then(|| (state.store.clone(), owner));

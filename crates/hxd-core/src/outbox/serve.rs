@@ -8,7 +8,7 @@
 //! writes and keyed reads take their places on their writers
 //! ([`StoreQueue`]); the history store's take theirs at the desk.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::account_store::AccountStore;
 use crate::inbox::{Mailbox, StoreError};
-use crate::reaction::{Live, Owe, Poster};
+use crate::reaction::{reactor_key, Live, Owe, Poster};
 use crate::Core;
 
 /// How many live writes may wait on a writer.
@@ -384,6 +384,18 @@ impl Core {
     pub(crate) fn desk_holds_back(&self, of: &Mailbox) -> bool {
         (self.writers.as_ref())
             .is_some_and(|w| w.history.writer.holds_back(&[MailboxKey::from(of)]))
+    }
+
+    /// At the desk: the reactors whose reactions a purge still owed takes,
+    /// which are not those of an account made since under the name.
+    pub(crate) fn desk_purging(&self) -> HashSet<String> {
+        let purged = (self.writers.as_ref()).map(|w| w.history.writer.names_of_purges());
+        (purged.into_iter().flatten())
+            .map(|name| match name {
+                MailboxKey::Login(login) => reactor_key(&Mailbox::login(login)),
+                MailboxKey::Key(key) => reactor_key(&Mailbox::identified("", key)),
+            })
+            .collect()
     }
 
     /// Wait for a read of `of`'s own reactions to have its place, behind

@@ -1157,13 +1157,9 @@ impl Run {
                 }
                 other => Err(e(&other.map(|_| "not linked"))),
             },
-            // A login whose purges wait is passed over for one near it,
-            // which is none of the run's.
-            Act::CreateLinked
-                if !self.links(who)
-                    && (self.accounts.lookup(login).is_ok()
-                        || self.accounts.undone_jobs(&StoreName::ALL) > 0) =>
-            {
+            // A taken login is passed over for one near it, which is none
+            // of the run's.
+            Act::CreateLinked if !self.links(who) && self.accounts.lookup(login).is_ok() => {
                 Err("not free".into())
             }
             Act::CreateLinked => {
@@ -1480,7 +1476,6 @@ impl Run {
         let hour = Duration::from_secs(3600);
         let later = Instant::now() + hour;
         self.core.clock.advance(hour);
-        // A rotation a purge held up moves once the purge is done.
         self.tick(later);
         self.move_rotations();
         self.tick(later);
@@ -1895,8 +1890,8 @@ const FOLLOW: u32 = 29;
 const REACT: u32 = 30;
 
 /// The fixed scenarios every store runs, by name: a login racing each
-/// act, by password and by key; a delete, its login
-/// refused until its purges are done and made again after; a restart
+/// act, by password and by key; a deleted login
+/// made again before its purges; a restart
 /// between a delete and its purges; a block racing a delete; a role
 /// written and deleted under its holders; a password changed, the old
 /// one refused; pronouns inside their interval and past it; a key given
@@ -1939,13 +1934,28 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
         ],
     ),
     (
-        "a delete made again once its purges are done",
+        "a login made again before its purges, twice",
         &[
+            (step(WRITE, 2, 0), OK),
+            (step(FOLLOW, 2, 0), OK),
+            (step(REACT, 2, 0), OK),
             (step(DELETE, 2, 0), OK),
-            (step(EDIT, 2, 1), Err("waits for a deleted account's purge")),
-            (step(TICK, 1, 0), OK),
             (step(EDIT, 2, 1), OK),
+            (step(PASSWORD, 2, 1), OK),
             (step(LOGIN, 2, 0), OK),
+            (step(WRITE, 2, 0), OK),
+            (step(FOLLOW, 2, 0), OK),
+            (step(REACT, 2, 0), OK),
+            (step(DELETE, 2, 0), OK),
+            (step(EDIT, 2, 1), OK),
+            (step(PASSWORD, 2, 1), OK),
+            (step(LINK, 2, 0), OK),
+            (step(LOGIN, 2, 0), OK),
+            (step(WRITE, 2, 0), OK),
+            (step(FOLLOW, 2, 0), OK),
+            (step(REACT, 2, 0), OK),
+            (step(RESTART, 2, 0), OK),
+            (step(TICK, 1, 0), OK),
         ],
     ),
     (
@@ -2103,10 +2113,14 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
         &[
             (step(DELETE, 2, 0), OK),
             (step(ROTATE, 2, 0), OK),
-            (step(CREATE_LINKED, 2, 0), Err("not free")),
-            (step(TICK, 1, 0), OK),
-            (step(CREATE_LINKED, 2, 0), OK),
+            (step(IMPORT_LINKED, 2, 0), OK),
+            (step(LOGIN, 2, 0), OK),
+            (step(WRITE, 2, 0), OK),
+            (step(FOLLOW, 2, 0), OK),
+            (step(REACT, 2, 0), OK),
+            (step(ROTATE, 2, 0), OK),
             (step(SEND, 2, 0), OK),
+            (step(TICK, 1, 0), OK),
         ],
     ),
     (
@@ -2184,14 +2198,10 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
         &[
             (step(CREATE_LINKED, 2, 0), OK),
             (step(DELETE, 2, 0), OK),
-            (step(CREATE_LINKED, 2, 0), Err("not free")),
-            (step(IMPORT_LINKED, 2, 0), Err("purge")),
-            (step(TICK, 1, 0), OK),
             (step(CREATE_LINKED, 2, 0), OK),
             (step(SEND, 2, 0), OK),
             (step(UNLINK, 2, 0), Err("not unlinked")),
             (step(DELETE, 2, 0), OK),
-            (step(TICK, 1, 0), OK),
             (step(IMPORT_LINKED, 2, 0), OK),
             (step(LOGIN, 2, 0), OK),
             (step(SEND, 2, 0), OK),
