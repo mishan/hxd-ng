@@ -5053,6 +5053,12 @@ fn a_drain_for_a_session_gone_meanwhile_keeps_what_it_took() {
     assert_eq!(im_reactions(&drain(&mut rb)).concat().len(), 1);
 }
 
+/// The history store's claim job for `linked`.
+fn claim(linked: &Mailbox) -> crate::outbox::JobSpec {
+    let fp = linked.fingerprint.unwrap();
+    crate::outbox::JobSpec::claim(StoreName::History, &linked.login, fp)
+}
+
 /// A reactor given a new key while its drain judged the relationship
 /// under the old one is not known to be gone: what it reacted waits for
 /// the next drain rather than being given up.
@@ -5060,12 +5066,9 @@ fn a_drain_for_a_session_gone_meanwhile_keeps_what_it_took() {
 fn a_drain_keeps_what_a_rekeyed_reactor_reacted() {
     let (s, _, b, mut rb) = waiting_for_bob();
     let bob = Mailbox::login("bob");
-    let (bare, linked) = (
-        Mailbox::login("alice"),
-        Mailbox::identified("alice", [5; 32]),
-    );
+    let linked = Mailbox::identified("alice", [5; 32]);
     s.core.im_reactions_drain(b, &bob, |_| {
-        s.core.rekey_reactions(&bare, &linked);
+        s.core.follow_job(claim(&linked));
         Ok(None)
     });
     assert!(im_reactions(&drain(&mut rb)).is_empty());
@@ -5081,7 +5084,7 @@ fn a_drain_keeps_what_waited_for_a_rekeyed_recipient() {
     let (s, _, b, mut rb) = waiting_for_bob();
     let (bare, linked) = (Mailbox::login("bob"), Mailbox::identified("bob", [6; 32]));
     s.core.im_reactions_drain(b, &bare, |_| {
-        s.core.rekey_reactions(&bare, &linked);
+        s.core.follow_job(claim(&linked));
         Ok(None)
     });
     assert!(im_reactions(&drain(&mut rb)).is_empty());
@@ -5095,12 +5098,9 @@ fn a_drain_keeps_what_waited_for_a_rekeyed_recipient() {
 fn a_drain_replays_a_rekey_then_a_deletion_in_order() {
     let (s, _, b, mut rb) = waiting_for_bob();
     let bob = Mailbox::login("bob");
-    let (bare, linked) = (
-        Mailbox::login("alice"),
-        Mailbox::identified("alice", [5; 32]),
-    );
+    let linked = Mailbox::identified("alice", [5; 32]);
     s.core.im_reactions_drain(b, &bob, |_| {
-        s.core.rekey_reactions(&bare, &linked);
+        s.core.follow_job(claim(&linked));
         s.core.forget_waiting_reactions(&linked);
         Ok(Some(false))
     });

@@ -587,31 +587,6 @@ impl crate::roster::Core {
         Ok(sess.info.transport.identity.clone())
     }
 
-    /// What `login`'s devices registered before it linked `fingerprint`
-    /// brought to the key, where it still links it.
-    pub(crate) fn devices_claim(&self, login: &str, fingerprint: &[u8; 32]) {
-        let Some(store) = self.devices.as_ref() else {
-            return;
-        };
-        let (login, fp) = (login.to_owned(), *fingerprint);
-        let claimed = store.store.write_if(|| {
-            let linked = self.admin.as_ref().map(|a| a.key_of(&login));
-            if linked.is_some_and(|key| key != Some(Some(fp))) {
-                return None;
-            }
-            let names = vec![MailboxKey::Login(login.clone()), MailboxKey::Key(fp)];
-            let of = login.clone();
-            Some((names, move |s: &dyn PushStore| s.devices_claim(&of, &fp)))
-        });
-        match claimed {
-            Ok(taken) => {
-                let taken = taken.unwrap_or_default();
-                self.devices_changed(!taken.is_empty(), &taken);
-            }
-            Err(e) => tracing::warn!("push: claiming {login}'s devices: {e}"),
-        }
-    }
-
     /// Whether it was done.
     pub(crate) fn devices_purge(&self, of: &Mailbox) -> bool {
         let Some(store) = self.devices.as_ref() else {
@@ -989,11 +964,6 @@ mod tests {
         let (uid, _rx) = attach(&core, Some(tag([10; 32])));
         assert_eq!(register(&core, uid), Err(PushError::NoSession));
         assert!(devices.device_identities().unwrap().is_empty());
-        devices
-            .register(&device(bare.clone(), "bobs-phone!!"), 8)
-            .unwrap();
-        core.devices_claim("bob", &K);
-        assert_eq!(devices.devices(&bare, SystemTime::now()).unwrap().len(), 1);
     }
 
     /// Whoever writes or reads, a gateway too: but a revoked key's rows are
@@ -1584,7 +1554,6 @@ mod tests {
     #[test]
     fn without_a_registry_the_obligations_are_no_ops() {
         let core = serving(Core::new(), &Arc::default(), Default::default());
-        core.devices_claim("alice", &[7; 32]);
         rotate(&core, &[7; 32], &[8; 32]);
         core.inbox_purge(&Mailbox::login("alice"));
         assert_eq!(core.sweep_devices(), 0);

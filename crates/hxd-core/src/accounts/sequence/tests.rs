@@ -4,7 +4,7 @@ use crate::outbox::conformance;
 
 use super::{
     memory_dumped, recreated, run, run_ablated, run_failing_each_call, run_scenarios, step,
-    Ablated, First, ABLATIONS, FOLLOW,
+    Ablated, First, ABLATIONS, FOLLOW, REACT,
 };
 
 #[test]
@@ -88,6 +88,13 @@ fn check_6_catches_a_write_under_the_mailbox_its_session_had() {
 #[should_panic(expected = "follows is not where the commits put it")]
 fn check_6_catches_a_follow_under_the_mailbox_its_session_had() {
     let steps = [step(FOLLOW, 1, 2)];
+    run_ablated(&memory_dumped, &steps, Ablated::WriteUnresolved);
+}
+
+#[test]
+#[should_panic(expected = "reacted to is not where the commits put it")]
+fn check_6_catches_a_reaction_under_the_mailbox_its_session_had() {
+    let steps = [step(REACT, 1, 2)];
     run_ablated(&memory_dumped, &steps, Ablated::WriteUnresolved);
 }
 

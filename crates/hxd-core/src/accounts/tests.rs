@@ -1139,85 +1139,122 @@ fn the_operator_links_an_account_that_may_not_link_itself() {
     assert!(matches!(link(true), LinkOutcome::Linked(_)));
 }
 
-/// What the stores apart from the core file keep under the bare login goes
-/// to the key with a link, and with a login where more was left since;
-/// none does once the key is given up. A login with nothing to claim waits
-/// for no hold.
+/// The separate stores' jobs of these tests, given a core of its own over
+/// `s`'s accounts, as a server starts one.
+fn started(s: &Served, down: &Arc<crate::rotation::testing::Down>) -> crate::Core {
+    let stores = crate::outbox::JobStores {
+        history: Some(s.stores.history.0.clone()),
+        news: Some(down.clone()),
+        push: Some(s.stores.push.0.clone()),
+        ..Default::default()
+    };
+    let core = (crate::Core::new())
+        .with_history(s.stores.history.1.clone(), Default::default())
+        .with_relationships(s.relationships.clone())
+        .with_admin(Accounts::for_test(s.store.clone()))
+        .with_job_writers(s.store.clone(), stores);
+    let accounts = core.accounts().unwrap();
+    accounts
+        .install_through(core.job_outbox().unwrap())
+        .unwrap();
+    core
+}
+
+/// What an account linked before its link owed the separate stores its
+/// claim left under its bare login goes to its key once the server starts,
+/// a batch at a time, each after the one before it is done; a login's own
+/// after it gave its key up stays its own; and none is owed twice.
 #[test]
-fn a_link_and_a_login_claim_what_the_separate_stores_keep() {
+fn what_linked_accounts_left_under_their_logins_is_claimed_once() {
+    use crate::linking::CLAIMS;
+    use crate::rotation::testing::{settle, Down};
+    use std::sync::atomic::Ordering::SeqCst;
+    let of = [StoreName::History, StoreName::News, StoreName::Push];
+    let s = served();
+    let key = |n: usize| {
+        std::array::from_fn(|i| {
+            if i == 0 {
+                100
+            } else {
+                (n >> (8 * (i % 2))) as u8
+            }
+        })
+    };
+    // Alice in the first batch, carol and zed in the second.
+    let mut linked: Vec<(String, [u8; 32])> =
+        (0..CLAIMS).map(|n| (format!("b{n:03}"), key(n))).collect();
+    linked.push(("carol".into(), key(900)));
+    linked.push(("zed".into(), key(901)));
+    for (login, fp) in &linked {
+        s.accounts
+            .put(super::account_parts(login, AccessBits::empty(), Some(*fp)));
+    }
+    s.accounts.put(vec![link::link("alice", key(902))]);
+    let zed = Mailbox::login("zed");
+    let carols = s.stores.news.1.subscriptions(&Mailbox::login("carol"));
+    let general = carols.unwrap()[0].scope;
+    (s.stores.news.1.subscribe(&zed, general, 16, UNIX_EPOCH)).unwrap();
+    let held = |m: &Mailbox| of.map(|store| conformance::held(&s.stores, store, m));
+    let none = of.map(|_| String::new());
+    let (alice, carol) = (Mailbox::login("alice"), Mailbox::login("carol"));
+    let was = held(&alice);
+    assert!(was.iter().all(|h| !h.is_empty()), "{was:?}");
+    let left = held(&carol);
+
+    let news = Arc::new(Down(s.stores.news.0.clone(), true.into()));
+    let core = started(&s, &news);
+    let accounts = core.accounts().unwrap();
+    for _ in 0..3 {
+        core.owed_tick();
+    }
+    let owed = |store| s.store.jobs(store, 0).unwrap().len();
+    assert_eq!(owed(StoreName::News), CLAIMS, "one batch, while it fails");
+    assert_eq!(held(&carol), left);
+
+    // Between the batches, and before a restart: zed's key given up.
+    core.account_unlink(&key(901), None).unwrap();
+    news.1.store(false, SeqCst);
+    settle(&core);
+    drop(core);
+    let core = started(&s, &news);
+    core.owed_tick();
+    settle(&core);
+    assert_eq!(held(&alice), none);
+    assert_eq!(held(&Mailbox::identified("alice", key(902))), was);
+    assert_eq!(held(&carol), none);
+    let carols = Mailbox::identified("carol", key(900));
+    assert!(held(&carols).iter().all(|h| !h.is_empty()));
+    assert!(!held(&zed)[1].is_empty(), "the login's own");
+    let made = of.map(owed);
+    drop((core, accounts));
+    let core = started(&s, &news);
+    for _ in 0..3 {
+        core.owed_tick();
+        settle(&core);
+    }
+    assert_eq!(of.map(owed), made, "owed once");
+}
+
+/// What the separate stores keep under the bare login goes to the key with
+/// a link, and stays with it once the key is given up.
+#[test]
+fn a_link_claims_what_the_separate_stores_keep() {
+    use crate::rotation::testing::{settle, Down};
     const K: [u8; 32] = [7; 32];
     let of = [StoreName::History, StoreName::News, StoreName::Push];
     let (bare, keyed) = (Mailbox::login("alice"), Mailbox::identified("alice", K));
-    // By a link, or by a login with rows in both stores it asks, or in one.
-    for (links, emptied) in [
-        (true, None),
-        (false, None),
-        (false, Some(StoreName::News)),
-        (false, Some(StoreName::Push)),
-    ] {
-        let s = served();
-        match emptied {
-            Some(StoreName::News) => drop(
-                s.stores
-                    .news
-                    .1
-                    .subs_purge(std::slice::from_ref(&bare))
-                    .unwrap(),
-            ),
-            Some(_) => drop(
-                s.stores
-                    .push
-                    .1
-                    .devices_purge(std::slice::from_ref(&bare))
-                    .unwrap(),
-            ),
-            None => {}
-        }
-        let core = crate::Core::new()
-            .with_admin(s.accounts.clone())
-            .with_inbox(
-                s.store.inbox.clone(),
-                s.accounts.clone(),
-                Default::default(),
-            )
-            .with_relationships(s.relationships.clone())
-            .with_history(s.stores.history.1.clone(), Default::default())
-            .with_news(s.stores.news.1.clone(), Default::default())
-            .with_devices(s.stores.push.1.clone());
-        let stores = crate::outbox::JobStores {
-            news: Some(s.stores.news.0.clone()),
-            push: Some(s.stores.push.0.clone()),
-            ..Default::default()
-        };
-        let core = core.with_job_writers(s.store.clone(), stores);
-        (s.accounts.install_through(core.job_outbox().unwrap())).unwrap();
-        let held = |m: &Mailbox| of.map(|store| conformance::held(&s.stores, store, m));
-        let (was, none) = (held(&bare), of.map(|_| String::new()));
-        let kept = |i: usize| emptied != Some(of[i]);
-        assert!((0..3).all(|i| was[i].is_empty() != kept(i)), "{was:?}");
-        core.claim_at_login("alice", &K).unwrap();
-        assert_eq!(held(&bare), was, "a key the account does not link");
-
-        if links {
-            core.account_link("alice", &K, false).unwrap();
-            crate::rotation::testing::settle(&core);
-        } else {
-            s.accounts.put(vec![link::link("alice", K)]);
-            core.claim_at_login("alice", &K).unwrap();
-        }
-        assert_eq!(held(&bare), none, "links {links}, {emptied:?}");
-        assert_eq!(held(&keyed), was, "links {links}, {emptied:?}");
-
-        std::thread::scope(|t| {
-            let _writing = core.friend_writes();
-            let claim = t.spawn(|| core.claim_at_login("alice", &K));
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !claim.is_finished() {
-                assert!(std::time::Instant::now() < until, "a hold for nothing");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-        });
-    }
+    let s = served();
+    let core = started(&s, &Arc::new(Down(s.stores.news.0.clone(), false.into())));
+    let held = |m: &Mailbox| of.map(|store| conformance::held(&s.stores, store, m));
+    let was = held(&bare);
+    assert!(was.iter().all(|h| !h.is_empty()), "{was:?}");
+    core.account_link("alice", &K, false).unwrap();
+    settle(&core);
+    assert_eq!(held(&bare), of.map(|_| String::new()));
+    assert_eq!(held(&keyed), was);
+    core.account_unlink(&K, None).unwrap();
+    settle(&core);
+    assert_eq!(held(&keyed), was);
 }
 
 /// Mail to a login whose key changes as it is sent is judged for the

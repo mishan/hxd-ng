@@ -47,14 +47,15 @@ use crate::account::{
 };
 use crate::account_store::failing::Failing as AccountsFailing;
 use crate::account_store::{
-    link, password, AccountStore, Committed, RotationState, Snapshot, StoreTx, TxPart,
+    link, password, AccountStore, Committed, MetaKey, RotationState, Snapshot, StoreTx,
+    StoredAccount, TxPart,
 };
 use crate::accounts::Accounts;
 use crate::admin::WriteMode;
 use crate::inbox::Mailbox;
 use crate::inbox::StoreError;
 use crate::outbox::{
-    conformance, owed, Applied, Job, JobKind, JobRow, JobStore, Outbox, StoreName, Writer,
+    conformance, owed, Applied, Job, JobKind, JobRow, JobStore, StoreName, Writer,
 };
 use crate::relationships::failing::{Failing as RelationshipsFailing, Park};
 use crate::roster::{AttachInfo, Event, Uid};
@@ -145,11 +146,22 @@ impl AccountStore for JobsHeld {
             let (was, is) = (before.accounts.get(login), after.accounts.get(login));
             let fits = match job.kind() {
                 JobKind::Purge => is.is_none() && was.is_some_and(|a| a.fingerprint == job.fp()),
-                // Of a store whose live writes queue behind it.
+                // By the link, or once for a link made before it owed any.
                 JobKind::Claim => {
-                    matches!(job.store(), StoreName::News | StoreName::Push)
-                        && was.is_some_and(|a| a.fingerprint != job.fp())
-                        && is.is_some_and(|a| a.fingerprint == job.fp())
+                    let links =
+                        |a: Option<&StoredAccount>| a.is_some_and(|a| a.fingerprint == job.fp());
+                    let once = !before.meta.contains_key(MetaKey::ClaimsOwed.as_str())
+                        && after.meta.contains_key(MetaKey::ClaimsOwed.as_str());
+                    if once && links(is) {
+                        self.written
+                            .lock()
+                            .unwrap()
+                            .claimed(login, job.fp().unwrap());
+                    }
+                    job.store() != StoreName::Avatars
+                        && links(is)
+                        && was.is_some()
+                        && (once || !links(was))
                 }
                 // The link and the row moved in the commit that owes it.
                 JobKind::Rotate => {
@@ -242,6 +254,8 @@ pub enum Row {
     Avatar,
     /// A category followed.
     Follow,
+    /// A reaction to a line of the lobby's.
+    Reaction,
 }
 
 /// What lands between a login's read of its account and its attach.
@@ -314,8 +328,9 @@ impl Step {
             23 | 24 => Step::Act(Act::Link),
             25 | 26 => Step::Login { right: true },
             27 => Step::Act(Act::Rotate { taken: v % 4 == 3 }),
-            k @ 28..=29 => Step::Write {
+            k @ 28..=30 => Step::Write {
                 row: match (k, v % 2) {
+                    (30, _) => Row::Reaction,
                     (29, _) => Row::Follow,
                     (_, 1) => Row::Avatar,
                     _ => Row::Device,
@@ -377,8 +392,11 @@ pub struct Ran {
     /// shows held to the one its account set.
     pub written: usize,
     pub followed: usize,
-    /// Reads of what its own account follows, answered to a session.
+    pub reacted: usize,
+    /// Reads of what its own account follows, and of its reactions,
+    /// answered to a session.
     pub reads: usize,
+    pub own: usize,
     pub overtaken: usize,
     pub shown: usize,
     pub told: usize,
@@ -413,7 +431,9 @@ impl Ran {
         self.waited += o.waited;
         self.written += o.written;
         self.followed += o.followed;
+        self.reacted += o.reacted;
         self.reads += o.reads;
+        self.own += o.own;
         self.overtaken += o.overtaken;
         self.shown += o.shown;
         self.told += o.told;
@@ -460,7 +480,9 @@ impl Ran {
             later_job,
             written,
             followed,
+            reacted,
             reads,
+            own,
             overtaken,
             shown,
             keys,
@@ -491,7 +513,9 @@ impl Ran {
                 later_job,
                 written,
                 followed,
+                reacted,
                 reads,
+                own,
                 overtaken,
                 shown,
                 keys,
@@ -587,7 +611,8 @@ pub struct Run {
     queued: Arc<Park>,
     /// How many live writes were made, each its own row.
     writes: usize,
-    writers: Vec<Arc<Writer<dyn JobStore>>>,
+    /// In the order of [`StoreName::ALL`].
+    writers: [Arc<Writer<dyn JobStore>>; 4],
     accounts: Arc<Accounts>,
     core: Arc<Core>,
     sessions: Vec<Session>,
@@ -646,7 +671,9 @@ impl Run {
         for (login, pw) in LOGINS.iter().zip(&passwords) {
             let mut row = AccountRow {
                 login: (*login).into(),
-                access: [(bit::READ_NEWS, true)].into(),
+                access: [bit::READ_NEWS, bit::READ_CHAT, bit::SEND_CHAT]
+                    .map(|b| (b, true))
+                    .into(),
                 ..AccountRow::default()
             };
             match *login {
@@ -710,7 +737,7 @@ impl Run {
             jobs_plan,
             queued: Arc::default(),
             writes: 0,
-            writers: Vec::new(),
+            writers: StoreName::ALL.map(|s| Writer::new(s, None, 1, 1)),
             sessions: Vec::new(),
             passwords,
             keys: KEYS,
@@ -738,15 +765,8 @@ impl Run {
             crate::outbox::replay(&*self.db, Some(&**target), *name, 16)
                 .map_err(|e| format!("replaying {name:?}: {e}"))?;
         }
-        self.writers = (targets.into_iter())
-            .map(|(name, target)| Writer::new(name, Some(target), 64, 16))
-            .collect();
-        let queues = (self.writers.iter())
-            .map(|w| w.clone() as Arc<dyn crate::outbox::JobQueue>)
-            .collect();
+        self.writers = targets.map(|(name, target)| Writer::new(name, Some(target), 64, 16));
         self.accounts = Accounts::for_test(self.db.clone());
-        let outbox = Arc::new(Outbox::new(queues));
-        (self.accounts).install_through(outbox.clone()).unwrap();
         let mut core = Core::new()
             .with_inbox(
                 self.stores.inbox.clone(),
@@ -756,12 +776,12 @@ impl Run {
             .with_relationships(self.fail.clone())
             .with_admin(self.accounts.clone());
         core = written::attach_stores(core, &self.jobs).with_writers_by_hand(
-            &outbox,
-            &self.writers[1],
-            &self.writers[2],
-            &self.writers[3],
+            self.db.clone(),
+            &self.writers,
             &self.queued,
         );
+        let outbox = core.job_outbox().unwrap();
+        self.accounts.install_through(outbox).unwrap();
         core.roster.lock().unwrap().clock = clock.clone();
         core.clock = clock;
         self.core = Arc::new(core);
@@ -1438,7 +1458,8 @@ impl Run {
             Ablated::WriterStopped => 3,
             _ => 4,
         };
-        for w in &self.writers[..stepped] {
+        // The history store's is stepped at the desk, by the owed tick.
+        for w in &self.writers[1..stepped] {
             while !matches!(
                 w.step(now),
                 crate::outbox::Stepped::Idle(_) | crate::outbox::Stepped::Failed(_)
@@ -1871,6 +1892,7 @@ const SEND_RACING: u32 = 22;
 const ROTATE: u32 = 27;
 const WRITE: u32 = 28;
 const FOLLOW: u32 = 29;
+const REACT: u32 = 30;
 
 /// The fixed scenarios every store runs, by name: a login racing each
 /// act, by password and by key; a delete, its login
@@ -2133,6 +2155,27 @@ pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
             (step(TICK, 1, 0), OK),
             (step(LOGIN, 1, 0), OK),
             (step(FOLLOW, 1, 8), OK),
+            (step(TICK, 1, 0), OK),
+        ],
+    ),
+    (
+        "reactions made beside each act",
+        &[
+            (step(REACT, 1, 0), OK),
+            (step(REACT, 1, 2), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(REACT, 1, 0), OK),
+            (step(REACT, 1, 4), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(REACT, 1, 0), OK),
+            (step(LINK, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(REACT, 1, 6), OK),
+            (step(RESTART, 1, 0), OK),
+            (step(REACT, 2, 6), OK),
+            (step(TICK, 1, 0), OK),
+            (step(LOGIN, 1, 0), OK),
+            (step(REACT, 1, 8), OK),
             (step(TICK, 1, 0), OK),
         ],
     ),

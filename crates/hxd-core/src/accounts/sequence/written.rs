@@ -6,7 +6,7 @@
 //! category followed goes the same way, but to a rotation's successor. An
 //! avatar is its login's until the account goes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -16,11 +16,13 @@ use crate::account::AuthBackend;
 use crate::account_store::{RotationState, Snapshot};
 use crate::accounts::account_parts;
 use crate::avatar::{AvatarImages, AvatarLimits, AvatarOwner, AvatarPolicy};
+use crate::history::{HistoryPolicy, LineId};
 use crate::inbox::Mailbox;
 use crate::media::{Canonical, MediaCodec, MediaReject, MediaType};
 use crate::news::{NewNode, NewsError, NewsPolicy, NodeKind, NotifyPolicy, SubScope, Subscription};
 use crate::outbox::{conformance, MailboxKey, StoreName};
 use crate::push::{Device, DeviceId, PushPolicy, Registration};
+use crate::reaction::{ReactionKey, ReactionPolicy, Reactions};
 use crate::roster::Uid;
 use crate::Core;
 
@@ -30,6 +32,8 @@ pub(super) struct Written {
     /// By the mailbox it is under: one device may be under several.
     devices: BTreeSet<(MailboxKey, String)>,
     follows: BTreeSet<(MailboxKey, String)>,
+    /// The lines reacted to.
+    reactions: BTreeSet<(MailboxKey, String)>,
     /// The scopes the run made to be followed.
     ours: BTreeSet<String>,
     /// Each login's, as the bytes it was given as.
@@ -39,6 +43,20 @@ pub(super) struct Written {
 }
 
 impl Written {
+    /// What sessions of `login`'s left under it before a link that owed no
+    /// claim, `fp`'s.
+    pub(super) fn claimed(&mut self, login: &str, fp: [u8; 32]) {
+        let (bare, key) = (MailboxKey::Login(login.into()), MailboxKey::Key(fp));
+        for rows in self.keyed() {
+            rekey(rows, &bare, &key);
+        }
+    }
+
+    /// The rows a link moves and a delete takes.
+    fn keyed(&mut self) -> [&mut BTreeSet<(MailboxKey, String)>; 3] {
+        [&mut self.devices, &mut self.follows, &mut self.reactions]
+    }
+
     /// A commit's change of the accounts, its mailboxes' rows with it.
     pub(super) fn follow(&mut self, before: &Snapshot, after: &Snapshot) {
         for (login, now) in &after.accounts {
@@ -50,16 +68,14 @@ impl Written {
             match (was.fingerprint, after.accounts.get(login)) {
                 (key, None) => {
                     let key = key.map(MailboxKey::Key);
-                    for rows in [&mut self.devices, &mut self.follows] {
+                    for rows in self.keyed() {
                         rows.retain(|(m, _)| *m != bare && Some(m) != key.as_ref());
                     }
                     self.avatars.remove(login);
                 }
                 (None, Some(now)) => {
                     let Some(key) = now.fingerprint else { continue };
-                    for rows in [&mut self.devices, &mut self.follows] {
-                        rekey(rows, &bare, &MailboxKey::Key(key));
-                    }
+                    self.claimed(login, key);
                 }
                 _ => {}
             }
@@ -76,7 +92,9 @@ impl Written {
                 while moved(after, &to) {
                     to = after.rotations[&to].successor;
                 }
-                rekey(&mut self.follows, &old, &MailboxKey::Key(to));
+                for rows in [&mut self.follows, &mut self.reactions] {
+                    rekey(rows, &old, &MailboxKey::Key(to));
+                }
             }
         }
     }
@@ -135,7 +153,13 @@ pub(super) fn attach_stores(core: Core, stores: &conformance::Stores) -> Core {
         }),
         ..NewsPolicy::default()
     };
-    core.with_news(stores.news.1.clone(), news)
+    let reactions = ReactionPolicy {
+        burst: 1_000_000,
+        ..ReactionPolicy::default()
+    };
+    core.with_history(stores.history.1.clone(), HistoryPolicy::default())
+        .with_reactions(reactions)
+        .with_news(stores.news.1.clone(), news)
         .with_avatars(stores.avatars.1.clone(), Arc::new(AsGiven), avatars)
         .with_devices(stores.push.1.clone())
         .with_push_policy(PushPolicy {
@@ -161,6 +185,26 @@ impl Run {
     fn follows_under(&self, of: &MailboxKey) -> Vec<String> {
         let rows = self.jobs.news.1.subscriptions(&mailbox(of)).unwrap();
         scopes(rows)
+    }
+
+    /// The lines `of` holds a reaction on.
+    fn reacted_under(&self, of: &MailboxKey) -> Vec<String> {
+        let shown = (self.jobs.history.1).reactions(&self.lines(), Some(&mailbox(of)));
+        own_lines(shown.unwrap())
+    }
+
+    /// Every line of the log's.
+    fn lines(&self) -> Vec<LineId> {
+        let last = self.core.roster.lock().unwrap().last_ids.get(&0).copied();
+        (1..=last.unwrap_or_default()).collect()
+    }
+
+    /// A line relayed in the lobby that nobody has reacted to yet.
+    fn line(&self) -> LineId {
+        let line = crate::history::conformance::line(1);
+        let id = self.jobs.history.1.append_all(&[line]).unwrap()[0].id;
+        self.core.roster.lock().unwrap().last_ids.insert(0, id);
+        id
     }
 
     /// A category nobody follows yet.
@@ -195,6 +239,9 @@ impl Run {
             for id in self.follows_under(&of) {
                 written.follows.insert((of.clone(), id));
             }
+            for id in self.reacted_under(&of) {
+                written.reactions.insert((of.clone(), id));
+            }
         }
         for login in LOGINS {
             let stored = self.avatar_stored(login);
@@ -223,6 +270,7 @@ impl Run {
             Row::Device => Sent::Device(n),
             Row::Avatar => Sent::Avatar(n),
             Row::Follow => Sent::Follow(self.category(n)),
+            Row::Reaction => Sent::Reaction(self.line()),
         };
         let answer = match racing {
             None => {
@@ -243,12 +291,19 @@ impl Run {
                 let owner = mailbox(&self.mailbox_of(login).unwrap());
                 self.due(login, sent);
                 self.act(act, who)?;
-                self.tick(Instant::now());
+                // Past the claims owed once too, which would mend it.
+                for _ in 0..2 {
+                    self.tick(Instant::now());
+                }
                 match sent {
                     Sent::Follow(scope) => {
                         let news = &self.jobs.news.1;
                         let made = news.subscribe(&owner, scope, 1000, SystemTime::now());
                         made.map(drop).unwrap();
+                    }
+                    Sent::Reaction(line) => {
+                        let log = &self.jobs.history.1;
+                        crate::history::conformance::react(&**log, &owner, line, "👍", true, 50);
                     }
                     _ => {
                         let row = conformance::device(&owner, device_id(n).as_str());
@@ -259,6 +314,7 @@ impl Run {
             }
             Some(act) => {
                 let core = self.core.clone();
+                let storing = sent;
                 let parked = self.queued.arm("queued");
                 std::thread::scope(|t| {
                     let sending = t.spawn(|| send(&core, uid, sent));
@@ -275,6 +331,14 @@ impl Run {
                         parked.release();
                     }
                     let sent = sending.join().expect("the write");
+                    // A reaction's place is at the desk, where a job ahead of
+                    // it may fail yet.
+                    if let (true, Err(_), Sent::Reaction(line)) = (self.injected(), &sent, storing)
+                    {
+                        let mut written = self.planned.written.lock().unwrap();
+                        (written.reactions).retain(|(_, l)| *l != line.to_string());
+                        return Err(format!("{sent:?}"));
+                    }
                     assert!(!queued || sent.is_ok(), "{login}: queued, then {sent:?}");
                     self.ran.overtaken += usize::from(queued && changed.is_ok());
                     match queued {
@@ -303,10 +367,14 @@ impl Run {
                 written.ours.insert(scope.key());
                 written.follows.insert((of(), scope.key()));
             }
+            Sent::Reaction(line) => {
+                written.ours.insert(line.to_string());
+                written.reactions.insert((of(), line.to_string()));
+            }
         }
     }
 
-    /// A read of `login`'s devices and of what it follows, whatever is
+    /// A read of `login`'s devices, its reactions and what it follows, whatever is
     /// queued: what the commits left it, and no failure of a job behind it.
     fn reads_its_own(&mut self, login: &str) {
         let Some(of) = self.mailbox_of(login) else {
@@ -321,6 +389,17 @@ impl Run {
             Err(e) => assert!(self.injected(), "{login}: a read refused: {e}"),
         }
         let who = LOGINS.iter().position(|l| *l == login).unwrap();
+        let stays = |uid: &Uid| self.core.staying(*uid).is_ok();
+        if let Some(uid) = self.uid_of(who).filter(stays) {
+            match self.core.line_reactions(uid, &self.lines()) {
+                Ok(read) => {
+                    let due = under(&self.planned.written.lock().unwrap().reactions, &of);
+                    assert_eq!(own_lines(read), due, "{login}: shown another's reactions");
+                    self.ran.own += 1;
+                }
+                Err(e) => assert!(self.injected(), "{login}: a read refused: {e}"),
+            }
+        }
         // An edit leaves out of a row what its role grants, so a role's end
         // may take the news from it.
         let reads = (self.accounts.lookup(login))
@@ -353,6 +432,12 @@ impl Run {
             assert_eq!(
                 held, due,
                 "{what}: what {of:?} follows is not where the commits put it"
+            );
+            let (held, due) = (self.reacted_under(of), under(&written.reactions, of));
+            self.ran.reacted += held.iter().filter(|id| written.ours.contains(*id)).count();
+            assert_eq!(
+                held, due,
+                "{what}: what {of:?} reacted to is not where the commits put it"
             );
             let (held, due) = (self.devices_under(of), under(&written.devices, of));
             self.ran.written += held.iter().filter(|id| id.starts_with(DEVICE)).count();
@@ -421,6 +506,7 @@ enum Sent {
     Device(usize),
     Avatar(usize),
     Follow(SubScope),
+    Reaction(LineId),
 }
 
 /// `sent` stored by `uid`, as a frontend asks for it.
@@ -429,6 +515,10 @@ fn send(core: &Core, uid: Uid, sent: Sent) -> Result<(), String> {
         Sent::Avatar(n) => (core.set_avatar(uid, &bytes(n)).map(drop)).map_err(said),
         Sent::Device(n) => (core.push_register(uid, registration(n)).map(drop)).map_err(said),
         Sent::Follow(scope) => (core.news_subscribe(uid, scope).map(drop)).map_err(said),
+        Sent::Reaction(line) => {
+            let key = ReactionKey::emoji("👍").unwrap();
+            (core.react(uid, 0, line, &key, true).map(drop)).map_err(said)
+        }
     }
 }
 
@@ -440,6 +530,14 @@ fn scopes(rows: Vec<Subscription>) -> Vec<String> {
     let mut keys: Vec<_> = rows.iter().map(|s| s.scope.key()).collect();
     keys.sort();
     keys
+}
+
+/// The lines of `shown` its reader holds a reaction on.
+fn own_lines(shown: HashMap<LineId, Reactions>) -> Vec<String> {
+    let mine = shown.into_iter().filter(|(_, r)| !r.mine.is_empty());
+    let mut lines: Vec<_> = mine.map(|(id, _)| id.to_string()).collect();
+    lines.sort();
+    lines
 }
 
 /// What the account made again does first.
@@ -470,7 +568,7 @@ pub fn recreated(
             let pw = run.passwords[1].clone();
             run.login(1, Some(&pw), None).unwrap();
         }
-        for row in [Row::Device, Row::Avatar, Row::Follow] {
+        for row in [Row::Device, Row::Avatar, Row::Follow, Row::Reaction] {
             run.write(1, row, None).unwrap();
         }
         run.act(Act::Delete, 1).unwrap();
@@ -487,6 +585,7 @@ pub fn recreated(
         let of = run.mailbox_of(login).unwrap();
         let purging = |run: &Run| {
             for (at, store) in [
+                (0, StoreName::History),
                 (1, StoreName::News),
                 (2, StoreName::Avatars),
                 (3, StoreName::Push),
@@ -503,7 +602,8 @@ pub fn recreated(
             let store = run.core.push_store().unwrap();
             let read = store.devices(&mailbox(&of), SystemTime::now()).unwrap();
             let follows = scopes(run.core.news_subs(uid).unwrap());
-            (shown, sorted(read), follows)
+            let reacted = own_lines(run.core.line_reactions(uid, &run.lines()).unwrap());
+            (shown, sorted(read), follows, reacted)
         };
         purging(&run);
         let before = (first != First::Writes).then(|| {
@@ -511,8 +611,14 @@ pub fn recreated(
             answered(&run)
         });
         run.core.announce(uid);
-        let followed = run.category(100);
-        for sent in [Sent::Device(100), Sent::Avatar(100), Sent::Follow(followed)] {
+        let (followed, line) = (run.category(100), run.line());
+        let follow = Sent::Follow(followed);
+        for sent in [
+            Sent::Device(100),
+            Sent::Avatar(100),
+            follow,
+            Sent::Reaction(line),
+        ] {
             send(&run.core, uid, sent).unwrap();
         }
         let then = answered(&run);
@@ -521,10 +627,16 @@ pub fn recreated(
             run.avatar_stored(login),
             run.devices_under(&of),
             run.follows_under(&of),
+            run.reacted_under(&of),
         );
         assert_eq!(then, stored, "{login}: what it stored is not what is left");
         let theirs = vec![device_id(100).as_str().to_owned()];
-        let own = (Some(bytes(100)), theirs, vec![followed.key()]);
+        let own = (
+            Some(bytes(100)),
+            theirs,
+            vec![followed.key()],
+            vec![line.to_string()],
+        );
         assert_eq!(stored, own, "{login}'s own");
         (before, then)
     };

@@ -6,7 +6,7 @@
 //! it took or merged is owed its room's summary, and a device it took or
 //! moved is told to the gateway. The news, avatar and push stores' live
 //! writes and keyed reads take their places on their writers
-//! ([`StoreQueue`]); the history store's are on their own path.
+//! ([`StoreQueue`]); the history store's take theirs at the desk.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -18,7 +18,7 @@ use super::{
     StoreName, Told, Writer,
 };
 use crate::account_store::AccountStore;
-use crate::inbox::StoreError;
+use crate::inbox::{Mailbox, StoreError};
 use crate::reaction::{Live, Owe, Poster};
 use crate::Core;
 
@@ -149,12 +149,16 @@ impl StoreQueue {
 /// The history store's queue: a job goes on its writer, and a step of
 /// the writer is posted to the desk in the same place, so it is applied
 /// after every desk op posted before its install and before every one
-/// after.
+/// after. What the desk holds in memory for the accounts the job names
+/// follows there and then, whether or not the log takes the job.
 struct AtDesk {
     writer: Arc<Writer<dyn JobStore>>,
     desk: Poster,
     /// The highest job queued, how far a retry may go.
     last: AtomicI64,
+    /// Holds a reaction once it is queued, in a harness.
+    #[cfg(any(test, feature = "test-support"))]
+    park: Option<Arc<crate::relationships::failing::Park>>,
 }
 
 impl JobQueue for AtDesk {
@@ -164,9 +168,16 @@ impl JobQueue for AtDesk {
 
     fn push_job(&self, job: Job) {
         let upto = job.id;
-        self.last.fetch_max(upto, Ordering::SeqCst);
+        // Once a job, though it is queued again.
+        let first = self.last.fetch_max(upto, Ordering::SeqCst) < upto;
+        let follows = first.then(|| job.spec.clone());
         self.writer.push_job(job);
-        self.desk.post(move |c, live| c.desk_jobs(live, upto));
+        self.desk.post(move |c, live| {
+            if let Some(job) = follows {
+                live.follow(&job, c.clock.now());
+            }
+            c.desk_jobs(live, upto);
+        });
     }
 
     fn holds(&self, id: i64) -> bool {
@@ -212,6 +223,8 @@ impl Core {
             writer: Writer::new(StoreName::History, stores.history, BOUND, BUDGET),
             desk: self.desk.poster(),
             last: AtomicI64::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            park: None,
         });
         queues.push(history.clone());
         let outbox = Arc::new(Outbox::new(queues));
@@ -252,16 +265,33 @@ impl Core {
         }
     }
 
-    /// [`Self::queue_live`] over writers no thread runs.
+    /// [`Self::with_job_writers`] over writers no thread runs, the history
+    /// store's stepped at the desk as ever.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_writers_by_hand(
         mut self,
-        outbox: &Arc<Outbox>,
-        news: &Arc<Writer<dyn JobStore>>,
-        avatars: &Arc<Writer<dyn JobStore>>,
-        push: &Arc<Writer<dyn JobStore>>,
+        core: Arc<dyn AccountStore>,
+        [history, news, avatars, push]: &[Arc<Writer<dyn JobStore>>; 4],
         park: &Arc<crate::relationships::failing::Park>,
     ) -> Self {
+        let history = Arc::new(AtDesk {
+            writer: history.clone(),
+            desk: self.desk.poster(),
+            last: AtomicI64::new(0),
+            park: Some(park.clone()),
+        });
+        let outbox = Arc::new(Outbox::new(vec![
+            history.clone(),
+            news.clone(),
+            avatars.clone(),
+            push.clone(),
+        ]));
+        self.writers = Some(Writers {
+            outbox: outbox.clone(),
+            core,
+            history,
+            _running: Vec::new(),
+        });
         let queue = |writer: &Arc<Writer<dyn JobStore>>| StoreQueue {
             outbox: outbox.clone(),
             writer: writer.clone(),
@@ -323,10 +353,10 @@ impl Core {
     }
 
     /// At the desk: the history store's jobs through `upto`, each op's
-    /// lines owed their rooms' summaries. One that fails stays at the
-    /// head of the writer, those behind it waiting there for the marker's
-    /// order, and the desk goes on with its other ops; the owed tick
-    /// tries it again. A cut job's next op is the desk's next, before
+    /// lines owed their rooms' summaries. One that fails stays at the head of the writer, those behind it waiting
+    /// there for the marker's order, and the desk goes on with its other
+    /// ops, refusing those under a mailbox any of them names
+    /// ([`Self::desk_holds_back`]); the owed tick tries it again. A cut job's next op is the desk's next, before
     /// every op behind this one, so the desk is held for an op at a
     /// time and the job stays in its place among them.
     pub(crate) fn desk_jobs(&self, live: &mut Live, upto: i64) {
@@ -346,6 +376,44 @@ impl Core {
                 _ => return,
             }
         }
+    }
+
+    /// Whether a history job that has failed holds back what is under
+    /// `of`, asked at the desk, where every job queued before the op asking
+    /// has been tried.
+    pub(crate) fn desk_holds_back(&self, of: &Mailbox) -> bool {
+        (self.writers.as_ref())
+            .is_some_and(|w| w.history.writer.holds_back(&[MailboxKey::from(of)]))
+    }
+
+    /// Wait for a read of `of`'s own reactions to have its place, behind
+    /// the jobs that move or take them: refused behind one that has failed.
+    pub(crate) fn desk_read(&self, of: &Mailbox) -> Result<(), StoreError> {
+        let named = |w: &Writers| w.history.writer.job_names(&MailboxKey::from(of));
+        if !self.writers.as_ref().is_some_and(named) {
+            return Ok(());
+        }
+        let of = of.clone();
+        match self.desk_caught(move |c, _| c.desk_holds_back(&of)) {
+            Some(false) => Ok(()),
+            _ => Err(busy(Refused::Busy)),
+        }
+    }
+
+    /// A reaction queued and not yet waited on.
+    pub(crate) fn reaction_queued(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(park) = self.writers.as_ref().and_then(|w| w.history.park.as_ref()) {
+            park.at("queued");
+        }
+    }
+
+    /// `queue` under the install lock held shared, so what it reads of an
+    /// account is what every job at the desk before it left.
+    pub(crate) fn under_live<T>(&self, queue: impl FnOnce() -> T) -> Result<T, StoreError> {
+        let live = (self.writers.as_ref()).map(|w| w.outbox.live()).transpose();
+        let _live = live.map_err(busy)?;
+        Ok(queue())
     }
 
     /// The owed tick's part: the pending jobs no queue holds queued

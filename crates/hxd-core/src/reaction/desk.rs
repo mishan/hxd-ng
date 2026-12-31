@@ -34,7 +34,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use super::{Live, Owe, ReactAct, Reacted, ReactionKey};
-use crate::history::LineId;
+use crate::history::{ChatLog, LineId};
 use crate::inbox::{Mailbox, StoreError};
 use crate::Core;
 
@@ -264,18 +264,34 @@ impl Core {
     }
 
     /// One reaction to the log, in a run's one transaction, and the line
-    /// owed a summary where it changed.
+    /// owed a summary where it changed: `act`'s, asked as it takes its
+    /// place among the jobs that move or take a mailbox's. `None` where it
+    /// answers none.
     #[track_caller]
-    pub(crate) fn desk_react(&self, act: Act) -> Result<Reacted, StoreError> {
-        match self.desk_submit(Op::React(act)).downcast() {
-            Ok(r) => *r,
+    pub(crate) fn desk_react(
+        &self,
+        act: impl FnOnce() -> Option<Act>,
+    ) -> Result<Option<Reacted>, StoreError> {
+        let queued = self.under_live(|| act().map(|a| self.desk_queue(Op::React(a))))?;
+        let Some((me, lead)) = queued else {
+            return Ok(None);
+        };
+        self.reaction_queued();
+        match self.desk_wait(me, lead).downcast::<Result<_, _>>() {
+            Ok(r) => r.map(Some),
             Err(_) => panic!("a reaction desk op panicked"),
         }
     }
 
     #[track_caller]
     fn desk_submit(&self, op: Op) -> Box<dyn Any + Send> {
-        crate::instrument::waits("the desk", crate::instrument::DESK_WAITS);
+        let (me, lead) = self.desk_queue(op);
+        self.desk_wait(me, lead)
+    }
+
+    /// `op` in its place, and whether its caller leads: to be waited on in
+    /// either case ([`Self::desk_wait`]), nobody else leading until it is.
+    fn desk_queue(&self, op: Op) -> (Arc<Ticket>, bool) {
         let me = Arc::new(Ticket {
             op: Mutex::new(Some(op)),
             waited: true,
@@ -287,6 +303,12 @@ impl Core {
             st.queue.push_back(me.clone());
             !std::mem::replace(&mut st.leading, true)
         };
+        (me, lead)
+    }
+
+    #[track_caller]
+    fn desk_wait(&self, me: Arc<Ticket>, lead: bool) -> Box<dyn Any + Send> {
+        crate::instrument::waits("the desk", crate::instrument::DESK_WAITS);
         if lead {
             me.set(Slot::Lead);
         }
@@ -415,7 +437,31 @@ impl Core {
                 .map(|_| boxed(Err(StoreError::new("no chat log"))))
                 .collect();
         };
-        let borrowed: Vec<ReactAct<'_>> = acts.iter().map(Act::borrowed).collect();
+        // One a failed job holds back is refused: applied ahead of it, the
+        // job would move or take what came after it.
+        let (held, acts): (Vec<bool>, Vec<&Act>) = {
+            let held: Vec<bool> = acts.iter().map(|a| self.desk_holds_back(&a.who)).collect();
+            let free = acts.iter().zip(&held).filter(|(_, held)| !**held);
+            let free = free.map(|(a, _)| a).collect();
+            (held, free)
+        };
+        let mut made = self.desk_react_free(live, log, &acts).into_iter();
+        (held.into_iter())
+            .map(|held| match held {
+                true => boxed(Err(StoreError::new("the chat log is busy"))),
+                false => made.next().expect("one answer an act"),
+            })
+            .collect()
+    }
+
+    /// [`Self::desk_react_all`], of those no job holds back.
+    fn desk_react_free(
+        &self,
+        live: &mut Live,
+        log: &Arc<dyn ChatLog>,
+        acts: &[&Act],
+    ) -> Vec<Box<dyn Any + Send>> {
+        let borrowed: Vec<ReactAct<'_>> = acts.iter().map(|a| a.borrowed()).collect();
         let together =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| log.react_all(&borrowed)));
         let now = self.clock.now();

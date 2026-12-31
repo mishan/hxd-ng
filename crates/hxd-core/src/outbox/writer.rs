@@ -346,6 +346,12 @@ impl<S: ?Sized> Writer<S> {
         st.current.as_ref().map(|c| c.job.id).or(queued)
     }
 
+    /// Whether an act under `names` waits on a job that has failed
+    /// ([`Self::behind_failed`]).
+    pub(crate) fn holds_back(&self, names: &[MailboxKey]) -> bool {
+        Self::behind_failed(&self.lock(), names)
+    }
+
     /// The first live write that may go ahead of the current job: none
     /// under a mailbox it names, or that a job or a waiting write before
     /// it names, so each mailbox's items keep their order.
