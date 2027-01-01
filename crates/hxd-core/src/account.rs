@@ -773,47 +773,18 @@ pub trait AccountAdmin: Send + Sync + 'static {
         check: WriteCheck<'_>,
     ) -> Result<Account, AdminError>;
 
-    /// Delete the account `login` names, once `check` has passed on it:
-    /// a refusal, from `check` or the backend, leaves the account as it
-    /// was; once answered done, the account is gone to every reader. A
-    /// backend that keeps what goes with it to be taken afterwards lists
-    /// the delete in [`AccountAdmin::unfinished_deletes`] until
-    /// [`AccountAdmin::finish_delete`].
-    fn delete_account(
-        &self,
-        login: &str,
-        check: &dyn Fn(&Account) -> Result<(), AdminError>,
-    ) -> Result<(), AdminError>;
-
     /// Delete the account `login` names as one commit with what goes with
     /// it: the parts `with` answers for the account, asked with the
     /// backend's writes held (refusing is `with`'s), beside the backend's
     /// own and the separate stores' jobs. `installed` is given the account
     /// in the commit's install, before its jobs are queued. Answers the
-    /// account as it was, or `None` from a backend that leaves what goes
-    /// with a delete to be taken after it ([`Self::delete_account`]).
-    fn delete_committing(
+    /// account as it was; refused or failed, nothing has changed.
+    fn delete_account(
         &self,
         login: &str,
         with: &dyn Fn(&Account) -> Result<Vec<crate::account_store::TxPart>, AdminError>,
         installed: &dyn Fn(&Account),
-    ) -> Option<Result<Account, AdminError>> {
-        let _ = (login, with, installed);
-        None
-    }
-
-    /// The deletes whose account is gone and what goes with it not yet
-    /// taken, each account as it last read; no account is made or linked
-    /// in one's place while it is listed.
-    fn unfinished_deletes(&self) -> Vec<Account> {
-        Vec::new()
-    }
-
-    /// The delete of `login` finished: listed no more.
-    fn finish_delete(&self, login: &str) -> Result<(), AdminError> {
-        let _ = login;
-        Ok(())
-    }
+    ) -> Result<Account, AdminError>;
 
     /// Every role, highest position first.
     fn roles(&self) -> Vec<RoleView> {
@@ -865,13 +836,6 @@ pub trait AccountAdmin: Send + Sync + 'static {
     fn write_pronouns(&self, login: &str, pronouns: Option<&str>) -> Result<Account, AdminError> {
         let _ = (login, pronouns);
         Err(AdminError::Unsupported)
-    }
-
-    /// Read again what the backend keeps beside the accounts, such as
-    /// roles, for [`crate::Core::reload_accounts`]. On failure what it
-    /// had stays in force, and the answer says why.
-    fn reload(&self) -> Result<(), String> {
-        Ok(())
     }
 }
 

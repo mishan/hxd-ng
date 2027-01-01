@@ -615,14 +615,14 @@ relationship store, through the same calls:
   identity draft has it: under bit 13 its entry in place, otherwise
   `Removed` and a new entry. The purge of the old Login is owed for it
   too, since a hold also matches by Login (§4.4).
-- **Deletion** (`Core::inbox_purge`) deletes the account's
+- **Deletion** (`Core::account_delete`) deletes the account's
   relationships in both directions: its rows, the rows naming it,
   friendships and approvals either way, the requests it sent and those
   waiting for it, and its ledger entries, telling its friends `Removed`;
   a portable friendship's withdrawals are kept
   (`proposals/portable-friends.md` §4.4).
-  The running server's delete (`Core::account_delete`) calls it, so
-  that a freed Login inherits nobody's friends.
+  It is one commit with the account's own, so that a freed Login
+  inherits nobody's friends.
   `hxd inbox purge`, run while the server is stopped, cannot tell
   anyone, and the friends learn at their next Get Roster.
 - **Revoking `AccessMessaging`** suspends the account's friendships and

@@ -587,19 +587,15 @@ impl crate::roster::Core {
         Ok(sess.info.transport.identity.clone())
     }
 
-    /// Whether it was done.
-    pub(crate) fn devices_purge(&self, of: &Mailbox) -> bool {
+    #[cfg(test)]
+    pub(crate) fn devices_purge(&self, of: &Mailbox) {
         let Some(store) = self.devices.as_ref() else {
-            return true;
+            return;
         };
         match store.devices_purge(std::slice::from_ref(of)) {
             Ok(taken) => self.devices_changed(false, &taken),
-            Err(e) => {
-                tracing::warn!("push: purging {}'s devices: {e}", of.login);
-                return false;
-            }
+            Err(e) => tracing::warn!("push: purging {}'s devices: {e}", of.login),
         }
-        true
     }
 
     /// Take the rows of `keys`, keys now revoked here, and of every key a

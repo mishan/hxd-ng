@@ -181,7 +181,7 @@ locking discipline.
   its blocks quietly stop applying, which looks exactly like blocks that
   were never made. **Wired**, with the rest of what a rotation moves
   (`identity-records.md` §4).
-- **Deleting an account must call `purge`** (`Core::inbox_purge`). A
+- **Deleting an account must purge its mail.** A
   freed login can be registered by someone else, and a later `claim`
   would otherwise hand them the previous holder's mail. **Wired** for
   the running server's delete (`Core::account_delete`); an account

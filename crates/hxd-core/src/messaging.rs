@@ -2140,6 +2140,7 @@ impl Core {
     /// the login alone, as one step, telling everyone it had a friendship
     /// or a request with that its row is gone. One that cannot be read or
     /// written is an error, everything as it was.
+    #[cfg(test)]
     pub(crate) fn purge_relationships(
         &self,
         writing: &FriendWrites<'_>,

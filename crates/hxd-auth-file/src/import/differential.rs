@@ -1,27 +1,19 @@
 //! The import keeps who can log in (`docs/proposals/account-store.md`
 //! §14.9): every read [`FileAuth`] answers from the sources, the same
 //! read answered by [`Accounts`] from the imported rows as a store loads
-//! them back; and every write [`FileAuth`] makes, made alike by
-//! [`Accounts`] on those rows. Shared by the tests and the
-//! `account_import` fuzz target.
+//! them back. Shared by the tests and the `account_import` fuzz target.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use hxd_core::access::AccessBits;
-use hxd_core::account_store::failing::Failing;
 use hxd_core::account_store::password::{Hasher, HopeKey, HopeSecrets};
 use hxd_core::account_store::{AccountStore, Committed, RotationState, Snapshot, StoreTx};
 use hxd_core::accounts::Accounts;
 use hxd_core::inbox::{Mailbox, StoreError};
 use hxd_core::outbox::{JobRow, StoreName};
 use hxd_core::relationships::RelationshipStore;
-use hxd_core::{
-    Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, AuthBackend, AuthError,
-    LinkOutcome, Proof, RoleEdit, RoleView, UnlinkOutcome,
-};
+use hxd_core::{Account, AccountAdmin, AccountDirectory, AuthBackend, AuthError, Proof};
 
 use super::{import, Import, Refused, Sources};
 use crate::successors::{self, Moves};
@@ -295,208 +287,4 @@ pub fn seeds() -> Vec<Vec<u8>> {
         format!("\0garbage\n\0password = \"x\"\n\0\0\0\0\0[identity]\nfingerprint = \"{key}\"\n")
             .into_bytes(),
     ]
-}
-
-/// An account write, as either backend takes it.
-#[derive(Debug, Clone)]
-pub enum Write {
-    Account(AccountEdit),
-    Pronouns(String, Option<String>),
-    Role(RoleEdit, bool),
-    DeleteRole(String),
-    Link(String, [u8; 32]),
-    Unlink([u8; 32]),
-    CreateLinked(String, [u8; 32], AccessBits),
-    Delete(String),
-}
-
-/// One step of [`twin`]: a write, whether its check refuses it, and
-/// whether the store's commit fails.
-pub type Step = (Write, bool, bool);
-
-/// `src` imported into `store`, whose relationships are `core`, then
-/// each step made through [`FileAuth`] on the sources and through
-/// [`Accounts`] on the store: each answered alike, its check asked alike,
-/// and then every read answered alike and the view what a fresh load
-/// builds. A step whose commit fails is made on the store's side alone,
-/// and leaves the view, the store and its jobs as they were. A file's
-/// delete is finished at once, since its tombstone would hold the login
-/// and key the store gives back with the delete.
-pub fn twin(
-    src: &Sources,
-    steps: &[Step],
-    store: Arc<dyn AccountStore>,
-    core: &dyn RelationshipStore,
-) {
-    let hasher = Arc::new(Hasher::cheap());
-    let hope = HopeSecrets::new(HopeKey::generate().unwrap()).unwrap();
-    let import = import(src, core).expect("the sources import");
-    let at = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-    store
-        .commit(&import.tx(at, &hasher, Some(&hope)).unwrap())
-        .unwrap();
-    let failing = Arc::new(Failing::new(store.clone()));
-    let view = Accounts::open(failing.clone(), hasher, 1, 0, Some(hope), src.reserved).unwrap();
-    let mut file = FileAuth::new(src.accounts);
-    if let Some(roles) = src.roles {
-        file = file.with_roles(roles).unwrap();
-    }
-    if let Some(reserved) = src.reserved {
-        file = file.reserving(reserved);
-    }
-    let finish_deletes = || {
-        for a in file.unfinished_deletes() {
-            file.finish_delete(&a.login).unwrap();
-        }
-    };
-    finish_deletes();
-    let mut passwords: BTreeMap<String, String> = (import.accounts.iter())
-        .filter_map(|a| Some((a.row.login.clone(), a.password.clone()?)))
-        .collect();
-    let mut keys = BTreeSet::new();
-    for (n, (write, refuse, fail)) in steps.iter().enumerate() {
-        let jobs = || StoreName::ALL.map(|n| store.jobs(n, 0).unwrap());
-        if *fail {
-            let (shown, loaded) = (view.list_accounts().unwrap(), store.load().unwrap());
-            let owed = jobs();
-            failing.fail.store(1, Ordering::SeqCst);
-            let asked = make(&view, &file, write, *refuse);
-            let failed = failing.fail.swap(0, Ordering::SeqCst) == 0;
-            assert!(
-                !failed || asked.0.is_err(),
-                "step {n}: {write:?} answered {asked:?}"
-            );
-            assert_eq!(
-                view.list_accounts().unwrap(),
-                shown,
-                "step {n}: the view moved"
-            );
-            assert_eq!(store.load().unwrap(), loaded, "step {n}: the store moved");
-            assert_eq!(jobs(), owed, "step {n}: a job written");
-            assert!(view.view_is_loaded(), "step {n}");
-            continue;
-        }
-        let got = make(&view, &file, write, *refuse);
-        let want = make(&file, &file, write, *refuse);
-        finish_deletes();
-        assert_eq!(got, want, "step {n}: {write:?}");
-        if let (Write::Account(edit), Ok(_)) = (write, &got.0) {
-            if let Some(p) = &edit.password {
-                passwords.insert(edit.login.to_ascii_lowercase(), p.clone());
-            }
-        }
-        match write {
-            Write::Link(_, k) | Write::Unlink(k) | Write::CreateLinked(_, k, _) => {
-                keys.insert(*k);
-            }
-            _ => {}
-        }
-        assert!(view.view_is_loaded(), "step {n}: {write:?}");
-        accounts(
-            &file,
-            &view,
-            &store.load().unwrap(),
-            &passwords,
-            keys.clone(),
-        );
-    }
-}
-
-/// What a backend answered a write, its failure's text aside, and what
-/// its check was asked, each account as the import keeps it.
-type Asked = (Result<String, String>, Vec<String>);
-
-/// `write` made through `backend`, `file` normalizing what it answers.
-fn make<B>(backend: &B, file: &FileAuth, write: &Write, refuse: bool) -> Asked
-where
-    B: AuthBackend + AccountAdmin,
-{
-    let asked = std::cell::RefCell::new(Vec::new());
-    let shown = |a: &Account| format!("{:?}", normalized(file, a.clone()));
-    let listed = |all: &[Account]| {
-        let mut all: Vec<String> = all.iter().map(shown).collect();
-        all.sort();
-        all
-    };
-    let write_check = |before: Option<&Account>, after: &Account| {
-        asked
-            .borrow_mut()
-            .push(format!("{:?} {}", before.map(shown), shown(after)));
-        if refuse {
-            return Err(AdminError::NotAllowed);
-        }
-        Ok(())
-    };
-    let role_check =
-        |before: Option<&RoleView>, after: Option<&RoleView>, now: &[Account], then: &[Account]| {
-            let (now, then) = (listed(now), listed(then));
-            asked
-                .borrow_mut()
-                .push(format!("{before:?} {after:?} {now:?} {then:?}"));
-            if refuse {
-                return Err(AdminError::NotAllowed);
-            }
-            Ok(())
-        };
-    let delete_check = |account: &Account| {
-        asked
-            .borrow_mut()
-            .push(format!("delete {}", shown(account)));
-        if refuse {
-            return Err(AdminError::NotAllowed);
-        }
-        Ok(())
-    };
-    let link_check = || {
-        asked.borrow_mut().push("link".into());
-        if refuse {
-            return Err(AuthError::BadProof);
-        }
-        Ok(())
-    };
-    fn text(e: impl std::fmt::Debug) -> String {
-        let e = format!("{e:?}");
-        match e.split_once("Backend(") {
-            Some((kind, _)) => format!("{kind}Backend"),
-            None => e,
-        }
-    }
-    let answer = match write {
-        Write::Account(edit) => (backend.write_account(edit, &write_check))
-            .map(|a| shown(&a))
-            .map_err(text),
-        Write::Pronouns(login, p) => (backend.write_pronouns(login, p.as_deref()))
-            .map(|a| shown(&a))
-            .map_err(text),
-        Write::Role(edit, create) => (backend.write_role(edit, *create, &role_check))
-            .map(|r| format!("{r:?}"))
-            .map_err(text),
-        Write::DeleteRole(name) => (backend.delete_role(name, &role_check))
-            .map(|()| String::new())
-            .map_err(text),
-        Write::Link(login, fp) => (backend.link_identity(login, fp, &link_check))
-            .map(|o| match o {
-                LinkOutcome::Linked(a) => format!("Linked {}", shown(&a)),
-                LinkOutcome::Already(a) => format!("Already {}", shown(&a)),
-                LinkOutcome::Taken(a) => format!("Taken {}", shown(&a)),
-                LinkOutcome::Refused(a) => format!("Refused {}", shown(&a)),
-            })
-            .map_err(text),
-        Write::Unlink(fp) => (backend.unlink_identity(fp, &link_check))
-            .map(|o| match o {
-                UnlinkOutcome::Unlinked(a) => format!("Unlinked {}", shown(&a)),
-                UnlinkOutcome::WouldOrphan(a) => format!("WouldOrphan {}", shown(&a)),
-                UnlinkOutcome::NotLinked => "NotLinked".into(),
-            })
-            .map_err(text),
-        Write::CreateLinked(proposed, fp, access) => {
-            (backend.find_or_create_linked(proposed, "Made", fp, *access, &link_check))
-                .map(|(a, made)| format!("{} {made}", shown(&a)))
-                .map_err(text)
-        }
-        Write::Delete(login) => (backend.delete_account(login, &delete_check))
-            .map(|()| String::new())
-            .map_err(text),
-    };
-    (answer, asked.into_inner())
 }

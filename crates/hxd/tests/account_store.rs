@@ -12,12 +12,11 @@ use std::sync::Arc;
 
 use hxd::import::Stop;
 use hxd_auth_file::FileAuth;
-use hxd_core::access::{bit, AccessBits};
+use hxd_core::access::AccessBits;
 use hxd_core::accounts::Accounts;
 use hxd_core::inbox::Mailbox;
 use hxd_core::{
-    Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, AuthBackend, AuthError,
-    Proof, RoleChange,
+    Account, AccountAdmin, AccountDirectory, AdminError, AuthBackend, AuthError, Proof,
 };
 use hxd_testclient::legacy::{Client, Login};
 use hxd_testclient::{ng, Error};
@@ -59,9 +58,9 @@ const BY_HAND: &[(&str, &str)] = &[
     ),
 ];
 
-/// An install as the file backend leaves one: the guest a first run
-/// makes, a roles file, accounts with passwords and roles, one linked
-/// with its password, one an identity made, and a bot.
+/// An install as the file backend left one: the guest a first run makes,
+/// a roles file, accounts with passwords and roles, one linked with its
+/// password, one an identity made, and a bot.
 fn install(dir: &Path) {
     let accounts = dir.join("accounts");
     FileAuth::bootstrap(&accounts).unwrap();
@@ -70,38 +69,36 @@ fn install(dir: &Path) {
         "[role.mods]\ntitle = \"Mods\"\nposition = 2\naccess = { disconnect_users = true }\n",
     )
     .unwrap();
-    let files = FileAuth::new(&accounts)
-        .with_roles(dir.join("roles.toml"))
-        .unwrap();
-    let ok = |_: Option<&Account>, _: &Account| Ok(());
-    for (login, password) in LOGINS[..6].iter().filter(|(_, p)| !p.is_empty()) {
-        let edit = AccountEdit {
-            login: (*login).into(),
-            password: Some((*password).into()),
-            access: Some(
-                AccessBits::empty()
-                    .with(bit::SEND_CHAT)
-                    .with(bit::READ_CHAT),
-            ),
-            roles: match *login {
-                "alice" => vec![RoleChange::Set(vec!["mods".into()])],
-                _ => vec![],
-            },
-            ..AccountEdit::default()
-        };
-        files.write_account(&edit, &ok).unwrap();
-    }
-    files.link_identity("carol", &CAROL, &|| Ok(())).unwrap();
-    let made = files.find_or_create_linked("dave", "Dave", &DAVE, AccessBits::empty(), &|| Ok(()));
-    assert_eq!(made.unwrap().0.login, "dave");
-    let bot = AccountEdit {
-        login: "helper".into(),
-        bot: Some(true),
-        ..AccountEdit::default()
-    };
-    files.write_account(&bot, &ok).unwrap();
-    for (login, text) in BY_HAND {
+    let write = |login: &str, text: &str| {
         std::fs::write(accounts.join(format!("{login}.toml")), text).unwrap();
+    };
+    let linked = |key| {
+        let key = hl_identity::Fingerprint(key);
+        format!("[identity]\nfingerprint = \"{key}\"\n")
+    };
+    for (login, password) in LOGINS[..6].iter().filter(|(_, p)| !p.is_empty()) {
+        let more = match *login {
+            "alice" => "roles = [\"mods\"]\n",
+            _ => "",
+        };
+        let link = match *login {
+            "carol" => linked(CAROL),
+            _ => String::new(),
+        };
+        write(
+            login,
+            &format!(
+                "password = \"{password}\"\n{more}[access]\nread_chat = true\nsend_chat = true\n{link}"
+            ),
+        );
+    }
+    write(
+        "dave",
+        &format!("name = \"Dave\"\n[access]\n{}", linked(DAVE)),
+    );
+    write("helper", "bot = true\n");
+    for (login, text) in BY_HAND {
+        write(login, text);
     }
 }
 

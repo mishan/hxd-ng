@@ -11,8 +11,7 @@ publish = false
 hxd-core = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
-# Writing identity links back into hand-maintained files without losing
-# their comments.
+# An account's own keys, listed in its file's order.
 toml_edit = "0.22"
 hl-identity = { workspace = true }
 hl-private-file = { workspace = true }
