@@ -3791,31 +3791,23 @@ impl Core {
         Ok(())
     }
 
-    /// An account has been deleted: take its mail, its news subscriptions
-    /// and its push devices with it, so a later holder of the freed login
-    /// inherits none of them; its relationships go first, with its delete
-    /// ([`Core::account_delete`]). Its news push budget goes too, but that is
-    /// memory, and only a purge in the server's own process reaches it —
-    /// `hxd inbox purge` purges the stores from a process of its own (see
-    /// `forget_news_budget`). Returns how much mail went.
-    pub fn inbox_purge(&self, of: &Mailbox) -> usize {
-        self.purge_mail(of).unwrap_or(0)
-    }
-
-    /// [`Self::inbox_purge`], `None` where the mail's, the subscriptions'
-    /// or the devices' store failed, or the chat log its reactions.
-    pub(crate) fn purge_mail(&self, of: &Mailbox) -> Option<usize> {
-        let forgot = self.forget_reactions(of, Duration::MAX);
+    /// The mail, reactions, news subscriptions and push devices of `of`
+    /// taken at once, for a test of what each store then answers: a delete
+    /// takes them by its commit and its jobs ([`Core::account_delete`]).
+    /// Returns how much mail went.
+    #[cfg(test)]
+    pub(crate) fn inbox_purge(&self, of: &Mailbox) -> usize {
+        self.forget_reactions(of, Duration::MAX);
         self.forget_waiting_reactions(of);
-        let rest = forgot & self.news_subs_purge(of) & self.devices_purge(of);
-        let mail = match self.inbox.as_ref() {
-            None => 0,
-            Some(store) => store
-                .purge(of)
-                .map_err(|e| warn!("inbox: purging {}: {e}", of.login))
-                .ok()?,
+        self.news_subs_purge(of);
+        self.devices_purge(of);
+        let Some(store) = self.inbox.as_ref() else {
+            return 0;
         };
-        rest.then_some(mail)
+        store.purge(of).unwrap_or_else(|e| {
+            warn!("inbox: purging {}: {e}", of.login);
+            0
+        })
     }
 
     /// Retention. The binary runs this on an interval, next to the

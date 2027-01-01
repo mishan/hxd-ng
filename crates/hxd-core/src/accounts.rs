@@ -28,7 +28,6 @@ use crate::admin::EVERYONE;
 use crate::inbox::{Mailbox, StoreError};
 use crate::instrument::{TimedGuard, TimedMutex};
 use crate::outbox::{owed, Act, Job, JobQueue, Outbox, StoreName};
-use crate::relationships::{Part, Report};
 use crate::roster::AttachRefused;
 use crate::{
     Account, AccountAdmin, AccountDirectory, AccountEdit, AccountStamp, AdminError, AuthBackend,
@@ -1145,63 +1144,40 @@ impl AccountAdmin for Accounts {
             .map_err(admin_failed)
     }
 
-    /// [`Self::delete_committing`] with the relationships of
-    /// [`purged_with`]'s mailboxes: a rotation's moved key, and who is
-    /// told, are the core's.
-    fn delete_account(
-        &self,
-        login: &str,
-        check: &dyn Fn(&Account) -> Result<(), AdminError>,
-    ) -> Result<(), AdminError> {
-        let with = |account: &Account| {
-            check(account)?;
-            let purged = purged_with(&keyed(account).0).into_iter().map(Part::Purge);
-            Ok(vec![TxPart::Relationships(
-                purged.collect(),
-                Report::none(),
-            )])
-        };
-        self.delete_committing(login, &with, &|_| {})
-            .expect("served")
-            .map(drop)
-    }
-
     /// The account, its mail and message reactions under each of
     /// [`purged_with`]'s mailboxes, and every separate store's purge, in
     /// one commit, decided on the account at its generation.
-    fn delete_committing(
+    fn delete_account(
         &self,
         login: &str,
         with: &dyn Fn(&Account) -> Result<Vec<TxPart>, AdminError>,
         installed: &dyn Fn(&Account),
-    ) -> Option<Result<Account, AdminError>> {
-        Some((|| {
-            self.at("delete");
-            let account = self.read_account(login)?;
-            let _writing = self.writing().map_err(admin_failed)?;
-            let entry = self
-                .entry(&account.login)
-                .ok_or(AdminError::NoSuchAccount)?;
-            let (account, login) = (&entry.account, &entry.stored.row.login);
-            let of = keyed(account).0;
-            let mut jobs = owed(Act::Delete(&of));
-            let mut parts = vec![TxPart::DeleteAccount(login.clone())];
-            parts.extend(purged_with(&of).into_iter().map(TxPart::Purge));
-            // Left to be finished later, a rotation half done would move its
-            // predecessor's rows under a key nobody links.
-            for of in self.half_rotated(&of) {
-                jobs.extend(owed(Act::Delete(&of)));
-                let from = of.fingerprint.expect("a rotated key");
-                parts.push(TxPart::Rotation(RotationChange::Moved(from)));
-                parts.push(TxPart::Purge(of));
-            }
-            parts.extend(with(account)?);
-            parts.extend(jobs.into_iter().map(TxPart::Job));
-            let expect = vec![Expect::Generation(login.clone(), entry.stored.generation)];
-            let tx = StoreTx { expect, parts };
-            (self.commit_then(&tx, |_| installed(account))).map_err(admin_failed)?;
-            Ok(account.clone())
-        })())
+    ) -> Result<Account, AdminError> {
+        self.at("delete");
+        let account = self.read_account(login)?;
+        let _writing = self.writing().map_err(admin_failed)?;
+        let entry = self
+            .entry(&account.login)
+            .ok_or(AdminError::NoSuchAccount)?;
+        let (account, login) = (&entry.account, &entry.stored.row.login);
+        let of = keyed(account).0;
+        let mut jobs = owed(Act::Delete(&of));
+        let mut parts = vec![TxPart::DeleteAccount(login.clone())];
+        parts.extend(purged_with(&of).into_iter().map(TxPart::Purge));
+        // Left to be finished later, a rotation half done would move its
+        // predecessor's rows under a key nobody links.
+        for of in self.half_rotated(&of) {
+            jobs.extend(owed(Act::Delete(&of)));
+            let from = of.fingerprint.expect("a rotated key");
+            parts.push(TxPart::Rotation(RotationChange::Moved(from)));
+            parts.push(TxPart::Purge(of));
+        }
+        parts.extend(with(account)?);
+        parts.extend(jobs.into_iter().map(TxPart::Job));
+        let expect = vec![Expect::Generation(login.clone(), entry.stored.generation)];
+        let tx = StoreTx { expect, parts };
+        (self.commit_then(&tx, |_| installed(account))).map_err(admin_failed)?;
+        Ok(account.clone())
     }
 
     /// What the account's row names, in bit order, then its `[extra]`.

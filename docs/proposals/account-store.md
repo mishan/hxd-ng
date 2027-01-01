@@ -940,8 +940,8 @@ first slices:
 | `link_identity`, `unlink_identity`, `find_or_create_linked` | read-decide-write under `assoc` | decide from the view under `account_writes`, commit with `Expect::Unlinked`/`Generation`, install (§7.2) |
 | `AccountAdmin::read_account`, `list_accounts`, `own_keys`, `roles` | files | view |
 | `write_account`, `write_pronouns`, `write_role`, `delete_role` | TOML edit under `assoc`, `check` inside | core computes the row from the view, runs `check` there, commits with expectations |
-| `delete_account`, `unfinished_deletes`, `finish_delete` | tombstone and tick | `delete_committing` is one commit (§7.2), the core's parts given by a closure under the account's write; the other two stay on the trait, answering nothing from the store, until `FileAuth` goes |
-| `reload` | re-read the roles file | nothing to read on the store; deleted with `FileAuth` (§10) |
+| `delete_account`, `unfinished_deletes`, `finish_delete` | tombstone and tick | `delete_account` is one commit (§7.2), the core's parts given by a closure under the account's write; the other two are gone |
+| `reload` | re-read the roles file | nothing to read on the store; gone (§10) |
 | `AccountDirectory::*` | file reads | view |
 
 The `check` closures (`WriteCheck`, `RoleCheck`, `LinkCheck`) keep their
@@ -1610,7 +1610,7 @@ One gap found while writing this: an account's avatar is keyed by login
 (`AvatarOwner::Account`) and the delete does not purge it, so the next
 account of that login would show it. The delete's avatar job covers it
 on the store, which the delete slice's convergence test holds, failing
-with the job left out; the files' delete keeps the gap until it goes.
+with the job left out.
 
 ---
 
@@ -2446,9 +2446,10 @@ waits for the last.
        a roles generation; a commit owing a job is refused until
        part 3; and `Core`'s reapplying of a
        role's holders tells only a session whose account changed, so a
-       role delete that fails tells nobody. The writes are held to
-       `FileAuth`'s by a twin run over drawn writes (`import::differential::twin`),
-       a write whose commit fails to changing nothing and telling nobody,
+       role delete that fails tells nobody. The writes were held to
+       `FileAuth`'s by a twin run over drawn writes until slice 6 took
+       its writing; each store's are now held to the other's, a write
+       refused or whose commit fails to changing nothing and telling nobody,
        and the view after each to a fresh load; e2e cases of accounts,
        identity and friendships run on both backends
        (`hxd::accounts_on_store`).
@@ -2489,13 +2490,9 @@ waits for the last.
      - **Part 3** (built): the delete as one commit with its jobs,
        holding its login and key from a re-create or a link (refused
        busy) while a purge job naming them is undone, until slice 6
-       lifted that hold (§4.4), and §9's commit deadline. Where the build says more: the trait gains
-       `AccountAdmin::delete_committing`, which `Accounts` answers and
-       `FileAuth` does not, so `Core::account_delete` takes the store's
-       path or the files' by the backend. `Accounts` writes the account's
+       lifted that hold (§4.4), and §9's commit deadline. Where the build says more: `Accounts` writes the account's
        delete, the inbox's purge of the mailbox and of its bare login
-       (`accounts::purged_with`; the files' delete leaves the bare
-       login's mail), and the four purge jobs; the core adds the
+       (`accounts::purged_with`), and the four purge jobs; the core adds the
        relationships' purge, a rotation's moved key among it, read with
        its audience under `friend_writes`, `flushing` and `pm_reacting`
        before the commit, and in the install, before the jobs are
@@ -2767,8 +2764,8 @@ waits for the last.
    delete's is 5a-2's, and its hold goes here), the live writes and
    mailbox-keyed reads of the separate stores moving onto their
    writers and resolving mailboxes from the view
-   at write time and the import's one claim per linked account; tombstones, `finish_deletes`, `assoc`, the
-   settle-after-link go; the attach check replaces the epoch
+   at write time and the import's one claim per linked account; tombstones, `finish_deletes`, `assoc`,
+   `FileAuth`'s writing and the settle-after-link go; the attach check replaces the epoch
    (and #511's parts of it); `holds_its_key` and `still_account` read the
    view. The account sequence harness of §16 lands here, and with it
    invariant 13 checked against real acts; the outbox's harness is

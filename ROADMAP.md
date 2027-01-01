@@ -183,7 +183,7 @@ hxd-ng/
   crates/
     hxd-core/        domain services, EventBus + store traits, in-memory impls
     hxd-session/     session actor, framing, HOPE/cipher negotiation, dispatch
-    hxd-auth-file/   account-file AuthBackend + AccountStore
+    hxd-auth-file/   account files: read, and imported into the store
     hxd-files/       file area: walkers, hxhfs sidecars, HTXF workers
     hxd/             the binary: config (TOML), listeners, wiring, CLI
   tests/             integration harness (see Testing)
@@ -584,8 +584,8 @@ The pieces:
    durable storage behind `AccountStore` and the new session/token, inbox,
    and push-registration stores. Detached sessions, offline messages and
    device tokens must survive a server restart, so durable storage stops
-   being optional at exactly this phase. The account-file backend remains
-   supported for legacy-only small servers. **The first durable store is
+   being optional at exactly this phase. Account files are
+   read only by the first start's import. **The first durable store is
    SQLite** (`hxd-store-sqlite`, decided 2026-09 in
    docs/private-messages.md §4): it needs no daemon, so a small server
    gains offline messages without gaining an operations problem, and the

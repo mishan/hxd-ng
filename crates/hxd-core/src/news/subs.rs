@@ -315,19 +315,19 @@ impl Core {
         })
     }
 
-    /// Whether it was done.
-    pub(crate) fn news_subs_purge(&self, of: &Mailbox) -> bool {
+    #[cfg(test)]
+    pub(crate) fn news_subs_purge(&self, of: &Mailbox) {
         self.forget_news_budget(of);
         if self.news.is_none() {
-            return true;
+            return;
         }
         let purged = self.news_write_if(|| {
             let (names, of) = (vec![MailboxKey::from(of)], [of.clone()]);
             Some((names, move |s: &dyn NewsStore| Ok(s.subs_purge(&of)?)))
         });
-        purged
-            .map_err(|e| warn!("news: purging {}'s subscriptions: {e:?}", of.login))
-            .is_ok()
+        if let Err(e) = purged {
+            warn!("news: purging {}'s subscriptions: {e:?}", of.login);
+        }
     }
 
     /// Everything a post owes after it is stored: telling everyone it is

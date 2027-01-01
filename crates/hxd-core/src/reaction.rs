@@ -1453,11 +1453,9 @@ impl Core {
         Ok(out)
     }
 
-    /// Take `who`'s reactions of the last `within`: a purge's, and an
-    /// account's deletion's, so a later holder of the login inherits
-    /// none. The live lines among those they were on are announced in
+    /// Take `who`'s reactions of the last `within`, a purge's. The live lines among those they were on are announced in
     /// their rooms' next batches, one event a room however many lines.
-    /// `false` where the log failed, which a delete waits out.
+    /// `false` where the log failed.
     pub(crate) fn forget_reactions(&self, who: &Mailbox, within: Duration) -> bool {
         if self.history.is_none() {
             return true;
@@ -1490,6 +1488,7 @@ impl Core {
 
     /// An account deleted: no instant-message reaction waits for it or
     /// from it, so a later holder of the login is handed none.
+    #[cfg(test)]
     pub(crate) fn forget_waiting_reactions(&self, who: &Mailbox) {
         let who = who.clone();
         self.desk(move |_, live| live.forget(&who));

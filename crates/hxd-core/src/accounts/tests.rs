@@ -6,6 +6,7 @@ use crate::account::resolve::{AccountRow, Role};
 use crate::account_store::password::{HopeKey, SealedSecret};
 use crate::account_store::{link, MemoryDb, TxPart};
 use crate::outbox::{conformance, JobStores};
+use crate::relationships::{Part, Report};
 
 const PW: &str = "pw";
 
@@ -364,7 +365,7 @@ fn served() -> Served {
     });
     assert_eq!(accounts.lookup("root").unwrap().access, all);
     // Each session as its account now gives it.
-    core.reload_accounts();
+    core.apply_every_account();
     Served {
         core,
         accounts,
@@ -657,11 +658,22 @@ fn a_deleted_accounts_login_and_key_are_free_before_its_purges_are_done() {
     ];
     for (what, act) in acts {
         let (_store, a) = accounts(&Hasher::cheap(), Hasher::cheap());
-        a.delete_account("linked", &|_| Ok(())).unwrap();
+        delete(&a, "linked").unwrap();
         assert_eq!(a.undone_jobs(&StoreName::ALL), 4, "{what}");
         act(&a);
         assert!(a.view_is_loaded(), "{what}");
     }
+}
+
+/// The account `login` deleted with its relationships, as the core
+/// deletes one no rotation moved.
+fn delete(a: &Accounts, login: &str) -> Result<Account, AdminError> {
+    let with = |account: &Account| {
+        let purged = purged_with(&keyed(account).0).into_iter().map(Part::Purge);
+        let report = Report::none();
+        Ok(vec![TxPart::Relationships(purged.collect(), report)])
+    };
+    a.delete_account(login, &with, &|_| {})
 }
 
 /// A store whose commit of a delete lands and whose process then dies
@@ -713,15 +725,13 @@ fn a_delete_stopped_at_any_step_is_finished_by_the_next_start() {
         let open = |s: Arc<dyn AccountStore>| {
             Accounts::open(s, Arc::new(Hasher::cheap()), 1, 1, None, None).unwrap()
         };
-        let ok = |_: &Account| Ok(());
         if stop == 0 {
             let a = open(Arc::new(DiesAfterDelete(store.clone())));
-            let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                a.delete_account("alice", &ok)
-            }));
+            let died =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| delete(&a, "alice")));
             assert!(died.is_err());
         } else {
-            open(store.clone()).delete_account("alice", &ok).unwrap();
+            delete(&open(store.clone()), "alice").unwrap();
         }
         let applied = match stop {
             0 => 0,

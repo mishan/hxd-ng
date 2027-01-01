@@ -1,7 +1,7 @@
-//! Flat-file account backend: one TOML file per account in an accounts
-//! directory. Human-editable by design — unlike hxd's binary `UserData`
-//! format. (An importer for hxd/mhxd account trees is future work; see
-//! ROADMAP.md.)
+//! Accounts kept in files, one TOML file each in an accounts directory,
+//! as a server kept them before the store: read, and imported
+//! ([`import`]), never written. (An importer for hxd/mhxd account trees is
+//! future work; see ROADMAP.md.)
 //!
 //! ```toml
 //! # accounts/alice.toml
@@ -20,7 +20,7 @@
 //!
 //! [identity]              # portable identity (docs/hotline-ng-identity.md §8)
 //! fingerprint = "318s87c…" # 52-char fingerprint of the linked identity; set by
-//!                         # linking, or by hand
+//!                         # linking
 //! login = true            # may the identity log in without the password
 //! allow_self_link = true  # may the user link with just the password
 //! reserve_name = false    # is the login name reserved as a display name (§9)
@@ -29,9 +29,8 @@
 //! pronouns = "she/her"    # set it; at most 32 characters
 //! ```
 //!
-//! Identity links are written back with `toml_edit`, so comments and
-//! layout in a hand-maintained file survive. Lookups by fingerprint scan
-//! the directory; fine for the account counts a Hotline server has.
+//! Lookups by fingerprint scan the directory; fine for the account counts
+//! a Hotline server has.
 //!
 //! The password is a plaintext-equivalent secret — a legacy-wire
 //! constraint, not an oversight; see `hxd_core::account`'s module docs.
@@ -39,15 +38,15 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use hxd_core::access::{self, bit, AccessBits, NAMES};
-use hxd_core::account::resolve::{self as resolution, is_reserved_login};
+use hxd_core::access::{self, bit, AccessBits};
+use hxd_core::account_store::TxPart;
 use hxd_core::inbox::Mailbox;
 use hxd_core::{
     Account, AccountAdmin, AccountDirectory, AccountEdit, AdminError, AuthBackend, AuthError,
-    LinkCheck, LinkOutcome, Proof, RoleCheck, RoleEdit, RoleView, UnlinkOutcome, WriteCheck,
+    LinkCheck, LinkOutcome, Proof, RoleView, UnlinkOutcome, WriteCheck,
 };
 
 pub mod codec;
@@ -75,14 +74,14 @@ pub const GUEST: &str = "# Default guest account, created on first run. Delete t
      # that lets a stranger put a picture on everyone's screen.\n\
      # send_media = true\n";
 
-/// The flat-file backend.
+/// Why every write here is refused.
+const READ_ONLY: &str = "account files are only read";
+
+/// The accounts an install kept in files, read for the import, for an
+/// operator's commands before one, and as what the import is checked
+/// against.
 pub struct FileAuth {
     dir: PathBuf,
-    /// Serialises every read-decide-write sequence over identity links.
-    /// The trait's association methods promise atomicity; on a directory
-    /// of files this is what provides it. Never held across anything but
-    /// this backend's own I/O.
-    assoc: Mutex<()>,
     /// What `find_by_fingerprint` knows without reading the directory.
     index: Mutex<Index>,
     /// A login nobody may authenticate as, lowercase: the reserved
@@ -94,9 +93,7 @@ pub struct FileAuth {
     /// answered `NoSuchAccount` because as far as a would-be logger-in
     /// is concerned there is no account there.
     reserved: Option<String>,
-    /// The roles file, when there is one to read again on a reload.
-    roles_file: Option<PathBuf>,
-    roles: RwLock<Arc<Roles>>,
+    roles: Arc<Roles>,
 }
 
 #[derive(Default)]
@@ -108,9 +105,9 @@ struct Index {
     files: HashMap<String, (FileStamp, Option<String>)>,
     /// Lowercased fingerprint text to the login found carrying it, so a
     /// fingerprint looked up before costs one file's `stat` rather than
-    /// the directory's (`docs/instant-messaging.md` §8). Kept in step by
-    /// linking and unlinking, and checked against the file on every hit,
-    /// so a hand edit that moved the link falls back to the scan.
+    /// the directory's (`docs/instant-messaging.md` §8). Checked against the
+    /// file on every hit, so a hand edit that moved the link falls back to
+    /// the scan.
     by_fp: HashMap<String, String>,
 }
 
@@ -125,11 +122,9 @@ impl FileAuth {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         FileAuth {
             dir: dir.into(),
-            assoc: Mutex::new(()),
             index: Mutex::new(Index::default()),
             reserved: None,
-            roles_file: None,
-            roles: RwLock::new(Arc::new(Roles::default())),
+            roles: Arc::new(Roles::default()),
         }
     }
 
@@ -137,20 +132,17 @@ impl FileAuth {
     /// if there is no file there. One that does not parse is an error:
     /// a server must not come up without roles it was configured with.
     pub fn with_roles(mut self, path: impl Into<PathBuf>) -> Result<Self, String> {
-        let path = path.into();
-        self.roles = RwLock::new(Arc::new(roles::load(&path)?));
-        self.roles_file = Some(path);
+        self.roles = Arc::new(roles::load(&path.into())?);
         Ok(self)
     }
 
-    /// The roles accounts are resolved with now.
+    /// The roles accounts are resolved with.
     pub fn roles(&self) -> Arc<Roles> {
-        self.roles.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.roles.clone()
     }
 
-    /// The account file `login` names, as written, for an editor that
-    /// shows or copies what the file says rather than what it resolves to.
-    pub fn document(&self, login: &str) -> Result<toml_edit::DocumentMut, AdminError> {
+    /// The account file `login` names, as written rather than resolved.
+    fn document(&self, login: &str) -> Result<toml_edit::DocumentMut, AdminError> {
         let login = admin_login(login)?;
         if self.is_reserved(&login) {
             return Err(AdminError::NoSuchAccount);
@@ -162,28 +154,6 @@ impl FileAuth {
         })?;
         text.parse()
             .map_err(|e| AdminError::Backend(format!("{}: {e}", path.display())))
-    }
-
-    /// Change the existing account file `login` names with `f`, keeping
-    /// its comments, for the operator's commands that set single keys:
-    /// what `f` leaves must read as an account. Answers the account as
-    /// it now reads.
-    pub fn edit_account(
-        &self,
-        login: &str,
-        f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
-    ) -> Result<Account, AdminError> {
-        let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
-        let mut doc = self.document(login)?;
-        f(&mut doc).map_err(AdminError::Backend)?;
-        let login = admin_login(login)?;
-        let path = self.dir.join(format!("{login}.toml"));
-        let failed =
-            |e: &dyn std::fmt::Display| AdminError::Backend(format!("{}: {e}", path.display()));
-        let text = doc.to_string();
-        let file: AccountFile = toml::from_str(&text).map_err(|e| failed(&e))?;
-        write_atomic(&path, &text).map_err(|e| failed(&e))?;
-        Ok(file.into_account(login, &self.roles()))
     }
 
     /// Reserve a login. Nothing authenticates as it and nothing looks it
@@ -355,8 +325,8 @@ impl FileAuth {
         found
     }
 
-    /// Create the accounts directory and a default guest account if the
-    /// directory doesn't exist yet. First-run convenience; never overwrites.
+    /// The accounts directory and guest account a first run on files made,
+    /// for a test to import. Nothing if the directory exists.
     pub fn bootstrap(dir: &Path) -> std::io::Result<()> {
         if dir.exists() {
             return Ok(());
@@ -367,7 +337,7 @@ impl FileAuth {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
-        write_new(&dir.join("guest.toml"), GUEST)?;
+        hl_private_file::create(&dir.join("guest.toml"), GUEST.as_bytes())?;
         Ok(())
     }
 
@@ -511,133 +481,26 @@ impl AuthBackend for FileAuth {
 
     fn link_identity(
         &self,
-        login: &str,
-        fingerprint: &[u8; 32],
-        check: LinkCheck<'_>,
+        _: &str,
+        _: &[u8; 32],
+        _: LinkCheck<'_>,
     ) -> Result<LinkOutcome, AuthError> {
-        let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
-        let account = self.lookup(login)?;
-        if account.identity.fingerprint == Some(*fingerprint) {
-            return Ok(LinkOutcome::Already(account));
-        }
-        // A password-less account has nothing to prove: `authenticate`
-        // admits it on `""`, so every link site's "verify the credentials
-        // first" step passes for anyone. Linking one would hand the
-        // account to whoever asked, and the link then makes the password
-        // path refuse everybody else (§8.3) while `unlink` answers
-        // `would_orphan` — a capture only a hand edit undoes.
-        if !account.has_password
-            || account.identity.fingerprint.is_some()
-            || !account.identity.allow_self_link
-        {
-            return Ok(LinkOutcome::Refused(account));
-        }
-        if let Some(other) = self.find_by_fingerprint(fingerprint)? {
-            return Ok(LinkOutcome::Taken(other));
-        }
-        self.not_deleting(None, Some(fingerprint))
-            .map_err(AuthError::Backend)?;
-        check()?;
-        self.write_link(&account.login, Some(*fingerprint))?;
-        Ok(LinkOutcome::Linked(self.lookup(&account.login)?))
+        Err(AuthError::Backend(READ_ONLY.into()))
     }
 
-    fn unlink_identity(
-        &self,
-        fingerprint: &[u8; 32],
-        check: LinkCheck<'_>,
-    ) -> Result<UnlinkOutcome, AuthError> {
-        let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(account) = self.find_by_fingerprint(fingerprint)? else {
-            return Ok(UnlinkOutcome::NotLinked);
-        };
-        if !account.has_password {
-            return Ok(UnlinkOutcome::WouldOrphan(account));
-        }
-        check()?;
-        self.write_link(&account.login, None)?;
-        Ok(UnlinkOutcome::Unlinked(account))
+    fn unlink_identity(&self, _: &[u8; 32], _: LinkCheck<'_>) -> Result<UnlinkOutcome, AuthError> {
+        Err(AuthError::Backend(READ_ONLY.into()))
     }
 
     fn find_or_create_linked(
         &self,
-        proposed: &str,
-        name: &str,
-        fingerprint: &[u8; 32],
-        access: AccessBits,
-        check: LinkCheck<'_>,
+        _: &str,
+        _: &str,
+        _: &[u8; 32],
+        _: AccessBits,
+        _: LinkCheck<'_>,
     ) -> Result<(Account, bool), AuthError> {
-        let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = self.find_by_fingerprint(fingerprint)? {
-            return Ok((existing, false));
-        }
-        self.not_deleting(None, Some(fingerprint))
-            .map_err(AuthError::Backend)?;
-        let deleting: Vec<String> = self
-            .tombstones()
-            .map_err(AuthError::Backend)?
-            .into_iter()
-            .map(|(login, _)| login)
-            .collect();
-        check()?;
-        let base: String = proposed
-            .to_ascii_lowercase()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            .take(24)
-            .collect();
-        let base = base.trim_start_matches(['.', '-']).to_owned();
-        let base = if base.is_empty() {
-            format!("id-{}", hl_identity::Fingerprint(*fingerprint).short())
-        } else {
-            base
-        };
-        let mut doc = toml_edit::DocumentMut::new();
-        doc["name"] = toml_edit::value(name);
-        // The template is usually the guest account, which is where an
-        // operator puts a `raw_bits` entry for a bit this build has no
-        // name for yet; `write_access` keeps those.
-        let mut acc = toml_edit::Table::new();
-        write_access(&mut acc, access, self.roles().granted(&[]), None);
-        doc["access"] = toml_edit::Item::Table(acc);
-        let mut id = toml_edit::Table::new();
-        id["fingerprint"] = toml_edit::value(hl_identity::Fingerprint(*fingerprint).to_string());
-        doc["identity"] = toml_edit::Item::Table(id);
-        doc.decor_mut()
-            .set_prefix("# Created by identity login (new_accounts = create).\n");
-        let text = doc.to_string();
-        // First free of base, base-2, base-3, … decided by the create
-        // itself: `exists()` then `create_new` is a race even under the
-        // lock, since an operator can drop a file in at any moment.
-        let mut candidate = base.clone();
-        for n in 2..=1001 {
-            // `guest` is the login every wire resolves an empty one to,
-            // and the one the identity paths special-case; a handle of
-            // `guest@registrar` on a server with no guest account would
-            // otherwise write a password-less `guest.toml` with a
-            // fingerprint in it, and `lookup("")` would find it. An
-            // existing account file collides on its own, which covers
-            // reserved names. The server's own login is skipped the same
-            // way: a file written under it could never be logged in to,
-            // and the handle behind it would be left holding a login that
-            // refuses it and an orphan with its fingerprint in.
-            if !valid_login(&candidate)
-                || is_reserved_login(&candidate)
-                || self.is_reserved(&candidate)
-                || deleting.contains(&candidate)
-            {
-                candidate = format!("{base}-{n}");
-                continue;
-            }
-            let path = self.dir.join(format!("{candidate}.toml"));
-            match write_new(&path, &text) {
-                Ok(()) => return Ok((self.lookup(&candidate)?, true)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(AuthError::Backend(format!("{}: {e}", path.display()))),
-            }
-            candidate = format!("{base}-{n}");
-        }
-        Err(AuthError::Backend(format!("no free login for {base}")))
+        Err(AuthError::Backend(READ_ONLY.into()))
     }
 
     fn reserved_by(&self, name: &str) -> Result<Option<String>, AuthError> {
@@ -672,127 +535,17 @@ impl AccountAdmin for FileAuth {
             .collect())
     }
 
-    fn write_account(
-        &self,
-        edit: &AccountEdit,
-        check: WriteCheck<'_>,
-    ) -> Result<Account, AdminError> {
-        let login = admin_login(&edit.login)?;
-        if self.is_reserved(&login) || is_role_login(&login) {
-            return Err(AdminError::InvalidLogin);
-        }
-        let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
-        let path = self.dir.join(format!("{login}.toml"));
-        let failed =
-            |e: &dyn std::fmt::Display| AdminError::Backend(format!("{}: {e}", path.display()));
-        let roles = self.roles();
-        let parse = |text: &str| -> Result<AccountFile, AdminError> {
-            toml::from_str(text).map_err(|e| failed(&e))
-        };
-        let read = |text: &str| Ok(parse(text)?.into_account(login.clone(), &roles));
-        let old = match std::fs::read_to_string(&path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(failed(&e)),
-        };
-        let existing = old.as_deref().map(read).transpose()?;
-        if existing.is_none() {
-            self.not_deleting(Some(&login), None)
-                .map_err(AdminError::Backend)?;
-        }
-        let mut doc: toml_edit::DocumentMut = match &old {
-            Some(text) => text.parse().map_err(|e| failed(&e))?,
-            None => toml_edit::DocumentMut::new(),
-        };
-        if let Some(name) = &edit.name {
-            doc["name"] = toml_edit::value(name.as_str());
-        }
-        match edit.password.as_deref() {
-            Some("") => {
-                doc.remove("password");
-            }
-            Some(password) => doc["password"] = toml_edit::value(password),
-            None => {}
-        }
-        match edit.bot {
-            Some(true) => doc["bot"] = toml_edit::value(true),
-            Some(false) => {
-                doc.remove("bot");
-            }
-            None => {}
-        }
-        for (key, on) in &edit.extra {
-            let table = doc["extra"].or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-            let table =
-                (table.as_table_like_mut()).ok_or_else(|| failed(&"extra is not a table"))?;
-            table.insert(key, toml_edit::value(*on));
-        }
-        let listed = existing.as_ref().map_or_else(Vec::new, |a| a.roles.clone());
-        let listed = resolution::edit_roles(listed, &edit.roles, &roles)?;
-        if !edit.roles.is_empty() {
-            edit_listed(&mut doc, |l| *l = listed.clone());
-        }
-        let access = (edit.access)
-            .map(|sent| resolution::merge_shown(sent, edit.shown, existing.as_ref()))
-            .map(|a| resolution::keep_bot_messaging(a, existing.as_ref()));
-        if let Some((grant, deny)) = edit.overrides {
-            let table = doc["access"].or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-            let table = table
-                .as_table_like_mut()
-                .ok_or_else(|| failed(&"access is not a table"))?;
-            write_overrides(table, grant, deny);
-        } else if let Some(access) = access {
-            let table = doc["access"].or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-            let table = table
-                .as_table_like_mut()
-                .ok_or_else(|| failed(&"access is not a table"))?;
-            write_access(table, access, roles.granted(&listed), edit.editor_tier);
-        }
-        let text = doc.to_string();
-        // Also what makes sure no file is left behind that the next login
-        // cannot read.
-        let file = parse(&text)?;
-        let refusal = file.bot_refusal(&login);
-        let after = file.into_account(login.clone(), &roles);
-        check(existing.as_ref(), &after)?;
-        if let Some(why) = refusal {
-            return Err(AdminError::BadBot(why));
-        }
-        if old.is_none() {
-            write_new(&path, &text).map_err(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => AdminError::Exists,
-                _ => failed(&e),
-            })?;
-        } else {
-            write_atomic(&path, &text).map_err(|e| failed(&e))?;
-        }
-        Ok(after)
+    fn write_account(&self, _: &AccountEdit, _: WriteCheck<'_>) -> Result<Account, AdminError> {
+        Err(AdminError::Backend(READ_ONLY.into()))
     }
 
-    fn write_pronouns(&self, login: &str, pronouns: Option<&str>) -> Result<Account, AdminError> {
-        self.edit_account(login, |doc| {
-            match pronouns {
-                Some(p) => {
-                    let item = &mut doc["profile"].or_insert(toml_edit::table())["pronouns"];
-                    // A comment on the value it replaces stays.
-                    let decor = item.as_value().map(|v| v.decor().clone());
-                    *item = toml_edit::value(p);
-                    if let (Some(decor), Some(v)) = (decor, item.as_value_mut()) {
-                        *v.decor_mut() = decor;
-                    }
-                }
-                None => {
-                    if let Some(table) = doc.get_mut("profile").and_then(|t| t.as_table_like_mut())
-                    {
-                        table.remove("pronouns");
-                        if table.is_empty() {
-                            doc.remove("profile");
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })
+    fn delete_account(
+        &self,
+        _: &str,
+        _: &dyn Fn(&Account) -> Result<Vec<TxPart>, AdminError>,
+        _: &dyn Fn(&Account),
+    ) -> Result<Account, AdminError> {
+        Err(AdminError::Backend(READ_ONLY.into()))
     }
 
     fn roles(&self) -> Vec<RoleView> {
@@ -818,252 +571,6 @@ impl AccountAdmin for FileAuth {
         }
         Ok(own)
     }
-
-    fn write_role(
-        &self,
-        edit: &RoleEdit,
-        create: bool,
-        check: RoleCheck<'_>,
-    ) -> Result<RoleView, AdminError> {
-        let path = self.roles_file.as_ref().ok_or(AdminError::Unsupported)?;
-        if let Some(refused) = resolution::role_edit_refusal(edit) {
-            return Err(refused);
-        }
-        let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
-        // The file as it is on disk, which `hxd role` may have changed
-        // since it was read: what an edit is checked against and applied
-        // to.
-        let (_, now) = roles::prepare(path, |_| Ok(())).map_err(AdminError::Backend)?;
-        let before = now.get(&edit.name).map(Role::view);
-        match (&before, create) {
-            (Some(_), true) => return Err(AdminError::Exists),
-            (None, false) => return Err(AdminError::NoSuchRole),
-            _ => {}
-        }
-        let (text, after) = roles::prepare(path, |doc| {
-            if create {
-                roles::roles_table(doc)?
-                    .insert(&edit.name, toml_edit::Item::Table(toml_edit::Table::new()));
-            }
-            roles::apply(roles::role_table(doc, &edit.name)?, edit)
-        })
-        .map_err(AdminError::Backend)?;
-        let role = after
-            .get(&edit.name)
-            .map(Role::view)
-            .ok_or_else(|| AdminError::Backend("the role is gone".into()))?;
-        // Its holders as they read now, and as the edit would leave them:
-        // a bit it grants may bring others that derive from it.
-        check(
-            before.as_ref(),
-            Some(&role),
-            &self.holders(&edit.name, &now)?,
-            &self.holders(&edit.name, &after)?,
-        )?;
-        write_atomic(path, &text)
-            .map_err(|e| AdminError::Backend(format!("{}: {e}", path.display())))?;
-        *self.roles.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(after);
-        Ok(role)
-    }
-
-    fn delete_role(&self, name: &str, check: RoleCheck<'_>) -> Result<(), AdminError> {
-        let path = self.roles_file.as_ref().ok_or(AdminError::Unsupported)?;
-        if name == EVERYONE {
-            return Err(AdminError::BadRole(
-                "everyone is every account, and cannot be deleted.",
-            ));
-        }
-        let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
-        // The roles file read and its new text made before any account
-        // is touched, so one that does not parse refuses the delete whole.
-        let (_, now) = roles::prepare(path, |_| Ok(())).map_err(AdminError::Backend)?;
-        let role = now
-            .get(name)
-            .map(Role::view)
-            .ok_or(AdminError::NoSuchRole)?;
-        let (text, after) = roles::prepare(path, |doc| {
-            roles::roles_table(doc)?.remove(name);
-            Ok(())
-        })
-        .map_err(AdminError::Backend)?;
-        let holders = self.holders(name, &now)?;
-        // Taking a role away brings nothing with it, so there is nobody to
-        // check as the delete leaves them.
-        check(Some(&role), None, &holders, &[])?;
-        // The accounts first, so that a delete cut short leaves a role
-        // nobody holds rather than accounts listing one that is gone.
-        for account in &holders {
-            let path = self.dir.join(format!("{}.toml", account.login));
-            let failed =
-                |e: &dyn std::fmt::Display| AdminError::Backend(format!("{}: {e}", path.display()));
-            let mut doc = self.document(&account.login)?;
-            edit_listed(&mut doc, |listed| listed.retain(|n| n != name));
-            write_atomic(&path, &doc.to_string()).map_err(|e| failed(&e))?;
-        }
-        write_atomic(path, &text)
-            .map_err(|e| AdminError::Backend(format!("{}: {e}", path.display())))?;
-        *self.roles.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(after);
-        Ok(())
-    }
-
-    fn reload(&self) -> Result<(), String> {
-        let Some(path) = &self.roles_file else {
-            return Ok(());
-        };
-        let roles =
-            roles::load(path).map_err(|e| format!("{e}; the roles in use are unchanged"))?;
-        *self.roles.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(roles);
-        Ok(())
-    }
-
-    fn delete_account(
-        &self,
-        login: &str,
-        check: &dyn Fn(&Account) -> Result<(), AdminError>,
-    ) -> Result<(), AdminError> {
-        let login = admin_login(login)?;
-        let _guard = self.assoc.lock().unwrap_or_else(|e| e.into_inner());
-        let account = self.read_account(&login)?;
-        // An earlier delete of the login is finished first, its file kept.
-        self.not_deleting(Some(&login), None)
-            .map_err(AdminError::Backend)?;
-        check(&account)?;
-        // From here the delete is made: the account is out of every
-        // reader's sight, and listed unfinished until the core has taken
-        // everything that goes with it and calls `finish_delete`.
-        let (path, aside) = (
-            self.dir.join(format!("{login}.toml")),
-            self.tombstone(&login),
-        );
-        std::fs::rename(&path, &aside).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => AdminError::NoSuchAccount,
-            _ => AdminError::Backend(format!("{}: {e}", path.display())),
-        })
-    }
-
-    fn unfinished_deletes(&self) -> Vec<Account> {
-        let roles = self.roles();
-        let found = self.tombstones().unwrap_or_else(|e| {
-            tracing::warn!("unfinished deletes: {e}");
-            Vec::new()
-        });
-        let mut out = Vec::new();
-        for (login, file) in found {
-            match file {
-                Ok(file) => out.push(file.into_account(login, &roles)),
-                Err(e) => tracing::warn!(
-                    "{e}; its delete waits for it to read, and until then no identity is linked"
-                ),
-            }
-        }
-        out
-    }
-
-    fn finish_delete(&self, login: &str) -> Result<(), AdminError> {
-        let aside = self.tombstone(login);
-        match std::fs::remove_file(&aside) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(AdminError::Backend(format!("{}: {e}", aside.display())))
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
-impl FileAuth {
-    /// Where a delete puts `login`'s file while what goes with it goes:
-    /// a name no read, scan or lookup of accounts takes for one.
-    fn tombstone(&self, login: &str) -> PathBuf {
-        self.dir.join(format!("{login}.toml.deleting"))
-    }
-
-    /// Every delete a crash or a failed move left unfinished, by login,
-    /// with its file as it last read.
-    #[allow(clippy::type_complexity)]
-    fn tombstones(&self) -> Result<Vec<(String, Result<AccountFile, AuthError>)>, String> {
-        let failed = |e: std::io::Error| format!("{}: {e}", self.dir.display());
-        // A scan cut short could miss a delete and let its login or key go
-        // to someone else, so any entry the listing fails on fails it all.
-        let names = std::fs::read_dir(&self.dir)
-            .map_err(failed)?
-            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(failed)?;
-        let logins = names
-            .into_iter()
-            .filter_map(|n| n.strip_suffix(".toml.deleting").map(str::to_owned));
-        Ok(logins
-            .filter(|login| valid_login(login))
-            .map(|login| {
-                let path = self.tombstone(&login);
-                let file = std::fs::read_to_string(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|t| toml::from_str(&t).map_err(|e| e.message().to_owned()))
-                    .map_err(|e| AuthError::Backend(format!("{}: {e}", path.display())));
-                (login, file)
-            })
-            .collect())
-    }
-
-    /// Refused while a delete of `login`, or of an account linking
-    /// `fingerprint`, is unfinished: an account made or linked in its
-    /// place would be taken by the rest of it.
-    fn not_deleting(
-        &self,
-        login: Option<&str>,
-        fingerprint: Option<&[u8; 32]>,
-    ) -> Result<(), String> {
-        for (gone, file) in self.tombstones()? {
-            let linked = match (&file, fingerprint) {
-                (Ok(f), Some(fp)) => {
-                    f.identity
-                        .fingerprint
-                        .as_deref()
-                        .and_then(hl_identity::Fingerprint::parse)
-                        == Some(hl_identity::Fingerprint(*fp))
-                }
-                // Unread, it may link any key.
-                (Err(_), Some(_)) => true,
-                _ => false,
-            };
-            if login == Some(gone.as_str()) || linked {
-                return Err(format!("{gone}: the delete of this account is unfinished"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Every account holding role `name`, all of them for `everyone`, as
-    /// `roles` resolves them.
-    fn holders(&self, name: &str, roles: &Roles) -> Result<Vec<Account>, AdminError> {
-        Ok(self
-            .entries()
-            .map_err(admin_error)?
-            .into_iter()
-            .filter(|(login, _)| !self.is_reserved(login))
-            .filter_map(|(login, _)| Some(self.load(&login).ok()?.into_account(login, roles)))
-            .filter(|a| name == EVERYONE || a.roles.iter().any(|r| r == name))
-            .collect())
-    }
-}
-
-/// Change the roles an account file lists with `f`.
-pub fn edit_listed(doc: &mut toml_edit::DocumentMut, f: impl FnOnce(&mut Vec<String>)) {
-    let mut listed: Vec<String> = doc
-        .get("roles")
-        .and_then(|item| item.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    f(&mut listed);
-    if listed.is_empty() {
-        doc.remove("roles");
-    } else {
-        doc["roles"] = toml_edit::value(listed.into_iter().collect::<toml_edit::Array>());
-    }
 }
 
 /// An administrator's login, canonical, or why it names no file.
@@ -1080,147 +587,6 @@ fn admin_error(e: AuthError) -> AdminError {
     match e {
         AuthError::NoSuchAccount => AdminError::NoSuchAccount,
         e => AdminError::Backend(e.to_string()),
-    }
-}
-
-/// Make an `[access]` table say `access`, over the bits its roles give
-/// (`baseline`), changing no more of it than that takes
-/// (`docs/roles.md` §6.1). A bit no role gives keeps the old rule: a key
-/// whose bit already reads right is left as written, comment and all, and
-/// a set bit with no key gets one. A bit a role gives has no key while it
-/// is set, so it goes on following the role, and `false` while it is not.
-/// `raw_bits` becomes the set bits that have no name and no role, and
-/// `raw_deny` gains the unset ones a role gives and loses any set bit.
-/// Read-chat-history with no key follows read-chat, so it is written only
-/// where it parts from it. A bit above `tier` is not touched at all: its
-/// key, `raw_bits` entry or `raw_deny` entry stays as written.
-fn write_access(
-    table: &mut dyn toml_edit::TableLike,
-    access: AccessBits,
-    baseline: AccessBits,
-    tier: Option<u8>,
-) {
-    let said = AccessBits::from_raw(tier.map_or(u64::MAX, |t| u64::MAX << (63 - t.min(63))));
-    let unsaid = |b: i64| u8::try_from(b).is_ok_and(|b| b < 64 && !said.has(b));
-    let access = AccessBits::from_raw(access.raw() & said.raw());
-    let baseline = AccessBits::from_raw(baseline.raw() & said.raw());
-    if !unsaid(bit::CHAT_HISTORY.into()) {
-        if let Some(old) = table.remove("chat_history") {
-            if !table.contains_key("read_chat_history") {
-                table.insert("read_chat_history", old);
-            }
-        }
-    }
-    for (key, b) in NAMES {
-        if unsaid((*b).into()) {
-            continue;
-        }
-        let history = *b == bit::CHAT_HISTORY;
-        let on = access.has(*b);
-        if baseline.has(*b) {
-            if on {
-                table.remove(key);
-            } else {
-                set_bool(table, key, false);
-            }
-            continue;
-        }
-        match table.get(key).and_then(|item| item.as_value()) {
-            Some(v) if v.as_bool() == Some(on) => {}
-            Some(_) => set_bool(table, key, on),
-            None if (on && !history) || (history && on != access.has(bit::READ_CHAT)) => {
-                table.insert(key, toml_edit::value(on));
-            }
-            None => {}
-        }
-    }
-    let listed = |table: &dyn toml_edit::TableLike, key: &str| -> Vec<i64> {
-        table
-            .get(key)
-            .and_then(|item| item.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_integer()).collect())
-            .unwrap_or_default()
-    };
-    let unnamed = |bits: AccessBits| -> Vec<i64> {
-        access::names_of(bits)
-            .1
-            .into_iter()
-            .map(i64::from)
-            .collect()
-    };
-    let mut raw = unnamed(AccessBits::from_raw(access.raw() & !baseline.raw()));
-    raw.extend(listed(table, "raw_bits").into_iter().filter(|b| unsaid(*b)));
-    // An operator's own denial stays while the bit stays unset.
-    let mut deny: Vec<i64> = listed(table, "raw_deny")
-        .into_iter()
-        .filter(|b| u8::try_from(*b).is_ok_and(|b| !access.has(b)))
-        .collect();
-    deny.extend(unnamed(AccessBits::from_raw(
-        baseline.raw() & !access.raw(),
-    )));
-    set_numbers(table, "raw_bits", raw);
-    set_numbers(table, "raw_deny", deny);
-}
-
-/// Make an `[access]` table set exactly `grant` and withhold exactly
-/// `deny` over its roles, keeping the comment on a key that stays.
-fn write_overrides(table: &mut dyn toml_edit::TableLike, grant: AccessBits, deny: AccessBits) {
-    if let Some(old) = table.remove("chat_history") {
-        if !table.contains_key("read_chat_history") {
-            table.insert("read_chat_history", old);
-        }
-    }
-    for (key, b) in NAMES {
-        if grant.has(*b) || deny.has(*b) {
-            set_bool(table, key, grant.has(*b));
-        } else {
-            table.remove(key);
-        }
-    }
-    let unnamed = |bits: AccessBits| {
-        access::names_of(bits)
-            .1
-            .into_iter()
-            .map(i64::from)
-            .collect()
-    };
-    set_numbers(table, "raw_bits", unnamed(grant));
-    set_numbers(table, "raw_deny", unnamed(deny));
-}
-
-/// Set `key` to `on`, keeping the comment on a value already there.
-fn set_bool(table: &mut dyn toml_edit::TableLike, key: &str, on: bool) {
-    match table.get_mut(key).and_then(|item| item.as_value_mut()) {
-        Some(v) => {
-            let decor = v.decor().clone();
-            *v = on.into();
-            *v.decor_mut() = decor;
-        }
-        None => {
-            table.insert(key, toml_edit::value(on));
-        }
-    }
-}
-
-/// Make the list of bit numbers at `key` say `bits`, untouched if it does.
-fn set_numbers(table: &mut dyn toml_edit::TableLike, key: &str, mut bits: Vec<i64>) {
-    bits.sort_unstable();
-    bits.dedup();
-    let same = table
-        .get(key)
-        .and_then(|item| item.as_array())
-        .is_some_and(|a| {
-            a.iter()
-                .map(|v| v.as_integer())
-                .eq(bits.iter().map(|b| Some(*b)))
-        });
-    if bits.is_empty() {
-        table.remove(key);
-    } else if !same {
-        table.insert(
-            key,
-            toml_edit::value(bits.into_iter().collect::<toml_edit::Array>()),
-        );
     }
 }
 
@@ -1382,87 +748,6 @@ impl FileAuth {
         };
         fp.is_some_and(|fp| fp.eq_ignore_ascii_case(want))
     }
-
-    /// Set or clear one account's `identity.fingerprint`, preserving the
-    /// rest of the file. Callers hold `assoc`.
-    fn write_link(&self, login: &str, fingerprint: Option<[u8; 32]>) -> Result<(), AuthError> {
-        let login = login.to_ascii_lowercase();
-        if !valid_login(&login) {
-            return Err(AuthError::NoSuchAccount);
-        }
-        let path = self.dir.join(format!("{login}.toml"));
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                AuthError::NoSuchAccount
-            } else {
-                AuthError::Backend(format!("{}: {e}", path.display()))
-            }
-        })?;
-        let mut doc: toml_edit::DocumentMut = text
-            .parse()
-            .map_err(|e| AuthError::Backend(format!("{}: {e}", path.display())))?;
-        match fingerprint {
-            Some(fp) => {
-                let table =
-                    doc["identity"].or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-                table["fingerprint"] = toml_edit::value(hl_identity::Fingerprint(fp).to_string());
-            }
-            None => {
-                // `as_table_like_mut`, not `as_table_mut`: an inline
-                // `identity = { fingerprint = "…" }` is a table too, and
-                // the narrower cast made unlinking one a silent no-op
-                // that still answered 200.
-                if let Some(table) = doc.get_mut("identity").and_then(|i| i.as_table_like_mut()) {
-                    table.remove("fingerprint");
-                }
-            }
-        }
-        write_atomic(&path, &doc.to_string())
-            .map_err(|e| AuthError::Backend(format!("{}: {e}", path.display())))?;
-        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-        index.by_fp.retain(|_, l| *l != login);
-        if let Some(fp) = fingerprint {
-            let text = hl_identity::Fingerprint(fp)
-                .to_string()
-                .to_ascii_lowercase();
-            index.by_fp.insert(text, login);
-        }
-        Ok(())
-    }
-}
-
-/// Account files hold plaintext-equivalent secrets, so they are written
-/// owner-only like the server key, never at whatever the process umask
-/// happens to be, and whole, so a crash mid-write can't leave a
-/// half-written one.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    in_place(path, hl_private_file::replace(path, text.as_bytes()), ())
-}
-
-/// Write a file that must not exist yet. Linked into place, which fails
-/// if the name is taken: created in place, it would be an empty account
-/// file for a moment — no password and no access, which `""` logs in
-/// to — or for good after a crash.
-fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
-    if in_place(path, hl_private_file::create(path, text.as_bytes()), true)? {
-        Ok(())
-    } else {
-        Err(std::io::ErrorKind::AlreadyExists.into())
-    }
-}
-
-/// A file in place whose directory could not be synced is written, as
-/// far as anyone reading the directory can tell: answered as an error,
-/// the caller's index would miss it and a retry would find the account
-/// it made and call it taken. So it is a warning, and a success.
-fn in_place<T>(path: &Path, written: std::io::Result<T>, done: T) -> std::io::Result<T> {
-    match written {
-        Err(e) if hl_private_file::placed(&e) => {
-            tracing::warn!("{}: {e}", path.display());
-            Ok(done)
-        }
-        written => written,
-    }
 }
 
 impl AccountDirectory for FileAuth {
@@ -1549,6 +834,9 @@ fn keyed(account: Account) -> (Mailbox, AccessBits) {
 }
 
 #[cfg(test)]
+mod served_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1560,56 +848,6 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let auth = FileAuth::new(td.path());
         (td, auth)
-    }
-
-    #[test]
-    fn a_refused_delete_moves_nothing_and_a_made_one_holds_its_login_and_key_until_finished() {
-        let (td, auth) = backend();
-        let fp = [7u8; 32];
-        let text = format!(
-            "password = \"x\"\n[identity]\nfingerprint = \"{}\"\n",
-            hl_identity::Fingerprint(fp)
-        );
-        write(td.path(), "alice.toml", &text);
-        write(td.path(), "bob.toml", "password = \"y\"\n");
-        let refused = auth.delete_account("alice", &|_| Err(AdminError::Outranked));
-        assert!(refused.is_err());
-        assert!(auth.read_account("alice").is_ok(), "nothing moved");
-        assert_eq!(auth.unfinished_deletes(), [], "nothing left halfway");
-
-        auth.delete_account("alice", &|_| Ok(())).unwrap();
-        assert!(auth.read_account("alice").is_err(), "gone to every reader");
-        let aside = td.path().join("alice.toml.deleting");
-        let listed = auth.unfinished_deletes();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].identity.fingerprint, Some(fp), "its key read");
-        let edit = AccountEdit {
-            login: "alice".into(),
-            password: Some("z".into()),
-            ..Default::default()
-        };
-        assert!(
-            auth.write_account(&edit, &|_, _| Ok(())).is_err(),
-            "its login held"
-        );
-        let link = auth.link_identity("bob", &fp, &|| Ok(()));
-        assert!(link.is_err(), "its key held: {link:?}");
-        let made =
-            auth.find_or_create_linked("alice", "Alice", &fp, AccessBits::empty(), &|| Ok(()));
-        assert!(made.is_err(), "nor an account made for its key: {made:?}");
-        write(td.path(), "alice.toml", "password = \"w\"\n");
-        let again = auth.delete_account("alice", &|_| Ok(()));
-        assert!(
-            again.is_err(),
-            "the earlier delete is not lost to a later one"
-        );
-        std::fs::remove_file(td.path().join("alice.toml")).unwrap();
-        auth.finish_delete("alice").unwrap();
-        assert!(!aside.exists());
-        assert!(
-            auth.write_account(&edit, &|_, _| Ok(())).is_ok(),
-            "free again"
-        );
     }
 
     #[test]
@@ -1824,162 +1062,6 @@ mod tests {
     }
 
     #[test]
-    fn pronouns_are_written_under_profile_keeping_the_files_comments() {
-        let (td, auth) = backend();
-        let before = "# Alice's account\nname = \"Alice\"\npassword = \"pw\" # keep\n\n\
-                      [extra]\npronouns = true # mine\n";
-        write(td.path(), "alice.toml", before);
-        let read = || std::fs::read_to_string(td.path().join("alice.toml")).unwrap();
-
-        let a = auth.write_pronouns("alice", Some("she/her")).unwrap();
-        assert_eq!(a.pronouns.as_deref(), Some("she/her"));
-        let text = read();
-        assert!(text.starts_with(before), "{text}");
-        assert!(text.contains("[profile]\npronouns = \"she/her\""), "{text}");
-        assert_eq!(
-            auth.lookup("alice").unwrap().pronouns.as_deref(),
-            Some("she/her")
-        );
-        // A comment on the value outlives a new one.
-        write(
-            td.path(),
-            "alice.toml",
-            &text.replace("\"she/her\"", "\"she/her\" # hers"),
-        );
-        auth.write_pronouns("alice", Some("they/them")).unwrap();
-        let text = read();
-        assert!(text.contains("pronouns = \"they/them\" # hers"), "{text}");
-
-        let a = auth.write_pronouns("alice", None).unwrap();
-        assert_eq!(a.pronouns, None);
-        assert_eq!(read(), before);
-    }
-
-    #[test]
-    fn identity_link_round_trip_preserves_comments() {
-        let (td, auth) = backend();
-        write(
-            td.path(),
-            "alice.toml",
-            "# Alice's account\nname = \"Alice\"\npassword = \"pw\" # keep\n\n[access]\nsend_chat = true\n",
-        );
-        let fp = [0xabu8; 32];
-        assert!(auth.find_by_fingerprint(&fp).unwrap().is_none());
-        assert!(matches!(
-            auth.link_identity("alice", &fp, &|| Ok(())).unwrap(),
-            LinkOutcome::Linked(_)
-        ));
-        let text = std::fs::read_to_string(td.path().join("alice.toml")).unwrap();
-        assert!(text.starts_with("# Alice's account\n"), "{text}");
-        assert!(text.contains("password = \"pw\" # keep"), "{text}");
-        assert!(text.contains("[identity]"), "{text}");
-        let a = auth.find_by_fingerprint(&fp).unwrap().unwrap();
-        assert_eq!(a.login, "alice");
-        assert_eq!(a.identity.fingerprint, Some(fp));
-        assert!(
-            a.identity.identity_login && a.identity.allow_self_link && !a.identity.reserve_name
-        );
-        assert!(a.has_password);
-        // lookup() agrees and needs no password.
-        assert_eq!(auth.lookup("Alice").unwrap().identity.fingerprint, Some(fp));
-        // Linking again is a no-op, not an error.
-        assert!(matches!(
-            auth.link_identity("alice", &fp, &|| Ok(())).unwrap(),
-            LinkOutcome::Already(_)
-        ));
-        // Unlink removes only the fingerprint.
-        assert!(matches!(
-            auth.unlink_identity(&fp, &|| Ok(())).unwrap(),
-            UnlinkOutcome::Unlinked(_)
-        ));
-        let text = std::fs::read_to_string(td.path().join("alice.toml")).unwrap();
-        assert!(!text.contains("fingerprint"), "{text}");
-        assert!(auth.find_by_fingerprint(&fp).unwrap().is_none());
-        assert_eq!(
-            auth.unlink_identity(&fp, &|| Ok(())).unwrap(),
-            UnlinkOutcome::NotLinked
-        );
-        assert_eq!(
-            auth.link_identity("nobody", &fp, &|| Ok(())).unwrap_err(),
-            AuthError::NoSuchAccount
-        );
-    }
-
-    /// A link, an unlink and a creation each call their check once they are
-    /// decided, and a check that fails refuses the write, leaving every file
-    /// as it was.
-    #[test]
-    fn a_failing_check_refuses_the_link_it_was_called_for() {
-        let (td, auth) = backend();
-        write(
-            td.path(),
-            "alice.toml",
-            "name = \"Alice\"\npassword = \"pw\"\n",
-        );
-        let (fp, fresh) = ([0xabu8; 32], [0xcdu8; 32]);
-        let refused = || Err(AuthError::Backend("refused".into()));
-        let files = || {
-            let mut names: Vec<_> = std::fs::read_dir(td.path())
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .collect();
-            names.sort();
-            let read = |p: &std::path::PathBuf| std::fs::read_to_string(p).unwrap();
-            names
-                .iter()
-                .map(|p| (p.clone(), read(p)))
-                .collect::<Vec<_>>()
-        };
-        let before = files();
-        let link = auth.link_identity("alice", &fp, &refused);
-        assert_eq!(link.unwrap_err(), AuthError::Backend("refused".into()));
-        let made = auth.find_or_create_linked("bob", "Bob", &fresh, AccessBits::empty(), &refused);
-        assert!(made.is_err());
-        assert_eq!(files(), before, "neither written");
-
-        let called = std::cell::Cell::new(0);
-        let count = || {
-            called.set(called.get() + 1);
-            Ok(())
-        };
-        auth.link_identity("alice", &fp, &count).unwrap();
-        auth.link_identity("alice", &fp, &count).unwrap();
-        assert_eq!(called.get(), 1, "a link already made is not decided again");
-        let linked = files();
-        assert!(auth.unlink_identity(&fp, &refused).is_err());
-        assert_eq!(files(), linked, "the unlink not written");
-        assert!(matches!(
-            auth.unlink_identity(&fp, &count).unwrap(),
-            UnlinkOutcome::Unlinked(_)
-        ));
-        assert_eq!(called.get(), 2);
-    }
-
-    #[test]
-    fn unlink_clears_an_inline_identity_table() {
-        // `as_table_mut` returns None for an inline table, so unlinking
-        // one used to report success and change nothing.
-        let (td, auth) = backend();
-        let fp = [0x5au8; 32];
-        let text = format!(
-            "password = \"pw\"\nidentity = {{ fingerprint = \"{}\" }}\n",
-            hl_identity::Fingerprint(fp)
-        );
-        write(td.path(), "alice.toml", &text);
-        assert_eq!(
-            auth.find_by_fingerprint(&fp).unwrap().unwrap().login,
-            "alice"
-        );
-        assert!(matches!(
-            auth.unlink_identity(&fp, &|| Ok(())).unwrap(),
-            UnlinkOutcome::Unlinked(_)
-        ));
-        let text = std::fs::read_to_string(td.path().join("alice.toml")).unwrap();
-        assert!(!text.contains("fingerprint"), "{text}");
-        assert!(auth.find_by_fingerprint(&fp).unwrap().is_none());
-    }
-
-    #[test]
     fn a_linked_account_without_a_password_is_not_reachable_by_password() {
         // §8.3: for these accounts the device key is the credential.
         // Without this, everything `new_accounts = create` writes is open
@@ -2023,76 +1105,6 @@ mod tests {
             auth.authenticate("broken", Proof::Plain(b"")).unwrap_err(),
             AuthError::BadProof
         );
-    }
-
-    #[test]
-    fn linking_enforces_one_account_per_identity() {
-        let (td, auth) = backend();
-        write(td.path(), "alice.toml", "password = \"pw\"\n");
-        write(td.path(), "other.toml", "password = \"pw\"\n");
-        write(
-            td.path(),
-            "closed.toml",
-            "password = \"pw\"\n[identity]\nallow_self_link = false\n",
-        );
-        let fp = [1u8; 32];
-        assert!(matches!(
-            auth.link_identity("alice", &fp, &|| Ok(())).unwrap(),
-            LinkOutcome::Linked(_)
-        ));
-        match auth.link_identity("other", &fp, &|| Ok(())).unwrap() {
-            LinkOutcome::Taken(a) => assert_eq!(a.login, "alice"),
-            other => panic!("{other:?}"),
-        }
-        assert!(matches!(
-            auth.link_identity("closed", &[2u8; 32], &|| Ok(()))
-                .unwrap(),
-            LinkOutcome::Refused(_)
-        ));
-        // An account that already links someone else refuses too.
-        assert!(matches!(
-            auth.link_identity("alice", &[2u8; 32], &|| Ok(())).unwrap(),
-            LinkOutcome::Refused(_)
-        ));
-    }
-
-    #[test]
-    fn a_password_less_account_cannot_be_captured_by_linking() {
-        // The empty password verifies for anyone, so every link site's
-        // "check the credentials first" step passes; linking would then
-        // shut everyone else out of a kiosk account, and `unlink` would
-        // answer `would_orphan`. Self-linking needs something to prove.
-        let (td, auth) = backend();
-        write(td.path(), "kiosk.toml", "name = \"Kiosk\"\n");
-        assert!(matches!(
-            auth.link_identity("kiosk", &[9u8; 32], &|| Ok(())).unwrap(),
-            LinkOutcome::Refused(_)
-        ));
-        assert!(auth.lookup("kiosk").unwrap().identity.fingerprint.is_none());
-        // With a password it links as usual.
-        write(td.path(), "kiosk.toml", "password = \"pw\"\n");
-        assert!(matches!(
-            auth.link_identity("kiosk", &[9u8; 32], &|| Ok(())).unwrap(),
-            LinkOutcome::Linked(_)
-        ));
-    }
-
-    #[test]
-    fn unlink_refuses_to_orphan_a_password_less_account() {
-        let (td, auth) = backend();
-        let fp = [4u8; 32];
-        write(
-            td.path(),
-            "created.toml",
-            &format!(
-                "[identity]\nfingerprint = \"{}\"\n",
-                hl_identity::Fingerprint(fp)
-            ),
-        );
-        match auth.unlink_identity(&fp, &|| Ok(())).unwrap() {
-            UnlinkOutcome::WouldOrphan(a) => assert_eq!(a.login, "created"),
-            other => panic!("{other:?}"),
-        }
     }
 
     #[test]
@@ -2230,34 +1242,6 @@ mod tests {
         // And a deleted account leaves the index.
         std::fs::remove_file(td.path().join("alice.toml")).unwrap();
         assert!(auth.find_by_fingerprint(&fp).unwrap().is_none());
-    }
-
-    /// A fingerprint found once is looked for in that file first; a hand
-    /// edit that moved it to another account is found there all the same.
-    #[test]
-    fn a_link_moved_by_hand_is_found_where_it_went() {
-        let (td, auth) = backend();
-        let fp = [8u8; 32];
-        let linked = format!(
-            "password = \"pw\"\n[identity]\nfingerprint = \"{}\"\n",
-            hl_identity::Fingerprint(fp)
-        );
-        write(td.path(), "alice.toml", &linked);
-        write(td.path(), "bob.toml", "password = \"pw\"\n");
-        assert_eq!(
-            auth.find_by_fingerprint(&fp).unwrap().unwrap().login,
-            "alice"
-        );
-        write(td.path(), "alice.toml", "password = \"pw\"\n");
-        write(td.path(), "bob.toml", &linked);
-        assert_eq!(auth.find_by_fingerprint(&fp).unwrap().unwrap().login, "bob");
-        auth.unlink_identity(&fp, &|| Ok(())).unwrap();
-        assert!(auth.find_by_fingerprint(&fp).unwrap().is_none());
-        auth.link_identity("alice", &fp, &|| Ok(())).unwrap();
-        assert_eq!(
-            auth.find_by_fingerprint(&fp).unwrap().unwrap().login,
-            "alice"
-        );
     }
 
     #[test]
@@ -2414,49 +1398,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn written_account_files_are_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let (td, auth) = backend();
-        // Another writer's, perhaps a process in another container that
-        // is pid 1 too: left alone, and lending its mode to nothing.
-        let stray = td
-            .path()
-            .join(format!("alice.toml.{}.tmp", std::process::id()));
-        std::fs::write(&stray, "half").unwrap();
-        std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let a =
-            auth.find_or_create_linked("alice", "Alice", &[9u8; 32], AccessBits::empty(), &|| {
-                Ok(())
-            })
-            .unwrap()
-            .0;
-        let mode = std::fs::metadata(td.path().join(format!("{}.toml", a.login)))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600, "account files hold secrets");
-        assert_eq!(std::fs::read_to_string(&stray).unwrap(), "half");
-        // And a rewrite makes one the operator loosened owner-only again.
-        std::fs::set_permissions(
-            td.path().join("alice.toml"),
-            std::fs::Permissions::from_mode(0o640),
-        )
-        .unwrap();
-        let edit = AccountEdit {
-            login: "alice".into(),
-            name: Some("Alicia".into()),
-            ..Default::default()
-        };
-        auth.write_account(&edit, &|_, _| Ok(())).unwrap();
-        let mode = std::fs::metadata(td.path().join("alice.toml"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-
     #[test]
     fn identity_flags_and_reserved_names() {
         let (td, auth) = backend();
@@ -2479,41 +1420,6 @@ mod tests {
     }
 
     #[test]
-    fn a_created_account_keeps_bits_this_build_has_no_name_for() {
-        // The guest account is the usual template, and `raw_bits` is
-        // where an operator puts an allocation this build predates —
-        // a bit above the current extensions, for one. Emitting
-        // only `NAMES` dropped them on the floor.
-        let (td, auth) = backend();
-        let access = AccessBits::empty().with(bit::SEND_CHAT).with(61).with(62);
-        let (a, created) = auth
-            .find_or_create_linked("newbie", "Newbie", &[5u8; 32], access, &|| Ok(()))
-            .unwrap();
-        assert!(created);
-        let text = std::fs::read_to_string(td.path().join(format!("{}.toml", a.login))).unwrap();
-        assert!(text.contains("raw_bits"), "{text}");
-        // And it reads back as exactly what went in.
-        let back = auth.lookup(&a.login).unwrap();
-        assert_eq!(back.access, access);
-    }
-
-    #[test]
-    fn create_never_writes_the_guest_account() {
-        // `guest` is what an empty login resolves to and what the
-        // identity paths special-case. A handle of `guest@registrar`
-        // used to write a password-less `guest.toml` with a fingerprint.
-        let (td, auth) = backend();
-        let (acct, made) =
-            auth.find_or_create_linked("guest", "Guest", &[5u8; 32], AccessBits::empty(), &|| {
-                Ok(())
-            })
-            .unwrap();
-        assert!(made);
-        assert_eq!(acct.login, "guest-2");
-        assert!(!td.path().join("guest.toml").exists());
-    }
-
-    #[test]
     fn the_reserved_login_is_nobody_to_log_in_as() {
         // A migrated server's account file of the same name, password
         // and all, stops being a way in.
@@ -2528,20 +1434,6 @@ mod tests {
             auth.lookup("SERVER"),
             Err(AuthError::NoSuchAccount)
         ));
-    }
-
-    #[test]
-    fn create_never_writes_the_reserved_login() {
-        let (td, auth) = backend();
-        let auth = auth.reserving("server");
-        let (acct, made) = auth
-            .find_or_create_linked("server", "Server", &[6u8; 32], AccessBits::empty(), &|| {
-                Ok(())
-            })
-            .unwrap();
-        assert!(made);
-        assert_eq!(acct.login, "server-2");
-        assert!(!td.path().join("server.toml").exists());
     }
 
     #[test]
@@ -2564,133 +1456,6 @@ mod tests {
             auth.authenticate("@mods", Proof::Plain(b"")).unwrap_err(),
             AuthError::NoSuchAccount
         );
-        for login in ["@mods", "@old"] {
-            let edit = AccountEdit {
-                login: login.into(),
-                ..Default::default()
-            };
-            assert_eq!(
-                auth.write_account(&edit, &|_, _| Ok(())).unwrap_err(),
-                AdminError::InvalidLogin,
-                "{login}"
-            );
-        }
-        assert!(!td.path().join("@mods.toml").exists());
-        let (made, _) = auth
-            .find_or_create_linked("@mods", "Mods", &[5u8; 32], AccessBits::empty(), &|| Ok(()))
-            .unwrap();
-        assert_eq!(made.login, "mods");
-    }
-
-    #[test]
-    fn create_linked_picks_a_free_login() {
-        let (td, auth) = backend();
-        write(td.path(), "alice.toml", "name = \"Alice\"\n");
-        let fp = [7u8; 32];
-        let access = AccessBits::empty()
-            .with(bit::READ_CHAT)
-            .with(bit::SEND_CHAT);
-        let (a, created) = auth
-            .find_or_create_linked("alice", "Alice", &fp, access, &|| Ok(()))
-            .unwrap();
-        assert!(created);
-        assert_eq!(a.login, "alice-2");
-        assert_eq!(a.name, "Alice");
-        assert_eq!(a.identity.fingerprint, Some(fp));
-        assert!(!a.has_password);
-        assert!(
-            a.can_detach,
-            "a linked, password-less account is still a person"
-        );
-        assert!(a.set_avatar);
-        assert!(a.access.has(bit::SEND_CHAT) && !a.access.has(bit::DELETE_FILES));
-        assert_eq!(
-            auth.find_by_fingerprint(&fp).unwrap().unwrap().login,
-            "alice-2"
-        );
-        // Called again for the same identity it finds, never creates.
-        let (again, created) = auth
-            .find_or_create_linked("alice", "Alice", &fp, access, &|| Ok(()))
-            .unwrap();
-        assert!(!created);
-        assert_eq!(again.login, "alice-2");
-        // Hostile proposals are sanitised.
-        let b =
-            auth.find_or_create_linked("../../etc", "x", &[8u8; 32], AccessBits::empty(), &|| {
-                Ok(())
-            })
-            .unwrap()
-            .0;
-        assert_eq!(b.login, "etc");
-        let c = auth
-            .find_or_create_linked("", "x", &[9u8; 32], AccessBits::empty(), &|| Ok(()))
-            .unwrap()
-            .0;
-        assert!(c.login.starts_with("id-"), "{}", c.login);
-    }
-
-    #[test]
-    fn concurrent_links_and_creates_settle_on_one_account() {
-        use std::sync::Arc;
-        let td = tempfile::tempdir().unwrap();
-        let auth = Arc::new(FileAuth::new(td.path()));
-        for n in 0..8 {
-            write(td.path(), &format!("a{n}.toml"), "password = \"pw\"\n");
-        }
-        let fp = [0x2bu8; 32];
-
-        // Eight threads, one identity, eight different accounts: exactly
-        // one link may be written.
-        let linked: Vec<_> = (0..8)
-            .map(|n| {
-                let auth = auth.clone();
-                std::thread::spawn(move || {
-                    auth.link_identity(&format!("a{n}"), &fp, &|| Ok(()))
-                        .unwrap()
-                })
-            })
-            .map(|h| h.join().unwrap())
-            .collect();
-        let wrote = linked
-            .iter()
-            .filter(|o| matches!(o, LinkOutcome::Linked(_)))
-            .count();
-        assert_eq!(wrote, 1, "{linked:?}");
-        let holders = auth
-            .entries()
-            .unwrap()
-            .into_iter()
-            .filter(|(l, _)| {
-                auth.lookup(l)
-                    .map(|a| a.identity.fingerprint == Some(fp))
-                    .unwrap_or(false)
-            })
-            .count();
-        assert_eq!(holders, 1);
-
-        // And eight threads creating for one never-seen identity make
-        // one account, not eight.
-        let fp2 = [0x3cu8; 32];
-        let made: Vec<_> = (0..8)
-            .map(|_| {
-                let auth = auth.clone();
-                std::thread::spawn(move || {
-                    auth.find_or_create_linked(
-                        "newbie",
-                        "Newbie",
-                        &fp2,
-                        AccessBits::empty(),
-                        &|| Ok(()),
-                    )
-                    .unwrap()
-                })
-            })
-            .map(|h| h.join().unwrap())
-            .collect();
-        assert_eq!(made.iter().filter(|(_, created)| *created).count(), 1);
-        let logins: std::collections::HashSet<_> =
-            made.iter().map(|(a, _)| a.login.clone()).collect();
-        assert_eq!(logins.len(), 1, "{logins:?}");
     }
 
     #[test]
@@ -2788,32 +1553,6 @@ mod tests {
         assert!(access.has(bit::CANT_BE_DISCONNECTED));
         assert_eq!(auth.account("nobody"), None);
         assert_eq!(auth.account_by_key(&[0x4fu8; 32]).unwrap(), None);
-    }
-
-    #[test]
-    fn a_login_keyed_mailbox_is_nobody_once_its_account_has_linked() {
-        let (td, auth) = backend();
-        write(
-            td.path(),
-            "carol.toml",
-            "password = \"pw\"\n[access]\nread_news = true\n",
-        );
-        let by_login = Mailbox::login("Carol");
-        let access = auth.mailbox_access(&by_login);
-        assert!(access.is_some_and(|a| a.has(bit::READ_NEWS)), "{access:?}");
-
-        // Linked since: the account is addressed by its fingerprint now,
-        // and a row still keyed by the login answers for nobody. That is
-        // what stops a reused login being rung for its previous holder.
-        let fp = [0x4eu8; 32];
-        assert!(matches!(
-            auth.link_identity("carol", &fp, &|| Ok(())).unwrap(),
-            LinkOutcome::Linked(_)
-        ));
-        assert_eq!(auth.mailbox_access(&by_login), None);
-        assert!(auth
-            .mailbox_access(&Mailbox::identified("carol", fp))
-            .is_some());
     }
 
     #[test]
@@ -3033,7 +1772,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_role_is_told_and_grants_nothing_and_a_bad_reload_keeps_the_roles() {
+    fn an_unknown_role_is_told_and_grants_nothing() {
         let td = tempfile::tempdir().unwrap();
         let roles = td.path().join("roles.toml");
         let accounts = td.path().join("accounts");
@@ -3058,19 +1797,12 @@ mod tests {
             "roles.toml",
             "[role.everyone]\naccess = { read_news = true, disconnect_users = true }\n",
         );
-        auth.reload().unwrap();
-        let said = auth.audit();
+        let said = FileAuth::new(&accounts).with_roles(&roles).unwrap().audit();
         assert!(
             said.iter()
                 .any(|c| c.contains("everyone grants disconnect_users,")),
             "{said:?}"
         );
-        write(
-            td.path(),
-            "roles.toml",
-            "[role.staff]\naccess = { send_media = true }\n",
-        );
-        auth.reload().unwrap();
         let al = auth.lookup("al").unwrap();
         assert_eq!(al.roles, ["ghost", "staff"]);
         assert!(al.access.has(bit::SEND_MEDIA));
@@ -3081,291 +1813,6 @@ mod tests {
             "[role.staff]\nkind = \"restriction\"\n",
         );
         assert!(FileAuth::new(&accounts).with_roles(&roles).is_err());
-        assert!(auth.reload().is_err());
-        assert!(auth.lookup("al").unwrap().access.has(bit::SEND_MEDIA));
-        write(td.path(), "roles.toml", "");
-        auth.reload().unwrap();
-        assert!(!auth.lookup("al").unwrap().access.has(bit::SEND_MEDIA));
-    }
-
-    #[test]
-    fn a_new_account_sent_no_access_has_what_everyone_grants() {
-        let td = tempfile::tempdir().unwrap();
-        write(
-            td.path(),
-            "roles.toml",
-            "[role.everyone]\naccess = { read_chat = true }\n",
-        );
-        let auth = FileAuth::new(td.path())
-            .with_roles(td.path().join("roles.toml"))
-            .unwrap();
-        let edit = AccountEdit {
-            login: "al".into(),
-            ..Default::default()
-        };
-        let made = auth.write_account(&edit, &|_, _| Ok(())).unwrap();
-        assert!(made.access.has(bit::READ_CHAT));
-        let text = std::fs::read_to_string(td.path().join("al.toml")).unwrap();
-        assert!(!text.contains("read_chat"), "{text}");
-    }
-
-    #[test]
-    fn own_keys_are_written_as_sent() {
-        use bit::{CHAT_HISTORY as HISTORY, READ_CHAT as READ, SEND_CHAT as SEND};
-        let bits = |b: &[u8]| b.iter().fold(AccessBits::empty(), |a, b| a.with(*b));
-        // The file, what is granted and denied, and text the save keeps.
-        type Row<'a> = (&'a str, &'a [u8], &'a [u8], &'a [&'a str]);
-        let rows: &[Row] = &[
-            (
-                "password = \"pw\"\n[access]\nread_chat = true # mine\nsend_chat = true\n\
-                 raw_bits = [41]\nraw_deny = [42]\n",
-                &[READ, 43],
-                &[44],
-                &["read_chat = true # mine"],
-            ),
-            (
-                "password = \"pw\"\n[access]\nchat_history = false # old\n",
-                &[],
-                &[HISTORY],
-                &["read_chat_history = false # old"],
-            ),
-            ("password = \"pw\"\n", &[SEND, 41], &[42], &[]),
-            (
-                "password = \"pw\"\naccess = { read_chat = true }\n",
-                &[],
-                &[READ],
-                &[],
-            ),
-        ];
-        for (before, grant, deny, kept) in rows {
-            let td = tempfile::tempdir().unwrap();
-            write(td.path(), "al.toml", before);
-            let auth = FileAuth::new(td.path());
-            let edit = AccountEdit {
-                login: "al".into(),
-                overrides: Some((bits(grant), bits(deny))),
-                ..Default::default()
-            };
-            auth.write_account(&edit, &|_, _| Ok(())).unwrap();
-            let saved = std::fs::read_to_string(td.path().join("al.toml")).unwrap();
-            assert_eq!(
-                own_rows(&saved),
-                resolution::overrides(bits(grant), bits(deny))
-            );
-            let config = auth.read_account("al").unwrap().config;
-            assert_eq!(
-                (config.grant, config.deny),
-                (bits(grant), bits(deny)),
-                "{before}"
-            );
-            let text = std::fs::read_to_string(td.path().join("al.toml")).unwrap();
-            for k in kept.iter() {
-                assert!(text.contains(k), "{before} -> {text}");
-            }
-        }
-    }
-
-    /// The bits an account file's text names.
-    fn own_rows(text: &str) -> std::collections::BTreeMap<u8, bool> {
-        toml::from_str::<AccountFile>(text)
-            .unwrap()
-            .row("al")
-            .access
-    }
-
-    /// What the store's arithmetic makes of the save of `before` to
-    /// `access`: so the file and the rows a store would write agree.
-    fn own_access(
-        before: &str,
-        access: AccessBits,
-        roles: &str,
-        tier: Option<u8>,
-    ) -> std::collections::BTreeMap<u8, bool> {
-        let file: AccountFile = toml::from_str(before).unwrap();
-        let baseline = roles::parse(roles).unwrap().granted(&file.roles);
-        resolution::own_access(&own_rows(before), access, baseline, tier)
-    }
-
-    #[test]
-    fn a_save_writes_only_where_the_editor_parts_from_the_roles() {
-        const ROLES: &str = "[role.r]\naccess = { send_media = true, \
-            read_chat_history = true, raw_bits = [61] }\n";
-        const HELD: &str = "password = \"pw\"\nroles = [\"r\"]\n[access]\nread_chat = true\n";
-        const PLAIN: &str = "password = \"pw\"\n# kept\n[access]\nread_chat = true # mine\n\
-            send_chat = true\nraw_bits = [41]\nraw_deny = [42]\n";
-        const UNREAD: &str = "password = \"pw\"\nroles = [\"r\"]\n[access]\nread_chat = false\n";
-        use bit::{CHAT_HISTORY as HISTORY, READ_CHAT as READ, SEND_MEDIA as MEDIA};
-        // The file, the bits the editor flips from what it opened, the
-        // highest bit it can show, and the file the save leaves.
-        type Row<'a> = (&'a str, &'a [(u8, bool)], Option<u8>, String);
-        let rows: &[Row] = &[
-            (HELD, &[], Some(40), HELD.into()),
-            (HELD, &[], None, HELD.into()),
-            (PLAIN, &[], Some(40), PLAIN.into()),
-            (
-                HELD,
-                &[(MEDIA, false)],
-                None,
-                format!("{HELD}send_media = false\n"),
-            ),
-            (
-                &format!("{HELD}send_media = false\n"),
-                &[(MEDIA, true)],
-                None,
-                HELD.into(),
-            ),
-            (
-                HELD,
-                &[(61, false)],
-                None,
-                format!("{HELD}raw_deny = [61]\n"),
-            ),
-            (
-                &format!("{HELD}raw_deny = [61]\n"),
-                &[(61, true)],
-                None,
-                HELD.into(),
-            ),
-            // Bit 56 a role gives is the role's on the ng editor too,
-            // whatever read-chat does.
-            (
-                HELD,
-                &[(HISTORY, false)],
-                None,
-                format!("{HELD}read_chat_history = false\n"),
-            ),
-            (
-                &format!("{HELD}read_chat_history = false\n"),
-                &[(HISTORY, true)],
-                None,
-                HELD.into(),
-            ),
-            (HELD, &[(READ, false)], None, UNREAD.into()),
-            (
-                HELD,
-                &[(READ, false), (HISTORY, false)],
-                None,
-                format!("{UNREAD}read_chat_history = false\n"),
-            ),
-        ];
-        for (before, flips, tier, after) in rows {
-            let td = tempfile::tempdir().unwrap();
-            write(td.path(), "roles.toml", ROLES);
-            write(td.path(), "al.toml", before);
-            let auth = FileAuth::new(td.path())
-                .with_roles(td.path().join("roles.toml"))
-                .unwrap();
-            let mut access = auth.read_account("al").unwrap().access;
-            for (b, on) in flips.iter() {
-                access = if *on {
-                    access.with(*b)
-                } else {
-                    access.without(*b)
-                };
-            }
-            let edit = AccountEdit {
-                login: "al".into(),
-                access: Some(access),
-                editor_tier: *tier,
-                ..Default::default()
-            };
-            auth.write_account(&edit, &|_, _| Ok(())).unwrap();
-            let saved = std::fs::read_to_string(td.path().join("al.toml")).unwrap();
-            assert_eq!(&saved, after, "{before:?} with {flips:?}, tier {tier:?}");
-            assert_eq!(auth.read_account("al").unwrap().access, access);
-            assert_eq!(own_rows(&saved), own_access(before, access, ROLES, *tier));
-        }
-
-        // A save leaves a role's bit the role's, so taking it from the
-        // role later takes it from the account.
-        let td = tempfile::tempdir().unwrap();
-        write(td.path(), "roles.toml", ROLES);
-        write(td.path(), "al.toml", HELD);
-        let auth = FileAuth::new(td.path())
-            .with_roles(td.path().join("roles.toml"))
-            .unwrap();
-        let edit = AccountEdit {
-            login: "al".into(),
-            access: Some(auth.read_account("al").unwrap().access),
-            ..Default::default()
-        };
-        auth.write_account(&edit, &|_, _| Ok(())).unwrap();
-        write(td.path(), "roles.toml", "");
-        auth.reload().unwrap();
-        let access = auth.read_account("al").unwrap().access;
-        assert!(!access.has(bit::SEND_MEDIA) && !access.has(61));
-    }
-
-    #[test]
-    fn a_save_keeps_the_bits_above_its_editor_as_the_file_has_them() {
-        const ROLES: &str = "[role.r]\naccess = { send_media = true, raw_bits = [62] }\n";
-        const FILE: &str = "password = \"pw\"\nroles = [\"r\"]\n[access]\nread_chat = true\n\
-            can_broadcast = true\nsend_msgs = true\nvoice_chat = true\nvideo_chat = false\n\
-            raw_bits = [41, 61]\nraw_deny = [62]\n";
-        let unsent = FILE.replace("send_msgs = true", "send_msgs = false");
-        let unraw = FILE.replace("raw_bits = [41, 61]", "raw_bits = [61]");
-        // The highest bit the editor shows, a bit it clears, and the file
-        // the save leaves. It sends every bit above its tier clear.
-        let rows: &[(u8, Option<u8>, &str)] = &[
-            (31, None, FILE),
-            (40, None, FILE),
-            (54, None, FILE),
-            (31, Some(bit::SEND_MSGS), FILE),
-            (40, Some(bit::SEND_MSGS), &unsent),
-            (40, Some(41), FILE),
-            (54, Some(41), &unraw),
-            (63, Some(bit::SEND_MSGS), &unsent),
-        ];
-        for (tier, clear, after) in rows {
-            let td = tempfile::tempdir().unwrap();
-            write(td.path(), "roles.toml", ROLES);
-            write(td.path(), "al.toml", FILE);
-            let auth = FileAuth::new(td.path())
-                .with_roles(td.path().join("roles.toml"))
-                .unwrap();
-            let opened = auth.read_account("al").unwrap().access;
-            let shown = AccessBits::from_raw(opened.raw() & u64::MAX << (63 - tier));
-            let edit = AccountEdit {
-                login: "al".into(),
-                access: Some(clear.map_or(shown, |b| shown.without(b))),
-                editor_tier: Some(*tier),
-                ..Default::default()
-            };
-            let sent = edit.access.unwrap();
-            auth.write_account(&edit, &|_, _| Ok(())).unwrap();
-            let saved = std::fs::read_to_string(td.path().join("al.toml")).unwrap();
-            assert_eq!(&saved, after, "tier {tier}, clearing {clear:?}");
-            assert_eq!(own_rows(&saved), own_access(FILE, sent, ROLES, Some(*tier)));
-            let expected = match clear {
-                Some(b) if b <= tier => opened.without(*b),
-                _ => opened,
-            };
-            assert_eq!(auth.read_account("al").unwrap().access, expected);
-        }
-    }
-
-    #[test]
-    fn an_account_an_identity_makes_follows_everyone() {
-        let (td, _) = backend();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let roles = elsewhere.path().join("roles.toml");
-        std::fs::write(&roles, "[role.everyone]\naccess = { read_news = true }\n").unwrap();
-        let auth = FileAuth::new(td.path()).with_roles(roles).unwrap();
-        // What the guest account resolves to, `everyone` included.
-        let access = AccessBits::empty()
-            .with(bit::READ_NEWS)
-            .with(bit::SEND_CHAT);
-        let (account, created) = auth
-            .find_or_create_linked("newbie", "Newbie", &[5u8; 32], access, &|| Ok(()))
-            .unwrap();
-        assert!(created);
-        assert_eq!(account.access, access);
-        let file =
-            std::fs::read_to_string(td.path().join(format!("{}.toml", account.login))).unwrap();
-        assert!(
-            file.contains("send_chat = true") && !file.contains("read_news"),
-            "{file}"
-        );
     }
 
     #[test]
@@ -3398,77 +1845,6 @@ mod tests {
             .audit()
             .iter()
             .any(|c| c.starts_with("handed.toml: A bot account has no password.")));
-    }
-
-    #[test]
-    fn a_bot_is_given_no_password() {
-        let (td, auth) = backend();
-        write(td.path(), "alice.toml", "password = \"pw\"\n");
-        write(
-            td.path(),
-            "carol.toml",
-            &format!(
-                "[identity]\nfingerprint = \"{}\"\n",
-                hl_identity::Fingerprint([4; 32])
-            ),
-        );
-        let edit = |login: &str, bot, password: Option<&str>| AccountEdit {
-            login: login.into(),
-            bot,
-            password: password.map(Into::into),
-            ..Default::default()
-        };
-        let save = |e: AccountEdit| auth.write_account(&e, &|_, _| Ok(()));
-        assert!(save(edit("relay", Some(true), None)).unwrap().is_bot());
-        let before = std::fs::read_to_string(td.path().join("alice.toml")).unwrap();
-        for refused in [
-            edit("relay", None, Some("pw")),
-            edit("alice", Some(true), None),
-            edit("alice", Some(true), Some("other")),
-            edit("carol", Some(true), None),
-            edit("guest", Some(true), None),
-        ] {
-            assert!(
-                matches!(save(refused.clone()), Err(AdminError::BadBot(_))),
-                "{refused:?}"
-            );
-        }
-        assert_eq!(
-            std::fs::read_to_string(td.path().join("alice.toml")).unwrap(),
-            before
-        );
-        assert!(!save(edit("relay", None, None)).unwrap().has_password);
-        let alice = save(edit("alice", Some(true), Some(""))).unwrap();
-        assert!(alice.is_bot() && !alice.has_password);
-        let alice = save(edit("alice", Some(false), Some("pw"))).unwrap();
-        assert!(!alice.is_bot() && alice.has_password);
-    }
-
-    #[test]
-    fn a_bot_takes_no_part_in_messaging() {
-        let (td, auth) = backend();
-        let file = "[access]\nmessaging = true\n";
-        write(td.path(), "relay.toml", file);
-        assert!(auth.lookup("relay").unwrap().access.has(bit::MESSAGING));
-        write(td.path(), "relay.toml", &format!("bot = true\n{file}"));
-        let relay = auth.lookup("relay").unwrap();
-        assert!(!relay.access.has(bit::MESSAGING));
-        // An editor saving what it was shown leaves the file's bit alone.
-        let shown = AccountEdit {
-            login: "relay".into(),
-            access: Some(relay.access),
-            shown: Some(relay.access),
-            ..Default::default()
-        };
-        auth.write_account(&shown, &|_, _| Ok(())).unwrap();
-        write(
-            td.path(),
-            "relay.toml",
-            &std::fs::read_to_string(td.path().join("relay.toml"))
-                .unwrap()
-                .replace("bot = true\n", ""),
-        );
-        assert!(auth.lookup("relay").unwrap().access.has(bit::MESSAGING));
     }
 
     #[test]

@@ -14,7 +14,6 @@
 //! its own. A deleted account's sessions are disconnected — mhxd's
 //! `kick_transients`, on by default there — and, unlike there, so is the
 //! deleter's own, once answered: the login may be another person's next.
-//! An edit made beside the server reaches them on SIGHUP.
 
 use crate::access::bit;
 use crate::account::{
@@ -505,8 +504,8 @@ impl Core {
             }
             _ => Ok(()),
         };
-        // On the store, what goes with the account goes in its commit, so
-        // no send or reaction of a doomed session lands between the two.
+        // What goes with the account goes in its commit, so no send or
+        // reaction of a doomed session lands between the two.
         let sends = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
         let reacting = self.pm_reacting.lock().unwrap_or_else(|e| e.into_inner());
         let told = std::cell::RefCell::new(Vec::new());
@@ -528,89 +527,24 @@ impl Core {
             let report = crate::relationships::Report::none();
             Ok(vec![TxPart::Relationships(parts, report)])
         };
-        // Before its jobs can run, as the files' delete ends them before
-        // it purges: a write still in flight from one lands before the
-        // purge that takes it, but the separate stores', which queue in
-        // order with it.
+        // Before its jobs can run: a write still in flight from one lands
+        // before the purge that takes it, but the separate stores', which
+        // queue in order with it.
         let installed = |account: &Account| {
             self.tell_purged(&told.take());
-            self.end_account(|l| l == account.login);
+            self.end_account(&account.login);
         };
-        if let Some(deleted) = admin.delete_committing(login, &with, &installed) {
-            drop((reacting, sends, friends));
-            let deleted = deleted?;
-            let of = crate::inbox::Mailbox {
-                login: deleted.login,
-                fingerprint: deleted.identity.fingerprint,
-            };
-            for of in [&crate::inbox::Mailbox::login(&*of.login), &of] {
-                self.forget_news_budget(of);
-            }
-            return Ok(());
-        }
-        drop((reacting, sends));
-        let deleted = std::cell::Cell::new(None);
-        admin.delete_account(login, &|account| {
-            may(account)?;
-            deleted.set(Some(crate::inbox::Mailbox {
-                login: account.login.clone(),
-                fingerprint: account.identity.fingerprint,
-            }));
-            Ok(())
-        })?;
-        // Made: the rest goes now, or, where a store fails, from the
-        // owed-work tick, the login and its identity held meanwhile, so
-        // whoever is given them next inherits none of it
-        // (`docs/private-messages.md` §4).
-        if let Some(mailbox) = deleted.take() {
-            self.finish_delete_of(admin, friends, &mailbox);
+        let deleted = admin.delete_account(login, &with, &installed);
+        drop((reacting, sends, friends));
+        let deleted = deleted?;
+        let of = crate::inbox::Mailbox {
+            login: deleted.login,
+            fingerprint: deleted.identity.fingerprint,
+        };
+        for of in [&crate::inbox::Mailbox::login(&*of.login), &of] {
+            self.forget_news_budget(of);
         }
         Ok(())
-    }
-
-    /// Finish the deletes a stop or a failing store left unfinished
-    /// ([`AccountAdmin::unfinished_deletes`]), each as
-    /// [`Self::account_delete`] finishes its own; one that fails again
-    /// stays listed for the next owed-work tick. Store I/O, so off the
-    /// reactor.
-    pub fn finish_deletes(&self) {
-        let Some(admin) = self.admin.as_deref() else {
-            return;
-        };
-        // Listed under the hold a delete takes, so one under way is
-        // finished by the delete itself.
-        let _writing = self.begin_account_write();
-        for account in admin.unfinished_deletes() {
-            let mailbox = crate::inbox::Mailbox {
-                login: account.login.clone(),
-                fingerprint: account.identity.fingerprint,
-            };
-            self.finish_delete_of(admin, self.friend_writes(), &mailbox);
-        }
-    }
-
-    /// What goes with the deleted account `of` taken, in order: its
-    /// relationships, its sessions, its mail, and last its
-    /// listing as unfinished, which stays while any of it fails.
-    fn finish_delete_of(
-        &self,
-        admin: &dyn AccountAdmin,
-        friends: crate::messaging::FriendWrites<'_>,
-        of: &crate::inbox::Mailbox,
-    ) {
-        let purged = self.purge_relationships(&friends, of);
-        self.end_account(|l| l == of.login);
-        drop(friends);
-        if let Err(e) = purged {
-            tracing::warn!(login = %of.login, "a delete finishes later: {e}");
-            return;
-        }
-        if self.purge_mail(of).is_none() {
-            return;
-        }
-        if let Err(e) = admin.finish_delete(&of.login) {
-            tracing::warn!(login = %of.login, "a delete finishes later: {e}");
-        }
     }
 
     /// The backend for `by`, and the login of the session it is, holding
@@ -669,65 +603,17 @@ impl Core {
             .ok_or(AdminError::NotAllowed)
     }
 
-    /// Bring every session up to date with its account file, for an
-    /// operator who edited accounts or roles outside the server (`hxd
-    /// account`, `hxd role`, or by hand) and sent SIGHUP: each account is
-    /// applied as an administrator's edit is, and the sessions of one
-    /// that is gone are disconnected. Answers how many sessions were told
-    /// and ended.
-    pub fn reload_accounts(&self) -> (usize, usize) {
-        let Some(admin) = self.admin.as_deref() else {
-            return (0, 0);
-        };
-        let _writing = self.begin_account_write();
-        if let Err(e) = admin.reload() {
-            tracing::error!("account reload: {e}");
-        }
-        // A role recolored by hand: its holders' classic rows take it
-        // silently, and ng clients redraw from `roles_changed`.
-        self.refresh_role_colors();
-        self.roles_changed();
-        let mut logins: Vec<String> = {
-            let r = self.roster.lock().unwrap();
-            r.users
-                .values()
-                .filter(|s| !s.system)
-                .map(|s| s.login.clone())
-                .collect()
-        };
-        logins.sort();
-        logins.dedup();
-        let mut accounts = std::collections::HashMap::new();
-        let mut gone = std::collections::HashSet::new();
-        // Read with the roster unlocked: the store is file I/O.
-        for login in logins {
-            match admin.read_account(&login) {
-                Ok(account) => {
-                    accounts.insert(login, account);
-                }
-                Err(AdminError::NoSuchAccount) => {
-                    gone.insert(login);
-                }
-                Err(e) => tracing::warn!(login, "account reload skipped: {e}"),
-            }
-        }
-        // Each step once for every session together, not once an
-        // account: each walks the roster or the rooms.
-        let ended = self.end_account(|l| gone.contains(l));
-        (self.apply_accounts(|l| accounts.get(l)), ended)
-    }
-
-    /// Disconnect every session logged in as a login `gone` names. One
-    /// that asked for it is answered first, a connection handling its
-    /// request before its next event. The next account under the login
-    /// may be on before they have closed, and takes nothing of theirs:
-    /// neither their person's row nor their presence.
-    fn end_account(&self, gone: impl Fn(&str) -> bool) -> usize {
+    /// Disconnect every session logged in as `login`. One that asked for
+    /// it is answered first, a connection handling its request before its
+    /// next event. The next account under the login may be on before they
+    /// have closed, and takes nothing of theirs: neither their person's
+    /// row nor their presence.
+    fn end_account(&self, login: &str) {
         let mut r = self.roster.lock().unwrap();
         let ended: Vec<Uid> = r
             .users
             .iter()
-            .filter(|(_, s)| !s.system && gone(&s.login))
+            .filter(|(_, s)| !s.system && s.login == login)
             .map(|(u, _)| *u)
             .collect();
         for target in &ended {
@@ -735,13 +621,20 @@ impl Core {
             r.presence_end(*target);
             let _ = crate::chat::kick_in(&mut r, *target);
         }
-        ended.len()
     }
 
     /// Give every session logged in as `account` what it now says.
     /// Answers how many were told.
     pub(crate) fn apply_account(&self, account: &Account) -> usize {
         self.apply_accounts(|l| (l == account.login).then_some(account))
+    }
+
+    /// Every session given its account as the backend has it, for a test
+    /// that wrote the account behind the core's back.
+    #[cfg(test)]
+    pub(crate) fn apply_every_account(&self) {
+        let all = self.account_admin().unwrap().list_accounts().unwrap();
+        self.apply_accounts(|l| all.iter().find(|a| a.login == l));
     }
 
     /// Give every session whose login `account_of` answers that account.
@@ -1069,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_shows_on_its_row_from_login_and_through_a_reload() {
+    fn a_bot_shows_on_its_row_from_login_and_through_an_edit() {
         let (core, accounts, _) = server();
         put(&accounts, "watcher", AccessBits::empty(), false);
         let (_, mut watcher) = test_attach(&core, "watcher", AccessBits::empty());
@@ -1092,14 +985,14 @@ mod tests {
         };
         crate::roster::drain(&mut watcher);
         put(&accounts, "relay", AccessBits::empty(), false);
-        core.reload_accounts();
+        core.apply_every_account();
         assert!(!bot(&core));
         assert_eq!(told(&mut watcher), Some(false));
 
         // A session up before its account became a bot's came in by
         // what no longer reaches it.
         put(&accounts, "relay", AccessBits::empty(), true);
-        core.reload_accounts();
+        core.apply_every_account();
         assert!(core.roster.lock().unwrap().users[&uid].kicked);
     }
 
@@ -1205,7 +1098,7 @@ mod tests {
             }
             crate::roster::drain(&mut on_ng);
             crate::roster::drain(&mut on_classic);
-            core.reload_accounts();
+            core.apply_every_account();
             let count = |events: &[Event]| {
                 let changed = events
                     .iter()
@@ -1229,7 +1122,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sessions_mask_outlasts_edits_and_reloads_of_its_account() {
+    fn a_sessions_mask_outlasts_edits_of_its_account() {
         let (core, accounts, root) = server();
         let chat = bits(&[bit::READ_CHAT, bit::SEND_CHAT, bit::SEND_MEDIA]);
         let root_bits = USERS
@@ -1246,7 +1139,7 @@ mod tests {
             !core.set_session_mask(bob, mask),
             "no account to derive from"
         );
-        core.reload_accounts();
+        core.apply_every_account();
         assert_eq!(seen(&core, bob, &mut rx).0, chat.with(bit::CHAT_HISTORY));
 
         // Bit 56 and attach_news derive from what the mask denies, so
@@ -1270,7 +1163,7 @@ mod tests {
         assert_eq!(told.unwrap().access, access);
 
         put(&accounts, "bob", chat.with(bit::VOICE_CHAT), false);
-        core.reload_accounts();
+        core.apply_every_account();
         let (access, attach_news, _) = seen(&core, bob, &mut rx);
         assert_eq!(access, bits(&[bit::SEND_CHAT, bit::VOICE_CHAT]));
         assert!(!attach_news);
@@ -1288,7 +1181,7 @@ mod tests {
         let media = bits(&[bit::SEND_CHAT, bit::SEND_MEDIA]);
         let root_bits = USERS.iter().fold(media, |a, b| a.with(*b));
         put(&accounts, "root", root_bits, false);
-        core.reload_accounts();
+        core.apply_every_account();
         let mask = DenyMask {
             access: bits(&[bit::SEND_MEDIA]),
             ..Default::default()
