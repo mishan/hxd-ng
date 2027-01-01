@@ -741,8 +741,7 @@ as AGENTS.md's "Releasing" describes it.
   used to remove the file first and owe the purge to a later tick, which
   a new account given the same login could meet and lose its own rows
   to. An act by another user that found the account just before it
-  went no longer writes a row naming it, and the deleting session, kept
-  connected for its reply, writes none under it.
+  went no longer writes a row naming it.
 
 - A delete whose reactions the chat log fails to forget stays
   unfinished for the owed-work tick, as it does when its mail or
@@ -750,6 +749,11 @@ as AGENTS.md's "Releasing" describes it.
   stayed. And a rotation an unfinished delete held back is finished by
   the tick once the delete is, where it used to wait for a restart or
   the successor's next login.
+
+- Deleting the account you are logged in as now disconnects you once it
+  is answered. That session used to stay connected, and where the login
+  was given to a new account it was handed the private messages sent to
+  that account.
 
 - `hxd ban login:NAME` is refused, naming the file, while the account's
   file cannot be read: it bans the identity the account links too, which

@@ -421,22 +421,6 @@ async fn each_act_needs_its_bit_and_nobody_grants_what_they_do_not_hold() {
         assert!(server.has(login), "{key}");
     }
 
-    // An account deleting itself is not disconnected for it, and edits
-    // nothing more: its file is what it is measured against.
-    deputy
-        .call(ACCOUNT_DELETE, &[(tag::LOGIN, xor(b"deputy"))])
-        .await
-        .unwrap();
-    deputy.ping().await.unwrap();
-    assert_eq!(
-        refused(
-            deputy
-                .call(ACCOUNT_CREATE, &user("late", Some("pw"), "L", plain))
-                .await
-        ),
-        not_allowed
-    );
-
     // Having no password is not a privilege to keep from others: an
     // administrator without one may still give an account one.
     write(
@@ -812,6 +796,47 @@ async fn an_ng_administrator_keeps_accounts_and_its_target_hears() {
         .unwrap();
     assert!(eve.event("kicked").await.is_ok());
     assert!(!server.has("eve"));
+}
+
+/// Whoever deletes the account it is logged in as is answered, then
+/// disconnected, on either wire.
+#[tokio::test]
+async fn deleting_ones_own_account_is_answered_and_ends_the_session() {
+    let server = start().await;
+    let mut own = classic(&server, "admin", "pw").await;
+    own.call(ACCOUNT_DELETE, &[(tag::LOGIN, xor(b"admin"))])
+        .await
+        .unwrap();
+    let closed = loop {
+        if let Err(e) = own.recv().await {
+            break e;
+        }
+    };
+    assert!(matches!(closed, Error::Closed), "{closed:?}");
+    assert!(!server.has("admin"));
+
+    let server = start().await;
+    let (own, _) = ng::Client::account(server.ng, "admin", "pw", "root")
+        .await
+        .unwrap();
+    // What it asked behind the delete is not acted on.
+    let (mut tx, mut rx) = own.split();
+    let asked = json!({ "login": "admin" });
+    let id = tx.send("account_delete", asked).await.unwrap();
+    let late = json!({ "login": "late", "password": "pw" });
+    tx.send("account_create", late).await.unwrap();
+    let mut heard = Vec::new();
+    let closed = loop {
+        match rx.next().await {
+            Ok(ng::Incoming::Reply(r)) => heard.push(r["reply"].clone()),
+            Ok(ng::Incoming::Event(e)) if e.ev == "kicked" => heard.push(json!("kicked")),
+            Ok(_) => {}
+            Err(e) => break e,
+        }
+    };
+    assert!(matches!(closed, Error::Closed), "{closed:?}");
+    assert_eq!(heard, [json!(id), json!("kicked")]);
+    assert!(!server.has("admin") && !server.has("late"));
 }
 
 /// Does `f` carry self-info whose access has `b` as `on`?

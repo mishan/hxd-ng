@@ -99,10 +99,11 @@ counts itself, a login notes the count before authenticating, and if it
 moved by the time the session is on the roster the account is read
 again and applied — or, if it is gone, the login is refused.
 
-Deleting an account disconnects every session logged in as it but the
-deleter's own (mhxd's `kick_transients`, on by default there). Its
-mail, news subscriptions and push devices go with it (account-store.md
-§4.4).
+Deleting an account disconnects every session logged in as it (mhxd's
+`kick_transients`, on by default there). The deleter's own, which mhxd
+leaves connected, goes too, once it has its answer: whoever is given the
+login next would share their mail with it. Its mail, news subscriptions
+and push devices go with it (account-store.md §4.4).
 
 `hxd account` and `hxd role` beside a running server reach it over its
 admin socket, and their edits are applied the same way. SIGHUP reads no

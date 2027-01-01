@@ -417,8 +417,10 @@ impl Run {
             // A session of an act's that ends it, still in the run's list.
             Err(NewsError::NoSession) => {
                 let r = self.core.roster.lock().unwrap();
-                let ends = r.leaving(uid) || r.users[&uid].account_gone;
-                assert!(ends, "{login}: a read refused to a session that stays");
+                assert!(
+                    r.leaving(uid),
+                    "{login}: a read refused to a session that stays"
+                );
             }
             Err(e) => assert!(self.injected(), "{login}: a read refused: {e:?}"),
         }

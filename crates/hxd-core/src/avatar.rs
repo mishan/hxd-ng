@@ -570,7 +570,7 @@ impl Core {
         let _serial = self.avatar_serial.lock().unwrap();
         let still_here = || {
             let r = self.roster.lock().unwrap();
-            let here = |s: &UserSession| s.serial == who.serial && !s.account_gone;
+            let here = |s: &UserSession| s.serial == who.serial;
             r.users.get(&who.uid).is_some_and(here) && !r.leaving(who.uid)
         };
         let stored = match &who.owner {

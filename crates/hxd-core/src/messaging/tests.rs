@@ -5340,11 +5340,11 @@ fn a_login_given_again_keeps_what_its_new_account_makes_across_every_tick() {
 }
 
 #[test]
-fn the_deleting_session_writes_no_relationship_once_its_account_is_gone() {
+fn a_session_that_deletes_its_own_account_is_ended_and_has_no_part_in_the_next_one() {
     for bob in [Mailbox::login("bob"), Mailbox::identified("bob", [7; 32])] {
-        let (s, _, _) = deleting(bob.clone());
+        let (s, accounts, _) = deleting(bob.clone());
         let (a, _ra) = messenger(&s.core, "alice");
-        let (b, _rb) = session_of(&s.core, &bob);
+        let (b, mut rb) = session_of(&s.core, &bob);
         let deleter = messaging_bits().with(bit::DELETE_USERS);
         s.core
             .roster
@@ -5355,10 +5355,7 @@ fn the_deleting_session_writes_no_relationship_once_its_account_is_gone() {
             .unwrap()
             .access = deleter;
         s.core.account_delete(b, "bob").unwrap();
-        assert!(
-            s.core.roster.lock().unwrap().users.contains_key(&b),
-            "{bob:?}: connected for its reply"
-        );
+        assert!(drain(&mut rb).contains(&Event::Kicked), "{bob:?}");
         assert!(s.core.friend_add(b, "alice", None).is_err(), "{bob:?}: ask");
         assert!(
             s.core.inbox_block(b, "alice", true).is_err(),
@@ -5366,6 +5363,16 @@ fn the_deleting_session_writes_no_relationship_once_its_account_is_gone() {
         );
         assert_eq!(rows_naming(&s, &bob), [], "{bob:?}: no row");
         assert_eq!(state_of(&s.core, a, "bob"), None, "{bob:?}");
+        // Its connection not closed yet when the login is given again.
+        finish_deletes(&s, &accounts);
+        let sends = AccessBits::empty().with(bit::SEND_MSGS);
+        accounts.put(account_parts("bob", sends, bob.fingerprint));
+        let sent = (s.core).msg_login(a, "bob", "for the next".into(), None, None);
+        assert!(
+            matches!(sent, Ok(crate::MsgOutcome::Queued(_))),
+            "{bob:?}: {sent:?}"
+        );
+        assert_eq!(drain(&mut rb), [], "{bob:?}: what is the next one's");
     }
 }
 
@@ -6309,5 +6316,45 @@ fn a_stored_instant_message_that_found_a_friendship_before_it_ended_is_refused()
                 "{end}: refused, kept nowhere and pushed to nobody"
             ),
         }
+    }
+}
+
+/// The next account under a deleted one's login shows none of what the
+/// old one's sessions said, whether they are still closing or their
+/// leaving is yet to be told.
+#[test]
+fn an_account_made_again_shows_none_of_the_old_ones_status() {
+    for (own, closed) in [(true, false), (false, false), (false, true)] {
+        let bob = Mailbox::login("bob");
+        let (s, accounts, root) = deleting(bob.clone());
+        let (a, mut ra) = messenger(&s.core, "alice");
+        let (b, _rb) = session_of(&s.core, &bob);
+        let theirs = PresenceUpdate {
+            status_text: Some(Some("theirs".into())),
+            ..PresenceUpdate::default()
+        };
+        s.core.set_presence(b, theirs).unwrap();
+        {
+            let mut r = s.core.roster.lock().unwrap();
+            r.users.get_mut(&b).unwrap().access = messaging_bits().with(bit::DELETE_USERS);
+            r.presences.debounce = Duration::from_secs(60);
+        }
+        (s.core.account_delete(if own { b } else { root }, "bob")).unwrap();
+        if closed {
+            s.core.end_session(b);
+        }
+        finish_deletes(&s, &accounts);
+        accounts.put(account_parts("bob", messaging_bits(), None));
+        let (new, mut rn) = session_of(&s.core, &bob);
+        s.core.end_session(b);
+        friends(&s, a, &mut ra, new, &mut rn);
+        s.core
+            .presence_flush(std::time::Instant::now() + Duration::from_secs(61));
+        let seen = s.core.friends_roster(a).unwrap();
+        let seen: Vec<_> = (seen.into_iter())
+            .map(|e| (e.presence, e.status_text))
+            .collect();
+        let what = format!("own: {own}, closed: {closed}");
+        assert_eq!(seen, [(Presence::Online, None)], "{what}");
     }
 }

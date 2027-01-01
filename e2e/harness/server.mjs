@@ -274,7 +274,9 @@ export async function startServer({ config = {}, accounts = {}, guest = true, be
       return server;
     } catch (e) {
       lastError = new Error(`${e.message}\n${server.log()}`);
-      const lost = server.lines.some((l) => /Address already in use/.test(l));
+      // Whoever won the port may answer before ours has said it lost.
+      const lost =
+        /answered for/.test(e.message) || server.lines.some((l) => /Address already in use/.test(l));
       await server.stop();
       // Losing the port race is the one failure worth another roll.
       // Anything else — a config the server refused, a panic — is the
