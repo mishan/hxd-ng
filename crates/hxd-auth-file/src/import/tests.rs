@@ -1055,7 +1055,17 @@ fn writes(steps: &[Step]) {
             );
             let not_made = ["Already", "Taken", "Refused", "WouldOrphan", "NotLinked"];
             match &answer.0 {
-                Ok(a) if !not_made.iter().any(|o| a.starts_with(o)) => landed(view, write, a),
+                Ok(a) if !not_made.iter().any(|o| a.starts_with(o)) => {
+                    // Pronouns ask no check, nor does a key's account found.
+                    let asks = match write {
+                        Write::Pronouns(..) => false,
+                        Write::CreateLinked(..) => a.ends_with(" true"),
+                        _ => true,
+                    };
+                    let passed = answer.1.len() == 1 && !refuse;
+                    assert!(passed || !asks, "step {n}: {write:?} made unasked");
+                    landed(view, write, a);
+                }
                 _ => assert_eq!(state(), before, "step {n}: {write:?} changed something"),
             }
             assert!(view.view_is_loaded(), "step {n}: {write:?}");

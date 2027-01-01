@@ -2449,8 +2449,9 @@ waits for the last.
        role delete that fails tells nobody. The writes were held to
        `FileAuth`'s by a twin run over drawn writes until slice 6 took
        its writing; each store's are now held to the other's, a write
-       refused or whose commit fails to changing nothing and telling nobody,
-       and the view after each to a fresh load; e2e cases of accounts,
+       refused or whose commit fails to changing nothing, and the view
+       after each to a fresh load; the core's tests hold one whose commit
+       fails to telling nobody; e2e cases of accounts,
        identity and friendships run on both backends
        (`hxd::accounts_on_store`).
      - **Part 2** (built): the outbox's writers running for jobs alone,
