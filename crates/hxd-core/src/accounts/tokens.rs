@@ -155,6 +155,18 @@ impl Accounts {
 }
 
 impl Core {
+    /// The identity each account with tokens links: its resets take them,
+    /// with no session of its here.
+    pub fn token_identities(&self) -> Vec<[u8; 32]> {
+        let Some(accounts) = self.admin.as_ref() else {
+            return Vec::new();
+        };
+        (accounts.view().accounts.values())
+            .filter(|e| !e.stored.tokens.is_empty())
+            .filter_map(|e| e.stored.fingerprint)
+            .collect()
+    }
+
     fn floor_of(&self, key: &[u8; 32]) -> u64 {
         self.published_floor(key).unwrap_or(0)
     }

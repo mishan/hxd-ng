@@ -904,6 +904,19 @@ pub fn kept_floor(cache: &dyn RecordCache, fp: &Fingerprint) -> Result<u64, hxd_
         .unwrap_or(0))
 }
 
+/// Put in force, before anything listens, the floor kept for the identity
+/// of each account with device tokens: a login by one shows no certificate,
+/// whose admission would read it.
+pub fn install_kept_floors(core: &hxd_core::Core) -> Result<(), hxd_core::StoreError> {
+    let Some(cache) = core.record_cache() else {
+        return Ok(());
+    };
+    for id in core.token_identities() {
+        core.raise_floor(id, kept_floor(&*cache, &Fingerprint(id))?);
+    }
+    Ok(())
+}
+
 /// `fp`'s device epoch records in `list`, held; none, and said so, if it
 /// no longer verifies.
 fn superseded_epochs(list: &CachedList, fp: Fingerprint) -> Vec<(DeviceEpoch, Vec<u8>)> {

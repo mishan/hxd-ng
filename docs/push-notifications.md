@@ -596,26 +596,27 @@ subscription, that endpoint is still pushed through its row.
 A registrar's revocation is applied by the records sweep
 (identity-records.md §2), each minute. It refreshes the lists of the
 identities with a session here first, then those of the identities with
-push registrations here and no session, each of those every ten
-minutes, spread across the ten by fingerprint, and fetches a list only
-once it falls due under `revocation_max_age`. So an identity away costs
-the registrars no more fetches than one connected, and while its
-registrar can be reached a lost phone whose identity has no session here
-stops being sent notifications within `revocation_max_age`, ten
-minutes, a minute and the sweep's own time of its revocation being
-published. What the lists already held refuse is applied as soon as an
-identity is seen away: after a restart, at the first sweep and before it
-fetches anything, which also retries a delete the store failed before
-the restart. An identity with no list held here has nothing to read but
-the registrars remembered as having attested it, which a restart
-forgets. The refusals the sweep keeps are kept in memory. After a
-restart, a trusted list held damaged, with the registrar out of reach,
-refuses the identity's every device at login, `denied` whatever
-`revocation_stale` says unless a list held whole answers `revoked` or
-`rotated` first (identity-records.md §3), so a revoked device does not
-register again; a push registration it already holds is still sent to
-until the list is read whole again or the operator revokes the device.
-The operator's own list is applied at startup and on every reload.
+push registrations or an account with device tokens here and no session,
+each of those every ten minutes, spread across the ten by fingerprint,
+and fetches a list only once it falls due under `revocation_max_age`. So
+an identity away costs the registrars no more fetches than one
+connected, and while its registrar can be reached a lost phone whose
+identity has no session here stops being sent notifications within
+`revocation_max_age`, ten minutes, a minute and the sweep's own time of
+its revocation being published. What the lists already held refuse is
+applied as soon as an identity is seen away: after a restart, at the
+first sweep and before it fetches anything, which also retries a delete
+the store failed before the restart. An identity with no list held here
+has nothing to read but the registrars remembered as having attested it,
+which a restart forgets. The refusals the sweep keeps are kept in
+memory. After a restart, a trusted list held damaged, with the registrar
+out of reach, refuses the identity's every device at login, `denied`
+whatever `revocation_stale` says unless a list held whole answers
+`revoked` or `rotated` first (identity-records.md §3), so a revoked
+device does not register again; a push registration it already holds is
+still sent to until the list is read whole again or the operator revokes
+the device. The operator's own list is applied at startup and on every
+reload.
 
 Together these give the one thing a password account cannot have: **a lost phone
 stops buzzing when its key is revoked** -- at once by the operator, and by

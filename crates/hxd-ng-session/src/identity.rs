@@ -412,8 +412,8 @@ fn stagger(fp: &Fingerprint) -> Duration {
     OFFLINE_SWEEP * u32::from(u16::from_be_bytes([fp.0[0], fp.0[1]])) / 65536
 }
 
-/// The records sweep's state for identities with push registrations here
-/// and no session.
+/// The records sweep's state for identities with push registrations or
+/// accounts with device tokens here, and no session.
 #[derive(Default)]
 struct Offline {
     /// What was last found against each, and when it is next refreshed.
@@ -2084,7 +2084,8 @@ impl IdentityState {
     /// sessions it refuses there and then. Answers those, for the log.
     /// An identity with push registrations and no session is swept too,
     /// so a device revoked at its registrar loses its registrations
-    /// without coming back (push-notifications.md §5.1): what its held
+    /// without coming back (push-notifications.md §5.1), and so is one
+    /// whose account has device tokens, which a reset takes: what its held
     /// lists refuse is installed as soon as it is seen away, and they are
     /// refreshed every `OFFLINE_SWEEP`, after the live identities'.
     ///
@@ -2103,6 +2104,7 @@ impl IdentityState {
             .map(Fingerprint)
             .collect();
         let core = self.core.clone();
+        let tokened = self.core.token_identities().into_iter().map(Fingerprint);
         let answer = crate::spawn_blocking("identity", move || core.push_identities())
             .await
             .map_err(|e| e.to_string())
@@ -2120,6 +2122,7 @@ impl IdentityState {
                 // The last answer stands until the store gives another.
                 Err(e) => tracing::warn!("push identities: {e}"),
             }
+            let swept: HashSet<Fingerprint> = pushing.iter().copied().chain(tokened).collect();
             // An identity back on the roster is read every sweep, and seen
             // away afresh once it leaves it again, what was found of it
             // going with it each way.
@@ -2130,14 +2133,14 @@ impl IdentityState {
                 }
             }
             // A refusal is kept, and its identity swept, until a whole read
-            // clears it, push registrations or none: what refuses a device
+            // clears it, whatever it has here: what refuses a device
             // here also refuses its login, which would register again.
-            found.retain(|fp, (_, part)| pushing.contains(fp) || !part.is_empty());
+            found.retain(|fp, (_, part)| swept.contains(fp) || !part.is_empty());
             here.retain(|fp, part| {
                 on.contains(fp)
-                    || (!found.contains_key(fp) && (pushing.contains(fp) || !part.is_empty()))
+                    || (!found.contains_key(fp) && (swept.contains(fp) || !part.is_empty()))
             });
-            let offline: Vec<Fingerprint> = pushing
+            let offline: Vec<Fingerprint> = swept
                 .iter()
                 .chain(found.keys())
                 .chain(here.keys())
