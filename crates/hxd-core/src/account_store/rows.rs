@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::password::{PasswordHash, SealedSecret};
+use super::token::{DeviceToken, Selector};
 use crate::account::resolve::{extra_slot, AccountRow, Role, ACCOUNT_EXTRA_KEYS};
 use crate::account::Extras;
 use crate::inbox::StoreError;
@@ -25,7 +26,10 @@ pub struct StoredAccount {
     pub password: Option<PasswordHash>,
     pub hope: Option<SealedSecret>,
     pub fingerprint: Option<[u8; 32]>,
-    /// Taken from the store's counter at every change: never reused.
+    /// The devices that may log in without the password.
+    pub tokens: BTreeMap<Selector, DeviceToken>,
+    /// Taken from the store's counter at every change but to its tokens,
+    /// which no editor of an account writes: never reused.
     pub generation: u64,
     /// Taken from the counter at the create and at every change to how
     /// the account authenticates by a secret: its password,
@@ -257,6 +261,9 @@ impl Touched {
             }
             P::Link(l) => {
                 self.logins.insert(l.login().to_owned());
+            }
+            P::Token(t) => {
+                self.logins.insert(t.login().to_owned());
             }
             P::PutRole(role) => {
                 self.roles.insert(role.name.clone());

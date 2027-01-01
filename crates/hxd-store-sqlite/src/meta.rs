@@ -53,6 +53,7 @@ const CORE_TABLES: &[&str] = &[
     "role_extra",
     "account_role",
     "hope_secret",
+    "device_token",
     "identity_anchor",
     "identity_rotation_state",
 ];

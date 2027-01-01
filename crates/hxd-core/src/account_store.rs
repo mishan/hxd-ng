@@ -22,6 +22,7 @@ pub mod link;
 pub mod memory;
 pub mod password;
 pub mod rows;
+pub mod token;
 
 pub use memory::MemoryDb;
 pub use rows::{
@@ -71,6 +72,7 @@ pub enum TxPart {
     /// A password's hash made again, its credential unchanged.
     Rehash(password::Rehash),
     Link(link::LinkChange),
+    Token(token::TokenChange),
     /// Made or replaced.
     PutRole(Role),
     /// Taken out of every account that lists it.
@@ -155,7 +157,7 @@ impl TxPart {
             TxPart::ClearHopeSecrets(_) => 4,
             TxPart::CreateAccount(..) | TxPart::UpdateAccount(_) => 5,
             TxPart::Link(_) | TxPart::Password(_) | TxPart::Rehash(_) => 6,
-            TxPart::Anchor { .. } | TxPart::Rotation(_) => 7,
+            TxPart::Token(_) | TxPart::Anchor { .. } | TxPart::Rotation(_) => 7,
             TxPart::Purge(_) => 8,
             TxPart::Claim { .. } | TxPart::InboxUnlinked { .. } => 9,
             TxPart::RotateRows { .. } => 10,

@@ -13,6 +13,7 @@ use hxd_core::account_store::password::{PasswordHash, SealedSecret};
 use hxd_core::account_store::rows::{
     hope_key_refusal, login_refusal, role_refusal, rotation_refusal, secs, GENERATION, HOPE_KEY_ID,
 };
+use hxd_core::account_store::token::{Change, DeviceToken, TokenChange};
 use hxd_core::account_store::{
     AnchorRow, ReadRows, RotationChange, RotationRow, RotationState, Snapshot, StoredAccount,
     Touched, TxPart,
@@ -101,6 +102,25 @@ impl ReadRows for Read<'_> {
                 |r| Ok(SealedSecret::from_stored(r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional())?;
+        let mut stmt = sql(c.prepare_cached(
+            "SELECT selector, verifier, cred_gen, floor, device, created_at, used_at, addr
+             FROM device_token WHERE login = ?1",
+        ))?;
+        let rows = sql(stmt.query_map(params![login], |r| {
+            Ok((
+                r.get(0)?,
+                DeviceToken {
+                    verifier: r.get(1)?,
+                    cred_gen: r.get::<_, i64>(2)? as u64,
+                    floor: r.get::<_, i64>(3)? as u64,
+                    device: r.get(4)?,
+                    created_at: r.get::<_, i64>(5)? as u64,
+                    used_at: r.get::<_, i64>(6)? as u64,
+                    addr: (r.get::<_, Option<String>>(7)?).and_then(|a| a.parse().ok()),
+                },
+            ))
+        }))?;
+        let tokens = sql(rows.collect())?;
         Ok(Some(StoredAccount {
             row: AccountRow {
                 login: login.to_owned(),
@@ -117,6 +137,7 @@ impl ReadRows for Read<'_> {
             password: hash.map(PasswordHash::from_stored),
             hope,
             fingerprint: fp.map(key).transpose()?,
+            tokens,
             generation: g as u64,
             cred_gen: cg as u64,
             created_at: at as u64,
@@ -389,6 +410,7 @@ pub(crate) fn part_in(
                 ],
             ))?;
             one(n, || no_account(&row.login))?;
+            stale_tokens(c, &row.login)?;
             write_owned(c, row)
         })(),
         TxPart::DeleteAccount(login) => (|| {
@@ -399,6 +421,7 @@ pub(crate) fn part_in(
                 "account_extra",
                 "account_role",
                 "hope_secret",
+                "device_token",
             ] {
                 sql(c.execute(
                     &format!("DELETE FROM {table} WHERE login = ?1"),
@@ -414,6 +437,7 @@ pub(crate) fn part_in(
                 params![p.login(), p.hash().map(PasswordHash::phc), g],
             ))?;
             one(n, || no_account(p.login()))?;
+            stale_tokens(c, p.login())?;
             sql(c.execute(
                 "DELETE FROM hope_secret WHERE login = ?1",
                 params![p.login()],
@@ -447,8 +471,10 @@ pub(crate) fn part_in(
                 "UPDATE account SET identity_fp = ?2, generation = ?3 WHERE login = ?1",
                 params![l.login(), l.fingerprint().map(|f| &f[..]), g],
             ))?;
-            one(n, || no_account(l.login()))
+            one(n, || no_account(l.login()))?;
+            revoke_all(c, l.login())
         })(),
+        TxPart::Token(t) => token(c, t),
         TxPart::PutRole(role) => (|| {
             if let Some(why) = role_refusal(role) {
                 return Err(refused(why));
@@ -539,6 +565,61 @@ pub(crate) fn part_in(
         TxPart::Rotation(change) => rotate(c, change),
         _ => return None,
     })
+}
+
+/// The login's tokens of a credential it no longer has.
+fn stale_tokens(c: &Connection, login: &str) -> Result<(), StoreError> {
+    sql(c.execute(
+        "DELETE FROM device_token WHERE login = ?1
+         AND cred_gen <> (SELECT cred_gen FROM account WHERE login = ?1)",
+        params![login],
+    ))
+    .map(drop)
+}
+
+fn revoke_all(c: &Connection, login: &str) -> Result<(), StoreError> {
+    sql(c.execute("DELETE FROM device_token WHERE login = ?1", params![login])).map(drop)
+}
+
+fn token(c: &Connection, t: &TokenChange) -> Result<(), StoreError> {
+    let login = t.login();
+    match t.change() {
+        Change::Issue(selector, token, link) => {
+            let n = sql(c.execute(
+                "INSERT INTO device_token (login, selector, verifier, cred_gen, floor, device,
+                     created_at, used_at, addr)
+                 SELECT login, ?2, ?3, cred_gen, ?5, ?6, ?7, ?8, ?9 FROM account
+                 WHERE login = ?1 AND cred_gen = ?4 AND identity_fp IS ?10",
+                params![
+                    login,
+                    selector,
+                    token.verifier,
+                    token.cred_gen as i64,
+                    token.floor as i64,
+                    token.device,
+                    token.created_at as i64,
+                    token.used_at as i64,
+                    token.addr.map(|a| a.to_string()),
+                    link.as_ref().map(|f| &f[..]),
+                ],
+            ))?;
+            one(n, || "the account it was issued to changed".into())
+        }
+        Change::Touch(selector, at, addr) => {
+            let n = sql(c.execute(
+                "UPDATE device_token SET used_at = ?3, addr = ?4
+                 WHERE login = ?1 AND selector = ?2",
+                params![login, selector, *at as i64, addr.map(|a| a.to_string())],
+            ))?;
+            one(n, || "no such token".into())
+        }
+        Change::Revoke(selector) => sql(c.execute(
+            "DELETE FROM device_token WHERE login = ?1 AND selector = ?2",
+            params![login, selector],
+        ))
+        .map(drop),
+        Change::RevokeAll => revoke_all(c, login),
+    }
 }
 
 fn rotate(c: &Connection, change: &RotationChange) -> Result<(), StoreError> {

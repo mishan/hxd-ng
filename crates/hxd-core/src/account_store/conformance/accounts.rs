@@ -9,9 +9,10 @@ use crate::access::AccessBits;
 use crate::account::resolve::{AccountRow, Role};
 use crate::account_store::password::{self, HopeKey, SealedSecret};
 use crate::account_store::rows::HOPE_KEY_ID;
+use crate::account_store::token::{self, DeviceToken};
 use crate::account_store::{
     link, AnchorRow, Expect, RotationChange, RotationRow, RotationState, Rows, Snapshot, StoreTx,
-    TxPart,
+    StoredAccount, TxPart,
 };
 use crate::Extras;
 
@@ -23,6 +24,8 @@ const R: [u8; 32] = [22; 32];
 const M: [u8; 32] = [11; 32];
 const S: [u8; 32] = [23; 32];
 const T: [u8; 32] = [24; 32];
+const A: token::Selector = [1; 16];
+const B: token::Selector = [2; 16];
 
 pub(super) fn run(new: &dyn Fn() -> CoreFile) {
     each_account_part_writes_its_rows_and_answers_them(new);
@@ -32,6 +35,8 @@ pub(super) fn run(new: &dyn Fn() -> CoreFile) {
     account_parts_apply_in_the_stores_order(new);
     every_secret_is_sealed_under_the_recorded_key(new);
     a_rehash_of_a_hash_since_replaced_changes_nothing(new);
+    what_moves_a_credential_or_a_link_takes_its_tokens(new);
+    a_token_is_issued_to_the_account_its_login_read(new);
 }
 
 /// `login`'s hash `from` made again, at the cheapest parameters.
@@ -77,6 +82,19 @@ pub(super) fn role(name: &str) -> Role {
     }
 }
 
+/// A token of `login`'s credential as it stands.
+fn device_token(c: &CoreFile, login: &str) -> DeviceToken {
+    DeviceToken {
+        verifier: [4; 32],
+        cred_gen: c.store.load().unwrap().accounts[login].cred_gen,
+        floor: 3,
+        device: Some("Pixel 8".into()),
+        created_at: 100,
+        used_at: 100,
+        addr: Some([192, 0, 2, 1].into()),
+    }
+}
+
 /// The key the seed's secrets are sealed under.
 fn key() -> HopeKey {
     HopeKey::from_bytes([1; 32])
@@ -117,9 +135,9 @@ fn commit(c: &CoreFile, expect: Vec<Expect>, parts: Vec<TxPart>) -> Result<Rows,
     Ok(rows)
 }
 
-/// Alice holds `mods` and a password with its secret, bob is linked to
-/// `K`, `P` has an anchor and a pending rotation to `Q`, and `R` a held
-/// one to `Q`.
+/// Alice holds `mods`, a password with its secret and the tokens `A` and
+/// `B`, bob is linked to `K`, `P` has an anchor and a pending rotation to
+/// `Q`, and `R` a held one to `Q`.
 pub(super) fn seed(c: &CoreFile) {
     let alice = AccountRow {
         name: Some("Alice".into()),
@@ -165,6 +183,8 @@ pub(super) fn seed(c: &CoreFile) {
         record: None,
     });
     commit(c, vec![], vec![accept]).unwrap();
+    let issued = [A, B].map(|s| token::issue("alice", s, device_token(c, "alice"), None));
+    commit(c, vec![], issued.to_vec()).unwrap();
     c.relationships.keep_rotation(&S, &M, b"astray").unwrap();
 }
 
@@ -195,6 +215,7 @@ pub(super) fn parts() -> Vec<TxPart> {
             record: Some(b"record".to_vec()),
         }),
         TxPart::Rotation(RotationChange::Moved(P)),
+        token::revoke_all("alice"),
     ]
 }
 
@@ -329,6 +350,38 @@ fn each_account_part_writes_its_rows_and_answers_them(new: &dyn Fn() -> CoreFile
             assert!(now.generation > was.generation);
             assert_eq!(now.cred_gen, was.cred_gen);
         }),
+        (
+            "touch a token",
+            token::touch("alice", A, t(900), Some([192, 0, 2, 9].into())),
+            |before, after| {
+                let (was, now) = (&before.accounts["alice"], &after.accounts["alice"]);
+                let used = DeviceToken {
+                    used_at: 900,
+                    addr: Some([192, 0, 2, 9].into()),
+                    ..was.tokens[&A].clone()
+                };
+                assert_eq!(
+                    now.tokens,
+                    BTreeMap::from([(A, used), (B, was.tokens[&B].clone())])
+                );
+                assert_eq!(now.generation, was.generation, "an editor's save stands");
+            },
+        ),
+        (
+            "revoke a token",
+            token::revoke("alice", A),
+            |before, after| {
+                let (was, now) = (&before.accounts["alice"], &after.accounts["alice"]);
+                assert_eq!(now.tokens, BTreeMap::from([(B, was.tokens[&B].clone())]));
+            },
+        ),
+        (
+            "revoke every token",
+            token::revoke_all("alice"),
+            |_, after| {
+                assert!(after.accounts["alice"].tokens.is_empty());
+            },
+        ),
         (
             "put a role",
             TxPart::PutRole(Role {
@@ -653,6 +706,14 @@ fn a_constraint_refuses_the_whole_commit(new: &dyn Fn() -> CoreFile) {
         ),
         ("a password for nobody", vec![password::clear("zed")]),
         ("a link for nobody", vec![link::unlink("zed")]),
+        (
+            "a touch of a token that is gone",
+            vec![token::touch("alice", [3; 16], t(1), None)],
+        ),
+        (
+            "a touch of another's token",
+            vec![token::touch("bob", A, t(1), None)],
+        ),
         ("a key linked twice", vec![link::link("alice", K)]),
         (
             "a bot with a password",
@@ -894,4 +955,104 @@ fn every_secret_is_sealed_under_the_recorded_key(new: &dyn Fn() -> CoreFile) {
         "the cleared account is answered"
     );
     assert!(commit(&c, vec![], vec![seal("alice", &a)]).is_err());
+}
+
+/// Every account part, and whether the account keeps its tokens by it:
+/// it does unless how it logs in, or the identity a reset would be of,
+/// is another afterwards.
+fn what_moves_a_credential_or_a_link_takes_its_tokens(new: &dyn Fn() -> CoreFile) {
+    let alice = |c: &CoreFile| c.store.load().unwrap().accounts.remove("alice");
+    let kept = parts().into_iter().chain([
+        TxPart::UpdateAccount(AccountRow {
+            identity_login: Some(true),
+            ..row("alice")
+        }),
+        TxPart::UpdateAccount(AccountRow {
+            identity_login: Some(false),
+            ..row("alice")
+        }),
+        password::set_for_test("alice", "$argon2id$alice", None),
+        password::clear("alice"),
+        rehash("alice", "$argon2id$alice"),
+        link::link("alice", L),
+        link::unlink("alice"),
+        TxPart::DeleteAccount("alice".into()),
+    ]);
+    for part in kept {
+        match &part {
+            TxPart::Token(_) => continue,
+            // Carol is made by another part of the list.
+            TxPart::Password(p) if p.login() == "carol" => continue,
+            TxPart::Link(l) if l.login() == "carol" => continue,
+            _ => {}
+        }
+        let c = seeded(new);
+        let was = alice(&c).unwrap();
+        commit(&c, vec![], vec![part.clone()]).unwrap();
+        let moved = |a: &StoredAccount| {
+            a.cred_gen != was.cred_gen || matches!(&part, TxPart::Link(l) if l.login() == "alice")
+        };
+        match alice(&c) {
+            Some(now) if moved(&now) => assert!(now.tokens.is_empty(), "{part:?}"),
+            Some(now) => assert_eq!(now.tokens, was.tokens, "{part:?}"),
+            None => {
+                let again = TxPart::CreateAccount(row("alice"), t(900));
+                commit(&c, vec![], vec![again]).unwrap();
+                assert!(alice(&c).unwrap().tokens.is_empty(), "{part:?}");
+            }
+        }
+    }
+}
+
+/// An issue is refused, and nothing with it, where the account is another
+/// than its login read: its credential or its link moved, or it is gone.
+fn a_token_is_issued_to_the_account_its_login_read(new: &dyn Fn() -> CoreFile) {
+    const N: token::Selector = [7; 16];
+    let c = seeded(new);
+    let bob = device_token(&c, "bob");
+    let made = commit(
+        &c,
+        vec![],
+        vec![token::issue("bob", N, bob.clone(), Some(K))],
+    );
+    assert_eq!(
+        made.unwrap().accounts["bob"].as_ref().unwrap().tokens[&N],
+        bob
+    );
+
+    let alice = device_token(&c, "alice");
+    let older = DeviceToken {
+        cred_gen: alice.cred_gen - 1,
+        ..alice.clone()
+    };
+    for (why, part) in [
+        ("its credential", token::issue("alice", N, older, None)),
+        ("linked since", token::issue("bob", A, bob.clone(), None)),
+        ("another link", token::issue("bob", A, bob.clone(), Some(L))),
+        (
+            "unlinked since",
+            token::issue("alice", N, alice.clone(), Some(K)),
+        ),
+        ("gone", token::issue("zed", N, alice.clone(), None)),
+        ("issued already", token::issue("alice", A, alice, None)),
+    ] {
+        let before = state(&c);
+        let with = TxPart::CreateAccount(row("carol"), t(1));
+        assert!(commit(&c, vec![], vec![with, part]).is_err(), "{why}");
+        assert_eq!(state(&c), before, "{why}");
+    }
+    // Beside a change of its password, listed first or not.
+    let before = state(&c);
+    let new = password::set_for_test("alice", "$argon2id$new", None);
+    let beside = token::issue("alice", N, device_token(&c, "alice"), None);
+    assert!(commit(&c, vec![], vec![beside, new]).is_err());
+    assert_eq!(state(&c), before);
+    // Revoking what is gone is what was wanted.
+    for part in [
+        token::revoke("alice", N),
+        token::revoke("zed", N),
+        token::revoke_all("zed"),
+    ] {
+        commit(&c, vec![], vec![part]).unwrap();
+    }
 }
