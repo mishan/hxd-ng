@@ -505,9 +505,7 @@ session is refused, a session of a linked account resolves to the key, a
 re-created login's writes are queued after the old account's purge and
 kept. Nothing needs to be held: a login may be re-created, a key linked
 or a rotation's successor written to at once, and no write is answered
-busy for want of a job. Until slice 6 ends, a delete (5a-2) still holds
-its login and its key from a re-create or a link while a purge job
-naming them is undone.
+busy for want of a job.
 
 **Mailboxes resolved at write time.** That resolution is what lets the
 separate stores drop the claim at every login. Today a session writes
@@ -1249,7 +1247,7 @@ when its plain login captures it (open question 3).
 
 - *absent*;
 - *absent*, with jobs of its delete still queued in a separate store:
-  nothing is held (from slice 6; until then the hold of §4.4); the login can be made again at once, and the new
+  nothing is held; the login can be made again at once, and the new
   account's writes and mailbox-keyed reads queue behind the old purge, so
   it neither keeps nor sees the old rows (§4.4). This replaces the
   tombstone's hold on the login and the key;
@@ -1386,7 +1384,7 @@ non-empty.
 ### 7.3 Intermediate states, and who sees what
 
 Between an act's install and its last job, the core has moved and a
-separate store has not. Nothing is held (from slice 6, §4.4), since
+separate store has not. Nothing is held (§4.4), since
 every later write and mailbox-keyed read of the store queues behind the
 job; what can
 still be seen is what is read without a mailbox:
@@ -1394,7 +1392,7 @@ still be seen is what is read without a mailbox:
 | State | Who sees what |
 |---|---|
 | Account deleted, its chat reactions not yet forgotten | readers of those lines still count the reactions and list the nick under "who reacted", as they do today between a delete and its desk op; a re-created login's reactions queue behind the forget and are kept |
-| Account deleted, news subscriptions not yet purged | nobody: a notification for a thread's subscribers asks `mailbox_access` of each, which answers none, and a session's own subscriptions are a mailbox-keyed read that waits |
+| Account deleted, news subscriptions not yet purged | nobody: a notification for a thread's subscribers drops each row whose owner a queued job names, and a session's own subscriptions are a mailbox-keyed read that waits |
 | Account deleted, avatar not yet purged | a client that already had its id may still fetch it by id (`avatar_by_id` serves a stored row to anyone with the id) until the job takes it, as it may today until the next holder of the login replaces it; a re-created login's avatar read waits behind the purge |
 | Account deleted, devices not yet purged | nobody: a push is a mailbox-keyed read of the devices, which waits behind the purge, so a re-created login is never pushed to the old account's devices |
 | Linked, claim not yet applied in a store | a notification to a thread's subscribers that reaches a row still under the bare login asks `mailbox_access` of the bare login, which answers none, so that notification is lost, not delayed, for the milliseconds the claim is queued (for as long as the store is down); a push to the key waits behind the claim and goes to the moved devices |
@@ -1703,7 +1701,7 @@ mailbox is keyed as before. A differential test checks it (§14).
 | Successors: a line that is not UTF-8 | skipped with a warning | refuse, naming the line: a rotation it held would be forgotten for good and its key let in |
 | Successors: a rotation moved, its predecessor still linked (another account had the key it lands on) | nothing more moves | imported *waiting*, or pending where nobody links that key now, with a warning, so it lands once that account gives the key up; left moved in a loop of rotations, where it would wait for itself |
 | Successors file unreadable (absent aside) | no anchor is loaded, and none written, for the run | refuse: imported empty, every anchor would be forgotten for good |
-| `find_or_create_linked`'s login choice | skips tombstoned logins | after slice 6, needs no skip: a login whose delete's jobs are queued may be taken, the new account queuing behind them; until then the store passes a held login over, as the files pass a tombstone's (§17, 5a-2 part 3) |
+| `find_or_create_linked`'s login choice | skips tombstoned logins | needs no skip: a login whose delete's jobs are queued may be taken, the new account queuing behind them |
 | Successors: a record whose rotation is not on file | dropped | the same |
 | Successors: a rotation pending | finished by the next tick | imported pending, or *finishing* where nobody links its predecessor any more (§4.2) |
 | Successors: the core file holds a commitment or a rotation the file does not say, taken by a start that did not find it | - | refuse, with the lines that say it: the file might have refused it. The operator puts all those lines in the file, or, where one is wrong or the file cannot say it (a commitment a rotation's successor may not have), puts back an older core file. What the file does say is not written again |
@@ -1932,7 +1930,7 @@ at the next start, or by the operator.
 | A separate store restored from an older backup | Replay of every job above its marker, before it serves, takes again what deleted, claimed or rotated mailboxes it brought back; every such job came after every row the copy holds |
 | The core file restored from a backup older than a separate store | A store's `applied_through:<store>` above the core's highest issued job id, its `run_id:<store>` not in the core's `run_log` for it (§4.4, the lineage check), or a `core_id` not this core's, refuses the start: the core would issue those values again; the operator restores matching backups or runs `hxd store recreate` for that store. Copies from within one run pass these checks, so a core restored alone is restored with its stores or they are recreated, and a store restored alone comes from a copy taken since the core was last restored |
 | A crash during a start's stamping of run ids, once or at several starts in a row | Every id a store holds was logged first, so the next start accepts it and stamps it afresh (§4.4) |
-| An account made under a login whose delete's jobs are still queued | After slice 6, made at once, its writes and mailbox-keyed reads queuing behind the old purge, which takes only the old rows (§7.1); until then refused busy while a purge job names the login (§17, 5a-2 part 3) |
+| An account made under a login whose delete's jobs are still queued | Made at once, its writes and mailbox-keyed reads queuing behind the old purge, which takes only the old rows (§7.1) |
 | The sections' resolution changes to another file (an `[inbox]` added or removed) | Cannot move the core: `[store] path` is required once anything is imported, and a fresh core while `<accounts path>.imported` exists refuses (§4.1) |
 | A separate store's file missing (a volume not mounted, a store lost) | The start is refused, naming it; `hxd store recreate <section>` on the operator's word (§4.4, C4) |
 | A replay that fails | The start is refused, naming the job; the store as the last applied job left it (§4.4) |
@@ -2490,8 +2488,8 @@ waits for the last.
        runs.
      - **Part 3** (built): the delete as one commit with its jobs,
        holding its login and key from a re-create or a link (refused
-       busy) while a purge job naming them is undone (§4.4), and §9's
-       commit deadline. Where the build says more: the trait gains
+       busy) while a purge job naming them is undone, until slice 6
+       lifted that hold (§4.4), and §9's commit deadline. Where the build says more: the trait gains
        `AccountAdmin::delete_committing`, which `Accounts` answers and
        `FileAuth` does not, so `Core::account_delete` takes the store's
        path or the files' by the backend. `Accounts` writes the account's
@@ -2504,10 +2502,10 @@ waits for the last.
        queued, tells the audience and ends the account's sessions, as the
        files' delete ends them before it purges; the desk's
        `forget_waiting_reactions` is posted after the locks go, not
-       waited on. The hold is a set of names in `Accounts`, read from the
+       waited on. The hold was a set of names in `Accounts`, read from the
        core's undone purge jobs at open, added to by each delete, and read
-       again from the store before anything is refused, so it lifts with
-       the last `JobDone`; an identity's new account passes a held login
+       again from the store before anything was refused, so it lifted with
+       the last `JobDone`; an identity's new account passed a held login
        over, as the files pass a tombstone's. The deadline is the
        accounts' own connection to the core file
        (`SqliteStore::open_for_commits`, three seconds); since the

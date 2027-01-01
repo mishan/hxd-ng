@@ -90,19 +90,6 @@ async fn push_service() -> (u16, Received) {
     (port, received)
 }
 
-fn scratch() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "hxd-uniqush-real-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn device(owner: &Mailbox, id: &str, endpoint: String) -> Device {
     // A subscription's keys as a browser makes them: RFC 8291's example.
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -193,7 +180,12 @@ async fn against_a_real_uniqush() {
         ..Default::default()
     };
     let vapid = Arc::new(
-        Vapid::load_or_create(&scratch().join("vapid.key"), "mailto:a@example.org", true).unwrap(),
+        Vapid::load_or_create(
+            &tempfile::tempdir().unwrap().path().join("vapid.key"),
+            "mailto:a@example.org",
+            true,
+        )
+        .unwrap(),
     );
     let devices = Arc::new(MemoryDevices::new());
     let gateway = UniqushGateway::new(devices.clone(), vapid.clone(), push.clone(), config());
@@ -210,7 +202,12 @@ async fn against_a_real_uniqush() {
 
     // Another key under the service, with no record of handing it over.
     let stranger = Arc::new(
-        Vapid::load_or_create(&scratch().join("vapid.key"), "mailto:b@example.org", true).unwrap(),
+        Vapid::load_or_create(
+            &tempfile::tempdir().unwrap().path().join("vapid.key"),
+            "mailto:b@example.org",
+            true,
+        )
+        .unwrap(),
     );
     let refused = UniqushGateway::new(
         Arc::new(MemoryDevices::new()),

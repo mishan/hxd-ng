@@ -5323,8 +5323,6 @@ fn a_login_given_again_keeps_what_its_new_account_makes_across_every_tick() {
         if refused {
             s.core.account_delete(root, "bob").unwrap();
         }
-        // Its login is given again once the delete is finished.
-        finish_deletes(&s, &accounts);
         accounts.put(account_parts("bob", messaging_bits(), bob.fingerprint));
         let (b, _rb) = session_of(&s.core, &bob);
         s.core.inbox_block(b, "alice", true).unwrap();
@@ -5742,8 +5740,7 @@ fn a_rotation_waiting_on_a_delete_finds_nothing_left_to_move() {
         std::thread::sleep(Duration::from_millis(100));
         parked.release();
         deleting.join().unwrap().unwrap();
-        // Refused while the delete's purge is owed, or made after it.
-        let _ = rotating.join().unwrap();
+        rotating.join().unwrap().unwrap();
     });
     finish_deletes(&s, &accounts);
     s.rotate(&old, &new).unwrap();

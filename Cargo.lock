@@ -1726,6 +1726,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -1749,6 +1750,7 @@ dependencies = [
  "rand_core 0.6.4",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tracing",

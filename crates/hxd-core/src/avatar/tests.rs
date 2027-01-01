@@ -628,3 +628,98 @@ fn a_clear_never_reaches_the_next_holder_of_its_uid() {
     let bobs = AvatarOwner::Account("bob".into());
     assert!(store.load(&bobs).unwrap().is_some(), "and stored");
 }
+
+/// A store whose next save runs what it is given first.
+struct OnSave(MemoryAvatars, Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl AvatarStore for OnSave {
+    fn load(&self, owner: &AvatarOwner) -> Result<Option<Avatar>, StoreError> {
+        self.0.load(owner)
+    }
+    fn save(&self, owner: &AvatarOwner, avatar: Option<&Avatar>) -> Result<(), StoreError> {
+        let run = self.1.lock().unwrap().take();
+        if let Some(run) = run {
+            run();
+        }
+        self.0.save(owner, avatar)
+    }
+    fn by_id(&self, id: &AvatarId) -> Result<Option<Avatar>, StoreError> {
+        self.0.by_id(id)
+    }
+    fn seen(&self, owner: &AvatarOwner, at: SystemTime) -> Result<(), StoreError> {
+        self.0.seen(owner, at)
+    }
+    fn prune_identities(&self, before: SystemTime) -> Result<usize, StoreError> {
+        self.0.prune_identities(before)
+    }
+    fn rotate_identity(&self, from: &[u8; 32], to: &[u8; 32]) -> Result<(), StoreError> {
+        self.0.rotate_identity(from, to)
+    }
+}
+
+/// What an account made again shows once logged in, the old one's change
+/// having landed while it did, and its purge `failing` or not.
+fn shown_past_a_late_change(failing: bool) -> Option<Vec<u8>> {
+    use crate::account_store::MemoryDb;
+    use crate::accounts::account_parts;
+    use std::sync::atomic::Ordering::SeqCst;
+    let db = Arc::new(MemoryDb::default());
+    let store = Arc::new(OnSave(MemoryAvatars::default(), Mutex::default()));
+    let core = Core::new().with_avatars(
+        store.clone(),
+        Arc::new(FakeCodec),
+        AvatarPolicy {
+            set_interval: Duration::ZERO,
+            ..Default::default()
+        },
+    );
+    let marked = Arc::new(crate::outbox::Marked::new(
+        store.clone() as Arc<dyn AvatarStore>
+    ));
+    let down = Arc::new(Down(marked, failing.into()));
+    let stores = crate::outbox::JobStores {
+        avatars: Some(down.clone()),
+        ..Default::default()
+    };
+    let core = Arc::new(crate::rotation::testing::serving(core, &db, stores));
+    let accounts = core.accounts().unwrap();
+    accounts.put(account_parts("alice", AccessBits::empty(), None));
+    let (old, _rx) = join(&core, Who::Account("alice"));
+    let new = Arc::new(Mutex::new(None));
+    let (c, n) = (core.clone(), new.clone());
+    *store.1.lock().unwrap() = Some(Box::new(move || {
+        c.operator_account_delete("alice").unwrap();
+        c.accounts()
+            .unwrap()
+            .put(account_parts("alice", AccessBits::empty(), None));
+        let info = AttachInfo {
+            is_person: true,
+            account: Some(Box::new(c.accounts().unwrap().stamped("alice"))),
+            ..crate::roster::test_attach_info("alice", AccessBits::empty())
+        };
+        *n.lock().unwrap() = Some(c.attach(info).unwrap());
+    }));
+    core.set_avatar(old, b"old alice").unwrap();
+    let (uid, _rx) = new.lock().unwrap().take().expect("the new alice is on");
+    if failing {
+        let until = Instant::now() + Duration::from_secs(5);
+        while core.avatar_read(&MailboxKey::Login("alice".into())).is_ok() {
+            assert!(Instant::now() < until, "the job never failed");
+        }
+    }
+    core.restore_avatar(uid);
+    core.announce(uid);
+    down.1.store(false, SeqCst);
+    core.avatar_of(uid).map(|a| a.bytes.to_vec())
+}
+
+#[test]
+fn an_account_made_again_never_shows_a_late_change_of_the_old_one() {
+    for failing in [false, true] {
+        assert_eq!(
+            shown_past_a_late_change(failing),
+            None,
+            "failing: {failing}"
+        );
+    }
+}

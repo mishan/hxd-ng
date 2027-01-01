@@ -168,24 +168,14 @@ async fn mock(script: impl Fn(&Req) -> Option<Reply> + Send + Sync + 'static) ->
     (mock, addr)
 }
 
-fn scratch() -> std::path::PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "hxd-uniqush-{}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn vapid() -> Arc<Vapid> {
     Arc::new(
-        Vapid::load_or_create(&scratch().join("vapid.key"), "mailto:a@example.org", true).unwrap(),
+        Vapid::load_or_create(
+            &tempfile::tempdir().unwrap().path().join("vapid.key"),
+            "mailto:a@example.org",
+            true,
+        )
+        .unwrap(),
     )
 }
 
@@ -924,7 +914,8 @@ async fn a_revoked_device_is_unsubscribed() {
 #[cfg(unix)]
 #[tokio::test]
 async fn over_a_unix_socket_no_token_is_needed() {
-    let path = scratch().join("uniqush.sock");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uniqush.sock");
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let uq = Mock { seen: seen.clone() };

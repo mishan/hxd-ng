@@ -556,8 +556,7 @@ pub enum First {
 /// Alice's account deleted with a device, an avatar and a category
 /// followed stored in `separate`, and one made at once, before the purges are applied, under
 /// her login, and her key where `linked`: its session is answered, and its
-/// rows are left, as one's made under a login and a key nobody had. The
-/// hold that refuses such an account today is passed by.
+/// rows are left, as one's made under a login and a key nobody had.
 pub fn recreated(
     new_store: &dyn Fn() -> (Stores, Dump),
     separate: &dyn Fn() -> conformance::Stores,

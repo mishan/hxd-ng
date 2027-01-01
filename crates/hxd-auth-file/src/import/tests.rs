@@ -719,7 +719,7 @@ const INSTALL: &[(&str, &str)] = &[
     ),
     ("accounts/dave.toml", "bot = true\nroles = [\"staff\"]\n"),
     ("accounts/system.toml", "password = \"sys\"\n"),
-    // A delete a stop left unfinished: its login and key held.
+    // A delete a stop left unfinished.
     (
         "accounts/erin.toml.deleting",
         "password = \"pw\"\n[identity]\nfingerprint = \"KEY3\"\n",
@@ -877,9 +877,9 @@ proptest! {
 
 /// A deleted account's login made again and its key linked again, by
 /// each way there is, and a key an unfinished delete left, answered on
-/// the store as on the files: held, since nothing finishes the delete.
+/// the store as on the files.
 #[test]
-fn what_is_made_or_linked_in_a_deleted_accounts_place_is_held_alike() {
+fn what_is_made_or_linked_in_a_deleted_accounts_place_is_answered_alike() {
     use super::differential::Write;
     let none = hxd_core::AccessBits::empty();
     let made = |login: &str| {
@@ -889,17 +889,25 @@ fn what_is_made_or_linked_in_a_deleted_accounts_place_is_held_alike() {
             ..hxd_core::AccountEdit::default()
         })
     };
-    let steps = [
-        Write::Delete("bob".into()),
-        made("bob"),
-        Write::Link("alice".into(), [1; 32]),
-        Write::Link("alice".into(), [3; 32]),
-        Write::CreateLinked("bob".into(), [1; 32], none),
-        Write::CreateLinked("bob".into(), [4; 32], none),
-        made("erin"),
-        Write::Delete("bob".into()),
+    let deleted = || Write::Delete("bob".into());
+    let runs = [
+        vec![
+            deleted(),
+            made("bob"),
+            Write::Link("alice".into(), [1; 32]),
+            made("erin"),
+            deleted(),
+        ],
+        vec![
+            deleted(),
+            Write::CreateLinked("bob".into(), [1; 32], none),
+            Write::CreateLinked("erin".into(), [3; 32], none),
+        ],
     ];
-    twins(&steps.map(|w| (w, false, false)));
+    for steps in runs {
+        let steps: Vec<_> = steps.into_iter().map(|w| (w, false, false)).collect();
+        twins(&steps);
+    }
 }
 
 /// With every login an identity's account could be made under taken,

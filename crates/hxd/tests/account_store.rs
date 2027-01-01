@@ -1485,10 +1485,9 @@ async fn the_operators_writes_answer_alike_over_the_socket_and_directly() {
 }
 
 /// An import of a login, or of a key, whose deleted account's purge is
-/// still owed is refused busy, as any account made under either is
-/// until slice 6 (§17, 5a-2 part 3), and leaves nothing.
+/// still owed is made at once.
 #[test]
-fn an_import_of_a_login_or_key_a_delete_still_holds_is_refused_busy() {
+fn an_import_of_a_deleted_login_or_key_waits_for_no_purge() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let config = imported(dir, None);
@@ -1506,10 +1505,7 @@ fn an_import_of_a_login_or_key_a_delete_still_holds_is_refused_busy() {
     ] {
         let file = dir.join(name);
         std::fs::write(&file, text).unwrap();
-        let before = rows(dir);
-        let refused = hxd::accounts::import(&config, &file, false).unwrap_err();
-        assert!(refused.contains("busy"), "{name}: {refused}");
-        assert_eq!(rows(dir), before, "{name}");
+        hxd::accounts::import(&config, &file, false).unwrap();
     }
 }
 
@@ -2033,20 +2029,6 @@ fn the_operators_writes_made_directly() {
             assert_eq!(rows(dir), before, "{n}: a refused write changed the store");
         }
     }
-}
-
-/// A key a pending delete holds is not linked to another account until
-/// the delete's purge is done; the refusal writes nothing.
-#[test]
-fn a_key_a_delete_holds_is_not_linked() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let config = imported(dir, None);
-    hxd::accounts::remove(&config, "carol").unwrap();
-    let before = rows(dir);
-    let refused = hxd::accounts::link(&config, "frank", &key(3));
-    assert!(refused.is_err(), "{refused:?}");
-    assert_eq!(rows(dir), before);
 }
 
 /// Before a start has imported the accounts directory, every write of

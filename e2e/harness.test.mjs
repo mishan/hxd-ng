@@ -6,6 +6,9 @@ import { test } from 'node:test';
 
 import { startServer } from './harness/server.mjs';
 
+// A pinned block has no other to roll to.
+delete process.env.HXD_E2E_PORT_BASE;
+
 test('a port lost to another server, which answers on it first, is rolled again', async () => {
   let other;
   const rolled = [];

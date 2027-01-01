@@ -266,3 +266,39 @@ fn a_purge_by_login_takes_what_a_link_moved() {
     .unwrap();
     assert!(!s.holds(&Mailbox::identified("alice", K), line));
 }
+
+/// An account made again while the history store fails the old one's purge
+/// is not told that the old one's reactions are its own.
+#[test]
+fn an_account_made_again_is_not_told_the_old_ones_reaction_is_its_own() {
+    use super::tests::{batches, ng};
+    let s = server();
+    let (root, bob) = (s.login("root"), s.login("bob"));
+    let line = said(&s.core, bob, "one");
+    (s.core.react(s.login("alice"), 0, line, &thumbs(), true)).unwrap();
+    let flushed = || {
+        s.core.clock.advance(Duration::from_secs(5));
+        s.core.reactions_flush(s.core.clock.now());
+    };
+    flushed();
+    s.down.1.store(true, SeqCst);
+    s.core.account_delete(root, "alice").unwrap();
+    s.core.owed_tick();
+    let accounts = s.core.accounts().unwrap();
+    let access = chats().with(bit::CHAT_HISTORY);
+    accounts.put(account_parts("alice", access, None));
+    let info = AttachInfo {
+        is_person: true,
+        transport: ng(),
+        account: Some(Box::new(accounts.stamped("alice"))),
+        ..test_attach_info("alice", access)
+    };
+    let (alice, mut rx) = s.core.attach(info).unwrap();
+    s.core.announce(alice);
+    s.core.react(bob, 0, line, &party(), true).unwrap();
+    flushed();
+    let told = batches(&mut rx).concat();
+    let (keys, mine) = told[0].1.as_ref().unwrap();
+    assert_eq!(keys.len(), 2, "the old one's stands until its purge");
+    assert_eq!(*mine, Vec::<u8>::new(), "{told:?}");
+}

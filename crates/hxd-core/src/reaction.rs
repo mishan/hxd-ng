@@ -1770,7 +1770,11 @@ impl Core {
                     })
                     .collect();
                 let mut mine: HashMap<String, HashMap<LineId, Vec<u8>>> = HashMap::new();
+                let purging = self.desk_purging();
                 for (line, reactor, key) in held {
+                    if purging.contains(&reactor) {
+                        continue;
+                    }
                     let at = keys
                         .get(&line)
                         .and_then(|k| k.iter().position(|(k, _)| *k == key));

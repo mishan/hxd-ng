@@ -319,9 +319,9 @@ pub type Step = (Write, bool, bool);
 /// [`Accounts`] on the store: each answered alike, its check asked alike,
 /// and then every read answered alike and the view what a fresh load
 /// builds. A step whose commit fails is made on the store's side alone,
-/// and leaves the view, the store and its jobs as they were. Nothing
-/// applies a delete's jobs, so its login and key stay held on both, as a
-/// file's tombstone holds them until the delete is finished.
+/// and leaves the view, the store and its jobs as they were. A file's
+/// delete is finished at once, since its tombstone would hold the login
+/// and key the store gives back with the delete.
 pub fn twin(
     src: &Sources,
     steps: &[Step],
@@ -344,6 +344,12 @@ pub fn twin(
     if let Some(reserved) = src.reserved {
         file = file.reserving(reserved);
     }
+    let finish_deletes = || {
+        for a in file.unfinished_deletes() {
+            file.finish_delete(&a.login).unwrap();
+        }
+    };
+    finish_deletes();
     let mut passwords: BTreeMap<String, String> = (import.accounts.iter())
         .filter_map(|a| Some((a.row.login.clone(), a.password.clone()?)))
         .collect();
@@ -372,6 +378,7 @@ pub fn twin(
         }
         let got = make(&view, &file, write, *refuse);
         let want = make(&file, &file, write, *refuse);
+        finish_deletes();
         assert_eq!(got, want, "step {n}: {write:?}");
         if let (Write::Account(edit), Ok(_)) = (write, &got.0) {
             if let Some(p) = &edit.password {

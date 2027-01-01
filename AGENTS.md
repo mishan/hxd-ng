@@ -173,12 +173,12 @@ finds it done, or what owed it lifted; the core keeps only when each is
 due. Every drop, owed or named now, reads what owes it under the hold
 just before it runs, so a link written or a list replaced first makes
 it moot, and one whose cause cannot be read is neither run nor ended.
-An account delete holds `friend_writes` from before its account goes
-until its relationships are purged and its sessions ended; once the
-backend has taken the account out of sight the delete is made, and
-what a failing store leaves of it is finished by the owed-work tick
-(`Core::finish_deletes`), the backend holding its login and identity
-from any new account or link, and any rotation of its key, until then.
+An account delete holds `friend_writes` through its one commit, which
+takes the account with everything the core file keeps of it, until its
+sessions are ended. What the separate stores keep goes by the purge jobs
+of that commit; its login and key are free at once, since every write,
+mailbox-keyed read and job of an account made or linked under them
+queues behind those jobs.
 A write naming another account found before the hold reads under it
 that the account still stands (`Core::still_account`). A revocation list is installed, and what it drops swept, under
 `friend_writes` too (then the publication lock `revoked`, then the

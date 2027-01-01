@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::{Applied, Job, JobStore, Live, MailboxKey, StoreName, Told};
+use super::{Applied, Job, JobKind, JobStore, Live, MailboxKey, StoreName, Told};
 use crate::account_store::{AccountStore, StoreTx, TxPart};
 use crate::inbox::StoreError;
 
@@ -334,6 +334,19 @@ impl<S: ?Sized> Writer<S> {
         });
         let current = st.current.iter().map(|c| c.names.clone());
         queued.chain(current).flatten().collect()
+    }
+
+    /// Every mailbox a purge still to be applied takes the rows of.
+    pub(crate) fn names_of_purges(&self) -> BTreeSet<MailboxKey> {
+        let st = self.lock();
+        let queued = st.queue.iter().filter_map(|i| match &i.work {
+            Work::Job(j) => Some(j),
+            Work::Live(..) => None,
+        });
+        (st.current.iter().map(|c| &c.job).chain(queued))
+            .filter(|j| j.spec.kind() == JobKind::Purge)
+            .flat_map(|j| j.spec.names())
+            .collect()
     }
 
     /// The job the next step that applies a job applies.
