@@ -36,6 +36,8 @@ use crate::{
 };
 
 pub mod rotations;
+pub(crate) mod tokens;
+pub use tokens::SessionToken;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod sequence;
@@ -68,6 +70,7 @@ impl Entry {
             stamp: Some(AccountStamp {
                 cred_gen: self.stored.cred_gen,
             }),
+            token: None,
         }
     }
 }
@@ -762,6 +765,11 @@ impl Accounts {
         self.commit(&StoreTx { expect, parts }).unwrap();
     }
 
+    /// How many device tokens `login`'s account holds.
+    pub fn token_count(&self, login: &str) -> usize {
+        self.entry(login).map_or(0, |e| e.stored.tokens.len())
+    }
+
     /// `login`'s account as a login reads it, whatever its credential.
     pub fn stamped(&self, login: &str) -> StampedAccount {
         self.entry(login).expect("an account").stamped()
@@ -988,6 +996,7 @@ impl AccountAdmin for Accounts {
         &self,
         edit: &AccountEdit,
         check: WriteCheck<'_>,
+        installed: &dyn Fn(),
     ) -> Result<Account, AdminError> {
         let login = edit.login.to_ascii_lowercase();
         if !valid_login(&login) || self.reserved.as_ref() == Some(&login) || login.starts_with('@')
@@ -1054,7 +1063,7 @@ impl AccountAdmin for Accounts {
         // A new account has no password to clear.
         let password = password.filter(|_| has_password || stored.is_some());
         let parts = std::iter::once(part).chain(password).collect();
-        (self.write(&writing, vec![expect], parts))
+        (self.write_then(&writing, vec![expect], parts, &|_| installed()))
             .and_then(|()| self.resolved(&login))
             .map_err(admin_failed)
     }

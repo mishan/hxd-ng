@@ -907,7 +907,7 @@ fn make(backend: &Accounts, write: &Write, refuse: bool) -> Asked {
         }
     }
     let answer = match write {
-        Write::Account(edit) => (backend.write_account(edit, &write_check))
+        Write::Account(edit) => (backend.write_account(edit, &write_check, &|| {}))
             .map(|a| shown(&a))
             .map_err(text),
         Write::Pronouns(login, p) => (backend.write_pronouns(login, p.as_deref()))

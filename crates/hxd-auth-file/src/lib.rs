@@ -535,7 +535,12 @@ impl AccountAdmin for FileAuth {
             .collect())
     }
 
-    fn write_account(&self, _: &AccountEdit, _: WriteCheck<'_>) -> Result<Account, AdminError> {
+    fn write_account(
+        &self,
+        _: &AccountEdit,
+        _: WriteCheck<'_>,
+        _: &dyn Fn(),
+    ) -> Result<Account, AdminError> {
         Err(AdminError::Backend(READ_ONLY.into()))
     }
 

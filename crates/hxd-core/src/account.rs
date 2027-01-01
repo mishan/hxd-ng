@@ -449,6 +449,8 @@ pub struct AccountStamp {
 pub struct StampedAccount {
     pub account: Account,
     pub stamp: Option<AccountStamp>,
+    /// The device token it logged in by, or was issued since.
+    pub token: Option<crate::accounts::SessionToken>,
 }
 
 impl From<Account> for StampedAccount {
@@ -456,6 +458,7 @@ impl From<Account> for StampedAccount {
         StampedAccount {
             account,
             stamp: None,
+            token: None,
         }
     }
 }
@@ -764,13 +767,16 @@ pub trait AccountAdmin: Send + Sync + 'static {
     fn list_accounts(&self) -> Result<Vec<Account>, AdminError>;
 
     /// Apply `edit`, making the account if there is none, once `check`
-    /// has passed; refusing is `check`'s. Answers the account as it now
-    /// reads. Whatever the backend keeps beside what an edit names —
-    /// identity links, server-local policy — is left as it was.
+    /// has passed; refusing is `check`'s. `installed` runs in the commit's
+    /// install, once a login is judged by what it wrote. Answers the
+    /// account as it now reads. Whatever the backend keeps beside what an
+    /// edit names — identity links, server-local policy — is left as it
+    /// was.
     fn write_account(
         &self,
         edit: &AccountEdit,
         check: WriteCheck<'_>,
+        installed: &dyn Fn(),
     ) -> Result<Account, AdminError>;
 
     /// Delete the account `login` names as one commit with what goes with

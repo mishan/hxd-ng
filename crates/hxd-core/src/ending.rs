@@ -20,6 +20,9 @@ pub const ENDINGS: usize = 4096;
 pub enum EndedBy {
     /// One of its own person's devices ended it (`device_end`).
     Ended,
+    /// Its device was signed out: its token was revoked, or every session
+    /// of its account ended so. Its client may log in again.
+    SignedOut,
     /// A kick.
     Kicked,
     /// Its identity or device key was revoked here, which a login with
@@ -36,7 +39,7 @@ impl EndedBy {
     /// Which of two endings a resume is told: the one that says most.
     fn rank(&self) -> u8 {
         match self {
-            EndedBy::Ended => 0,
+            EndedBy::Ended | EndedBy::SignedOut => 0,
             EndedBy::Kicked => 1,
             EndedBy::Revoked | EndedBy::BelowFloor(_) => 2,
             EndedBy::Banned(_) => 3,

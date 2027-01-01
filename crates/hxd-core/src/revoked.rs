@@ -471,6 +471,7 @@ impl Core {
                 |tag| list.revoked_why(&tag.cert()),
             ),
         };
+        self.end_signed_out();
         // Even an empty list: a key lifted is forgotten by a retry too.
         let taken: Vec<_> = keys.chain(ids).chain(floors).collect();
         if !list.is_empty() {
@@ -556,6 +557,7 @@ impl Core {
             |tag| tag.fingerprint == identity && tag.device_epoch < floor,
             |_| Some(EndedBy::BelowFloor(floor)),
         );
+        self.end_signed_out();
         self.take_revoked(vec![Unrevoked::PublishedFloor(identity, floor)]);
         Some(ended)
     }
@@ -628,15 +630,7 @@ impl Core {
             .filter(|s| Some(s.info.uid) != spared || s.announced != Announced::Pending)
             .map(|s| s.info.uid)
             .collect();
-        // A person ends whole, but where a login under the new link has
-        // joined it already: that one keeps the row.
-        for uid in &ending {
-            let row = r.row_uid(*uid);
-            let mut members = r.person_members(row).into_iter().flatten();
-            if members.all(|m| ending.contains(m) || r.leaving(*m)) {
-                r.person_ending(*uid);
-            }
-        }
+        r.persons_ending(&ending);
         for uid in ending {
             info!(uid, "ending a session: its account's link changed");
             r.end_relinked(uid);
@@ -704,6 +698,19 @@ impl Core {
 }
 
 impl RosterInner {
+    /// Each person of `uids` marked as ending where all of it is: one a
+    /// device stays in, as a login under a new link that has joined it
+    /// already, keeps the row.
+    pub(crate) fn persons_ending(&mut self, uids: &[Uid]) {
+        for uid in uids {
+            let row = self.row_uid(*uid);
+            let mut members = self.person_members(row).into_iter().flatten();
+            if members.all(|m| uids.contains(m) || self.leaving(*m)) {
+                self.person_ending(*uid);
+            }
+        }
+    }
+
     /// End `uid`, whose account's link changed. One that proved the key
     /// given up is kicked: logging in again by itself, its client would
     /// reach another account, or have one made that takes the key.
@@ -722,7 +729,7 @@ impl RosterInner {
 
     /// `uid` on its way out, told `why`: no kick or device act takes it for
     /// a target meanwhile, and a detached one, with nobody to tell, ends.
-    fn end_told(&mut self, uid: Uid, why: Event) {
+    pub(crate) fn end_told(&mut self, uid: Uid, why: Event) {
         if let Some(sess) = self.users.get_mut(&uid) {
             sess.kicked = true;
         }

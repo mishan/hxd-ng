@@ -438,7 +438,7 @@ impl Core {
         let _rooms = self.room_state.writes.lock().unwrap();
         let gated = self.gated_roles();
         let edit = edit()?;
-        let account = admin.write_account(&edit, &|existing, after| {
+        let check = |existing: Option<&Account>, after: &Account| {
             let actor = login.as_ref().map(|l| actor(admin, l, need)).transpose()?;
             match (mode, existing) {
                 (WriteMode::Create, Some(_)) => return Err(AdminError::Exists),
@@ -460,7 +460,8 @@ impl Core {
                 return Err(AdminError::Outranked);
             }
             Ok(())
-        })?;
+        };
+        let account = admin.write_account(&edit, &check, &|| self.end_signed_out())?;
         self.apply_account(&account);
         Ok(account)
     }

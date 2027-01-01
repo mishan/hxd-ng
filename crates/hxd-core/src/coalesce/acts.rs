@@ -12,6 +12,8 @@ pub enum DeviceRefusal {
     NoSuchUser,
     /// Not a live device of that row, or not one the actor may end.
     NoSuchDevice,
+    /// Its token could not be revoked, so it was not ended.
+    Failed,
 }
 
 /// What a device kick came to.
@@ -39,6 +41,39 @@ impl RosterInner {
                 .get(m)
                 .is_some_and(|s| s.live() && !s.kicked && s.device == device)
         })
+    }
+
+    /// The session `actor` may end as `device` of its person.
+    fn device_to_end(&self, actor: Uid, device: u64) -> Result<Uid, DeviceRefusal> {
+        let sess = self
+            .users
+            .get(&actor)
+            .filter(|s| s.live() && !s.kicked)
+            .ok_or(DeviceRefusal::NoSuchUser)?;
+        let proved = sess.info.transport.identity.is_some();
+        if self.ending(actor) {
+            return Err(DeviceRefusal::NoSuchUser);
+        }
+        let target = self
+            .device_member(self.row_uid(actor), device)
+            .ok_or(DeviceRefusal::NoSuchDevice)?;
+        if !proved && self.users[&target].info.transport.identity.is_some() {
+            return Err(DeviceRefusal::NoSuchDevice);
+        }
+        Ok(target)
+    }
+
+    fn end_by_its_person(&mut self, target: Uid) {
+        // A client that never declared `persons` has no `ended` to hear
+        // and would take its close for a lost connection, resume, and log
+        // back in: it is told it was kicked. One that did still cannot
+        // tell another device's ending it from a moderator's kick.
+        let why = if self.users[&target].info.transport.persons {
+            Event::Ended
+        } else {
+            Event::Kicked
+        };
+        self.end_device(target, why);
     }
 
     /// End `uid`, one device, telling it `why`. Marked as kicked, so it
@@ -71,36 +106,33 @@ impl Core {
     /// session that logged in with the account's password ends only the
     /// person's other password sessions: a password of a linked account is
     /// enough to be grouped, and not enough to reach the devices that
-    /// proved the identity.
+    /// proved the identity. A device's token is revoked with it, in one
+    /// commit, so it cannot log back in. Blocks.
     pub fn device_end(&self, actor: Uid, device: u64) -> Result<(), DeviceRefusal> {
-        let mut r = self.roster.lock().unwrap();
-        let sess = r
-            .users
-            .get(&actor)
-            .filter(|s| s.live() && !s.kicked)
-            .ok_or(DeviceRefusal::NoSuchUser)?;
-        let proved = sess.info.transport.identity.is_some();
-        if r.ending(actor) {
-            return Err(DeviceRefusal::NoSuchUser);
-        }
-        let row = r.row_uid(actor);
-        let target = r
-            .device_member(row, device)
-            .ok_or(DeviceRefusal::NoSuchDevice)?;
-        if !proved && r.users[&target].info.transport.identity.is_some() {
-            return Err(DeviceRefusal::NoSuchDevice);
-        }
-        // A client that never declared `persons` has no `ended` to hear
-        // and would take its close for a lost connection, resume, and log
-        // back in: it is told it was kicked. One that did still cannot
-        // tell another device's ending it from a moderator's kick.
-        let why = if r.users[&target].info.transport.persons {
-            Event::Ended
-        } else {
-            Event::Kicked
+        let (target, serial, login, token) = {
+            let mut r = self.roster.lock().unwrap();
+            let target = r.device_to_end(actor, device)?;
+            let sess = &r.users[&target];
+            let Some(token) = sess.token else {
+                r.end_by_its_person(target);
+                return Ok(());
+            };
+            (target, sess.serial, sess.login.clone(), token)
         };
-        r.end_device(target, why);
-        Ok(())
+        // Ended in the revocation's install, ahead of the sessions the
+        // token leaves with nothing to stand on, so it is told who ended
+        // it. One gone meanwhile is ended as was asked.
+        let revoked = self.revoke_token_then(&login, token, || {
+            let mut r = self.roster.lock().unwrap();
+            let here = |s: &crate::roster::UserSession| s.serial == serial && !s.kicked;
+            if r.users.get(&target).is_some_and(here) {
+                r.end_by_its_person(target);
+            }
+        });
+        revoked.map_err(|e| {
+            tracing::warn!(actor, device, "a device's token not revoked: {e}");
+            DeviceRefusal::Failed
+        })
     }
 
     /// Kick `device`, one device of the row `uid` names, leaving the rest

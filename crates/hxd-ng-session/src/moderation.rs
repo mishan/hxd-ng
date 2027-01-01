@@ -605,6 +605,9 @@ pub(crate) async fn handle(ctx: &NgCtx, state: &SessState, req: &ReqEnvelope) ->
                     Err(DeviceRefusal::NoSuchDevice) => {
                         return reply_err(id, "no_such_device", "No such device.")
                     }
+                    Err(DeviceRefusal::Failed) => {
+                        return reply_err(id, "server_error", "Server error.")
+                    }
                 }
             }
             // A user of another server: hidden here at once, and the kick

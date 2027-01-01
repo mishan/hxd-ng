@@ -1082,6 +1082,7 @@ pub fn event_json(se: &SeqEvent, replies: bool, emoji: bool) -> String {
         Event::Kicked => ("kicked", json!({})),
         Event::Ended => ("ended", json!({})),
         Event::Relinked => ("relinked", json!({})),
+        Event::SignedOut => ("signed_out", json!({})),
         Event::AccountChanged(account) => {
             let mut data = crate::accounts::access_json(account.access);
             // Not bits, so the bitmap cannot say they were lost; as the
