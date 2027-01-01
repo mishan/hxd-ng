@@ -87,7 +87,7 @@ pub use registrar::SqliteRegistrarStore;
 
 /// The schema this build writes. Bumping it means adding an arm to
 /// [`migrate`].
-pub const SCHEMA_VERSION: i64 = 50;
+pub const SCHEMA_VERSION: i64 = 51;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE message (
@@ -1335,6 +1335,22 @@ CREATE UNIQUE INDEX identity_rotation_state_into
   ON identity_rotation_state (successor) WHERE state <> 2;
 ";
 
+/// The devices that log in with a token in the password's place.
+const SCHEMA_V51: &str = "
+CREATE TABLE device_token (
+  login      TEXT    NOT NULL REFERENCES account (login) ON DELETE CASCADE,
+  selector   BLOB    NOT NULL CHECK (length(selector) = 16),
+  verifier   BLOB    NOT NULL CHECK (length(verifier) = 32),
+  cred_gen   INTEGER NOT NULL,
+  floor      INTEGER NOT NULL,
+  device     TEXT,
+  created_at INTEGER NOT NULL,
+  used_at    INTEGER NOT NULL,
+  addr       TEXT,
+  PRIMARY KEY (login, selector)
+) WITHOUT ROWID;
+";
+
 /// The bans this server asked linked servers for (`docs/server-link.md`
 /// §7.5), which its operator lists and lifts: a ban of another server's
 /// user is that server's row, and this is only the record of asking.
@@ -2284,6 +2300,9 @@ fn migrate(
     }
     if version < 50 {
         steps.push_str(SCHEMA_V50);
+    }
+    if version < 51 {
+        steps.push_str(SCHEMA_V51);
     }
     steps.push_str(&first);
     steps.push_str(&format!(
@@ -6022,6 +6041,7 @@ mod tests {
                  DROP TABLE account_extra;
                  DROP TABLE account_role;
                  DROP TABLE hope_secret;
+                 DROP TABLE device_token;
                  DROP TABLE role_access;
                  DROP TABLE role_extra;
                  DROP TABLE account;
@@ -6068,6 +6088,7 @@ mod tests {
                  DROP TABLE account_extra;
                  DROP TABLE account_role;
                  DROP TABLE hope_secret;
+                 DROP TABLE device_token;
                  DROP TABLE role_access;
                  DROP TABLE role_extra;
                  DROP TABLE account;
@@ -6116,6 +6137,7 @@ mod tests {
             let conn = store.conn.lock().unwrap();
             conn.execute_batch(&format!(
                 "DROP TABLE identity_rotation_state;
+                 DROP TABLE device_token;
                  CREATE TABLE identity_rotation_state{old}
                  PRAGMA user_version = 49;"
             ))

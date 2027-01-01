@@ -535,8 +535,8 @@ impl Accounts {
         linked
     }
 
-    /// The generation of `login`'s account, which every write of it moves
-    /// on: a key given up and taken back in between reads the same.
+    /// The generation of `login`'s account, which every write of it but to
+    /// its tokens moves on: a key given up and taken back in between reads the same.
     pub(crate) fn generation_of(&self, login: &str) -> Option<u64> {
         self.entry(login).map(|e| e.stored.generation)
     }

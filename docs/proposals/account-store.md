@@ -258,7 +258,8 @@ CREATE TABLE account (
   allow_self_link INTEGER,           -- NULL: default (true)
   reserve_name    INTEGER,           -- NULL: default (false)
   pronouns        TEXT,              -- only a value pronouns::valid accepts
-  generation      INTEGER NOT NULL,  -- from store_meta's counter, at every change: never reused
+  generation      INTEGER NOT NULL,  -- from store_meta's counter, at every change
+                                     -- but to its device tokens: never reused
   cred_gen        INTEGER NOT NULL,  -- from the counter, at create and at every change
                                      -- to how it authenticates by a secret: password,
                                      -- identity_login, bot (never the link, §8)
@@ -317,6 +318,22 @@ CREATE TABLE hope_secret (
   nonce  BLOB NOT NULL,
   sealed BLOB NOT NULL
 );
+
+-- The ng devices that log in with a token in the password's place. A
+-- token is of the credential and the link it was issued under: the parts
+-- that move either delete it.
+CREATE TABLE device_token (
+  login      TEXT    NOT NULL REFERENCES account (login) ON DELETE CASCADE,
+  selector   BLOB    NOT NULL CHECK (length(selector) = 16),
+  verifier   BLOB    NOT NULL CHECK (length(verifier) = 32),  -- SHA-256 of the secret
+  cred_gen   INTEGER NOT NULL,   -- the account's at issue
+  floor      INTEGER NOT NULL,   -- its identity's device epoch floor then, or 0
+  device     TEXT,
+  created_at INTEGER NOT NULL,
+  used_at    INTEGER NOT NULL,
+  addr       TEXT,               -- as of used_at
+  PRIMARY KEY (login, selector)
+) WITHOUT ROWID;
 
 -- Successor commitments (identity spec §3.4): first one stands.
 CREATE TABLE identity_anchor (
@@ -405,11 +422,11 @@ Foreign keys are on: the bundled SQLite is built with
 `REFERENCES` above (and the news schema's, as it always has). The
 account store does not lean on them: a role's delete takes it out of
 `account_role` in the same transaction, an account's delete takes its
-`account_access`, `account_extra`, `account_role` and `hope_secret`
-rows, and a write naming a role that does not exist is refused, each by
-its own statement, so the memory store, which has no references, is
-held to the same answers by a conformance case for each. No existing
-table gains a foreign key to `account`: the rows an account owns are
+`account_access`, `account_extra`, `account_role`, `hope_secret` and
+`device_token` rows, and a write naming a role that does not exist is
+refused, each by its own statement, so the memory store, which has no
+references, is held to the same answers by a conformance case for each.
+No existing table gains a foreign key to `account`: the rows an account owns are
 keyed by mailbox (login, or fingerprint), and a delete purges them by
 mailbox in its own transaction.
 
@@ -812,6 +829,7 @@ pub enum TxPart {
     DeleteAccount(String),
     Password(PasswordChange),           // private constructors: §5.4
     Link(LinkChange),                   // link, unlink, move: §5.4
+    Token(TokenChange),                 // a device's login token: §5.4
     PutRole(RoleRow),
     DeleteRole(String),                 // cascades out of account_role
     ClearHopeSecrets,
@@ -1025,6 +1043,7 @@ matter.
 | Password hash | `password::set` (makes `PasswordChange`, always with its HOPE half), and `password::import`, in the same module, for an imported `password_hash` and `hope_sealed`: it opens the sealed secret and argon2-verifies it against the hash, dropping it with a warning when they disagree, so an import cannot pair a new hash with an old secret | `password::Verifier::verify` | `PasswordChange` and `PasswordHash` have private fields and constructors in `hxd-core::account_store::password`; `AccountRow` has no hash field |
 | HOPE secret | `password::set`, `password::import`, and `password::clear_all` (makes `ClearHopeSecrets`) | `HopeSecrets::check` | Sealed only in `password::hope`, and written only inside a `PasswordChange`; `TxPart::ClearHopeSecrets` carries a token type with a private constructor in `password`, so no other module can build the part; both stores refuse a secret under another key than `store_meta`'s `hope_key_id` |
 | Identity link | `Accounts`' link, unlink, rotate and create-linked; `Core`'s link methods (`linking.rs`) once the claim rides them (slice 6) | the view's `by_fp` | `LinkChange` private constructors; `AccountRow` has no fingerprint field; `UpdateAccount` cannot touch `identity_fp` (the SQL names its columns) |
+| Device tokens | none yet | the view's account | `TokenChange` private constructors (`account_store::token`); the stores delete them in the parts that move `cred_gen` or the link |
 
 A password change that cannot seal a HOPE secret (no key, HOPE off) still
 deletes the old secret in the same transaction: a secret that outlived

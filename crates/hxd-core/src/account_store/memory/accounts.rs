@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::account::resolve::Role;
 use crate::account_store::rows::{authenticates, role_refusal, row_refusal, secs};
+use crate::account_store::token::{Change, TokenChange};
 use crate::account_store::{
     AnchorRow, Answer, ReadRows, RotationChange, RotationRow, RotationState, Snapshot,
     StoredAccount, Touched, TxPart,
@@ -103,6 +104,7 @@ impl AccountRows {
                         password: None,
                         hope: None,
                         fingerprint: None,
+                        tokens: BTreeMap::new(),
                         generation: g,
                         cred_gen: g,
                         created_at: secs(*at),
@@ -116,6 +118,7 @@ impl AccountRows {
                 let password = a.password.is_some();
                 if authenticates(&a.row, password) != authenticates(row, password) {
                     a.cred_gen = g;
+                    a.tokens.clear();
                 }
                 a.row = row.clone();
                 a.generation = g;
@@ -128,6 +131,7 @@ impl AccountRows {
                 a.password = p.hash().cloned();
                 a.hope = p.hope().cloned();
                 (a.generation, a.cred_gen) = (g, g);
+                a.tokens.clear();
                 self.checked(p.login())
             })(),
             TxPart::Rehash(r) => (|| {
@@ -142,9 +146,11 @@ impl AccountRows {
             TxPart::Link(l) => (|| {
                 let a = self.existing(l.login())?;
                 a.fingerprint = l.fingerprint().copied();
+                a.tokens.clear();
                 a.generation = g;
                 self.checked(l.login())
             })(),
+            TxPart::Token(t) => self.token(t),
             TxPart::PutRole(role) => {
                 if let Some(why) = role_refusal(role) {
                     Err(refused(why))
@@ -196,6 +202,29 @@ impl AccountRows {
             _ => return None,
         };
         Some(done.map(|()| Answer::Nothing))
+    }
+
+    fn token(&mut self, t: &TokenChange) -> Result<(), StoreError> {
+        let account = self.accounts.get_mut(t.login());
+        match (t.change(), account) {
+            (Change::Issue(selector, token, link), Some(a))
+                if a.cred_gen == token.cred_gen
+                    && a.fingerprint == *link
+                    && !a.tokens.contains_key(selector) =>
+            {
+                a.tokens.insert(*selector, token.clone());
+            }
+            (Change::Issue(..), _) => return Err(refused("the account it was issued to changed")),
+            (Change::Touch(selector, at, addr), a) => {
+                let token = a.and_then(|a| a.tokens.get_mut(selector));
+                let token = token.ok_or_else(|| refused("no such token"))?;
+                (token.used_at, token.addr) = (*at, *addr);
+            }
+            (Change::Revoke(selector), Some(a)) => drop(a.tokens.remove(selector)),
+            (Change::RevokeAll, Some(a)) => a.tokens.clear(),
+            (Change::Revoke(_) | Change::RevokeAll, None) => {}
+        }
+        Ok(())
     }
 
     fn rotate(&mut self, change: &RotationChange) -> Result<(), StoreError> {
