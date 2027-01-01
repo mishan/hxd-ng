@@ -264,6 +264,13 @@ is spared until its proof is answered. A new login path passes the
 account and the stamp it read: an account with no stamp is refused, and
 only the system's own session has no account.
 
+**A session stands on the device token it logged in by, or was issued**
+(`accounts::tokens`), for its whole life. A token is issued before its
+session attaches, and the attach asks whether it still stands; what
+takes one, or raises the floor of the key its account links, ends its
+sessions in the same install (`Core::end_signed_out`). A new way for a
+token to go calls that too.
+
 **A client that will not drain is disconnected, not buffered for.**
 Everything held for a connection is bounded: an attached session's
 channel (`LIVE_QUEUE_CAP` events or `LIVE_QUEUE_BYTES`, whichever comes

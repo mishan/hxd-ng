@@ -616,6 +616,9 @@ pub enum Event {
     /// mailbox is no longer its account's: its transport should close, and
     /// its client may log in again.
     Relinked,
+    /// The recipient's device was signed out (`Core::end_signed_out`): its
+    /// transport should close, and its client may log in again, by password.
+    SignedOut,
     /// An administrator changed the account this session is logged in
     /// as (`Core::account_write`), or its mask changed
     /// (`Core::set_session_mask`): the account as the session now has
@@ -985,6 +988,7 @@ impl Event {
             Event::Kicked => "kicked",
             Event::Ended => "ended",
             Event::Relinked => "relinked",
+            Event::SignedOut => "signed_out",
             Event::AccountChanged(..) => "account_changed",
             Event::RolesChanged(..) => "roles_changed",
             Event::RosterStale => "roster_stale",
@@ -1374,6 +1378,8 @@ pub(crate) struct UserSession {
     /// What its client calls it, a hint and nothing more
     /// (`crate::coalesce::device_label`).
     pub(crate) label: Option<String>,
+    /// The device token it stands on, if it has one.
+    pub(crate) token: Option<crate::account_store::token::Selector>,
 }
 
 impl UserSession {
@@ -2891,6 +2897,8 @@ impl Core {
             },
             _ => None,
         };
+        let token = info.account.as_ref().and_then(|read| read.token);
+        let token = self.attach_token(&info.login, token)?;
         let account = info.account.map(|read| Box::new(read.account));
         let roles_shown = self.roles_shown();
         let role_color = account
@@ -2984,6 +2992,7 @@ impl Core {
                 device,
                 since: self.clock.unix(),
                 label: None,
+                token,
             },
         );
         if let Some(account) = changed {

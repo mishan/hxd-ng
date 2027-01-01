@@ -3586,7 +3586,7 @@ async fn deliver_event(tx: &Tx, ctx: &ServerCtx, sess: &mut Session, ev: Event) 
         }
         // A 1.5 client has nothing to say "another device ended you" with:
         // it sees the connection go.
-        Event::Kicked | Event::Ended | Event::Relinked => return false,
+        Event::Kicked | Event::Ended | Event::Relinked | Event::SignedOut => return false,
         Event::AccountChanged(account) => {
             sess.account = *account;
             push_self_info(tx, ctx, sess);

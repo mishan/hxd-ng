@@ -24,6 +24,9 @@
 //! queued, what sessions wrote to the news, push and avatar stores is where the
 //! commits since put it (6, `written`).
 //!
+//! A device's token logs its account in exactly while nothing has taken it,
+//! and no session stands on one taken (`tokens`).
+//!
 //! And with nothing failing, ticks until quiet leave no job pending and
 //! no owed relationship work, and a second round changes and tells
 //! nothing (17).
@@ -60,6 +63,7 @@ use crate::outbox::{
 use crate::relationships::failing::{Failing as RelationshipsFailing, Park};
 use crate::roster::{AttachInfo, Event, Uid};
 use crate::{AccessBits, Core, Events, InboxPolicy};
+use tokens::{TokenStep, Tokens};
 use written::Written;
 
 pub use crate::messaging::sequence::{memory_dumped, Dump, Stores};
@@ -123,6 +127,7 @@ struct JobsHeld {
     held: AtomicUsize,
     broken: Mutex<Vec<String>>,
     written: Mutex<Written>,
+    tokens: Mutex<Tokens>,
 }
 
 impl AccountStore for JobsHeld {
@@ -141,6 +146,7 @@ impl AccountStore for JobsHeld {
         let committed = self.inner.commit_then(tx, then)?;
         let after = self.inner.load()?;
         self.written.lock().unwrap().follow(&before, &after);
+        self.tokens.lock().unwrap().follow(&before, &after);
         for job in jobs {
             let login = job.login().unwrap_or_default();
             let (was, is) = (before.accounts.get(login), after.accounts.get(login));
@@ -242,6 +248,7 @@ pub enum Step {
         row: Row,
         racing: Option<Act>,
     },
+    Token(TokenStep),
     Restart,
     Tick,
     Clock(u64),
@@ -343,6 +350,7 @@ impl Step {
                     _ => Some(Act::Delete),
                 },
             },
+            31 => Step::Token(TokenStep::of(v)),
             _ => Step::Tick,
         };
         (step, who)
@@ -397,6 +405,11 @@ pub struct Ran {
     /// answered to a session.
     pub reads: usize,
     pub own: usize,
+    /// Tokens presented that should log in, and that should not, and
+    /// sessions held to the token they stand on.
+    pub tokens: usize,
+    pub tokens_dead: usize,
+    pub tokens_held: usize,
     pub overtaken: usize,
     pub shown: usize,
     pub told: usize,
@@ -434,6 +447,9 @@ impl Ran {
         self.reacted += o.reacted;
         self.reads += o.reads;
         self.own += o.own;
+        self.tokens += o.tokens;
+        self.tokens_dead += o.tokens_dead;
+        self.tokens_held += o.tokens_held;
         self.overtaken += o.overtaken;
         self.shown += o.shown;
         self.told += o.told;
@@ -483,6 +499,9 @@ impl Ran {
             reacted,
             reads,
             own,
+            tokens,
+            tokens_dead,
+            tokens_held,
             overtaken,
             shown,
             keys,
@@ -516,6 +535,9 @@ impl Ran {
                 reacted,
                 reads,
                 own,
+                tokens,
+                tokens_dead,
+                tokens_held,
                 overtaken,
                 shown,
                 keys,
@@ -699,6 +721,7 @@ impl Run {
             held: AtomicUsize::new(0),
             broken: Mutex::default(),
             written: Mutex::default(),
+            tokens: Mutex::default(),
         });
         let db = Arc::new(AccountsFailing::new(planned.clone()));
         let raw = Arc::new(Counted {
@@ -786,6 +809,7 @@ impl Run {
         core.clock = clock;
         self.core = Arc::new(core);
         self.sessions.clear();
+        self.floors_again();
         for who in 0..3 {
             let pw = self.passwords[who].clone();
             if let Err(e) = self.login(who, Some(&pw), None) {
@@ -1272,7 +1296,7 @@ impl Run {
             _ => {}
         }
         let check = |_: Option<&Account>, _: &Account| -> Result<(), crate::AdminError> { Ok(()) };
-        let account = (crate::AccountAdmin::write_account(&*self.accounts, edit, &check))
+        let account = (crate::AccountAdmin::write_account(&*self.accounts, edit, &check, &|| {}))
             .map_err(|e| format!("{e:?}"))?;
         if self.ablated == Ablated::Untold {
             let mut r = self.core.roster.lock().unwrap();
@@ -1395,6 +1419,7 @@ impl Run {
         self.rotated_away(what);
         self.mail_follows_links(what);
         self.shows_what_was_set(what);
+        self.admits_by_tokens_that_stand(what);
         assert!(
             self.accounts.view_is_loaded(),
             "{what}: the view is not the store"
@@ -1566,6 +1591,7 @@ impl Run {
             Step::ClaimRacingUnlink => self.claim_racing_unlink(who),
             Step::SendRacingLink => self.send_racing_link(who),
             Step::Write { row, racing } => self.write(who, row, racing),
+            Step::Token(step) => self.token_step(step, who),
             Step::Restart => {
                 let clock = self.core.clock.clone();
                 let started = self.serve(clock.clone());
@@ -1845,6 +1871,7 @@ pub fn differential(
                     s.fingerprint,
                     s.generation,
                     s.cred_gen,
+                    s.tokens.len(),
                 )
             })
             .collect();
@@ -1888,6 +1915,7 @@ const ROTATE: u32 = 27;
 const WRITE: u32 = 28;
 const FOLLOW: u32 = 29;
 const REACT: u32 = 30;
+const TOKEN: u32 = 31;
 
 /// The fixed scenarios every store runs, by name: a login racing each
 /// act, by password and by key; a deleted login
@@ -1899,6 +1927,92 @@ const REACT: u32 = 30;
 /// unlink racing a login's claim among them; an account made again with its
 /// key.
 pub const SCENARIOS: &[(&str, &[(u32, Answer)])] = &[
+    (
+        "a device's token, and all that takes it",
+        &[
+            (step(TOKEN, 1, tokens::REMEMBER), OK),
+            (step(TOKEN, 1, tokens::LOGIN), OK),
+            (step(EDIT, 1, 1), OK),
+            (step(RESTART, 1, 0), OK),
+            (step(TOKEN, 1, tokens::LOGIN), OK),
+            (step(TOKEN, 1, tokens::LOGOUT), OK),
+            (step(TOKEN, 1, tokens::LOGIN), Err("BadProof")),
+            (step(TOKEN, 1, tokens::REMEMBER), OK),
+            (step(PASSWORD, 1, 1), OK),
+            (step(TOKEN, 1, tokens::LOGIN), Err("BadProof")),
+            (step(TOKEN, 1, tokens::REMEMBER), OK),
+            (step(LINK, 1, 0), OK),
+            (step(TOKEN, 1, tokens::LOGIN), Err("BadProof")),
+            (step(TOKEN, 1, tokens::REMEMBER), OK),
+            (step(TOKEN, 1, tokens::RESET), OK),
+            (step(TOKEN, 1, tokens::LOGIN), Err("BadProof")),
+            (step(TOKEN, 1, tokens::REMEMBER), OK),
+            (step(RESTART, 1, 0), OK),
+            (step(TOKEN, 1, tokens::LOGIN), OK),
+            (step(TOKEN, 1, tokens::DEVICE_END), OK),
+            (step(TOKEN, 1, tokens::REMEMBER), OK),
+            (step(TOKEN, 1, tokens::SIGN_OUT), OK),
+            (step(TOKEN, 1, tokens::LOGIN), Err("BadProof")),
+            (step(TOKEN, 1, tokens::REMEMBER), OK),
+            (step(DELETE, 1, 0), OK),
+            (step(TOKEN, 1, tokens::LOGIN), Err("NoSuchAccount")),
+            (step(EDIT, 1, 0), OK),
+            (step(TOKEN, 1, tokens::LOGIN), Err("BadProof")),
+            (step(TICK, 1, 0), OK),
+        ],
+    ),
+    (
+        "a token taken as its login goes on",
+        &[
+            // Between the issue and the attach, the password's own login
+            // refused or not.
+            (
+                step(TOKEN, 1, tokens::racing(tokens::REMEMBER, 0)),
+                Err("credentials changed"),
+            ),
+            (
+                step(TOKEN, 1, tokens::racing(tokens::REMEMBER, 1)),
+                RELINKED,
+            ),
+            (step(TOKEN, 1, tokens::racing(tokens::REMEMBER, 2)), OK),
+            (step(TOKEN, 1, tokens::racing(tokens::REMEMBER, 3)), OK),
+            (
+                step(TOKEN, 1, tokens::racing(tokens::REMEMBER, 5)),
+                RELINKED,
+            ),
+            // Between the read and the issue: no token, or none told.
+            (
+                step(TOKEN, 1, tokens::racing(tokens::REMEMBER_LATE, 0)),
+                Err("credentials changed"),
+            ),
+            (
+                step(TOKEN, 1, tokens::racing(tokens::REMEMBER_LATE, 1)),
+                RELINKED,
+            ),
+            // Between a token's own check and its attach.
+            (step(TOKEN, 1, tokens::REMEMBER), OK),
+            (
+                step(TOKEN, 1, tokens::racing(tokens::LOGIN, 2)),
+                Err("signed out"),
+            ),
+            (step(TOKEN, 1, tokens::REMEMBER), OK),
+            (
+                step(TOKEN, 1, tokens::racing(tokens::LOGIN, 3)),
+                Err("signed out"),
+            ),
+            (step(TOKEN, 1, tokens::REMEMBER), OK),
+            (
+                step(TOKEN, 1, tokens::racing(tokens::LOGIN, 0)),
+                Err("credentials changed"),
+            ),
+            (step(TOKEN, 1, tokens::REMEMBER), OK),
+            (
+                step(TOKEN, 1, tokens::racing(tokens::LOGIN, 4)),
+                Err("gone"),
+            ),
+            (step(TICK, 1, 0), OK),
+        ],
+    ),
     (
         "a login racing each act",
         &[
@@ -2237,6 +2351,7 @@ pub const ABLATIONS: &[(Ablated, &[u32])] = &[
     (Ablated::AvatarUnshown, &[step(WRITE, 1, 3)]),
 ];
 
+mod tokens;
 mod written;
 
 pub use written::{recreated, First};

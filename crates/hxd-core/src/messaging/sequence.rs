@@ -2066,7 +2066,7 @@ impl Run {
             access: Some(messaging_bits().with(bit::DELETE_USERS)),
             ..crate::AccountEdit::default()
         };
-        let made = self.accounts.write_account(&edit, &|_, _| Ok(()));
+        let made = self.accounts.write_account(&edit, &|_, _| Ok(()), &|| {});
         if made.is_err() && self.db_fail.failed() {
             return false;
         }

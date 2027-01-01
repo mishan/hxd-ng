@@ -62,7 +62,7 @@ impl Served {
     }
 
     fn save(&self, edit: &AccountEdit) -> Result<hxd_core::Account, AdminError> {
-        self.accounts.write_account(edit, &|_, _| Ok(()))
+        self.accounts.write_account(edit, &|_, _| Ok(()), &|| {})
     }
 
     fn link(&self, login: &str, fp: u8) -> LinkOutcome {

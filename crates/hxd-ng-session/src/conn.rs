@@ -1301,6 +1301,9 @@ fn resume_gone(id: u64, ended: Option<hxd_core::EndedBy>) -> String {
             "ended",
             "This device was ended by another of your devices.",
         ),
+        Some(hxd_core::EndedBy::SignedOut) => {
+            reply_err(id, "signed_out", "This device was signed out.")
+        }
         Some(hxd_core::EndedBy::Kicked) => reply_err(id, "kicked", "You were disconnected."),
         Some(hxd_core::EndedBy::Revoked) => reply_err_revoked(id, None),
         Some(hxd_core::EndedBy::BelowFloor(floor)) => reply_err_revoked(id, Some(floor)),
@@ -1503,6 +1506,16 @@ pub(crate) async fn off_reactor<T: Send + 'static>(
     crate::spawn_blocking("ng", move || f(&core)).await.ok()
 }
 
+/// `Core::device_end`, off the reactor: it commits.
+async fn end_device(
+    core: &std::sync::Arc<hxd_core::Core>,
+    uid: hxd_core::Uid,
+    device: u64,
+) -> Result<(), DeviceRefusal> {
+    (off_reactor(core, move |core| core.device_end(uid, device)).await)
+        .unwrap_or(Err(DeviceRefusal::Failed))
+}
+
 /// Parse a request's `params` where every field is optional, so that
 /// omitting `params` altogether means the same as sending `{}`. Serde will
 /// not build a struct from a JSON null, which is what an absent `params`
@@ -1669,6 +1682,7 @@ fn ended_by(ev: &hxd_core::Event) -> Option<&'static str> {
         hxd_core::Event::Kicked => Some("kicked"),
         hxd_core::Event::Ended => Some("ended"),
         hxd_core::Event::Relinked => Some("relinked"),
+        hxd_core::Event::SignedOut => Some("signed_out"),
         _ => None,
     }
 }
@@ -1930,7 +1944,7 @@ async fn dispatch(
         // to any other this is a request it never had.
         "device_end" if state.persons => match req.params.get("device").and_then(Value::as_u64) {
             None => reply_err(req.id, "bad_request", "`device` is a device id."),
-            Some(device) => match ctx.core.device_end(state.uid, device) {
+            Some(device) => match end_device(&ctx.core, state.uid, device).await {
                 Ok(()) => reply_ok(req.id, json!({})),
                 Err(DeviceRefusal::NoSuchUser) => {
                     reply_err(req.id, "no_such_user", "No such user.")
@@ -1938,6 +1952,7 @@ async fn dispatch(
                 Err(DeviceRefusal::NoSuchDevice) => {
                     reply_err(req.id, "no_such_device", "No such device.")
                 }
+                Err(DeviceRefusal::Failed) => reply_err(req.id, "server_error", "Server error."),
             },
         },
 
@@ -2910,7 +2925,16 @@ async fn dispatch(
         r if r.starts_with("files_") => crate::files::handle(ctx, state, req).await,
 
         "logout" => {
-            ctx.core.end_session(state.uid);
+            let uid = state.uid;
+            let out = off_reactor(&ctx.core, move |core| core.log_out(uid)).await;
+            if !matches!(out, Some(Ok(()))) {
+                warn!(uid, "a logout whose token could not be revoked: {out:?}");
+                let text = reply_err(req.id, "server_error", "Server error.");
+                return match send_frame(ws_tx, send(text)).await {
+                    true => Flow::Continue,
+                    false => Flow::Dead,
+                };
+            }
             ctx.registry.remove(&state.session_id);
             // `LoggedOut`, not `Dead`, if the acknowledgement does not go
             // out: the session is over either way, and `Dead` routes the

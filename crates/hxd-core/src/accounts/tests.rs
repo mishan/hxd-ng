@@ -641,7 +641,7 @@ fn a_deleted_accounts_login_and_key_are_free_before_its_purges_are_done() {
                 password: Some(PW.into()),
                 ..crate::AccountEdit::default()
             };
-            a.write_account(&edit, &|_, _| Ok(())).unwrap();
+            a.write_account(&edit, &|_, _| Ok(()), &|| {}).unwrap();
         }),
         ("a link", &|a| {
             let link = a.link_identity("alice", &[1; 32], &|| Ok(()));
@@ -777,7 +777,7 @@ fn a_delete_stopped_at_any_step_is_finished_by_the_next_start() {
             login: "alice".into(),
             ..crate::AccountEdit::default()
         };
-        a.write_account(&edit, &|_, _| Ok(())).unwrap();
+        a.write_account(&edit, &|_, _| Ok(()), &|| {}).unwrap();
         let none = AccessBits::empty();
         let made = a.find_or_create_linked("x", "X", &[1; 32], none, &|| Ok(()));
         assert!(made.unwrap().1, "stop {stop}: the key free");
@@ -1791,3 +1791,5 @@ fn an_act_by_login_does_not_follow_a_key_moved_to_another_account() {
         assert!(!reached(&Mailbox::identified("alice", K)), "{what}: alice");
     }
 }
+
+mod tokens;
