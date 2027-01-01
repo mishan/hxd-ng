@@ -4039,6 +4039,108 @@ async fn a_list_held_damaged_refuses_its_identity_until_it_is_fetched_whole() {
     }
 }
 
+/// A device token issued to `login`, whose session has gone.
+fn token_for(core: &hxd_core::Core, login: &str) -> String {
+    use hxd_core::{AuthBackend, Proof};
+    let accounts = core.accounts().unwrap();
+    let mut read = (accounts.authenticate_stamped(login, Proof::Plain(b"pw"))).unwrap();
+    core.issue_token(&mut read, None, None).unwrap().unwrap()
+}
+
+/// A reset learned before a restart takes the tokens issued below it from
+/// the start, with nobody's certificate shown and no registrar trusted:
+/// one kept, and one in a held list alone. One issued since stands.
+#[tokio::test]
+async fn a_restart_takes_the_tokens_below_a_reset_before_anyone_logs_in() {
+    for kept in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = open_registrar(dir.path()).await;
+        let url = format!("http://{}", r.ng);
+        let (v, _, _, core) = linked_verifier(dir.path(), &r, Trust::Key, &url, "", 1).await;
+        let (alice, phone) = (
+            IdentityKey::from_seed(&[1; 32]),
+            DeviceKey::from_seed(&[101; 32]),
+        );
+        let card = attested(&r, &alice, "alice").await;
+        let (hers, his) = (token_for(&core, "alice"), token_for(&core, "bob"));
+        assert!(core.token_login("alice", &hers).is_ok());
+        if !kept {
+            rusqlite::Connection::open(dir.path().join("verifier/server.db"))
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER no_floor BEFORE INSERT ON identity_device_floor
+                     BEGIN SELECT RAISE(ABORT, 'read-only'); END;",
+                )
+                .unwrap();
+        }
+        post_reset(&r, &alice, 1).await;
+        let reply = auth_at(v, &alice, &phone, &card).await;
+        assert_eq!(refusal(&reply), (403, json!("revoked"), json!(1)));
+
+        let there = dir.path().join("verifier");
+        let again = || verifier_serving(&there, &r, Trust::Nobody, &url, "", None, 1);
+        let (_, _, core) = again().await;
+        assert!(core.token_login("alice", &hers).is_err(), "kept: {kept}");
+        assert!(core.token_login("bob", &his).is_ok(), "kept: {kept}");
+        let since = token_for(&core, "alice");
+        let (_, _, core) = again().await;
+        assert!(core.token_login("alice", &since).is_ok(), "kept: {kept}");
+    }
+}
+
+/// A server that cannot read the resets kept for a token's identity does
+/// not start: it would take a token they refuse.
+#[tokio::test]
+async fn a_server_that_cannot_read_a_tokens_resets_does_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = open_registrar(dir.path()).await;
+    let url = format!("http://{}", r.ng);
+    let (_, _, _, core) = linked_verifier(dir.path(), &r, Trust::Key, &url, "", 1).await;
+    let there = dir.path().join("verifier");
+    rusqlite::Connection::open(there.join("server.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO identity_device_floor VALUES (?1, 1, 1, 'not a blob')",
+            [IdentityKey::from_seed(&[1; 32]).fingerprint().0.to_vec()],
+        )
+        .unwrap();
+    let config = hxd::Config::load(&there.join("hxd-ng.toml")).unwrap();
+    let start = || hxd::build_ctx(&config, None, None, None, None).err();
+    assert_eq!(start(), None, "no token to hold to them");
+    token_for(&core, "alice");
+    let refused = start().expect("no start");
+    assert!(refused.starts_with("device resets: "), "{refused}");
+}
+
+/// A reset at its registrar reaches the tokens of an account nobody is
+/// logged in to, at the identity's next refresh.
+#[tokio::test]
+async fn a_reset_takes_the_tokens_of_an_identity_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = open_registrar(dir.path()).await;
+    let url = format!("http://{}", r.ng);
+    let (v, _, identity, core) = linked_verifier(dir.path(), &r, Trust::Key, &url, "", 1).await;
+    let (alice, phone) = (
+        IdentityKey::from_seed(&[1; 32]),
+        DeviceKey::from_seed(&[101; 32]),
+    );
+    let card = attested(&r, &alice, "alice").await;
+    assert_eq!(auth_at(v, &alice, &phone, &card).await.status, 200);
+    let (hers, his) = (token_for(&core, "alice"), token_for(&core, "bob"));
+    identity.sweep_records().await;
+
+    post_reset(&r, &alice, 1).await;
+    identity.clock().advance(Duration::from_secs(602));
+    assert!(core.token_login("alice", &hers).is_ok(), "not swept yet");
+    identity.sweep_records().await;
+    assert!(core.token_login("alice", &hers).is_err());
+    assert!(core.token_login("bob", &his).is_ok());
+    let since = token_for(&core, "alice");
+    identity.clock().advance(Duration::from_secs(602));
+    identity.sweep_records().await;
+    assert!(core.token_login("alice", &since).is_ok(), "issued since");
+}
+
 /// Alice's account at a linked verifier with push registrations, for the
 /// sweep of identities with no session here.
 #[cfg(feature = "push")]

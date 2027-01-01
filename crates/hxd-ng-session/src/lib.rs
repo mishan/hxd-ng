@@ -46,6 +46,7 @@ pub use identity::{
     AuthRequest, ClassicLogin, ClassicProof, Downstream, IdentityConfig, IdentityState,
     NewAccounts, Unattested,
 };
+pub use registrars::install_kept_floors;
 pub use registry::Registry;
 
 /// A byte stream handed to the legacy frontend by the TRTP-over-WebSocket
@@ -382,8 +383,8 @@ pub async fn sweeper(
     }
 }
 
-/// Keep the records of the identities with sessions or push
-/// registrations here current, and end the sessions of the ones they now
+/// Keep the records of the identities with sessions, push registrations
+/// or device tokens here current, and end the sessions of the ones they now
 /// refuse (`docs/identity-records.md` §2). A list is fetched again only
 /// once it is due, so a tick costs a cache read for each identity it
 /// sweeps until one is.

@@ -4999,6 +4999,7 @@ pub fn build_ctx(
 
     let emoji = core.emoji_policy().is_some();
     let core = Arc::new(core);
+    hxd_ng_session::install_kept_floors(&core).map_err(|e| format!("device resets: {}", e.0))?;
     let reserved = config.system.as_ref().map(|s| s.login.clone());
     let accounts = std::path::absolute(&config.paths.accounts).map_err(|e| e.to_string())?;
     let mut served = SERVED.lock().unwrap_or_else(|e| e.into_inner());
