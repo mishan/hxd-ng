@@ -294,22 +294,22 @@ impl Core {
     /// revocation's: its session stays, so its client knows that its
     /// token does too. Blocks.
     pub fn log_out(&self, uid: Uid) -> Result<(), StoreError> {
-        let holds = {
-            let r = self.roster.lock().unwrap();
+        let (login, token, serial) = {
+            let mut r = self.roster.lock().unwrap();
             let sess = r.users.get(&uid);
-            sess.and_then(|s| Some((s.login.clone(), s.token?, s.serial)))
+            let holds = sess.and_then(|s| Some((s.login.clone(), s.token?, s.serial)));
+            let Some(holds) = holds else {
+                r.end_session(uid);
+                return Ok(());
+            };
+            holds
         };
-        match holds {
-            Some((login, token, serial)) => self.revoke_token_then(&login, token, || {
-                if self.session_serial(uid) == Some(serial) {
-                    self.end_session(uid);
-                }
-            }),
-            None => {
-                self.end_session(uid);
-                Ok(())
+        self.revoke_token_then(&login, token, || {
+            let mut r = self.roster.lock().unwrap();
+            if r.users.get(&uid).is_some_and(|s| s.serial == serial) {
+                r.end_session(uid);
             }
-        }
+        })
     }
 
     /// Every token of `login`'s account revoked and every session of it
@@ -334,8 +334,9 @@ impl Core {
     }
 
     /// The use of each token a session holds written once a day, or of
-    /// `only`'s, then the tokens no login may follow deleted, but one a
-    /// session holds: that session goes on. A commit that fails leaves
+    /// `only`'s, which a login by token asks for, its session perhaps gone
+    /// by the next tick; then the tokens no login may follow deleted, but
+    /// one a session holds: that session goes on. A commit that fails leaves
     /// the rest to the next tick, which may find the store less busy.
     /// Blocks.
     pub fn tokens_tick(&self, only: Option<Uid>) {
