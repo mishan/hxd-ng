@@ -202,7 +202,8 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
         let accounts = ctx.scenario.target.accounts.as_ref();
         let login = accounts.expect("tokens are theirs").login(i);
         let out = async {
-            Member::join_by_token(ctx, i, &login, token)
+            // No arrival's nick, or an observer would take it for one.
+            Member::join_by_token(ctx, ctx.nick('Z', i), &login, token)
                 .await?
                 .leave()
                 .await
@@ -311,7 +312,9 @@ async fn arrive(
         .insert(nick.clone(), (due, false));
     let joined = async {
         let mut m = match (token, &creds) {
-            (Some(token), Some((login, _))) => Member::join_by_token(ctx, i, login, token).await?,
+            (Some(token), Some((login, _))) => {
+                Member::join_by_token(ctx, nick.clone(), login, token).await?
+            }
             _ => Member::join(ctx, wire, i, creds).await?,
         };
         m.nicks().await?;

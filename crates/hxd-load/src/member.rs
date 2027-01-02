@@ -139,14 +139,13 @@ impl Member {
         Ok(Member { nick, wire, conn })
     }
 
-    /// Connect ng client `i` and log in to `login` by a device token.
+    /// Connect an ng client and log in to `login` by a device token.
     pub async fn join_by_token(
         ctx: &Ctx,
-        i: usize,
+        nick: String,
         login: &str,
         token: &str,
     ) -> Result<Member, Error> {
-        let nick = ctx.nick(Wire::Ng.letter(), i);
         let params = json!({ "login": login, "device_token": token, "nick": nick });
         let at = ctx.servers[0].ng.expect("checked by the scenario");
         retry_busy(ctx, || async {
