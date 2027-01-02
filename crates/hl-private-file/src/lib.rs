@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 /// [`placed`] answers true for came after the file was in place.
 pub fn create(path: &Path, bytes: &[u8]) -> io::Result<bool> {
     let dir = dir_of(path);
-    let tmp = write_temp(dir, bytes, 0o600, None)?;
+    let tmp = write_temp(dir, bytes, 0o600, None, None)?;
     let linked = fs::hard_link(&tmp, path);
     let _ = fs::remove_file(&tmp);
     // Whichever process placed the file, its entry is synced before
@@ -78,18 +78,19 @@ fn synced(placed: bool, sync: io::Result<()>) -> io::Result<bool> {
 /// made owner-only by its rewrite. An error [`placed`] answers true for
 /// came after the new file was in place.
 pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    put(path, bytes, 0o600, kept_mode(path))
+    put(path, bytes, 0o600, kept_mode(path), None)
 }
 
 /// [`replace`] for a file anyone may read: a new one gets the umask's
-/// mode, and one already there keeps its own, and is refused if it may
-/// not be written to. Symlinks are followed, not replaced. Written in
-/// place are what a rename would not reach, a pipe or the file behind
-/// `/dev/stdout`, and a file whose directory takes no other in its stead,
-/// such as one mounted by itself.
+/// mode, and one already there keeps its own, its owner and its group,
+/// and is refused if it may not be written to. Symlinks are followed, not
+/// replaced. Written in place are what a rename would not reach, a pipe
+/// or the file behind `/dev/stdout`, a file whose directory takes no
+/// other in its stead, such as one mounted by itself, and one whose owner
+/// and group this process may not give another.
 pub fn replace_public(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if (path.symlink_metadata()).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-        return put(path, bytes, 0o666, None);
+        return put(path, bytes, 0o666, None, None);
     }
     // Opened by the name given, and as if to make it, so that the system
     // decides what may be written to: in a directory others write to, not
@@ -106,7 +107,7 @@ pub fn replace_public(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(target) = followed(path).filter(|t| is_still(t, &old)) {
         let mode = old.permissions();
         use io::ErrorKind::*;
-        match put(&target, bytes, bits(&mode), Some(mode)) {
+        match put(&target, bytes, bits(&mode), Some(mode), Some(&old)) {
             Err(e)
                 if !placed(&e)
                     && matches!(
@@ -152,6 +153,24 @@ fn is_still(_path: &Path, _old: &fs::Metadata) -> bool {
     true
 }
 
+/// Give `f` the owner and group of `old`; refused, for whatever reason,
+/// as [`io::ErrorKind::PermissionDenied`].
+#[cfg(unix)]
+fn keep_owner(f: &File, old: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{fchown, MetadataExt};
+    let (now, old) = (f.metadata()?, (old.uid(), old.gid()));
+    if (now.uid(), now.gid()) == old {
+        return Ok(());
+    }
+    fchown(f, Some(old.0), Some(old.1))
+        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
+}
+
+#[cfg(not(unix))]
+fn keep_owner(_f: &File, _old: &fs::Metadata) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(unix)]
 fn bits(mode: &fs::Permissions) -> u32 {
     use std::os::unix::fs::PermissionsExt;
@@ -163,9 +182,15 @@ fn bits(_mode: &fs::Permissions) -> u32 {
     0
 }
 
-fn put(path: &Path, bytes: &[u8], new: u32, mode: Option<fs::Permissions>) -> io::Result<()> {
+fn put(
+    path: &Path,
+    bytes: &[u8],
+    new: u32,
+    mode: Option<fs::Permissions>,
+    owner: Option<&fs::Metadata>,
+) -> io::Result<()> {
     let dir = dir_of(path);
-    let tmp = write_temp(dir, bytes, new, mode)?;
+    let tmp = write_temp(dir, bytes, new, mode, owner)?;
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -257,6 +282,7 @@ fn write_temp(
     bytes: &[u8],
     new: u32,
     mode: Option<fs::Permissions>,
+    owner: Option<&fs::Metadata>,
 ) -> io::Result<PathBuf> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -279,6 +305,9 @@ fn write_temp(
         }
     };
     let written = (|| {
+        if let Some(old) = owner {
+            keep_owner(&f, old)?;
+        }
         // Only where it differs: some filesystems let nobody set one.
         if let Some(mode) = mode {
             if bits(&f.metadata()?.permissions()) != bits(&mode) {
@@ -426,6 +455,32 @@ mod tests {
             replace_public(&path, b"over").unwrap_err();
             assert_eq!(fs::read_to_string(&path).unwrap(), "664");
         }
+    }
+
+    /// A public file shared with a group stays that group's.
+    #[cfg(unix)]
+    #[test]
+    fn a_public_file_keeps_its_group() {
+        use std::os::unix::fs::{chown, MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("card.bin");
+        fs::write(&path, b"old").unwrap();
+        let old = fs::metadata(&path).unwrap();
+        // Root may give a file to any group, anyone else to one of theirs.
+        let groups = std::process::Command::new("id").arg("-G").output().unwrap();
+        let groups = String::from_utf8(groups.stdout).unwrap();
+        let mut gids = (groups.split_whitespace().map(|g| g.parse().unwrap()))
+            .chain((old.uid() == 0).then_some(old.gid() + 1));
+        let Some(gid) = gids.find(|g| *g != old.gid()) else {
+            eprintln!("skipped: this user is in one group alone");
+            return;
+        };
+        chown(&path, None, Some(gid)).unwrap();
+        replace_public(&path, b"card").unwrap();
+        let new = fs::metadata(&path).unwrap();
+        assert_eq!((new.uid(), new.gid()), (old.uid(), gid));
+        assert_ne!(new.ino(), old.ino(), "written in place");
+        assert_eq!(fs::read(&path).unwrap(), b"card");
     }
 
     /// A symlink stays one, and the file it leads to, there yet or not,

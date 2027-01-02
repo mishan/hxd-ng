@@ -1924,7 +1924,8 @@ async fn hlid_registers_at_two_registrars_at_once_and_keeps_both_attestations() 
 }
 
 /// Each writer of the card waits for the one changing it, and `register`
-/// puts its attestation into the card as that one left it.
+/// puts its attestation into the card as that one left it, with the
+/// successor its registrar took. The card written is the newer.
 #[cfg(unix)]
 #[tokio::test]
 async fn hlid_writes_the_card_after_whoever_is_changing_it() {
@@ -1941,7 +1942,11 @@ async fn hlid_writes_the_card_after_whoever_is_changing_it() {
     let register = ["register", "--registrar", &url, "--handle", "alice"];
     let over = ["card", "--name", "Alicia", "-o", path.to_str().unwrap()];
     for (args, name, attested) in [
-        (&[&register[..], &["--no-put"]].concat()[..], "Alice", 1),
+        (
+            &[&register[..], &["--successor-commit", "--no-put"]].concat()[..],
+            "Alice",
+            1,
+        ),
         (&over[..], "Alicia", 0),
     ] {
         let mut card = Card::parse(&std::fs::read(&path).unwrap()).unwrap();
@@ -1962,8 +1967,10 @@ async fn hlid_writes_the_card_after_whoever_is_changing_it() {
         let (waited, _stderr) = waited.await.unwrap();
         assert!(waited, "{args:?} did not wait");
 
-        card.updated += 1;
+        card.updated += 1000;
         card.profile = Some("changed meanwhile".into());
+        card.successor = Some([9; 32]);
+        let meanwhile = card.updated;
         let attestations = card.embedded_attestations.clone();
         std::fs::write(&path, card.sign(&id, attestations).unwrap()).unwrap();
         drop(lock);
@@ -1972,7 +1979,10 @@ async fn hlid_writes_the_card_after_whoever_is_changing_it() {
 
         let card = Card::parse(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(card.name, name);
+        assert!(card.updated > meanwhile, "{args:?}");
         assert_eq!(card.attestations.len(), attested, "{args:?}");
+        let committed = card.successor.is_some_and(|s| s != [9; 32]);
+        assert_eq!(committed, attested == 1, "{args:?}");
         // `hlid card` writes the card its flags describe and no other.
         assert_eq!(card.profile.is_some(), attested == 1, "{args:?}");
     }

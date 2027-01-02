@@ -853,14 +853,20 @@ fn make_card(args: &[String]) -> R<()> {
             cbor::decode_canonical(&bytes).map_err(|e| format!("{p}: {e}"))
         })
         .collect::<R<Vec<_>>>()?;
-    let bytes = card.sign(&id, atts).map_err(|e| e.to_string())?;
-    Card::parse(&bytes).map_err(|e| refuse_unreadable("card", e))?;
     // A `register` between reading a card and writing it would put the
     // old one back over this. Never for a pipe, whose reader may be an
     // `hlid` that wants the lock.
-    let _lock = Path::new(a.one("o")?)
-        .is_file()
-        .then(|| devices::lock_card(false));
+    let out = Path::new(a.one("o")?);
+    let _lock = out.is_file().then(|| devices::lock_card(false));
+    // Newer than the card it replaces, or whoever has that refuses it.
+    if let Some(old) = (out.is_file().then(|| read_file(out).ok()).flatten())
+        .and_then(|b| Card::parse(&b).ok())
+        .filter(|old| old.identity == id.public())
+    {
+        card.updated = now().max(old.updated + 1);
+    }
+    let bytes = card.sign(&id, atts).map_err(|e| e.to_string())?;
+    Card::parse(&bytes).map_err(|e| refuse_unreadable("card", e))?;
     write_out(&a, &bytes)
 }
 

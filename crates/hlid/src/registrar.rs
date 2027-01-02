@@ -260,7 +260,8 @@ pub(crate) fn register_cmd(args: &[String]) -> R<()> {
         });
         kept.push(cbor::decode_canonical(&att_bytes).map_err(|e| e.to_string())?);
         next.updated = now().max(next.updated + 1);
-        next.successor = next.successor.or(successor);
+        // What the registrar now holds, which no later request may change.
+        next.successor = successor.or(next.successor);
         let signed = next
             .sign(&id, kept)
             .map_err(|e| refuse_unreadable("card", e))?;

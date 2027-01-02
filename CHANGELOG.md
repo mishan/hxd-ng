@@ -575,11 +575,11 @@ as AGENTS.md's "Releasing" describes it.
 
 - `hlid` writes a card, a certificate and any other `-o` file whole: a
   crash or a full disk leaves the old file as it was, where it left a
-  short or empty one. The file keeps its mode, a symlink stays one, and
-  a pipe or `/dev/stdout` is written to as before, as is a file whose
-  directory takes no new one, such as one mounted into a container. A certificate renewed
-  by `hlid devices reset` keeps its mode too, where it became readable
-  by its owner alone.
+  short or empty one. The file keeps its mode, owner and group, a symlink
+  stays one, and a pipe or `/dev/stdout` is written to as before, as is
+  a file whose directory takes no new one, such as one mounted into a
+  container. A certificate renewed by `hlid devices reset` keeps its mode
+  too, where it became readable by its owner alone.
 - Two `hlid register` runs at once could lose one's attestation from the
   card. Both are kept now, with anything else that changed on the card
   while the registrar was asked.
