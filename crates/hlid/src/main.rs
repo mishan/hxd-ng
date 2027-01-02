@@ -487,7 +487,7 @@ fn write_out(a: &Args, bytes: &[u8]) -> R<()> {
     if std::fs::metadata(path).is_ok_and(|m| m.is_file()) && read_seed(Path::new(path)).is_ok() {
         return Err(format!("{path} holds a key; hlid will not write over it"));
     }
-    std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
+    write_file(Path::new(path), bytes)?;
     eprintln!("wrote {} bytes to {path}", bytes.len());
     Ok(())
 }
@@ -507,8 +507,14 @@ pub(crate) fn read_file(path: &Path) -> R<Vec<u8>> {
 /// Write a signed object. Not `write_private`: these are public material
 /// that other people are meant to be given, and `create_new` would make
 /// re-running `hlid cert` after a certificate expires an error.
-fn write_file(path: &Path, bytes: &[u8]) -> R<()> {
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> R<()> {
+    match hl_private_file::replace_public(path, bytes) {
+        Err(e) if hl_private_file::placed(&e) => {
+            eprintln!("hlid: {} is written, but {e}", path.display());
+            Ok(())
+        }
+        done => done.map_err(|e| format!("{}: {e}", path.display())),
+    }
 }
 
 pub(crate) fn b64(b: &[u8]) -> String {
@@ -847,6 +853,18 @@ fn make_card(args: &[String]) -> R<()> {
             cbor::decode_canonical(&bytes).map_err(|e| format!("{p}: {e}"))
         })
         .collect::<R<Vec<_>>>()?;
+    // A `register` between reading a card and writing it would put the
+    // old one back over this. Never for a pipe, whose reader may be an
+    // `hlid` that wants the lock.
+    let out = Path::new(a.one("o")?);
+    let _lock = out.is_file().then(|| devices::lock_card(false));
+    // Newer than the card it replaces, or whoever has that refuses it.
+    if let Some(old) = (out.is_file().then(|| read_file(out).ok()).flatten())
+        .and_then(|b| Card::parse(&b).ok())
+        .filter(|old| old.identity == id.public())
+    {
+        card.updated = now().max(old.updated + 1);
+    }
     let bytes = card.sign(&id, atts).map_err(|e| e.to_string())?;
     Card::parse(&bytes).map_err(|e| refuse_unreadable("card", e))?;
     write_out(&a, &bytes)
