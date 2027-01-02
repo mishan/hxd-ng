@@ -139,6 +139,27 @@ impl Member {
         Ok(Member { nick, wire, conn })
     }
 
+    /// Connect an ng client and log in to `login` by a device token.
+    pub async fn join_by_token(
+        ctx: &Ctx,
+        nick: String,
+        login: &str,
+        token: &str,
+    ) -> Result<Member, Error> {
+        let params = json!({ "login": login, "device_token": token, "nick": nick });
+        let at = ctx.servers[0].ng.expect("checked by the scenario");
+        retry_busy(ctx, || async {
+            let mut c = ng::Client::connect(at).await?;
+            c.login(params.clone()).await?;
+            Ok(Member {
+                nick: nick.clone(),
+                wire: Wire::Ng,
+                conn: Conn::Ng(c),
+            })
+        })
+        .await
+    }
+
     /// The nicks on this client's user list.
     pub async fn nicks(&mut self) -> Result<BTreeSet<String>, Error> {
         Ok(self.nick_list().await?.into_iter().collect())

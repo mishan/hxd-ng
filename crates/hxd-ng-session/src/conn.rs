@@ -7,6 +7,7 @@
 //! seq-stamped; this layer only encodes them.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use hxd_core::access::bit;
@@ -266,6 +267,7 @@ pub(crate) async fn run(
     let auth = match first.req.as_str() {
         "resume" => "resume",
         _ if identity.is_some() => "identity",
+        _ if first.params.get("device_token").is_some() => "token",
         _ => match first.params.get("login").and_then(Value::as_str) {
             None | Some("") => "guest",
             Some(l) if l.eq_ignore_ascii_case("guest") => "guest",
@@ -603,9 +605,10 @@ async fn handle_login(
     let p: LoginParams = if req.params.is_null() {
         LoginParams::default()
     } else {
+        let one = |p: &LoginParams| p.password.is_none() || p.device_token.is_none();
         match serde_json::from_value(req.params.clone()) {
-            Ok(p) => p,
-            Err(_) => {
+            Ok(p) if identity.is_some() || one(&p) => p,
+            _ => {
                 let _ = send_frame(
                     ws_tx,
                     Message::Text(reply_err(req.id, "bad_request", "Malformed login.")),
@@ -615,6 +618,8 @@ async fn handle_login(
             }
         }
     };
+    let password = p.password.as_deref().unwrap_or_default();
+    let by_token = p.device_token.as_deref().filter(|_| identity.is_none());
 
     // An authenticated socket ignores credentials (§6.2, §8.1): the
     // linked account if there is one (re-read now, so a link made since
@@ -627,12 +632,13 @@ async fn handle_login(
     // checked, whichever wire the guesses came in on
     // (`Core::login_attempt`). An identity socket's password is not read,
     // and a guest's is empty: neither is a guess, and neither is held to
-    // the count.
+    // the count. Nor is a device token, which comes with no password:
+    // nobody guesses one, and old ones would lock their owner's address out.
     let attempt = match identity {
         Some(_) => None,
         None => match ctx
             .core
-            .login_attempt(peer.ip(), &p.login, p.password.as_bytes())
+            .login_attempt(peer.ip(), &p.login, password.as_bytes())
         {
             Ok(attempt) => Some(attempt),
             Err(wait) => {
@@ -655,8 +661,9 @@ async fn handle_login(
     let identity_state = ctx.identity.clone();
     let (login, password) = match identity {
         Some(_) => (String::new(), String::new()),
-        None => (p.login.clone(), p.password.clone()),
+        None => (p.login.clone(), password.to_owned()),
     };
+    let token = by_token.map(str::to_owned);
     let ident = identity.cloned();
     let core = ctx.core.clone();
     let verdict = crate::spawn_blocking("login", move || {
@@ -674,6 +681,8 @@ async fn handle_login(
                 Err(AuthRefused::Backend) => Err(Refused::Backend),
                 Err(_) => Err(Refused::Denied),
             }
+        } else if let Some(token) = token {
+            core.token_login(&login, &token).map_err(Refused::Auth)
         } else {
             auth.authenticate_stamped(&login, Proof::Plain(password.as_bytes()))
                 .map_err(Refused::Auth)
@@ -717,7 +726,7 @@ async fn handle_login(
         return None;
     };
 
-    let read = match verdict {
+    let mut read = match verdict {
         Ok(read) => read,
         Err(Refused::Denied) => {
             info!("ng login denied by policy");
@@ -817,6 +826,17 @@ async fn handle_login(
     // with the session so a resume cannot change it.
     let device = identity.map(crate::push::DeviceOnSocket::of);
     let sealed = crate::sealed::device(device.as_ref(), p.sealed, ctx.core.clock().unix());
+    let label = (p.device_label.as_ref())
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    // Before the attach, so the session has it from its first moment.
+    let issued = match p.remember && identity.is_none() && by_token.is_none() {
+        true => remember(ctx, &read, label.clone(), peer.ip()).await,
+        false => None,
+    };
+    if let Some(issued) = &issued {
+        read = issued.read.clone();
+    }
     let attach = AttachInfo {
         account: Some(Box::new(read)),
         nick,
@@ -910,11 +930,6 @@ async fn handle_login(
     let reactions = attach.transport.reactions;
     let emoji = attach.transport.emoji;
     let persons = attach.transport.persons;
-    let label = p
-        .device_label
-        .as_ref()
-        .and_then(Value::as_str)
-        .map(str::to_owned);
     let (uid, events) = match ctx.core.attach(attach) {
         Ok(attached) => attached,
         Err(refused) => {
@@ -1101,6 +1116,9 @@ async fn handle_login(
     if !caps.iter().any(|c| c == "chat_guid") {
         caps.push("chat_guid".into());
     }
+    if ctx.core.remembers_devices() && !caps.iter().any(|c| c == "device_tokens") {
+        caps.push("device_tokens".into());
+    }
     if crate::signed::offered(ctx) && !caps.iter().any(|c| c == "signed") {
         caps.push("signed".into());
     }
@@ -1139,6 +1157,11 @@ async fn handle_login(
         "caps": caps,
         "seq": 0,
     });
+    // Only one the session took: another has been revoked since.
+    let issued = issued.filter(|_| ctx.core.session_token(uid).is_some());
+    if let Some(issued) = &issued {
+        ok["device_token"] = json!(issued.told);
+    }
     if let Some(signs) = signs(ctx, device.as_ref(), p.signs) {
         ok["signs"] = json!(signs.as_str());
     }
@@ -1262,7 +1285,13 @@ async fn handle_login(
         ctx.registry.remove(&session_id);
         return None;
     }
+    if let Some(issued) = issued {
+        issued.keep();
+    }
     info!(uid, login = %account.login, "ng logged in");
+    if by_token.is_some() {
+        off_reactor(&ctx.core, move |c| c.tokens_tick(Some(uid))).await;
+    }
     // Mail from before this login, after the client has the roster it
     // needs to make sense of who sent it.
     off_reactor(&ctx.core, move |c| c.flush_inbox(uid)).await;
@@ -1289,6 +1318,95 @@ async fn handle_login(
         },
         events,
     ))
+}
+
+/// How long a login that asked for a device token waits for it: the
+/// account commits' own deadline is longer, and a login goes on without.
+const ISSUE_WAIT: Duration = Duration::from_secs(2);
+
+/// How many may be under way, those nobody waits for any longer among
+/// them: more than the logins in progress by default, so one goes without
+/// only where the store has stalled, and then they leave the blocking
+/// pool to everyone else.
+static ISSUES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+
+/// A device token issued to a login and not yet told. Revoked when it is
+/// dropped, wherever that login ends and however late the store answers:
+/// nobody would hold it, and it would take one of its account's places.
+struct Issued {
+    core: std::sync::Arc<hxd_core::Core>,
+    /// What the login attaches with.
+    read: StampedAccount,
+    told: String,
+    kept: bool,
+}
+
+impl Issued {
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Issued {
+    fn drop(&mut self) {
+        let Some(hxd_core::accounts::SessionToken::Issued(selector)) = self.read.token else {
+            return;
+        };
+        // No runtime is a server stopping.
+        let Some(rt) = (!self.kept).then(tokio::runtime::Handle::try_current) else {
+            return;
+        };
+        let (core, login) = (self.core.clone(), self.read.account.login.clone());
+        let revoke = move || {
+            if let Err(e) = core.revoke_token(&login, selector) {
+                warn!(%login, "a device token nobody was told stays until it expires: {e}");
+            }
+        };
+        if let Ok(rt) = rt {
+            rt.spawn_blocking(hxd_core::instrument::blocking("login", revoke));
+        }
+    }
+}
+
+/// A device token for the password login that read `read`; `None` where
+/// its account may have none or the store did not answer in time, and the
+/// login goes on without.
+async fn remember(
+    ctx: &NgCtx,
+    read: &StampedAccount,
+    label: Option<String>,
+    addr: std::net::IpAddr,
+) -> Option<Issued> {
+    let Ok(place) = ISSUES.try_acquire() else {
+        warn!("no device token for a login that asked: too many wait for the store");
+        return None;
+    };
+    let (core, mut read) = (ctx.core.clone(), read.clone());
+    let issue = crate::spawn_blocking("login", move || {
+        let _place = place;
+        if let Some(fp) = read.account.identity.fingerprint {
+            crate::registrars::install_kept_floor(&core, fp)?;
+        }
+        let label = label.as_deref().and_then(hxd_core::coalesce::device_label);
+        let told = core.issue_token(&mut read, label, Some(addr))?;
+        Ok::<_, hxd_core::StoreError>(told.map(|told| Issued {
+            core,
+            read,
+            told,
+            kept: false,
+        }))
+    });
+    match tokio::time::timeout(ISSUE_WAIT, issue).await {
+        Ok(Ok(Ok(issued))) => issued,
+        Ok(Ok(Err(e))) => {
+            warn!("no device token for a login that asked: {e}");
+            None
+        }
+        Ok(Err(_)) | Err(_) => {
+            warn!("no device token for a login that asked: the store did not answer");
+            None
+        }
+    }
 }
 
 /// A resume of a session that is gone, told what ended it where that is

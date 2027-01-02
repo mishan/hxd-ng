@@ -555,6 +555,13 @@ as AGENTS.md's "Releasing" describes it.
   store seals each password under for HOPE, and `hxd hope clear`,
   which deletes those secrets and replaces the key (docs/operating.md).
 
+- Hotline-ng clients can stay logged in by a device token instead of
+  keeping the password, across a restart too, and such a login costs the
+  server no password hash. A token lasts 30 days from its last use and 90
+  at most; changing the password, or the identity the account links,
+  signs its devices out. `can_detach=off` on an account refuses it tokens
+  (docs/hotline-ng.md §6.1).
+
 - `hxd account signout <login>` ends every session of an account and
   forgets the devices it is remembered on, which `hxd account show` now
   lists, and `--all` every account's (docs/operating.md).

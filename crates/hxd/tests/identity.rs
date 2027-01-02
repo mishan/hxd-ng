@@ -1368,6 +1368,46 @@ async fn a_link_and_an_unlink_end_the_accounts_sessions_which_log_in_again() {
     }
 }
 
+/// A device token stands in for a password at an ng login alone: a login
+/// by a key is given none, and where a password authorizes a change of
+/// the account's link, a token is no password.
+#[tokio::test]
+async fn a_device_token_is_for_a_password_login_and_changes_no_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_legacy, ng, _ctx) = start_server(dir.path()).await;
+    let p = person(4, "Bob");
+    let plain = || async {
+        let url = format!("ws://{ng}/ng");
+        Ng::from_ws(tokio_tungstenite::connect_async(url).await.unwrap().0).await
+    };
+    let ask = json!({ "login": "bob", "password": "s3cret", "remember": true });
+    let ok = plain().await.request("login", ask).await;
+    let token = ok["ok"]["device_token"].as_str().expect("a token");
+
+    let bearer = authenticate(ng, &p).await;
+    let bearer = format!("Bearer {}", bearer["token"].as_str().unwrap());
+    for credentials in [
+        json!({ "login": "bob", "device_token": token }),
+        json!({ "login": "bob", "password": token }),
+    ] {
+        try_authenticate(ng, &p, credentials.clone()).await;
+        let body = credentials.to_string();
+        let auth = [("Authorization", bearer.as_str())];
+        let r = http(ng, "POST", "/identity/link", &auth, body.as_bytes()).await;
+        assert!(r.status >= 400, "{credentials}: {}", r.status);
+        assert_eq!(linked_to(&dir, "bob"), None, "{credentials}");
+    }
+
+    let classic = json!({ "login": "bob", "password": "s3cret" });
+    let auth = try_authenticate(ng, &p, classic).await.json();
+    assert!(linked_to(&dir, "bob").is_some());
+    let url = format!("ws://{ng}/ng?token={}", auth["token"].as_str().unwrap());
+    let mut keyed = Ng::from_ws(tokio_tungstenite::connect_async(url).await.unwrap().0).await;
+    let ok = keyed.request("login", json!({ "remember": true })).await;
+    assert_eq!(ok["ok"]["self"]["identity"]["account"], "bob", "{ok}");
+    assert!(ok["ok"].get("device_token").is_none(), "{ok}");
+}
+
 #[tokio::test]
 async fn linking_at_auth_lands_on_the_account_and_survives_unlink_rules() {
     let dir = tempfile::tempdir().unwrap();

@@ -149,6 +149,18 @@ impl Scenario {
             );
         }
         if self.run.scenario == Kind::LoginStorm
+            && self.login_storm.remember
+            && !(self.login_storm.accounts
+                && self.login_storm.ng > 0
+                && self.login_storm.devices == 1
+                && self.login_storm.mail == 0
+                && self.target.accounts.as_ref().is_some_and(|a| a.count > 0))
+        {
+            return Err("[login_storm] remember needs accounts = true, \
+                 [target] accounts and ng, and no devices or mail"
+                .into());
+        }
+        if self.run.scenario == Kind::LoginStorm
             && self.login_storm.grouped
             && self.login_storm.devices < 2
         {
@@ -902,6 +914,10 @@ pub struct LoginStorm {
     /// Log in to `[target] accounts` rather than as guests, which puts
     /// the auth backend in the path.
     pub accounts: bool,
+    /// Each of `[target] accounts` is given a device token before the
+    /// first arrival, and every ng arrival logs in by its account's in the
+    /// password's place: the storm a server meets when it restarts.
+    pub remember: bool,
     /// Clients connecting or connected at once, at most. An arrival past
     /// it is not attempted, and counted as shed: the generator's limit,
     /// not the server's.
@@ -954,6 +970,7 @@ impl Default for LoginStorm {
             legacy_tls: 0,
             ng: 1,
             accounts: false,
+            remember: false,
             max_in_flight: 4000,
             observers_legacy: 0,
             observers_ng: 0,
@@ -1125,6 +1142,9 @@ mod tests {
             ("devices = 2\nmax_in_flight = 11\n", false),
             ("devices = 1\ngrouped = true\n", false),
             ("devices = 2\nmax_in_flight = 10\ngrouped = true\n", true),
+            ("remember = true\n", true),
+            ("remember = true\ndevices = 2\nmax_in_flight = 10\n", false),
+            ("remember = true\nng = 0\nlegacy_tls = 1\n", false),
         ] {
             let parsed = Scenario::parse(&format!("{base}{extra}"));
             assert_eq!(parsed.is_ok(), ok, "{extra}: {parsed:?}");

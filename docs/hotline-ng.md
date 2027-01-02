@@ -192,6 +192,7 @@ over them.
 | `accounts` | Account administration: `account_list`, `account_get`, `account_create`, `account_update`, `account_delete`, and `account_changed` | account-admin.md §5 | `accounts` |
 | `roles` | Roles: `roles` on the `user` and account objects, `role_list`, `role_get`, `role_create`, `role_update`, `role_delete`, `roles_changed` and `roster_stale` | roles.md §7 | `roles`, and in `sync`'s reply |
 | `rooms` | Curated rooms: `rooms`, `room_*`, `room` on `chat` and `history`, and the `room_*` events | chat-rooms.md §7 | `rooms`, and in `sync`'s reply |
+| `device_tokens` | A login by device token in the password's place: `remember` and `device_token` at login, and `signed_out` | §6.1 here | `device_token`, to a login that asked |
 | `chat_guid` | `guid` on `chat` honored: a repeat is the line it repeats, and the reply carries the line's `id` | §7.3 here | — |
 | `messaging` | Friends, presence, instant messages and message requests: `friends`, `friend_*`, `presence`, `find_user`, `user_profile`, `receipt`, `typing`, `requests`, `request_answer`, `requests_clear`, their events, and `msg` by `to_login` as an instant message or a request | §7.5 here; instant-messaging.md | `messaging` |
 | `friendships` | Portable friendships: offers, friendships and withdrawals on the `messaging` family's requests and events, `friendships_present` and `friendships_fetch`. Listed only to a login that asked for it (§7.5) | §7.5 here; proposals/portable-friends.md | — |
@@ -275,6 +276,7 @@ connection. Clients MUST answer pings (every WebSocket library does).
 | 1000 | `kicked` | After the `kicked` event. |
 | 1000 | `ended` | After the `ended` event: another of the person's devices, or this one, ended it (§7.6). |
 | 1000 | `relinked` | After the `relinked` event: the account linked an identity or gave one up. The session is over; the client may log in again. |
+| 1000 | `signed_out` | After the `signed_out` event: this session's device token was revoked (§6.1). |
 | 1008 | `replaced` | Another connection resumed this session (§2). |
 
 A connection closed for any other reason — a failed handshake, a dead
@@ -300,6 +302,8 @@ Starts a new session.
 { "id": 0, "req": "login", "params": {
     "login": "alice",        // omit or "" for guest
     "password": "…",         // omit for password-less accounts
+    "remember": true,        // optional: with a password, asks for a device token (below)
+    "device_token": "…",     // instead of `password`: a token an earlier login was given
     "nick": "Alice",         // honored only with the use-any-name privilege
     "icon": 128,             // classic icon id; optional
     "signs": "default",      // optional: "default" | "able" (e2e-messages.md §4.6)
@@ -316,8 +320,9 @@ Starts a new session.
 ```
 
 `params` MAY be omitted entirely, which is a guest login. On a socket
-that authenticated with an identity before the upgrade, `login` and
-`password` are ignored and SHOULD be omitted; the account is chosen as
+that authenticated with an identity before the upgrade, `login`,
+`password`, `remember` and `device_token` are ignored and SHOULD be
+omitted; the account is chosen as
 hotline-ng-identity.md §8.1 says.
 
 ```jsonc
@@ -345,6 +350,7 @@ hotline-ng-identity.md §8.1 says.
 | `detach` | §2. |
 | `caps` | §4. |
 | `seq` | The seq the client is at: 0 for a new session. |
+| `device_token` | With the capability, to a password login that sent `remember` and whose account may be remembered: the device token, below. Absent otherwise, and the login is as good without it. |
 | `signs` | The client's own `signs`, echoed when the server has the `signed` capability and the session proved a device whose certificate allows messages and is at most 512 bytes; absent otherwise. `"default"` puts `signs: true` in the session's roster `identity` (e2e-messages.md §4.6). Any other value of `signs` is `bad_request`. |
 | `messaging` | Not echoed: the `messaging` block (§7.5) is present whenever the capability is. With the capability, `true` makes this a session that speaks the friend family from its login on (§7.5); without it, it is ignored. |
 | `friendships` | Not echoed: `caps` lists `friendships` when it is granted (§7.5). Without `messaging`, it is ignored. |
@@ -359,12 +365,49 @@ hotline-ng-identity.md §8.1 says.
 The roster is complete at the reply: the client needs no event to learn
 who is present, and every event that follows is a change to it.
 
+**Device tokens.** With `device_tokens`, a password login that sends
+`remember: true` may be given a `device_token`: an opaque string that
+logs this device in to that account again in the password's place, when
+its session is gone or the server has restarted. Such a login starts a
+new session, as any login does, and every check but the password's is
+made of it. Its reply carries no `device_token`: the one it used stays
+good.
+
+- `device_token` is for the `login` it was given to; with any other, or
+  none, it is `login_failed`. With a `password` beside it, `""` too, or
+  not a string, it is `bad_request`.
+- A client MUST store it only where it would store a password, MUST NOT
+  log it, and MUST NOT offer it for anything but `login`.
+- On `login_failed` the client MUST forget the token and ask for the
+  password: it is unknown, expired or revoked, and the server does not
+  say which. On any other error it keeps it.
+- A server revokes an account's tokens when its password or its link to
+  an identity changes, when its linked identity resets its devices, and
+  when an operator signs it out; one device's on its `logout` and its
+  `device_end` (§7.6). A kick or a ban revokes none.
+- A session that was given the token or logged in by it ends with it:
+  it is sent `signed_out` and closed with 1000 `signed_out` (§5), and
+  its resume is answered `signed_out` (§6.2). The client MUST forget the
+  token and MUST NOT log in again on its own. An ended device hears
+  `ended` instead (§7.6), which says the same of its token, and a change
+  of the account's link `relinked` (§7.4), after which a login by the
+  token is `login_failed`.
+- A server MAY give none, to an account or at all, and the client then
+  goes on as if it had not asked.
+
+*hxd-ng:* to an account with a password that may detach (§2), never the
+guest or a bot. A token is good for 30 days from when its device was last
+connected or detached, give or take a day, and for 90 days in all. An
+account has at most 10: one more revokes the one longest unused, of those
+no session holds if there are any. A wrong one is not counted as a failed
+login (§9).
+
 Errors:
 
 | Code | Meaning |
 |---|---|
 | `bad_request` | `params` present but malformed. |
-| `login_failed` | No such account, or the wrong password. Deliberately one code (rationale §5). |
+| `login_failed` | No such account, the wrong password, or a device token that is not good for this login. Deliberately one code (rationale §5). |
 | `denied` | The server's identity policy refused this socket (hotline-ng-identity.md §8.1). No credentials failed, and there is nothing to retry. |
 | `revoked` | The socket's identity or device key was revoked on this server after it authenticated (identity-registrar.md §7.3). For a device certificate below its identity's device epoch floor, the error carries `epoch`, the floor, so a client can say its device was signed out by a reset and enroll again with a new key (hotline-ng-identity.md §3.3, §5.3). |
 | `banned` | The address or identity is banned. *hxd-ng* refuses a banned address before the upgrade — closing the TCP connection at accept, or answering the HTTP request 403 — and never sends this code. |
@@ -414,6 +457,7 @@ Errors:
 | `bad_request` | `params` malformed. |
 | `session_expired` | No such session, the token is wrong, or the grace window lapsed. Log in again. |
 | `ended` | The session was ended by a device of its own person (`device_end`, §7.6). Do not log in again on your own. |
+| `signed_out` | The session's device token was revoked (§6.1). Forget it, and do not log in again on your own. |
 | `kicked` | The session was kicked. Do not log in again on your own. |
 | `revoked` | As for `login` (§6.1): the session's identity or device key was revoked here (identity-registrar.md §7.3), with `epoch` where its certificate is below the floor. A login with that key is refused the same way. |
 | `banned` | As for `login` (§6.1), with `reason` and `expires_at`: the session was kicked with a ban, or banned, and the ban stands. |
@@ -424,7 +468,7 @@ Errors:
 `resync_required` is the one handshake error that does not close the
 connection.
 
-`ended`, `kicked`, `revoked` and `banned` are answered whether the
+`ended`, `signed_out`, `kicked`, `revoked` and `banned` are answered whether the
 session was attached or detached when it ended, only to the session's
 own token, and only within the grace window it could have resumed in; a
 server MAY forget them sooner, past a bound on how many it keeps, and
@@ -1105,7 +1149,12 @@ family document. Each family of §4 adds its own.
   row) refuses that user's private messages for the rest of this
   session, until it leaves, and is not listed.
 - **`logout`** ends the session at once, with no grace, and the server
-  then closes the connection (§5).
+  then closes the connection (§5). It revokes the session's device token
+  (§6.1); where the server cannot, the `logout` is `server_error`, and
+  neither the session nor the token has ended. A client SHOULD then retry
+  it, and use the token for nothing else until it is answered `{}`; if
+  its session is gone by then, it logs in by the token once more to log
+  out.
 
 **News** (`news_*`), **push** (`push_register`, `push_unregister`),
 **voice** (`voice_*`), **video** (`video_*`), **files** (`files_*`)
@@ -1131,6 +1180,7 @@ blind (identity-registrar.md §7.3).
 | `msg` | `{ "from": { uid, nick, login?, fingerprint?, device? }, "text", "at", "queued", "id"?, "ref"?, "media"?, "signed"?, "sealed"?, "sealed_lost"?, "re"?, "emoji"? }` | A private message (§7.1). `signed` is a signed message's detached form as it was sent, and on its `inbox` row too (e2e-messages.md §4.9). `sealed` is a sealed message's box as it was sent, with `from.fingerprint`, `text` the placeholder `[Encrypted message]` and no `id` or `ref`; `sealed_lost` stands in its place for one held for a session that lost `sealed` (e2e-messages.md §4.1, §4.4). `from.device`, on a sealed message alone, to a session with `persons`, is the device of a person that sealed it (e2e-messages.md §4.14). |
 | `kicked` | `{}` | This session was kicked. The server then closes the connection (§5) and the session is over. |
 | `ended` | `{}` | With `persons`: another of this person's devices, or this one, ended this session (§7.6). The server then closes the connection with `ended` (§5) and the session is over. |
+| `signed_out` | `{}` | This session's device token was revoked (§6.1). The server then closes the connection with `signed_out` (§5) and the session is over. |
 | `relinked` | `{}` | This session's account linked an identity or gave one up, which moves the mailbox it acts under. *hxd-ng* sends `kicked` instead to a session that proved an identity its account gave up: its client, logging in again by itself, would reach another account. The server then closes the connection with `relinked` (§5) and the session is over; the client may log in again. |
 
 Timestamps (`at`) are integer Unix seconds. Events of the extension
@@ -1818,6 +1868,8 @@ end itself the same way:
 - Only a session that declared `persons` has it; to any other it is
   `unknown_method`. A `device` missing or not an integer is
   `bad_request`.
+- It revokes the device's token (§6.1); where the server cannot, it is
+  `server_error` and the device has not ended.
 - A device that is not a live device of the session's own row, or one
   it may not end (a proved device, to a password device), is
   `no_such_device`. A person being kicked is `no_such_user`, as a
@@ -1913,7 +1965,11 @@ news body is different: it declares its own type (news.md §5).
   session and MUST die with it. Servers and clients MUST NOT log tokens.
   *hxd-ng:* 32 bytes, hex-encoded, stored as SHA-256, trusted as
   `(uid, serial)` so a token for an ended session never resumes a later
-  session on the same uid.
+  session on the same uid. A device token (§6.1) outlives its session and
+  stands in for a password, so the same holds of it, and a server MUST
+  refuse it wherever it asks for a password to change an account's
+  credentials or its link. *hxd-ng:* 32 bytes beside a 16-byte selector,
+  the 32 stored as SHA-256.
 - **Credentials.** `password` crosses the wire as the classic wire's
   plaintext-equivalent secret; TLS is what protects it. A socket that
   authenticated with an identity (hotline-ng-auth.md) sends none.
@@ -2049,7 +2105,7 @@ news body is different: it declares its own type (news.md §5).
 
 | Code | From | Meaning |
 |---|---|---|
-| `login_failed` | `login` | Wrong account or password. |
+| `login_failed` | `login` | Wrong account, password or device token. |
 | `denied` | `login` | Identity policy refused this socket. |
 | `revoked` | `login`, `resume` | This identity or device key is revoked here; with `epoch`, the device was signed out by a reset. |
 | `banned` | `login`, `resume` | Banned (§6.1). |
@@ -2057,6 +2113,7 @@ news body is different: it declares its own type (news.md §5).
 | `too_many_connections` | `login`, `resume` | The account holds as many connections as it may. |
 | `session_expired` | `resume` | Log in again. |
 | `ended` | `resume` | Ended by a device of its person; do not log in again on your own. |
+| `signed_out` | `resume` | Its device token was revoked; forget it, and do not log in again on your own. |
 | `kicked` | `resume` | Kicked; do not log in again on your own. |
 | `resync_required` | `resume` | Attached; follow with `sync`. |
 | `not_available` | `history`, `files_*`, `react`, `reactions`, `emoji_list`, family requests | The server does not offer this. |
@@ -2102,7 +2159,8 @@ normative, this list is not.
   session when its grace lapses, and ends a kicked or banned detached
   session at once (§2);
 - closes a taken-over connection with 1008 `replaced` (§2), and an
-  ended device's with 1000 `ended` (§7.6);
+  ended device's with 1000 `ended` (§7.6), and a signed-out one's with
+  1000 `signed_out` (§6.1);
 - answers `resync_required` rather than replay partially (§3, §6.2);
 - sends nothing at or below `sync`'s seq after its reply (§6.3);
 - delivers stored mail after the `login`, successful `resume` or `sync`
@@ -2120,6 +2178,8 @@ normative, this list is not.
   never parses its `text` (§5);
 - ignores unknown fields, events, capabilities and error codes, and
   counts unknown events' seqs (§3, §4, §5, §10);
+- stores its device token like a password, forgets it on `login_failed`
+  and `signed_out` and on no other error (§6.1);
 - stores the token like a password and resumes with the last seq it
   received (§6.2), or logs in again when `detach` was `null` (§2);
 - on `resync_required`: `sync`, then `inbox`, then `history` from its last

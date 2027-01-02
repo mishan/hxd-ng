@@ -29,8 +29,14 @@ pub struct ReqEnvelope {
 pub struct LoginParams {
     #[serde(default)]
     pub login: String,
+    #[serde(default, deserialize_with = "there")]
+    pub password: Option<String>,
+    /// A device token, in the password's place (`docs/hotline-ng.md` §6.1).
+    #[serde(default, deserialize_with = "there")]
+    pub device_token: Option<String>,
+    /// Whether it asks for one.
     #[serde(default)]
-    pub password: String,
+    pub remember: bool,
     pub nick: Option<String>,
     pub icon: Option<u16>,
     /// Whether the client signs (`docs/e2e-messages.md` §4.6).
@@ -64,6 +70,12 @@ pub struct LoginParams {
     /// otherwise rather than refusing the login.
     #[serde(default)]
     pub device_label: Option<Value>,
+}
+
+/// A credential that is there, `null` being malformed: taken for absent,
+/// it would make a login with a broken one a login with none.
+fn there<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
