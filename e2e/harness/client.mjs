@@ -89,7 +89,7 @@ function redact(raw) {
 export class TestClient {
   /**
    * @param {import('./server.mjs').Server} server
-   * @param {object} creds `login`/`password`/`nick`/`icon`/`identity`/`messaging`/`friendships`/`replies`/`reactions`/`emoji`/`persons`/`deviceLabel`
+   * @param {object} creds `login`/`password`/`nick`/`icon`/`identity`/`messaging`/`friendships`/`replies`/`reactions`/`emoji`/`persons`/`deviceLabel`/`deviceToken`
    */
   constructor(server, creds = {}) {
     this.server = server;
@@ -113,6 +113,7 @@ export class TestClient {
         ...(creds.emoji ? { emoji: true } : {}),
         ...(creds.persons ? { persons: true } : {}),
         ...(creds.deviceLabel ? { deviceLabel: creds.deviceLabel } : {}),
+        ...(creds.deviceToken ? { deviceToken: creds.deviceToken } : {}),
       },
       {
         onTrace: (t) => this.onTrace(t),
