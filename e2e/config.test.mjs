@@ -54,7 +54,10 @@ describe('config', () => {
       // (chat-rooms.md §7). Nor `pronouns`, which comes with the
       // accounts while `[server] pronouns` is on. Nor `chat_guid`,
       // which every server of this build honors (hotline-ng.md §7.3).
-      assert.deepEqual(probe.conn.caps, ['accounts', 'roles', 'pronouns', 'rooms', 'chat_guid']);
+      // Nor `device_tokens`, which needs only the accounts in the store.
+      assert.deepEqual(probe.conn.caps, [
+        'accounts', 'roles', 'pronouns', 'rooms', 'chat_guid', 'device_tokens',
+      ]);
       assert.equal(probe.conn.media, null);
     });
   });

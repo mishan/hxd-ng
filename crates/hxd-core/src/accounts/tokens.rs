@@ -183,14 +183,18 @@ impl Core {
         self.published_floor(key).unwrap_or(0)
     }
 
+    /// Whether a login may be given a token here.
+    pub fn remembers_devices(&self) -> bool {
+        self.admin.is_some()
+    }
+
     /// A login by the token `given` in its password's place, before its
     /// bans and limits: what it attaches with. A token nobody holds, one
     /// that no longer stands and one not good for this login are one
     /// answer, on which the device forgets it; [`AuthError::Backend`] is
     /// the server's own failure, on which it does not.
     pub fn token_login(&self, login: &str, given: &str) -> Result<StampedAccount, AuthError> {
-        let accounts = (self.admin.as_ref())
-            .ok_or_else(|| AuthError::Backend("no accounts are served".into()))?;
+        let accounts = self.admin.as_ref().ok_or(AuthError::NoSuchAccount)?;
         accounts.token_login(login, given, self.clock.unix(), &|k| self.floor_of(k))
     }
 
@@ -212,6 +216,10 @@ impl Core {
             return Ok(None);
         };
         let (login, link) = (&read.account.login, read.account.identity.fingerprint);
+        // Most that may have none wait for nobody's write.
+        if !accounts.entry(login).is_some_and(|e| may_remember(&e)) {
+            return Ok(None);
+        }
         // Read before the commit: a reset learned after it is then above
         // what the token keeps.
         let floor = link.as_ref().map_or(0, |k| self.floor_of(k));

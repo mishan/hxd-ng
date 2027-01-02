@@ -12,6 +12,7 @@ name = "hxd-load"
 path = "src/main.rs"
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 hxd-testclient = { workspace = true }
 hxproto = { workspace = true }
 tokio = { workspace = true }

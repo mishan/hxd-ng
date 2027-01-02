@@ -248,6 +248,38 @@ async fn a_login_storm_of_persons_is_heard_to_join_once_a_person_where_devices_a
     }
 }
 
+/// The storm after a restart: every ng arrival by its account's device
+/// token, each account coming back more than once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_storm_of_remembered_devices_logs_in_by_token() {
+    let td = tempfile::tempdir().unwrap();
+    let server = start(td.path(), "").await;
+    let accounts = Accounts {
+        prefix: "back".into(),
+        count: 5,
+        password: "load-test".into(),
+    };
+    let dir = td.path().join("accounts");
+    let (prefix, password) = (&accounts.prefix, &accounts.password);
+    put_accounts(&dir, prefix, accounts.count, password, None, false).unwrap();
+    let mut s = scenario(&server, Kind::LoginStorm, 2.0);
+    s.target.accounts = Some(accounts);
+    s.login_storm.accounts = true;
+    s.login_storm.remember = true;
+    s.login_storm.legacy = 0;
+    s.login_storm.rate = 20.0;
+    s.login_storm.ramp_step = 0.0;
+    s.login_storm.linger = 0.1;
+    let report = hxd_load::run(s).await.unwrap();
+    assert_clean(&report);
+    let ng = &report.ops["login.ng"];
+    assert!(
+        ng.count > 20 && ng.errors.is_empty(),
+        "{}",
+        report.summary()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn persons_ending_out_of_order_never_share_an_account() {
     // As many accounts as arrivals in flight, arriving faster than they

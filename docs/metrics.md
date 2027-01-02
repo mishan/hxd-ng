@@ -161,7 +161,7 @@ constant rather than one per recipient.
 | `hxd_socket_write_seconds` | `wire` | one write, call to flush: a peer that stops reading turns into time here. A busy connection writes what is queued together, so one write may carry many frames |
 | `hxd_outbox_depth` | `wire` | items waiting when the consumer took the next one |
 | `hxd_write_queued_frames`, `hxd_write_queued_bytes` | `wire` | queued for the legacy writers, all connections together |
-| `hxd_login_seconds` | `wire`, `auth` | first byte to a session on the roster; `auth` is `guest`, `password`, `identity` or `resume` |
+| `hxd_login_seconds` | `wire`, `auth` | first byte to a session on the roster; `auth` is `guest`, `password`, `token` (a device token), `identity` or `resume` |
 | `hxd_flood_kicks_total` | `what` | sessions kicked for talking faster than `[limits]` allows: `chat` past `chat_lines`, `spam` past `spam_points` |
 | `hxd_rate_limited_total` | `wire`, `reason` | requests answered `rate_limited`: `requests` past `[limits] ng_requests`, `news_post` past `news_posts`, `folder` past `folders`, `history` and `news_search` past their own, `newcomer` during a key's `[identity] newcomer_delay`, `react` past an account's `[reactions]` rate, `pronouns` inside an account's interval between changes |
 | `hxd_reaction_summaries_skipped_total` | `wire` | a line's reaction summary not sent to a session that had been sent as many bytes of them as it may be at once; the line's reactions are read again when it is shown |

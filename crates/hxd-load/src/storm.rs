@@ -17,6 +17,10 @@
 //! (`mail.sent`, due to answered). Both go through the server's one
 //! inbox hand-over lock (`InboxFlush` in `docs/metrics.md`).
 //!
+//! With `remember`, every account is given a device token first, and ng
+//! arrivals log in by it: no password is checked for them. They hang up
+//! rather than log out, which would revoke the token; the storm's end does.
+//!
 //! With linked servers, observers on each of them time when each arrival
 //! is heard to join there (`link.join`), from when it was due, and each
 //! must hear every arrival that logged in (`link.joins_heard`).
@@ -33,13 +37,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::{StreamExt, TryStreamExt};
 use hdrhistogram::Histogram;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 
-use crate::member::{Conn, Got, Member, Parts, Rx, Tx, Wire};
+use crate::member::{retry_busy, Conn, Got, Member, Parts, Rx, Tx, Wire};
 use crate::stats::{self, Summary};
 use crate::Ctx;
 
@@ -78,6 +83,7 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
     let (done_tx, done_rx) = watch::channel(None);
     let observers = observe(ctx, &arrivals, done_rx).await?;
     let senders = seed(ctx).await?;
+    let tokens = Arc::new(remember(ctx).await?);
     let watcher = if s.devices > 1 {
         Some(watch_persons(ctx, done_tx.subscribe()).await?)
     } else {
@@ -163,12 +169,17 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
             None
         };
         let (ctx2, steps2, arrivals2) = (ctx.clone(), steps.clone(), arrivals.clone());
+        let tokens = tokens.clone();
         tasks.push(tokio::spawn(async move {
             let _permit = permit;
             if let Some(lease) = lease {
                 arrive_person(&ctx2, &wires, i, lease, due, step, &steps2, &arrivals2).await;
             } else {
-                arrive(&ctx2, wire, i, due, step, &steps2, &arrivals2).await;
+                let token = match wire {
+                    Wire::Ng if !tokens.is_empty() => Some(&*tokens[i % tokens.len()]),
+                    _ => None,
+                };
+                arrive(&ctx2, wire, i, token, due, step, &steps2, &arrivals2).await;
             }
         }));
         i += 1;
@@ -183,6 +194,20 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
     for t in senders {
         let m = t.await.expect("a sender task does not panic");
         if let Err(e) = m.leave().await {
+            ctx.stats.error("leave", &e.to_string());
+        }
+    }
+    // Each token's logout takes the sessions its arrivals left detached.
+    for (i, token) in tokens.iter().enumerate() {
+        let accounts = ctx.scenario.target.accounts.as_ref();
+        let login = accounts.expect("tokens are theirs").login(i);
+        let out = async {
+            Member::join_by_token(ctx, i, &login, token)
+                .await?
+                .leave()
+                .await
+        };
+        if let Err(e) = out.await {
             ctx.stats.error("leave", &e.to_string());
         }
     }
@@ -229,10 +254,39 @@ pub async fn run(ctx: &Arc<Ctx>) -> Result<Value, String> {
     }))
 }
 
+/// A device token for each of `[target] accounts`, in order; none without
+/// `remember`.
+async fn remember(ctx: &Arc<Ctx>) -> Result<Vec<String>, String> {
+    let s = &ctx.scenario.login_storm;
+    let (Some(a), true) = (ctx.scenario.target.accounts.as_ref(), s.remember) else {
+        return Ok(Vec::new());
+    };
+    let at = ctx.servers[0].ng.expect("checked by the scenario");
+    let one = |i: usize| async move {
+        let params = json!({ "login": a.login(i), "password": a.password, "remember": true });
+        let hello = retry_busy(ctx, || async {
+            let mut c = hxd_testclient::ng::Client::connect(at).await?;
+            let hello = c.login(params.clone()).await?;
+            c.close().await?;
+            Ok(hello)
+        })
+        .await
+        .map_err(|e| format!("{} was not remembered: {e}", a.login(i)))?;
+        (hello["device_token"].as_str().map(str::to_owned))
+            .ok_or_else(|| format!("{} was given no device token", a.login(i)))
+    };
+    futures_util::stream::iter((0..a.count).map(one))
+        .buffered(16)
+        .try_collect()
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn arrive(
     ctx: &Ctx,
     wire: Wire,
     i: usize,
+    token: Option<&str>,
     due: Duration,
     step: usize,
     steps: &Mutex<Vec<Step>>,
@@ -256,7 +310,10 @@ async fn arrive(
         .unwrap()
         .insert(nick.clone(), (due, false));
     let joined = async {
-        let mut m = Member::join(ctx, wire, i, creds).await?;
+        let mut m = match (token, &creds) {
+            (Some(token), Some((login, _))) => Member::join_by_token(ctx, i, login, token).await?,
+            _ => Member::join(ctx, wire, i, creds).await?,
+        };
         m.nicks().await?;
         Ok::<_, hxd_testclient::Error>(m)
     }
@@ -316,7 +373,11 @@ async fn arrive(
                 linger.await;
                 m
             };
-            if let Err(e) = m.leave().await {
+            let left = match m.conn {
+                Conn::Ng(c) if token.is_some() => c.close().await,
+                _ => m.leave().await,
+            };
+            if let Err(e) = left {
                 ctx.stats.error("leave", &e.to_string());
             }
         }

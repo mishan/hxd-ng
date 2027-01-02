@@ -159,6 +159,15 @@ on a server that shows every device, where `grouped = false` holds
 each to one join a device. `login-storm-persons.toml` is the two-device
 storm.
 
+With `remember = true`, each of `[target] accounts` is given a device
+token before the first arrival (`docs/hotline-ng.md` §6.1), and every ng
+arrival logs in by its account's: the storm after a restart, with no
+password to check, to hold beside the same storm without it. It needs
+`accounts = true` and no `mail` or `devices`. An arrival hangs up rather
+than log out, which would revoke its token, so it leaves a detached
+session, up to the server's `[ng] max_detached_per_addr`; each token is
+logged out at the end, and its sessions with it.
+
 With `unknown_rate`, logins a second to accounts that do not exist,
 from the ng port, run beside the storm throughout, each timed from when
 it was due to its refusal as a failed login (`login.unknown`). A busy

@@ -815,6 +815,19 @@ Three layers, all `cargo test --workspace`:
   and none kicked for; and an identity guest's requests listed apart
   and answered by fingerprint to an ng session that declared
   `guest_identities` and a bit-15 one, and to no other),
+  `device_tokens.rs` (device tokens from a real config: one given to a
+  password login that asks, logging in without the password and after a
+  restart, never kept in the database as told; a malformed one and one
+  not good for the login refused, none counted as a failed login; none
+  for a guest, an account with no password or one that may not detach;
+  a logout, an ended device, a new password and an operator's sign-out
+  each ending its sessions, a detached one's resume told `signed_out`; a
+  logout and `device_end` the store cannot record refused with nothing
+  ended, and a token issued too late to be told revoked; a kick leaving
+  one and a ban refusing it while it stands; its thirty and ninety days;
+  and a reset kept from before the start in force before one is issued;
+  `identity.rs` has a login by key given none and a token refused where
+  a password links),
   `limits.rs` (so many connections from one address across both
   wires, then a burst and a rate, a TLS handshake counted from accept,
   and an exempt address held to neither; a classic user's multi-line

@@ -908,10 +908,16 @@ pub fn kept_floor(cache: &dyn RecordCache, fp: &Fingerprint) -> Result<u64, hxd_
 /// of each account with device tokens: a login by one shows no certificate,
 /// whose admission would read it.
 pub fn install_kept_floors(core: &hxd_core::Core) -> Result<(), hxd_core::StoreError> {
-    let Some(cache) = core.record_cache() else {
-        return Ok(());
-    };
-    for id in core.token_identities() {
+    (core.token_identities().into_iter()).try_for_each(|id| install_kept_floor(core, id))
+}
+
+/// The same for one identity, before its account is issued a token: with
+/// no token when the server started, its floor was not read then.
+pub(crate) fn install_kept_floor(
+    core: &hxd_core::Core,
+    id: [u8; 32],
+) -> Result<(), hxd_core::StoreError> {
+    if let Some(cache) = core.record_cache() {
         core.raise_floor(id, kept_floor(&*cache, &Fingerprint(id))?);
     }
     Ok(())

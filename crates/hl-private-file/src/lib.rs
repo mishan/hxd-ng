@@ -119,7 +119,7 @@ pub fn replace_public(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     f.set_len(0)?;
     f.write_all(bytes)?;
-    f.sync_all()
+    f.sync_all().map_err(unsynced)
 }
 
 /// Where `path`'s symlinks lead. `None` for a name of an open

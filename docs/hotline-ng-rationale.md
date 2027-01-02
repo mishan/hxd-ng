@@ -230,6 +230,12 @@ such account", "that account takes no offline messages" and "no such
 uid", so none can be told from the others from outside. `no_inbox` is
 separate because it is about *your* account, which you already know.
 
+**Device tokens are not rotated** (spec §6.1). A new token at each login
+would show a stolen copy in use beside the original, at the price of a
+database write on every login, the restart's storm of them included, and
+of a device locked out whenever it missed a reply. The two windows, the
+revocations and the operator's list bound a copy instead.
+
 **`blocks` lists objects rather than logins.** A block can be held
 against an identity that logged in as a guest: its login is `guest` and
 the fingerprint is what tells it apart, so a list of logins would name
