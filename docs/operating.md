@@ -274,6 +274,7 @@ hxd account access alice upload_files=on send_media=off
 hxd account roles alice +moderators -regulars
 hxd account set alice name=Alice    # or pronouns=…; empty takes them away
 hxd account extra alice can_detach=off set_subject=on
+hxd account signout alice           # or --all, for every account
 hxd account rm alice
 ```
 
@@ -289,7 +290,12 @@ there, as a first start would make it, the guest included unless
 `[store] guest = false`. Administrators
 can do the same from a 1.5 client's user editor or an ng client.
 Deleting an account takes its mail, news subscriptions and push devices
-with it.
+with it. `signout` ends every session of an account and forgets every
+device it is remembered on, which `show` lists; `--all` is for after
+restoring a backup, which brings back devices signed out since it was
+made. It changes no password and revokes no device key, so for a lost
+phone change the password too, and if it holds a device key of a linked
+identity, revoke that (`hxd identity revoke`).
 
 ### Roles
 

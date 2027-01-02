@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use hxd_core::account_store::token::Change;
 use hxd_core::account_store::{
     AccountStore, Answer, Committed, Moved, Snapshot, StoreTx, Touched, TxPart,
 };
@@ -41,6 +42,10 @@ impl SqliteStore {
             .map_err(StoreError::new)?;
         Ok(store)
     }
+}
+
+fn set_synchronous(conn: &rusqlite::Connection, to: Synchronous) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "synchronous", to.pragma())
 }
 
 fn commit_in(
@@ -84,10 +89,27 @@ impl AccountStore for SqliteStore {
                 TxPart::Password(_) | TxPart::ClearHopeSecrets(_) | TxPart::DeleteAccount(_)
             )
         });
+        // A revoked device logs in again if a power cut takes the commit
+        // back, so one that may take a token is synced whatever `sync` is.
+        let takes_tokens = (tx.parts.iter()).any(|p| match p {
+            TxPart::Token(t) => matches!(t.change(), Change::Revoke(_) | Change::RevokeAll),
+            TxPart::Password(_) | TxPart::Link(_) => true,
+            TxPart::UpdateAccount(_) | TxPart::DeleteAccount(_) => true,
+            _ => false,
+        });
+        let sync = takes_tokens && crate::synchronous_of(&conn)? == Synchronous::Normal;
         if secret {
             (conn.pragma_update(None, "secure_delete", "ON")).map_err(StoreError::new)?;
         }
+        if sync {
+            set_synchronous(&conn, Synchronous::Full).map_err(StoreError::new)?;
+        }
         let committed = commit_in(&mut conn, tx, then);
+        if sync {
+            if let Err(e) = set_synchronous(&conn, Synchronous::Normal) {
+                tracing::warn!("sqlite: synchronous left FULL after a commit: {e}");
+            }
+        }
         if secret {
             if let Err(e) = conn.pragma_update(None, "secure_delete", "FAST") {
                 tracing::warn!("sqlite: secure_delete left on after a commit: {e}");
@@ -453,6 +475,88 @@ mod tests {
         });
         for file in ["core.db", "core.db-wal"] {
             assert_eq!(held(dir.path(), file), 0, "{file} kept the secret");
+        }
+    }
+
+    /// A commit that may take a token is synced however the store is
+    /// opened, and no other is made to be; either way, refused or not, it
+    /// leaves the connection as it was opened.
+    #[test]
+    fn a_commit_that_may_take_a_token_is_synced() {
+        use hxd_core::account::resolve::AccountRow;
+        use hxd_core::account_store::{link, password, token};
+        let at = std::time::UNIX_EPOCH;
+        let row = || AccountRow {
+            login: "u0".into(),
+            ..AccountRow::default()
+        };
+        for opened in [Synchronous::Normal, Synchronous::Full] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = SqliteStore::open(dir.path().join("core.db"), opened).unwrap();
+            let commit = |part| {
+                let (expect, parts) = (vec![], vec![part]);
+                store.commit(&StoreTx { expect, parts })
+            };
+            commit(TxPart::CreateAccount(row(), at)).unwrap();
+            let conn = store.conn.lock().unwrap();
+            let cred_gen: i64 = conn
+                .query_row("SELECT cred_gen FROM account", [], |r| r.get(0))
+                .unwrap();
+            let issued = token::DeviceToken {
+                verifier: [1; 32],
+                cred_gen: cred_gen as u64,
+                floor: 0,
+                device: None,
+                created_at: 0,
+                used_at: 0,
+                addr: None,
+            };
+            let issue = || token::issue("u0", [1; 16], issued.clone(), None);
+            // What each commit ran at, read inside it.
+            conn.execute_batch("CREATE TEMP TABLE ran (level INTEGER)")
+                .unwrap();
+            for (table, act) in [
+                ("device_token", "INSERT"),
+                ("device_token", "UPDATE"),
+                ("device_token", "DELETE"),
+                ("account", "UPDATE"),
+                ("account", "DELETE"),
+            ] {
+                conn.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER {table}_{act} AFTER {act} ON main.{table}
+                     BEGIN INSERT INTO ran SELECT synchronous FROM pragma_synchronous; END"
+                ))
+                .unwrap();
+            }
+            drop(conn);
+            let pw = || password::set_for_test("u0", "$x", None);
+            for (case, part, synced) in [
+                ("an issue", issue(), false),
+                ("a use", token::touch("u0", [1; 16], at, None), false),
+                ("a revocation", token::revoke("u0", [1; 16]), true),
+                ("an issue again", issue(), false),
+                ("a sign-out", token::revoke_all("u0"), true),
+                ("a password", pw(), true),
+                ("a link", link::link("u0", [2; 32]), true),
+                ("an edit", TxPart::UpdateAccount(row()), true),
+                ("a delete", TxPart::DeleteAccount("u0".into()), true),
+            ] {
+                commit(part).unwrap_or_else(|e| panic!("{case}: {e}"));
+                let conn = store.conn.lock().unwrap();
+                let ran: (i64, i64) = conn
+                    .query_row("SELECT min(level), max(level) FROM ran", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .unwrap_or_else(|e| panic!("{case} wrote nothing: {e}"));
+                conn.execute("DELETE FROM ran", []).unwrap();
+                drop(conn);
+                let full = synced || opened == Synchronous::Full;
+                let level = if full { 2 } else { 1 };
+                assert_eq!(ran, (level, level), "{case}, {opened:?}");
+                assert_eq!(store.synchronous(), Ok(opened), "{case}");
+            }
+            commit(pw()).unwrap_err();
+            assert_eq!(store.synchronous(), Ok(opened), "a commit refused");
         }
     }
 

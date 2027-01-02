@@ -1337,6 +1337,8 @@ fn operator_writes(dir: &Path) -> Vec<(bool, Box<Write>)> {
             false,
             Box::new(move |c| a::set_extra(c, "nobody", &s(&["can_detach=off"]))),
         ),
+        (true, Box::new(|c| a::sign_out(c, Some("zed")))),
+        (false, Box::new(|c| a::sign_out(c, Some("nobody")))),
     ]
 }
 
@@ -1479,6 +1481,73 @@ async fn the_operators_writes_answer_alike_over_the_socket_and_directly() {
         answers.push((said, written(&config)));
     }
     assert_eq!(answers[0], answers[1]);
+}
+
+/// `account show` lists the devices an account is remembered on, and
+/// `account signout` forgets them and ends its sessions, the other
+/// accounts' left alone but for `--all`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signout_forgets_an_accounts_devices_and_ends_its_sessions() {
+    use hxd::accounts::{show, sign_out};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config = Arc::new(imported(dir, None));
+    let remember = |login: &str, password: &[u8]| {
+        let accounts = hxd::start_accounts(&config, Stop::Never).unwrap();
+        let mut read = (accounts.authenticate_stamped(login, Proof::Plain(password))).unwrap();
+        let core = hxd_core::Core::new().with_admin(accounts);
+        let (name, from) = ("Pixel\u{1b}[2J".to_string(), "192.0.2.7".parse().unwrap());
+        (core.issue_token(&mut read, Some(name), Some(from)))
+            .unwrap()
+            .expect("a token");
+    };
+    let listed = |login: &str| {
+        let shown = show(&config, login).unwrap();
+        let of = |l: &&str| l.starts_with("  remembered on: ");
+        shown
+            .lines()
+            .filter(of)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    remember("alice", b"alice-pw");
+    remember("frank", b"frank-pw");
+    let pixel = "  remembered on: \"Pixel\\u{1b}[2J\", last used today from 192.0.2.7, \
+                 signed in today";
+    assert_eq!(listed("alice"), [pixel]);
+
+    let held = hold_and_serve(dir, &config).await;
+    let mut alice = (ng::Client::account(held.server.ng, "alice", "alice-pw", "alice").await)
+        .unwrap()
+        .0;
+    let mut frank = (ng::Client::account(held.server.ng, "frank", "frank-pw", "frank").await)
+        .unwrap()
+        .0;
+    let run = |login: Option<&'static str>| {
+        let c = config.clone();
+        tokio::task::spawn_blocking(move || sign_out(&c, login))
+    };
+    let said = run(Some("alice")).await.unwrap();
+    let ended = "signed out: 1 session ended, and no device is remembered";
+    assert_eq!(said, Ok(format!("alice is {ended}")));
+    alice.event("kicked").await.unwrap();
+    assert_eq!((listed("alice").len(), listed("frank").len()), (0, 1));
+    frank.request("ping", serde_json::json!({})).await.unwrap();
+
+    let nobody = hxd::admin::Op::AccountSignout {
+        login: None,
+        all: false,
+    };
+    let c = config.clone();
+    let said = tokio::task::spawn_blocking(move || hxd::admin::request(&c, nobody));
+    assert!(said.await.unwrap().is_err(), "nobody named is not everyone");
+    frank.request("ping", serde_json::json!({})).await.unwrap();
+
+    let said = run(None).await.unwrap();
+    assert_eq!(said, Ok(format!("every account is {ended}")));
+    frank.event("kicked").await.unwrap();
+    assert_eq!(listed("frank").len(), 0);
 }
 
 /// An import of a login, or of a key, whose deleted account's purge is
@@ -2118,6 +2187,16 @@ fn the_binary_on_the_store_serves_its_socket_and_lets_go_on_sigterm() {
     }
     let added = hxd(&["account", "add", "zed", "--no-password"]);
     assert!(added.status.success(), "{added:?}");
+    // Everyone is signed out only where that is what was said.
+    for (args, runs) in [
+        (&["zed"][..], true),
+        (&["--all"], true),
+        (&[], false),
+        (&["zed", "--all"], false),
+    ] {
+        let out = hxd(&[&["account", "signout"], args].concat());
+        assert_eq!(out.status.success(), runs, "{args:?}: {out:?}");
+    }
     assert!(
         hxd::store::lock(&dir.join("core.db")).unwrap().is_none(),
         "held while serving"

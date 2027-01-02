@@ -154,7 +154,8 @@ impl Run {
         match race {
             Race::Act(act) => self.checked(|run| run.act(act, who)),
             Race::SignOut => self.checked(|run| {
-                let ended = (run.core.sign_out_account(login)).map_err(|e| format!("{e:?}"))?;
+                let ended =
+                    (run.core.sign_out_accounts(Some(login))).map_err(|e| format!("{e:?}"))?;
                 run.tokens().take(|t| t.login == login);
                 run.drain();
                 let left = run.sessions.iter().filter(|s| s.login == login).count();

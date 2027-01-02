@@ -239,6 +239,7 @@ hxd account access <login> KEY=on|off…
 hxd account roles <login> [+ROLE|-ROLE…]
 hxd account set <login> name=N|pronouns=P
 hxd account extra <login> KEY=on|off…
+hxd account signout <login>|--all
 hxd account rm <login>
 
 hxd role list

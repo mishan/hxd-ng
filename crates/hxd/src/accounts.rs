@@ -16,6 +16,7 @@ use hxd_auth_file::FileAuth;
 use hxd_core::access::{self, AccessBits};
 use hxd_core::account::FIELD_MAX_CHARS;
 use hxd_core::account_store::password::Hasher;
+use hxd_core::account_store::token::DeviceToken;
 use hxd_core::account_store::MetaKey;
 use hxd_core::accounts::Accounts;
 use hxd_core::{Account, AccountDirectory, AdminError};
@@ -248,11 +249,33 @@ pub fn show(config: &Config, login: &str) -> Result<String, String> {
     if own.is_empty() {
         own.push("none".into());
     }
-    Ok(format!(
-        "{}\n  own keys: {}",
-        describe(&account),
-        own.join(" ")
-    ))
+    let mut out = format!("{}\n  own keys: {}", describe(&account), own.join(" "));
+    if in_store(config)? {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for t in stored(config)?.remembered(login, now) {
+            out += &format!("\n  remembered on: {}", device(&t, now));
+        }
+    }
+    Ok(out)
+}
+
+/// A device an account is remembered on. Its name is its own word for
+/// itself, so it is quoted, escapes and all.
+fn device(t: &DeviceToken, now: u64) -> String {
+    let ago = |at: u64| match now.saturating_sub(at) / (24 * 60 * 60) {
+        0 => "today".to_string(),
+        1 => "1 day ago".to_string(),
+        n => format!("{n} days ago"),
+    };
+    let name = (t.device.as_ref()).map_or("an unnamed device".into(), |d| format!("{d:?}"));
+    let from = t.addr.map_or(String::new(), |a| format!(" from {a}"));
+    format!(
+        "{name}, last used {}{from}, signed in {}",
+        ago(t.used_at),
+        ago(t.created_at)
+    )
 }
 
 /// `hxd account add <login>`: access from `--access`, else the roles
@@ -345,6 +368,12 @@ pub fn set_roles(config: &Config, login: &str, changes: &[String]) -> Result<Str
 pub fn link(config: &Config, login: &str, fingerprint: &str) -> Result<String, String> {
     let (login, fingerprint) = (login.into(), fingerprint.into());
     crate::admin::request(config, Op::AccountLink { login, fingerprint })
+}
+
+/// `hxd account signout <login>`, or `--all` for no `login`.
+pub fn sign_out(config: &Config, login: Option<&str>) -> Result<String, String> {
+    let (login, all) = (login.map(Into::into), login.is_none());
+    crate::admin::request(config, Op::AccountSignout { login, all })
 }
 
 /// `hxd account unlink <login>`.
