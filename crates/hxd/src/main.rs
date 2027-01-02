@@ -359,6 +359,10 @@ enum Command {
     AccountUnlink {
         login: String,
     },
+    /// `account signout <login>|--all`.
+    AccountSignout {
+        login: Option<String>,
+    },
     /// `account import <login>.toml [--if-absent]`.
     AccountImport {
         path: PathBuf,
@@ -462,6 +466,7 @@ hxd [--config …] account access <login> KEY=on|off…\n  \
 hxd [--config …] account rm <login>\n  \
 hxd [--config …] account link <login> <fingerprint>\n  \
 hxd [--config …] account unlink <login>\n  \
+hxd [--config …] account signout <login>|--all\n  \
 hxd [--config …] account import <login>.toml [--if-absent]\n  \
 hxd [--config …] account roles <login> [+ROLE|-ROLE…]\n  \
 hxd [--config …] account set <login> name=N|pronouns=P…\n  \
@@ -833,8 +838,13 @@ fn parse_args() -> Result<(PathBuf, Command, bool), String> {
     if init && !matches!(words.first(), Some(&"account" | &"role")) {
         return Err("--init belongs to `account` and `role`".to_string());
     }
-    if all && !matches!(words[..], ["reports"] | ["ban", "list"]) {
-        return Err("--all belongs to `reports` and `ban list`".to_string());
+    if all
+        && !matches!(
+            words[..],
+            ["reports"] | ["ban", "list"] | ["account", "signout", ..]
+        )
+    {
+        return Err("--all belongs to `reports`, `ban list` and `account signout`".to_string());
     }
     if (outcome.is_some() || of.is_some()) && !matches!(words[..], ["reports", "close", _]) {
         return Err("--outcome and --of belong to `reports close`".to_string());
@@ -1139,6 +1149,11 @@ fn parse_args() -> Result<(PathBuf, Command, bool), String> {
         ["account", "unlink", login] => Command::AccountUnlink {
             login: login.to_string(),
         },
+        ["account", "signout", ref login @ ..] if login.len() == usize::from(!all) => {
+            Command::AccountSignout {
+                login: login.first().map(|l| l.to_string()),
+            }
+        }
         ["account", "roles", login, ref changes @ ..] => Command::AccountRoles {
             login: login.to_string(),
             changes: changes.iter().map(|c| c.to_string()).collect(),
@@ -1496,6 +1511,10 @@ async fn main() {
             }
             Command::AccountUnlink { login } => {
                 println!("{}", hxd::accounts::unlink(&config, login)?);
+                return Ok(());
+            }
+            Command::AccountSignout { login } => {
+                println!("{}", hxd::accounts::sign_out(&config, login.as_deref())?);
                 return Ok(());
             }
             Command::AccountRoles { login, changes } => {

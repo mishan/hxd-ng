@@ -130,6 +130,18 @@ impl Accounts {
         })
     }
 
+    /// The devices `login`'s account is remembered on at `now`, the last
+    /// used first. A token a reset of the account's identity has taken is
+    /// among them until the server deletes it.
+    pub fn remembered(&self, login: &str, now: u64) -> Vec<DeviceToken> {
+        let tokens = self.entry(login).map(|e| e.stored.tokens.clone());
+        let mut live: Vec<_> = (tokens.into_iter().flat_map(|t| t.into_values()))
+            .filter(|t| !expired(t, now))
+            .collect();
+        live.sort_by_key(|t| std::cmp::Reverse((t.used_at, t.created_at)));
+        live
+    }
+
     /// Whether a session under `login` may go on by the token. Asked
     /// under the roster lock: memory alone.
     fn token_stands(
@@ -324,25 +336,43 @@ impl Core {
         })
     }
 
-    /// Every token of `login`'s account revoked and every session of it
-    /// ended, however it logged in: one with no token is told it was
-    /// kicked, which its client takes as an end to logging in by itself.
-    /// How many there were. Blocks.
-    pub fn sign_out_account(&self, login: &str) -> Result<usize, AdminError> {
+    /// Every token of `login`'s account, or of every account, revoked and
+    /// every session of it ended, however it logged in: one with no token
+    /// is told it was kicked, which its client takes as an end to logging
+    /// in by itself. How many there were. Blocks.
+    pub fn sign_out_accounts(&self, login: Option<&str>) -> Result<usize, AdminError> {
         let accounts = self.admin.as_ref().ok_or(AdminError::Unsupported)?;
-        let entry = accounts.entry(login).ok_or(AdminError::NoSuchAccount)?;
-        let login = &entry.stored.row.login;
-        let mut ended = 0;
-        let parts = vec![token::revoke_all(login)];
-        let done = accounts.commit_tokens(parts, || {
+        let failed = |e: StoreError| AdminError::Backend(e.to_string());
+        // Held from the read: a token issued meanwhile would be missed.
+        let writing = accounts.writing().map_err(failed)?;
+        let logins: Vec<String> = match login {
+            Some(login) => {
+                let entry = accounts.entry(login).ok_or(AdminError::NoSuchAccount)?;
+                vec![entry.stored.row.login.clone()]
+            }
+            None => (accounts.view().accounts.values())
+                .filter(|e| !e.stored.tokens.is_empty())
+                .map(|e| e.stored.row.login.clone())
+                .collect(),
+        };
+        let ended = std::cell::Cell::new(0);
+        let end = || {
             let mut r = self.roster.lock().unwrap();
-            let of = |s: &&UserSession| !s.system && !s.kicked && s.login == *login;
+            let of = |s: &&UserSession| {
+                !s.system && !s.kicked && (login.is_none() || s.login == logins[0])
+            };
             let uids: Vec<Uid> = r.users.values().filter(of).map(|s| s.info.uid).collect();
-            ended = uids.len();
+            ended.set(uids.len());
             r.sign_out(uids);
-        });
-        done.map_err(|e| AdminError::Backend(e.to_string()))?;
-        Ok(ended)
+        };
+        let parts: Vec<_> = logins.iter().map(|l| token::revoke_all(l)).collect();
+        match parts.is_empty() {
+            true => end(),
+            false => {
+                (accounts.write_then(&writing, Vec::new(), parts, &|_| end())).map_err(failed)?
+            }
+        }
+        Ok(ended.get())
     }
 
     /// The use of each token a session holds written once a day, or of

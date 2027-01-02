@@ -67,6 +67,17 @@ impl Synchronous {
     }
 }
 
+fn synchronous_of(conn: &Connection) -> Result<Synchronous, StoreError> {
+    let level: i64 = conn
+        .query_row("PRAGMA synchronous", [], |r| r.get(0))
+        .map_err(StoreError::new)?;
+    match level {
+        1 => Ok(Synchronous::Normal),
+        2 => Ok(Synchronous::Full),
+        n => Err(StoreError::new(format!("synchronous is {n}"))),
+    }
+}
+
 mod account_store;
 mod accounts;
 mod avatar;
@@ -1971,17 +1982,7 @@ impl SqliteStore {
 
     /// The `synchronous` this store's connection commits with.
     pub fn synchronous(&self) -> Result<Synchronous, StoreError> {
-        let level: i64 = self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row("PRAGMA synchronous", [], |r| r.get(0))
-            .map_err(StoreError::new)?;
-        match level {
-            1 => Ok(Synchronous::Normal),
-            2 => Ok(Synchronous::Full),
-            n => Err(StoreError::new(format!("synchronous is {n}"))),
-        }
+        synchronous_of(&self.conn.lock().unwrap())
     }
 
     /// Whether this store checkpoints its file: every file-backed store

@@ -555,6 +555,10 @@ as AGENTS.md's "Releasing" describes it.
   store seals each password under for HOPE, and `hxd hope clear`,
   which deletes those secrets and replaces the key (docs/operating.md).
 
+- `hxd account signout <login>` ends every session of an account and
+  forgets the devices it is remembered on, which `hxd account show` now
+  lists, and `--all` every account's (docs/operating.md).
+
 - `hxd_lock_wait_seconds` and `hxd_lock_hold_seconds` now report the
   lock friendships, blocks and requests are written under, as
   `lock="FriendWriting"` (docs/metrics.md).

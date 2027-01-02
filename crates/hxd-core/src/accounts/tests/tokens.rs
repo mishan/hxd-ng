@@ -264,7 +264,7 @@ fn a_token_taken_ends_its_sessions_and_no_others() {
         ),
         (
             "a sign-out",
-            |s, _| s.core.sign_out_account("ALICE").is_ok(),
+            |s, _| s.core.sign_out_accounts(Some("ALICE")).is_ok(),
             &signed_out,
             true,
         ),
@@ -307,6 +307,65 @@ fn a_token_taken_ends_its_sessions_and_no_others() {
     }
 }
 
+/// An operator is shown the devices an account is still remembered on,
+/// the last used first.
+#[test]
+fn the_devices_remembered_are_listed_until_they_expire() {
+    let s = served();
+    let named = |s: &Served, name: &str| {
+        let mut read = s.accounts.stamped("alice");
+        (s.core.issue_token(&mut read, Some(name.into()), None)).unwrap();
+    };
+    named(&s, "old");
+    s.core.clock.advance(DAY);
+    named(&s, "new");
+    let listed = |days: u32| -> Vec<String> {
+        let at = s.core.clock.unix() + u64::from(days) * DAY.as_secs();
+        let devices = s.accounts.remembered("ALICE", at).into_iter();
+        devices.map(|t| t.device.unwrap()).collect()
+    };
+    assert_eq!(listed(0), ["new", "old"]);
+    assert_eq!(listed(29), ["new"]);
+    assert!(listed(30).is_empty());
+}
+
+/// Everyone signed out: no token of any account is left, and no session
+/// but the system's, whether or not there was a token to take.
+#[test]
+fn everyone_signed_out_keeps_no_token_and_no_session() {
+    let s = served();
+    let here = |s: &Served| {
+        let r = s.core.roster.lock().unwrap();
+        r.users.values().filter(|u| !u.kicked).count()
+    };
+    let (hers, _, _ra) = remembered(&s, "alice");
+    let (his, _, _rb) = remembered(&s, "bob");
+    let (system, _rs) = attach(&s, s.accounts.stamped("bob"));
+    (s.core
+        .roster
+        .lock()
+        .unwrap()
+        .users
+        .get_mut(&system)
+        .unwrap())
+    .system = true;
+    let before = here(&s);
+    assert!(before > 2, "password sessions too");
+    failing(&s);
+    assert!(s.core.sign_out_accounts(None).is_err());
+    assert!(admits(&s, "alice", &hers) && admits(&s, "bob", &his));
+    assert_eq!(here(&s), before, "its commit failing");
+
+    assert_eq!(s.core.sign_out_accounts(None), Ok(before - 1));
+    assert!(!admits(&s, "alice", &hers) && !admits(&s, "bob", &his));
+    assert_eq!(here(&s), 1, "the system's");
+    assert!(s.core.session_serial(system).is_some());
+
+    let (uid, _rx) = attach(&s, s.accounts.stamped("alice"));
+    assert_eq!(s.core.sign_out_accounts(None), Ok(1), "with no token");
+    assert!(s.core.friend_act(uid).is_err());
+}
+
 /// A view behind its store is the server's failure: told as one, so that
 /// no device forgets a token that is good.
 #[test]
@@ -329,7 +388,7 @@ fn a_token_buys_no_other() {
     let s = served();
     let (secret, _, _rx) = remembered(&s, "alice");
     let mut read = s.core.token_login("alice", &secret).unwrap();
-    s.core.sign_out_account("alice").unwrap();
+    s.core.sign_out_accounts(Some("alice")).unwrap();
     assert_eq!(s.core.issue_token(&mut read, None, None).unwrap(), None);
     let info = test_attach_info("alice", read.account.access);
     let account = Some(Box::new(read));
@@ -433,7 +492,7 @@ fn a_login_after_a_sign_out_does_not_join_the_person_it_ended() {
     let (_, first, _r1) = remembered(&s, "bob");
     let (_, second, _r2) = remembered(&s, "bob");
     assert_eq!(row_of(&s, first), row_of(&s, second), "one person");
-    s.core.sign_out_account("bob").unwrap();
+    s.core.sign_out_accounts(Some("bob")).unwrap();
     let (_, next, _r3) = remembered(&s, "bob");
     assert_eq!(row_of(&s, next), next);
 }

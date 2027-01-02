@@ -71,6 +71,13 @@ pub enum Op {
     AccountLink { login: String, fingerprint: String },
     #[serde(rename = "account.unlink")]
     AccountUnlink { login: String },
+    /// One account, or `all`: a request naming neither is refused.
+    #[serde(rename = "account.signout")]
+    AccountSignout {
+        login: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
     /// One account file of the old layout, `<login>.toml`, as its text.
     #[serde(rename = "account.import")]
     AccountImport {
@@ -167,7 +174,8 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                 ..Default::default()
             })?;
             Ok(format!(
-                "{login}'s password is changed; sessions already logged in keep going"
+                "{login}'s password is changed; sessions the old one let in keep going, and \
+                 devices it was remembered on are signed out"
             ))
         }
         Op::AccountBot {
@@ -318,6 +326,21 @@ pub fn run(core: &Core, config: &Config, op: &Op) -> Result<String, String> {
                      with `hxd account passwd {login}` first"
                 )),
             }
+        }
+        Op::AccountSignout { login, all } => {
+            let who = match (login, all) {
+                (Some(login), false) => login.as_str(),
+                (None, true) => "every account",
+                _ => return Err("say which account, or all of them".into()),
+            };
+            let ended = (core.sign_out_accounts(login.as_deref())).map_err(|e| refused(who, e))?;
+            let sessions = match ended {
+                1 => "1 session".into(),
+                n => format!("{n} sessions"),
+            };
+            Ok(format!(
+                "{who} is signed out: {sessions} ended, and no device is remembered"
+            ))
         }
         Op::RoleAdd {
             name,
