@@ -247,6 +247,17 @@ impl Holder {
     }
 }
 
+/// The lock a [`Holder`] holds, for a change to the card: drop it before
+/// opening one. `make` makes the home it is in. `None` where it cannot be
+/// taken, which is no reason to lose the change.
+pub(crate) fn lock_card(make: bool) -> Option<std::fs::File> {
+    let home = crate::hlid_home().ok()?;
+    if make {
+        crate::create_private_dir(&home).ok()?;
+    }
+    lock(&home.join(LOCK_FILE)).ok()
+}
+
 /// Take `path`'s lock, saying so when this waits for whoever has it. A
 /// failure to open it comes with its error, so a caller can tell a home
 /// it may not write.
@@ -1040,7 +1051,7 @@ fn renew_own(a: &Args, id: &IdentityKey, published: u64) -> R<()> {
     c.epoch = holder.floor();
     let bytes = c.sign(id);
     DeviceCert::parse(&bytes).map_err(|e| failed(&refuse_unreadable("device certificate", e)))?;
-    hl_private_file::replace(&path, &bytes).map_err(|e| failed(&e))?;
+    crate::write_file(&path, &bytes).map_err(|e| failed(&e))?;
     println!("{} renewed at epoch {}", path.display(), c.epoch);
     Ok(())
 }

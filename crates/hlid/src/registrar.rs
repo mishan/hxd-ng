@@ -196,14 +196,18 @@ pub(crate) fn register_cmd(args: &[String]) -> R<()> {
     let reg = discover(&a)?;
     let id = identity(&a)?;
     let card_path = a.file("card", CARD_FILE)?;
-    let card_bytes = read_file(&card_path)?;
-    let card = Card::parse(&card_bytes).map_err(|e| format!("{}: {e}", card_path.display()))?;
-    if card.identity != id.public() {
-        return Err(format!(
-            "{} is another identity's card",
-            card_path.display()
-        ));
-    }
+    let read_card = || {
+        let card = Card::parse(&read_file(&card_path)?)
+            .map_err(|e| format!("{}: {e}", card_path.display()))?;
+        if card.identity != id.public() {
+            return Err(format!(
+                "{} is another identity's card",
+                card_path.display()
+            ));
+        }
+        Ok(card)
+    };
+    let card = read_card()?;
 
     // The commitment is immutable once a registrar holds it (§5.4), so
     // a card that already carries one is where it comes from; a request
@@ -242,28 +246,35 @@ pub(crate) fn register_cmd(args: &[String]) -> R<()> {
         return Err("the registrar answered with an attestation that is not this one".into());
     }
 
-    // Replace any attestation for the same name at the same registrar;
-    // keep every other, as signed.
-    let mut kept: Vec<cbor::Value> = match cbor::decode_canonical(&card_bytes)
-        .map_err(|e| e.to_string())?
-        .get("attestations")
-    {
-        Some(cbor::Value::Array(items)) => items.clone(),
-        _ => Vec::new(),
-    };
-    kept.retain(|v| {
-        !(matches!(v.get("registrar"), Some(cbor::Value::Text(h)) if *h == att.registrar)
-            && matches!(v.get("handle"), Some(cbor::Value::Text(h)) if *h == att.handle))
-    });
-    kept.push(cbor::decode_canonical(&att_bytes).map_err(|e| e.to_string())?);
-    let mut next = card.clone();
-    next.updated = now().max(card.updated + 1);
-    next.successor = successor;
-    let signed = next
-        .sign(&id, kept)
-        .map_err(|e| refuse_unreadable("card", e))?;
-    Card::parse(&signed).map_err(|e| refuse_unreadable("card", e))?;
-    std::fs::write(&card_path, &signed).map_err(|e| format!("{}: {e}", card_path.display()))?;
+    let signed = (|| {
+        // The card may have changed while the registrar was asked. Without
+        // the lock it is written all the same: it is worth more.
+        let _lock = crate::devices::lock_card(true);
+        let mut next = read_card()?;
+        // Replace any attestation for the same name at the same registrar;
+        // keep every other, as signed.
+        let mut kept = next.embedded_attestations.clone();
+        kept.retain(|v| {
+            !(matches!(v.get("registrar"), Some(cbor::Value::Text(h)) if *h == att.registrar)
+                && matches!(v.get("handle"), Some(cbor::Value::Text(h)) if *h == att.handle))
+        });
+        kept.push(cbor::decode_canonical(&att_bytes).map_err(|e| e.to_string())?);
+        next.updated = now().max(next.updated + 1);
+        next.successor = next.successor.or(successor);
+        let signed = next
+            .sign(&id, kept)
+            .map_err(|e| refuse_unreadable("card", e))?;
+        Card::parse(&signed).map_err(|e| refuse_unreadable("card", e))?;
+        crate::write_file(&card_path, &signed)?;
+        Ok(signed)
+    })()
+    .map_err(|e: String| {
+        format!(
+            "registered {}, but it is not on your card ({e}); run this `hlid register` \
+             again once that is fixed",
+            att.full_handle()
+        )
+    })?;
 
     println!(
         "{} {} (registered {}, expires {}); card updated at {}",

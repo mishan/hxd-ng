@@ -1800,6 +1800,184 @@ fn hlid_card_writes_to_a_pipe() {
     Card::parse(&drain.join().unwrap()).unwrap();
 }
 
+/// A full disk, as a limit on file size that refuses every write: what
+/// was there stays whole, with nothing half-written left beside it.
+#[cfg(unix)]
+#[tokio::test]
+async fn hlid_keeps_the_old_card_and_certificate_when_a_write_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(dir.path(), "signup = \"open\"").await;
+    let bin = hlid_binary();
+    let home = dir.path().join("hlid");
+    assert!(hlid(&bin, &home, &["init", "--name", "Alice"]).await.0);
+    let (card, cert) = (home.join("card.bin"), home.join("cert.bin"));
+    let url = format!("http://{}", s.ng);
+    let full = "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\"";
+    let (hl, card_o, cert_o) = (
+        bin.to_str().unwrap(),
+        card.to_str().unwrap(),
+        cert.to_str().unwrap(),
+    );
+    let register = ["register", "--registrar", &url, "--handle", "alice"];
+    for (path, args) in [
+        (&card, &["card", "--name", "Alicia", "-o", card_o][..]),
+        (&cert, &["cert", "-o", cert_o][..]),
+        (&card, &register[..]),
+    ] {
+        let old = std::fs::read(path).unwrap();
+        let args = [&["-c", full, hl], args].concat();
+        let (ok, _, err) = hlid(Path::new("/bin/sh"), &home, &args).await;
+        assert!(!ok, "{args:?}");
+        assert!(err.contains("File too large"), "{err}");
+        let registered = args.contains(&"register");
+        assert_eq!(err.contains("registered alice@"), registered, "{err}");
+        assert!(std::fs::read(path).unwrap() == old, "{args:?}");
+        let strays = std::fs::read_dir(&home).unwrap().filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().ends_with(".tmp")
+        });
+        assert_eq!(strays.count(), 0, "{args:?}");
+    }
+}
+
+/// An address that carries each connection to `to`, keeping back the
+/// reply to a POST: the receiver hears it has come, and the sender lets
+/// it go.
+async fn held_post(
+    to: SocketAddr,
+) -> (
+    SocketAddr,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (came, hear) = tokio::sync::oneshot::channel();
+    let (release, go) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let mut gate = Some((came, go));
+        loop {
+            let (mut a, _) = listener.accept().await.unwrap();
+            let mut b = TcpStream::connect(to).await.unwrap();
+            let mut first = [0u8; 1];
+            a.peek(&mut first).await.unwrap();
+            let gate = (first == *b"P").then(|| gate.take().unwrap());
+            tokio::spawn(async move {
+                let Some((came, go)) = gate else {
+                    let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+                    return;
+                };
+                let (mut from_a, mut to_a) = a.into_split();
+                let (mut from_b, mut to_b) = b.into_split();
+                tokio::spawn(async move { tokio::io::copy(&mut from_a, &mut to_b).await });
+                from_b.readable().await.unwrap();
+                came.send(()).unwrap();
+                let _ = go.await;
+                let _ = tokio::io::copy(&mut from_b, &mut to_a).await;
+            });
+        }
+    });
+    (addr, hear, release)
+}
+
+#[tokio::test]
+async fn hlid_registers_at_two_registrars_at_once_and_keeps_both_attestations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (da, db) = (dir.path().join("a"), dir.path().join("b"));
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::create_dir_all(&db).unwrap();
+    let a = start(&da, "signup = \"open\"").await;
+    let b = start_named(&db, "localhost", "signup = \"open\"", false).await;
+    let bin = hlid_binary();
+    let home = dir.path().join("hlid");
+    assert!(hlid(&bin, &home, &["init", "--name", "Alice"]).await.0);
+
+    // The first has read the card and been answered when the second runs,
+    // start to end: neither waits for the other's registrar.
+    let (held, answered, release) = held_post(a.ng).await;
+    let first = tokio::spawn({
+        let (bin, home, url) = (bin.clone(), home.clone(), format!("http://{held}"));
+        async move {
+            let args = ["register", "--registrar", &url, "--handle", "alice"];
+            hlid(&bin, &home, &[&args[..], &["--no-put"]].concat()).await
+        }
+    });
+    timeout(Duration::from_secs(20), answered)
+        .await
+        .expect("the first register reached its registrar")
+        .unwrap();
+    let url = format!("http://localhost:{}", b.ng.port());
+    let args = ["register", "--registrar", &url, "--handle", "alice"];
+    let args = [&args[..], &["--no-put"]].concat();
+    // Shorter than `hlid` waits for its registrar.
+    let (ok, _, err) = timeout(Duration::from_secs(10), hlid(&bin, &home, &args))
+        .await
+        .expect("the second register waited for the first's registrar");
+    assert!(ok, "{err}");
+    release.send(()).unwrap();
+    let (ok, _, err) = first.await.unwrap();
+    assert!(ok, "{err}");
+
+    let card = Card::parse(&std::fs::read(home.join("card.bin")).unwrap()).unwrap();
+    let names: Vec<_> = card.attestations.iter().map(|t| t.full_handle()).collect();
+    assert_eq!(names, ["alice@localhost", "alice@127.0.0.1"]);
+}
+
+/// Each writer of the card waits for the one changing it, and `register`
+/// puts its attestation into the card as that one left it.
+#[cfg(unix)]
+#[tokio::test]
+async fn hlid_writes_the_card_after_whoever_is_changing_it() {
+    use rustix::fs::{flock, FlockOperation};
+    use std::io::BufRead;
+    let dir = tempfile::tempdir().unwrap();
+    let s = start(dir.path(), "signup = \"open\"").await;
+    let bin = hlid_binary();
+    let home = dir.path().join("hlid");
+    assert!(hlid(&bin, &home, &["init", "--name", "Alice"]).await.0);
+    let path = home.join("card.bin");
+    let id = IdentityKey::from_seed(&hex32(&home.join("identity.key")));
+    let url = format!("http://{}", s.ng);
+    let register = ["register", "--registrar", &url, "--handle", "alice"];
+    let over = ["card", "--name", "Alicia", "-o", path.to_str().unwrap()];
+    for (args, name, attested) in [
+        (&[&register[..], &["--no-put"]].concat()[..], "Alice", 1),
+        (&over[..], "Alicia", 0),
+    ] {
+        let mut card = Card::parse(&std::fs::read(&path).unwrap()).unwrap();
+        let lock = std::fs::File::create(home.join("holder.lock")).unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+        let mut child = std::process::Command::new(&bin)
+            .env("HLID_HOME", &home)
+            .args(args)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let waited = tokio::task::spawn_blocking(move || {
+            let mut lines = std::io::BufReader::new(stderr).lines();
+            let waited = lines.any(|l| l.unwrap().contains("waiting for another hlid"));
+            (waited, lines)
+        });
+        let (waited, _stderr) = waited.await.unwrap();
+        assert!(waited, "{args:?} did not wait");
+
+        card.updated += 1;
+        card.profile = Some("changed meanwhile".into());
+        let attestations = card.embedded_attestations.clone();
+        std::fs::write(&path, card.sign(&id, attestations).unwrap()).unwrap();
+        drop(lock);
+        let status = tokio::task::spawn_blocking(move || child.wait().unwrap());
+        assert!(status.await.unwrap().success(), "{args:?}");
+
+        let card = Card::parse(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(card.name, name);
+        assert_eq!(card.attestations.len(), attested, "{args:?}");
+        // `hlid card` writes the card its flags describe and no other.
+        assert_eq!(card.profile.is_some(), attested == 1, "{args:?}");
+    }
+}
+
 #[tokio::test]
 async fn hlid_rotate_to_a_successor_holding_a_commitment_names_that_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -1901,6 +2079,13 @@ async fn hlid_resets_devices_at_every_registrar_and_a_rerun_past_a_daily_limit_r
         assert_eq!(r.status, 200);
     }
 
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let cert = home.join("cert.bin");
+        std::fs::set_permissions(&cert, PermissionsExt::from_mode(0o644)).unwrap();
+        move || std::fs::metadata(&cert).unwrap().permissions().mode() & 0o777
+    };
     let reset = ["devices", "reset"];
     let (ok, out, err) = hlid(&bin, &home, &reset).await;
     assert!(ok, "{err}");
@@ -1920,6 +2105,8 @@ async fn hlid_resets_devices_at_every_registrar_and_a_rerun_past_a_daily_limit_r
     // next one minted is at it too.
     let own = || DeviceCert::parse(&std::fs::read(home.join("cert.bin")).unwrap()).unwrap();
     assert_eq!(own().epoch, 4);
+    #[cfg(unix)]
+    assert_eq!(mode(), 0o644, "a certificate is public");
     let web = dir.path().join("web.cert");
     let mint = [
         "cert",
